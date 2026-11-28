@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.41.0](https://github.com/HansKristoffer/agentgate/compare/v0.40.1...v0.41.0) (2026-11-28)
+
+
+### Features
+
+* **desktop:** polish UI callouts, badges, icons, and perceived speed ([#181](https://github.com/HansKristoffer/agentgate/issues/181)) ([c90765a](https://github.com/HansKristoffer/agentgate/commit/c90765a0a4e7513b59c90b3501338b38326ac6ab))
+
 ## [0.40.1](https://github.com/HansKristoffer/agentgate/compare/v0.40.0...v0.40.1) (2026-11-26)
 
 
