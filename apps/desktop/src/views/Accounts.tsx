@@ -12,10 +12,12 @@ import {
   Field,
   Modal,
   Panel,
+  ProviderIcon,
   HeaderActions,
   RowMenu,
   Segmented,
   usePending,
+  type BadgeTone,
 } from "../components/ui.tsx";
 import type { ViewProps } from "../types.ts";
 import {
@@ -31,7 +33,13 @@ import { control, request } from "../api.ts";
 import { accountProblem, accountState } from "@agentgate/protocol/attention";
 import { AccountQuota, QuotaNotes } from "../features/proxy/AccountQuota.tsx";
 import { AccountPolicy } from "../features/proxy/AccountPolicy.tsx";
-import { field, providerIcon, providerName, providerOptions, toolName, confirmDelete, planName } from "./utils.ts";
+import { field, providerName, providerOptions, toolName, confirmDelete, planName } from "./utils.ts";
+
+function problemTone(p?: string): BadgeTone {
+  if (p === "Refresh failed") return "danger";
+  if (p === "Disabled") return "default";
+  return "warning";
+}
 
 /** What a provider's sessions use: Automatic, or the pinned account while it has room. With Claude Desktop on this Mac,
  * pinning an account also moves Desktop to it; Automatic leaves Desktop where it is, since every switch restarts it. */
@@ -57,6 +65,8 @@ export function Accounts({ data, connection, perform, local, desktop }: ViewProp
   const [mode, setMode] = useState<"login" | "import">("login");
   const [folder, setFolder] = useState("");
   const [edit, setEdit] = useState<AccountStatus>();
+  // Instant visual feedback when pinning/unpinning, cleared once the daemon responds.
+  const [optimisticPin, setOptimisticPin] = useState<Partial<Record<Provider, string | null>>>({});
   const pending = usePending();
   const refreshUsage = (id: string) =>
     void perform(
@@ -97,9 +107,13 @@ export function Accounts({ data, connection, perform, local, desktop }: ViewProp
   const needsLogin = (a: AccountStatus) => accountState(a).kind === "needs-login";
   /** Only states that need attention get a badge; a working account needs none, and a missing login shows Sign in again instead. */
   const problem = (a: AccountStatus) => (needsLogin(a) ? undefined : accountProblem(a));
+  const isPinned = (a: AccountStatus) => {
+    const override = optimisticPin[a.account.provider];
+    return override !== undefined ? override === a.account.id : a.account.pinned;
+  };
   const pinnable = (a: AccountStatus) => a.account.enabled && !needsLogin(a);
   const pinTitle = (a: AccountStatus) =>
-    a.account.pinned
+    isPinned(a)
       ? "Pinned. Click to go back to automatic."
       : !a.account.enabled
         ? "Enable this account to pin it"
@@ -108,13 +122,22 @@ export function Accounts({ data, connection, perform, local, desktop }: ViewProp
           : `Pin: ${toolName(a.account.provider)} prefers this account while it has room`;
   const setPin = async (a: AccountStatus, pinned: boolean) => {
     let saved = false;
-    await perform(
-      async () => {
-        await control(connection, pinned ? "accounts pin" : "accounts unpin", { id: a.account.id });
-        saved = true;
-      },
-      pinned ? `${a.account.label} pinned` : `${providerName(a.account.provider)} is back on automatic`,
-    );
+    setOptimisticPin((prev) => ({ ...prev, [a.account.provider]: pinned ? a.account.id : null }));
+    try {
+      await perform(
+        async () => {
+          await control(connection, pinned ? "accounts pin" : "accounts unpin", { id: a.account.id });
+          saved = true;
+        },
+        pinned ? `${a.account.label} pinned` : `${providerName(a.account.provider)} is back on automatic`,
+      );
+    } finally {
+      setOptimisticPin((prev) => {
+        const next = { ...prev };
+        delete next[a.account.provider];
+        return next;
+      });
+    }
     // Desktop follows once the pin is saved; its own confirmation covers the restart.
     const login = saved && pinned ? loginFor(a.account.id) : undefined;
     const current = app?.mode === "signed-in" ? app.current : undefined;
@@ -171,7 +194,7 @@ export function Accounts({ data, connection, perform, local, desktop }: ViewProp
         >
           {data.detected.map((d) => (
             <div className="item" key={d.provider}>
-              <div className={`provider-icon ${d.provider}`}>{providerIcon(d.provider)}</div>
+              <ProviderIcon provider={d.provider} />
               <div className="grow">
                 <strong>{d.email}</strong>
                 <small>
@@ -233,7 +256,7 @@ export function Accounts({ data, connection, perform, local, desktop }: ViewProp
               .map((a) => (
                 <div className="item stack account" key={a.account.id}>
                   <div className="row">
-                    <div className={`provider-icon ${provider}`}>{providerIcon(provider)}</div>
+                    <ProviderIcon provider={provider} />
                     <div className="grow">
                       <strong>{a.account.label}</strong>
                       <small>
@@ -256,7 +279,7 @@ export function Accounts({ data, connection, perform, local, desktop }: ViewProp
                     {app?.mode === "signed-in" && app.current?.accountId === a.account.id && (
                       <Badge good>In Claude Desktop</Badge>
                     )}
-                    {problem(a) && <Badge>{problem(a)}</Badge>}
+                    {problem(a) && <Badge tone={problemTone(problem(a))}>{problem(a)}</Badge>}
                     {unsaved?.accountId === a.account.id && (
                       <Button size="sm" variant="tertiary" onPress={() => void act.save()}>
                         Save login
@@ -279,14 +302,14 @@ export function Accounts({ data, connection, perform, local, desktop }: ViewProp
                     )}
                     <button
                       type="button"
-                      className={a.account.pinned ? "pin-account pinned" : "pin-account"}
+                      className={isPinned(a) ? "pin-account pinned" : "pin-account"}
                       title={pinTitle(a)}
                       aria-label={pinTitle(a)}
-                      aria-pressed={a.account.pinned}
-                      disabled={!a.account.pinned && !pinnable(a)}
-                      onClick={() => void setPin(a, !a.account.pinned)}
+                      aria-pressed={isPinned(a)}
+                      disabled={!isPinned(a) && !pinnable(a)}
+                      onClick={() => void setPin(a, !isPinned(a))}
                     >
-                      <Pin size={14} fill={a.account.pinned ? "currentColor" : "none"} />
+                      <Pin size={14} fill={isPinned(a) ? "currentColor" : "none"} />
                     </button>
                     <RowMenu
                       label={`More for ${a.account.label}`}

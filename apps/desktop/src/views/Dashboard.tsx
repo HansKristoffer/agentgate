@@ -1,13 +1,19 @@
 import { ArrowRight, Boxes, Monitor, TriangleAlert, Users } from "lucide-react";
 import { Button } from "@heroui/react";
-import { Badge, Empty, Panel } from "../components/ui.tsx";
+import { Badge, Empty, Panel, ProviderIcon, type BadgeTone } from "../components/ui.tsx";
 import { AccountQuota } from "../features/proxy/AccountQuota.tsx";
 import { TokenCalendar } from "../features/proxy/TokenCalendar.tsx";
 import { TokenUsage } from "../features/proxy/TokenUsage.tsx";
 import type { ViewProps } from "../types.ts";
 import { INFISICAL_SIGNIN_STARTED, signInToInfisical } from "../api.ts";
 import { accountProblem, problems, type Page } from "@agentgate/protocol/attention";
-import { providerIcon, providerName, toolName } from "./utils.ts";
+import { providerName, toolName } from "./utils.ts";
+
+function problemTone(problem: string): BadgeTone {
+  if (problem === "Refresh failed") return "danger";
+  if (problem === "Disabled") return "default";
+  return "warning";
+}
 
 const pageTitle: Record<Page, string> = {
   accounts: "Accounts",
@@ -70,7 +76,9 @@ export function Dashboard({
         <Panel title="Needs attention" detail="Items Agentgate can't resolve on its own">
           {issues.map((p) => (
             <div className="item" key={p.key}>
-              <TriangleAlert size={16} className="attention-icon" />
+              <div className="status-icon warning" aria-hidden="true">
+                <TriangleAlert size={16} />
+              </div>
               <div className="grow">
                 <strong>{p.title}</strong>
                 {p.detail && <small>{p.detail}</small>}
@@ -137,7 +145,7 @@ export function Dashboard({
             const problem = accountProblem(a);
             return (
               <div className="item" key={a.account.id}>
-                <div className={`provider-icon ${a.account.provider}`}>{providerIcon(a.account.provider)}</div>
+                <ProviderIcon provider={a.account.provider} />
                 <div className="grow">
                   <strong>{a.account.label}</strong>
                   <small>
@@ -145,7 +153,7 @@ export function Dashboard({
                   </small>
                 </div>
                 {problem ? (
-                  <Badge>{problem}</Badge>
+                  <Badge tone={problemTone(problem)}>{problem}</Badge>
                 ) : (
                   a.active && a.account.enabled && <Badge good>In {toolName(a.account.provider)}</Badge>
                 )}

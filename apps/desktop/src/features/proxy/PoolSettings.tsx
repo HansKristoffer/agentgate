@@ -10,8 +10,8 @@ import {
 } from "@agentgate/protocol";
 import type { ViewProps } from "../../types.ts";
 import { request } from "../../api.ts";
-import { Badge, Choice, Disclosure, Field, NumberInput, Panel, Toggle } from "../../components/ui.tsx";
-import { formatBytes, formatDurationMs, providerIcon, providerName, providerOptions } from "../../views/utils.ts";
+import { Badge, Choice, Disclosure, Field, NumberInput, Panel, ProviderIcon, Toggle } from "../../components/ui.tsx";
+import { formatBytes, formatDurationMs, providerName, providerOptions } from "../../views/utils.ts";
 import { ModelAliases } from "./ModelAliases.tsx";
 import { useGeneration } from "./useGeneration.ts";
 
@@ -281,7 +281,7 @@ export function Diagnostics({ data, connection, perform }: Pick<ViewProps, "data
         {daemon &&
           typedKeys(daemon.providers).map((provider) => (
             <div className="item" key={provider}>
-              <div className={`provider-icon ${provider}`}>{providerIcon(provider)}</div>
+              <ProviderIcon provider={provider} />
               <strong className="grow">{providerName(provider)}</strong>
               <div className="row wrap">
                 {Object.entries(daemon.providers[provider]).map(([name, supported]) => (

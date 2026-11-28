@@ -8,7 +8,6 @@ export const providerName = (p: Provider) => ({ claude: "Claude", codex: "Codex"
 export const toolName = (p: Provider) => ({ claude: "Claude Code", codex: "Codex", cursor: "Cursor" })[p];
 /** Every provider, for a choice between them. */
 export const providerOptions = providerSchema.options.map((p) => ({ id: p, label: providerName(p) }));
-export const providerIcon = (p: Provider) => ({ claude: "✳", codex: "◎", cursor: "◆" })[p];
 
 const relativeFmt = new Intl.DateTimeFormat(undefined, {
   month: "short",
