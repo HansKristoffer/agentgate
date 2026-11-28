@@ -5,9 +5,18 @@ import { ChevronRight, Copy, Pause, Play, RefreshCw } from "lucide-react";
 import type { RequestDetail, RequestPage, ProxyRequest } from "@agentgate/protocol";
 import type { ViewProps } from "../types.ts";
 import { request } from "../api.ts";
-import { Badge, Choice, Empty, Field, HeaderActions, Modal, Panel } from "../components/ui.tsx";
+import { Badge, Choice, Empty, Field, HeaderActions, Modal, Panel, type BadgeTone } from "../components/ui.tsx";
 import { useDaemon } from "../useDaemon.ts";
 import { compactTime, fullTime, providerOptions } from "./utils.ts";
+
+const TEXT_FILTERS = new Set(["search", "model"]);
+
+function outcomeTone(outcome: ProxyRequest["outcome"]): BadgeTone {
+  if (outcome === "success") return "success";
+  if (outcome === "failed") return "danger";
+  if (outcome === "pending") return "accent";
+  return "warning";
+}
 
 /** Memoized request list so typing in the filter inputs never re-renders up to 1,000 request rows. */
 const RequestRows = memo(function RequestRows({
@@ -39,7 +48,7 @@ const RequestRows = memo(function RequestRows({
                 .join(" · ")}
             </small>
           </span>
-          <Badge good={r.outcome === "success"}>
+          <Badge tone={outcomeTone(r.outcome)}>
             {r.outcome}
             {r.failure ? ` · ${r.failure}` : ""}
           </Badge>
@@ -112,17 +121,26 @@ export function ActivityView({ data, connection, perform }: ViewProps) {
     () => new Map(data.accounts.map((a) => [a.account.id, a.account.label])),
     [data.accounts],
   );
-  // Filters apply as they change; a pause first, so typing doesn't ask the daemon on every letter.
+  // Dropdown and date filters apply immediately; text search waits briefly so typing doesn't query on every letter.
   const [filters, setFilters] = useState<Record<string, string>>({});
+  const lastChangedKey = useRef("");
   const [more, setMore] = useState(false);
   const [cleared, setCleared] = useState(0);
-  const set = (key: string) => (value: unknown) => setFilters((f) => ({ ...f, [key]: String(value ?? "").trim() }));
+  const set = (key: string) => (value: unknown) => {
+    lastChangedKey.current = key;
+    setFilters((f) => ({ ...f, [key]: String(value ?? "").trim() }));
+  };
   useEffect(() => {
-    const timer = setTimeout(() => {
+    const apply = () => {
       const next = new URLSearchParams();
       for (const [key, value] of Object.entries(filters)) if (value) next.set(key, value);
       setQuery(next.toString());
-    }, 300);
+    };
+    if (!TEXT_FILTERS.has(lastChangedKey.current)) {
+      apply();
+      return;
+    }
+    const timer = setTimeout(apply, 180);
     return () => clearTimeout(timer);
   }, [filters]);
   const extra = ["account", "failure", "model", "since", "until"].filter((key) => filters[key]).length;

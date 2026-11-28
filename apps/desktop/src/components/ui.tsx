@@ -10,6 +10,7 @@ import {
   type ComponentProps,
   type ReactNode,
 } from "react";
+import type { Provider } from "@agentgate/protocol";
 import {
   Button,
   Spinner,
@@ -91,12 +92,57 @@ export function Panel({
     </section>
   );
 }
+/** Agentgate's architectural gate mark from the app icon, rendered flat with its accent threshold dot. */
+export function AppMark({ size = 30 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 1024 1024" fill="none" aria-hidden="true">
+      <g stroke="currentColor" strokeWidth="64" strokeLinecap="round" strokeLinejoin="round">
+        <path d="M340 725V438a172 172 0 0 1 344 0v287" />
+        <path d="M242 572h176m188 0h176" />
+        <path d="m369 524 49 48-49 48m286-96-49 48 49 48" />
+      </g>
+      <circle cx="512" cy="725" r="36" fill="var(--accent)" />
+    </svg>
+  );
+}
+
+/** Crisp geometric marks for each provider, avoiding platform unicode/emoji substitution. */
+export function ProviderIcon({ provider }: { provider: Provider }) {
+  return (
+    <div className={`provider-icon ${provider}`} aria-hidden="true">
+      {provider === "claude" ? (
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+          <g stroke="currentColor" strokeWidth="1.65" strokeLinecap="round">
+            <path d="M8 2.25v11.5M2.25 8h11.5M3.93 3.93l8.14 8.14M12.07 3.93l-8.14 8.14" />
+          </g>
+        </svg>
+      ) : provider === "codex" ? (
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+          <circle cx="8" cy="8" r="5.4" stroke="currentColor" strokeWidth="1.6" />
+          <circle cx="8" cy="8" r="2.1" fill="currentColor" />
+        </svg>
+      ) : (
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+          <path
+            d="M8 2.25 13.75 8 8 13.75 2.25 8 8 2.25Z"
+            stroke="currentColor"
+            strokeWidth="1.6"
+            strokeLinejoin="round"
+          />
+          <path d="M8 5.4 10.6 8 8 10.6 5.4 8 8 5.4Z" fill="currentColor" />
+        </svg>
+      )}
+    </div>
+  );
+}
+
 export function Empty({ children }: { children: ReactNode }) {
   return <EmptyState className="empty">{children}</EmptyState>;
 }
-export function Badge({ children, good = false }: { children: ReactNode; good?: boolean }) {
+export type BadgeTone = "default" | "success" | "warning" | "danger" | "accent";
+export function Badge({ children, good = false, tone }: { children: ReactNode; good?: boolean; tone?: BadgeTone }) {
   return (
-    <Chip size="sm" variant="soft" color={good ? "success" : "default"}>
+    <Chip size="sm" variant="soft" color={tone ?? (good ? "success" : "default")} className="ag-badge">
       {children}
     </Chip>
   );
@@ -104,7 +150,7 @@ export function Badge({ children, good = false }: { children: ReactNode; good?: 
 /** A row's action that is under way, e.g. "Syncing". */
 export function Working({ children }: { children: ReactNode }) {
   return (
-    <Badge>
+    <Badge tone="accent">
       <Spinner size="sm" color="current" />
       {children}
     </Badge>

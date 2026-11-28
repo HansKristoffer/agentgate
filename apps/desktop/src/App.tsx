@@ -20,7 +20,6 @@ import {
   LayoutDashboard,
   Monitor,
   Settings as Gear,
-  ShieldCheck,
   SlidersHorizontal,
   Sparkles,
   SquareTerminal,
@@ -68,7 +67,7 @@ import { tokenYearStart } from "./views/utils.ts";
 import { problems } from "@agentgate/protocol/attention";
 import { useDesktopNotifications, useDesktopTray } from "./desktopTray.ts";
 import type { Perform } from "./types.ts";
-import { Badge, BusyContext, PendingContext, Field, HeaderSlot, Modal } from "./components/ui.tsx";
+import { AppMark, Badge, BusyContext, PendingContext, Field, HeaderSlot, Modal } from "./components/ui.tsx";
 import { ErrorBoundary } from "./components/ErrorBoundary.tsx";
 
 const navigation = [
@@ -607,17 +606,43 @@ function Main({
                       inert={!!error}
                       className="workspace"
                     >
-                      <ErrorBoundary key={view}>{renderView()}</ErrorBoundary>
-                      {view === "settings" && (
-                        <p className="version-line">
-                          Agentgate{version ? ` ${version}` : ""} · The daemon keeps running when you close this app.
-                        </p>
-                      )}
+                      <div key={view} className="view-stage">
+                        <ErrorBoundary key={view}>{renderView()}</ErrorBoundary>
+                        {view === "settings" && (
+                          <p className="version-line">
+                            Agentgate{version ? ` ${version}` : ""} · The daemon keeps running when you close this app.
+                          </p>
+                        )}
+                      </div>
                     </fieldset>
+                  ) : !error ? (
+                    <div aria-label="Connecting to Agentgate" role="status">
+                      <div className="stats boot-stats">
+                        {[0, 1, 2].map((n) => (
+                          <div className="stat" key={n}>
+                            <span className="skel" style={{ width: 20, height: 16 }} />
+                            <span className="skel" style={{ width: 44, height: 28, marginTop: 10 }} />
+                            <span className="skel" style={{ width: 96, height: 12, marginTop: 6 }} />
+                          </div>
+                        ))}
+                      </div>
+                      <div className="rows">
+                        {[0, 1, 2].map((n) => (
+                          <div className="item" key={n}>
+                            <span className="skel skel-icon" />
+                            <span className="skel-lines">
+                              <span className="skel skel-title" />
+                              <span className="skel skel-sub" />
+                            </span>
+                            <span className="skel skel-pill" />
+                          </div>
+                        ))}
+                      </div>
+                    </div>
                   ) : (
                     <div className="welcome">
                       <div className="welcome-mark">
-                        <ShieldCheck size={26} />
+                        <AppMark size={30} />
                       </div>
                       <h2>A home for your agent setup</h2>
                       <p>
