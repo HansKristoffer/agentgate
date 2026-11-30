@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.42.0](https://github.com/HansKristoffer/agentgate/compare/v0.41.0...v0.42.0) (2026-11-30)
+
+
+### Features
+
+* **logins:** every Infisical profile works on every machine, bound repos follow, and each profile signs in from the app ([#183](https://github.com/HansKristoffer/agentgate/issues/183)) ([71d09cc](https://github.com/HansKristoffer/agentgate/commit/71d09cc87732edfb58df515dc7e168bdadf229af))
+
 ## [0.41.0](https://github.com/HansKristoffer/agentgate/compare/v0.40.1...v0.41.0) (2026-11-28)
 
 
