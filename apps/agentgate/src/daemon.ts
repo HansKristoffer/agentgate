@@ -54,6 +54,7 @@ import { CheckoutFiles, FILES_ROOT } from "./checkout-files.ts";
 import { factoryBaseUrl, factoryPeerRoutes, reloadFactoryService } from "./factory-proxy.ts";
 import { startLagProbe } from "./lag.ts";
 import { handoffDirs } from "./ops/nodes.ts";
+import { WorktreeWatcher } from "./worktree-watch.ts";
 import { localClaudeLogin } from "./claude-local.ts";
 
 export type Listener = "loopback" | "tailnet";
@@ -294,14 +295,7 @@ export function app(ctx: Ctx) {
       .strict()
       .parse(await jsonInput(c.req.raw));
     const checkout = ctx.skills.register(f.path, f.project) ?? null;
-    // A new worktree, which T3 Code may have made just now, gets its repository's synced files.
-    ctx.files.soon();
-    // A new worktree gets its repository's Infisical profile before the session runs the CLI there.
-    try {
-      if (!DEV) bindCheckouts(s);
-    } catch (e) {
-      console.error(`infisical bindings: ${getErrorMessage(e)}`);
-    }
+    fillCheckouts(ctx);
     return c.json({ checkout, errors: ctx.skills.health().errors });
   });
 
@@ -317,6 +311,23 @@ export function app(ctx: Ctx) {
   app.get("/oauth/callback", oauthCallback(ctx));
   app.route("/api", management(ctx));
   return app;
+}
+
+/** A new worktree, which T3 Code may have made just now, gets its repository's synced files, and its Infisical profile
+ * before a session runs the CLI there. A checkout's dev daemon must not bind this machine's real directories. */
+function fillCheckouts(ctx: Pick<Ctx, "s" | "files">, bind = !DEV) {
+  ctx.files.soon();
+  try {
+    if (bind) bindCheckouts(ctx.s);
+  } catch (e) {
+    console.error(`infisical bindings: ${getErrorMessage(e)}`);
+  }
+}
+
+/** A worktree that just appeared under T3 Code's worktrees folder, handled like a checkout a session reports. */
+export function newWorktree(ctx: Pick<Ctx, "s" | "skills" | "files">, path: string, bind = !DEV) {
+  ctx.skills.register(path);
+  fillCheckouts(ctx, bind);
 }
 
 /** Browsers send these on every request a page makes; the CLI, the app's Rust client and MCP clients never do. */
@@ -447,6 +458,16 @@ export async function serve(
   // The app owns this binary, so `agentgate update` never runs to bring a stale global copy on PATH along.
   if (!DEV && appOwned()) void refreshPathCopyRetrying(() => stopped);
   if (!DEV) schedule(() => bindCheckouts(s), 30_000);
+  // A worktree T3 Code makes gets its skills, synced files and Infisical profile while its setup script runs, before
+  // its first session reports the checkout. A checkout's dev daemon leaves the real worktrees alone.
+  const worktrees =
+    DEV || s.db.filename === ":memory:"
+      ? undefined
+      : new WorktreeWatcher(
+          () => handoffOptions(s).worktreesDir,
+          (path) => newWorktree(ctx, path),
+        );
+  if (worktrees) schedule(() => worktrees.refresh(), 30_000);
   schedule(() => ctx.remote.reconcile(), 30_000);
   schedule(() => ctx.skills.sync(), 30_000);
   schedule(() => ctx.files.sync(), 30_000);
@@ -512,6 +533,7 @@ export async function serve(
         lagProbe.stop();
         ctx.skills.close();
         ctx.files.close();
+        worktrees?.close();
         ctx.imports.close();
         // Abort active streams and MCP sessions; finite background requests finish before the store closes.
         loopback.stop(true);

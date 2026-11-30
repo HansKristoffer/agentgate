@@ -3,9 +3,10 @@ import { realpathSync } from "node:fs";
 import { relative as relativePath, resolve } from "node:path";
 import { FILES_ROOT, checkoutProject, fileContent, listFiles } from "../checkout-files.ts";
 import { revision } from "../configuration.ts";
-import { aliasesFor } from "../mcp/gateway.ts";
+import { isVirtual } from "@agentgate/protocol";
+import { aliasesFor, canonicalProject } from "../mcp/gateway.ts";
 import { endpointUrl, showRemote } from "../remote.ts";
-import { store } from "../store.ts";
+import { store, type Store } from "../store.ts";
 import { die, initialized, showHelp, type Run } from "./common.ts";
 
 /** The reads of `project` and `remote`; their changes are control operations (ops/projects.ts). */
@@ -72,12 +73,31 @@ export const run: Run = async (cmd, [sub, ...rest]) => {
     return die("project files add|rm <path> [...] | cat <path> | set <path> [--if-sha <sha256>] | ls");
   }
   if (sub === "show") {
-    const id = rest[0] ?? die("project show <owner/repo>");
-    for (const [alias, inst] of Object.entries(aliasesFor(s, id)))
-      console.log(`${alias.padEnd(16)} → ${inst}${s.get("mcp", inst) ? "" : "  (missing)"}`);
-    // What `project set --if-revision` names to refuse a change made since.
-    if (s.get("project", id)) console.log(`revision ${revision(s, "project", id)}`);
+    for (const line of showProject(s, rest[0] ?? die("project show <owner/repo>"))) console.log(line);
     return;
   }
   return showHelp();
 };
+
+/** Everything a repository is configured with, as `project show` prints it. File names and dates only, never contents. */
+export function showProject(s: Store, project: string): string[] {
+  const id = canonicalProject(s, project);
+  const p = s.get("project", id);
+  const lines: string[] = [];
+  if (p && id !== "*" && !isVirtual(id))
+    lines.push(`defaults         ${p.inheritDefaults ? "on" : "off"} (* servers and skills)`);
+  for (const [alias, inst] of Object.entries(aliasesFor(s, id)))
+    lines.push(`${alias.padEnd(16)} → ${inst}${s.get("mcp", inst) ? "" : "  (missing)"}`);
+  const login = s.get("login", "infisical");
+  const repos = login?.id === "infisical" ? (login.repos ?? {}) : {};
+  const profile = Object.entries(repos).find(([repo]) => repo.toLowerCase() === id.toLowerCase())?.[1];
+  if (profile) lines.push(`infisical        ${profile}`);
+  if (p?.setupScript) lines.push(`setup            ${p.setupScript}`);
+  const files = (p?.files ?? []).filter((f) => !f.deleted);
+  if (files.length) lines.push("files:", ...files.map((f) => `  ${f.path.padEnd(38)} ${f.updatedAt}`));
+  if (p?.skills.length) lines.push(`skills           ${p.skills.join(", ")}`);
+  if (p?.skillRepos.length) lines.push(`skill repos      ${p.skillRepos.join(", ")}`);
+  // What `project set --if-revision` names to refuse a change made since.
+  if (p) lines.push(`revision ${revision(s, "project", id)}`);
+  return lines;
+}

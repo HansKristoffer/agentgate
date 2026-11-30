@@ -40,7 +40,7 @@ const HELP = `agentgate — pooled Claude, Codex and Cursor subscriptions and pe
   skills [ls] | show <name> | repo [ls]
   skills prepare [checkout] [--project <owner/repo>] register and apply links before launch
   skills conflicts                            skill folders that clash with Agentgate's copy, and the ones you kept
-  project ls | show <owner/repo>              projects, and a project's tool prefixes and revision
+  project ls | show <owner/repo>              projects, and everything one is configured with
   project files ls | cat <path>               in a checkout: its synced gitignored files (.env.local), or one's contents
   remote ls | show @name                      virtual projects' endpoints, or one's URL and secret
   nodes                                       paired machines, how each connects, and pending updates
