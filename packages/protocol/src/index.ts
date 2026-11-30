@@ -341,7 +341,14 @@ const sharedLoginSchema = z.object({
   account: z.string(),
   /** Infisical: every shared CLI profile, the default first, and why it does not work on this machine. */
   profiles: z
-    .array(z.object({ name: z.string(), email: z.string().optional(), problem: z.string().optional() }))
+    .array(
+      z.object({
+        name: z.string(),
+        email: z.string().optional(),
+        organization: z.string().optional(),
+        problem: z.string().optional(),
+      }),
+    )
     .optional(),
   from: z.string(),
   signedIn: z.boolean(),

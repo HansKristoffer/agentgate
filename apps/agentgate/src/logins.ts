@@ -652,13 +652,24 @@ export async function shareLogins(s: Store, only?: LoginId) {
   return out;
 }
 
+/** The API address of the Infisical instance this machine's CLI signs in to by default, as its config spells it: on the
+ * default profile, or at the top level in a config from before profiles. */
+function infisicalDomain() {
+  const config = localInfisical();
+  const profiles: { name?: unknown; domain?: unknown }[] = Array.isArray(config?.profiles) ? config.profiles : [];
+  const domain = (profiles.find((p) => p?.name === config?.activeProfile) ?? profiles[0])?.domain;
+  if (typeof domain === "string" && domain) return domain;
+  const legacy = config?.LoggedInUserDomain;
+  return typeof legacy === "string" && legacy ? legacy : undefined;
+}
+
 /** The Infisical instance this machine's CLI is signed in to, else Infisical Cloud (US). */
 export function infisicalSite() {
   try {
-    const domain = JSON.parse(readFileSync(infisical().config, "utf8"))?.LoggedInUserDomain;
-    if (typeof domain === "string" && domain) return new URL(domain).origin;
+    const domain = infisicalDomain();
+    if (domain) return new URL(domain).origin;
   } catch {
-    // No CLI config: the default site applies.
+    // An address the CLI wrote but URL rejects: the default site applies.
   }
   return "https://app.infisical.com";
 }
@@ -824,8 +835,11 @@ export async function signInInfisical(
 
   let printed = "";
   let report = o.url;
-  // An explicit profile never moves the CLI's default, so the other profiles' unbound directories keep theirs.
-  const login = await host.infisical(["login", o.add ? "--save-as" : "--profile", profile], {
+  // An explicit profile never moves the CLI's default, so the other profiles' unbound directories keep theirs. A new
+  // profile has no instance yet, and without --domain the CLI asks for one on a terminal the daemon does not have.
+  const domain = o.add ? infisicalDomain() : undefined;
+  const args = ["login", o.add ? "--save-as" : "--profile", profile, ...(domain ? ["--domain", domain] : [])];
+  const login = await host.infisical(args, {
     terminal: o.terminal,
     signal: o.signal,
     timeout: 11 * 60_000, // the CLI gives the browser 10 minutes
@@ -838,10 +852,43 @@ export async function signInInfisical(
     },
   });
   if (!login) throw new Error("install the Infisical CLI to sign in");
-  if (!login.ok) throw new Error("the Infisical login did not finish");
+  if (!login.ok) throw new Error(loginFailure(profile, printed));
   const [result] = await shareLogins(s, "infisical");
   if (result?.skipped) throw new Error(result.skipped);
   return profile;
+}
+
+/**
+ * Why `infisical login` failed, from what it printed. A browser already signed in to Infisical finishes the login at
+ * once as that account, which the CLI will not store under another account's profile. The login output holds no
+ * secrets (the token only goes to stdout with --plain), so its last line is safe to pass on.
+ */
+function loginFailure(profile: string, printed: string) {
+  const text = printed.replace(/\x1b\[[0-9;]*m/g, "");
+  const other = text.match(/but you signed in as (\S+?)\.?(?:\s|$)/)?.[1];
+  if (other) {
+    return `the browser is signed in to Infisical as ${other}, not the account of profile ${profile}; sign out of Infisical in the browser and try again, or use Add sign-in to keep ${other} as a new profile`;
+  }
+  const last = text.trim().split("\n").at(-1)?.trim().slice(0, 200);
+  return last ? `the Infisical login did not finish: ${last}` : "the Infisical login did not finish";
+}
+
+/**
+ * Delete an Infisical CLI profile here, which also revokes its session with Infisical, then share the profiles left with
+ * every machine; they take the shared CLI config, so the profile leaves them too. The last profile stays: stop sharing
+ * Infisical instead.
+ */
+export async function removeInfisicalProfile(s: Store, profile: string) {
+  realHome("Removing an Infisical profile");
+  if (!s.get("login", "infisical")) throw new Error("Infisical is not shared");
+  const names = profileNames(localInfisical());
+  if (!names.includes(profile)) throw new Error(`the Infisical CLI here has no profile ${profile}`);
+  if (names.length === 1) throw new Error(`${profile} is the only Infisical profile; stop sharing Infisical instead`);
+  const deleted = await host.infisical(["profile", "delete", profile]);
+  if (!deleted) throw new Error("install the Infisical CLI to remove a profile");
+  if (!deleted.ok) throw new Error(`the Infisical CLI could not delete the profile ${profile}`);
+  const [result] = await shareLogins(s, "infisical");
+  if (result?.skipped) throw new Error(result.skipped);
 }
 
 let signingIn: { promise: Promise<string | undefined>; profile?: string } | undefined;
@@ -898,19 +945,20 @@ export function listLogins(s: Store) {
   });
 }
 
-/** The shared Infisical profiles, the default first, with their account and why each does not work here. */
+/** The shared Infisical profiles, the default first, with their account, organization and why each does not work here. */
 function profileList(l: Extract<StoredLogin, { id: "infisical" }>, expired: State["expired"]) {
-  let config: { profiles?: { name?: unknown; email?: unknown }[] } = {};
+  let config: { profiles?: { name?: unknown; email?: unknown; organizationName?: unknown }[] } = {};
   try {
     config = JSON.parse(l.config);
   } catch {
     // The schema only lets a config that parses through.
   }
   return Object.keys(l.sessions ?? {}).map((name) => {
-    const email = config.profiles?.find((p) => p?.name === name)?.email;
+    const { email, organizationName } = config.profiles?.find((p) => p?.name === name) ?? {};
     return {
       name,
       ...(typeof email === "string" && { email }),
+      ...(typeof organizationName === "string" && organizationName && { organization: organizationName }),
       ...(expired?.[name] && { problem: expired[name] }),
     };
   });

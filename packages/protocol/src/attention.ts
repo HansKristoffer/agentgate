@@ -154,11 +154,15 @@ export function problems(
     const reasons = [...new Set(l.problems.map((p) => p.problem))];
     // One reason reads once; differing reasons are listed per machine.
     const why = reasons.length === 1 ? reasons[0] : l.problems.map((p) => `${p.node}: ${p.problem}`).join("; ");
+    // Infisical names its profiles that need a sign-in here, rather than every profile's reason on every machine.
+    const expired = l.profiles?.filter((p) => p.problem).map((p) => p.name) ?? [];
     list.push({
       key: `login:${l.id}`,
       page: "nodes",
       title: `The ${loginName[l.id]} login doesn't work on ${nodes}`,
-      detail: `${l.account}: ${why}`,
+      detail: expired.length
+        ? `${expired.join(", ")} ${expired.length === 1 ? "needs" : "need"} a new sign-in`
+        : `${l.account}: ${why}`,
       signIn: l.id === "infisical",
     });
   }

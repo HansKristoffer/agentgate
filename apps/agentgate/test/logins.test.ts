@@ -10,6 +10,7 @@ import {
   listLogins,
   setInfisicalIdentity,
   shareLogins,
+  removeInfisicalProfile,
   signInInfisical,
   startInfisicalSignIn,
   syncLogins,
@@ -245,7 +246,13 @@ const profilesOn = (home: string) => {
       vaultBackendType: "file",
       activeProfile: "me--acme",
       profiles: [
-        { name: "me--acme", email: "me@example.com", organizationSlug: "acme" },
+        {
+          name: "me--acme",
+          email: "me@example.com",
+          organizationSlug: "acme",
+          organizationName: "Acme",
+          domain: "https://eu.infisical.com/api",
+        },
         { name: "me--globex", email: "me@example.com", organizationSlug: "globex" },
         { name: "work", email: "work@example.com", domain: "https://eu.infisical.com" },
         // Listed, but signed out: there is no session to share.
@@ -344,7 +351,7 @@ test("an expired Infisical profile is named where it fails, and signing in picks
   ]);
   expect(cliA.calls).toContainEqual(["login", "status", "--json", "--profile", "me--globex"]);
   expect(listLogins(a)[0]!.profiles).toEqual([
-    { name: "me--acme", email: "me@example.com" },
+    { name: "me--acme", email: "me@example.com", organization: "Acme" },
     { name: "me--globex", email: "me@example.com" },
     { name: "work", email: "work@example.com", problem: "the Infisical session expired on 2026-10-27" },
   ]);
@@ -362,6 +369,18 @@ test("an expired Infisical profile is named where it fails, and signing in picks
   expect(cliA.calls).toContainEqual(["login", "--profile", "work"]);
   expect((a.get("login", "infisical") as { sessions: Record<string, string> }).sessions.work).toBe("session-work-new");
   await expect(signInInfisical(a, { profile: "nobody" })).rejects.toThrow("has no profile nobody");
+
+  // A browser already signed in as another account finishes the login at once, and the CLI refuses to store it.
+  host.infisical = async (args, o = {}) => {
+    if (args[0] !== "login" || args[1] !== "--profile") return fake(args, o);
+    o.stderr?.(
+      "Browser login successful\nProfile 'work' belongs to work@example.com, but you signed in as me@example.com. Nothing was stored.\n",
+    );
+    return { ok: false, out: "" };
+  };
+  await expect(signInInfisical(a, { profile: "work" })).rejects.toThrow(
+    "the browser is signed in to Infisical as me@example.com, not the account of profile work",
+  );
 });
 
 test("signing in to another Infisical account adds it as a new profile and shares it", async () => {
@@ -386,7 +405,8 @@ test("signing in to another Infisical account adds it as a new profile and share
 
   // Nothing is shared yet: adding a sign-in is also the way to the first one.
   expect(await signInInfisical(a, { profile: "client", add: true })).toBe("client");
-  expect(cliA.calls).toContainEqual(["login", "--save-as", "client"]);
+  // A new profile has no instance yet, so it gets the default profile's instead of the CLI asking on a terminal.
+  expect(cliA.calls).toContainEqual(["login", "--save-as", "client", "--domain", "https://eu.infisical.com/api"]);
   const login = a.get("login", "infisical") as { account: string; sessions: Record<string, string> };
   expect(login.account).toBe("me@example.com"); // the CLI's default stays the default
   expect(Object.keys(login.sessions)).toEqual(["me--acme", "me--globex", "work", "client"]);
@@ -394,6 +414,33 @@ test("signing in to another Infisical account adds it as a new profile and share
 
   await expect(signInInfisical(a, { profile: "work", add: true })).rejects.toThrow("already has a profile work");
   await expect(signInInfisical(a, { profile: "-x", add: true })).rejects.toThrow("name the new Infisical profile");
+});
+
+test("removing an Infisical profile deletes it here and shares the profiles left with every machine", async () => {
+  const a = current(node("a")),
+    homeA = join(temp, "multi-remove-a");
+  on(homeA);
+  profilesOn(homeA);
+  const cliA = cli(homeA);
+  await shareLogins(a, "infisical");
+  const fake = host.infisical;
+  host.infisical = async (args, o = {}) => {
+    if (args[0] !== "profile" || args[1] !== "delete") return fake(args, o);
+    cliA.calls.push(args);
+    const path = join(homeA, ".infisical/infisical-config.json");
+    const config = JSON.parse(readFileSync(path, "utf8"));
+    config.profiles = config.profiles.filter((p: { name: string }) => p.name !== args[2]);
+    writeFileSync(path, JSON.stringify(config));
+    rmSync(join(homeA, "infisical-keyring", args[2]!));
+    return { ok: true, out: "" };
+  };
+
+  await removeInfisicalProfile(a, "work");
+  expect(cliA.calls).toContainEqual(["profile", "delete", "work"]);
+  const login = a.get("login", "infisical") as { sessions: Record<string, string>; config: string };
+  expect(Object.keys(login.sessions)).toEqual(["me--acme", "me--globex"]);
+  expect(login.config).not.toContain("work@example.com");
+  await expect(removeInfisicalProfile(a, "work")).rejects.toThrow("has no profile work");
 });
 
 /** A registered checkout of `project` at `main`, with a git worktree per extra path. */

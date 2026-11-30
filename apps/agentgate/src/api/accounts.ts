@@ -6,7 +6,14 @@ import type { Ctx, Env } from "../daemon.ts";
 import { jsonInput as json } from "../http.ts";
 import { route } from "../llm/routing.ts";
 import { requestDetail, requests, tokenHours, tokenUsage } from "../llm/telemetry.ts";
-import { forgetLogin, infisicalSite, setInfisicalIdentity, shareLogins, startInfisicalSignIn } from "../logins.ts";
+import {
+  forgetLogin,
+  infisicalSite,
+  removeInfisicalProfile,
+  setInfisicalIdentity,
+  shareLogins,
+  startInfisicalSignIn,
+} from "../logins.ts";
 import { input, inputAsync, local, optionalJson, required, signal } from "./http.ts";
 
 // The CLI's request timeout (cli/common.ts) is longer than this, so it never gives up first.
@@ -89,6 +96,12 @@ export function accounts(ctx: Ctx) {
     const url = await inputAsync(() => startInfisicalSignIn(s, { signal: ctx.abort.signal, ...f }));
     // On macOS the Infisical CLI opens the browser itself.
     return c.json({ url, opened: process.platform === "darwin" });
+  });
+  // Runs this machine's Infisical CLI and shares its config, like signing in: loopback only.
+  app.delete("/logins/infisical/profiles/:profile", async (c) => {
+    local(c.env.listener);
+    await inputAsync(() => removeInfisicalProfile(s, c.req.param("profile")));
+    return c.json({ ok: true });
   });
   // Receives a client secret: loopback only.
   app.put("/logins/infisical-identity", async (c) => {
