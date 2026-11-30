@@ -1,4 +1,12 @@
-import { loginIdSchema, type RequestPage } from "@agentgate/protocol";
+import {
+  isSignInLogin,
+  LOGIN_KINDS,
+  loginIdSchema,
+  loginIds,
+  sharedLoginIds,
+  signInLoginIds,
+  type RequestPage,
+} from "@agentgate/protocol";
 import { buildQueryString, getErrorMessage } from "hanzio";
 import { providerLogins } from "../llm/providers.ts";
 import { store } from "../store.ts";
@@ -103,8 +111,7 @@ export const run: Run = async (cmd, [sub, ...rest], opts) => {
       const id =
         rest[0] === undefined || sub === "identity"
           ? undefined
-          : (loginIdSchema.safeParse(rest[0]).data ??
-            die(`${rest[0]}: expected github, infisical, infisical-identity, opencode, antigravity, vercel or gcloud`));
+          : (loginIdSchema.safeParse(rest[0]).data ?? die(`${rest[0]}: expected ${loginIds.join(", ")}`));
       try {
         if (sub === "identity") {
           const usage =
@@ -130,18 +137,13 @@ export const run: Run = async (cmd, [sub, ...rest], opts) => {
           }
           return;
         }
-        if (sub === "signin" && id === "gcloud") {
-          const account = await lg.signInGcloud(s, { terminal: true });
-          return console.log(
-            `gcloud signed in${account ? ` as ${account}` : ""} and shared; every machine signs in with it`,
-          );
-        }
         if (sub === "signin") {
-          if (id !== "infisical") return die("logins signin infisical [profile] [--new] | logins signin gcloud");
+          if (!id || !isSignInLogin(id)) return die(`logins signin ${signInLoginIds.join("|")}`);
           const add = opts.new === true;
-          if (add && !rest[1]) return die("logins signin infisical <profile> --new");
-          const profile = await lg.signInInfisical(s, { profile: rest[1], add, terminal: true });
-          return console.log(`Infisical profile ${profile} signed in and shared; every machine signs in with it`);
+          if (add && (id !== "infisical" || !rest[1])) return die("logins signin infisical <profile> --new");
+          const signedIn = await lg.signInLogin(s, id, { profile: rest[1], add, terminal: true });
+          const what = id === "infisical" ? `Infisical profile ${signedIn}` : `${LOGIN_KINDS[id].name} (${signedIn})`;
+          return console.log(`${what} signed in and shared; every machine signs in with it`);
         }
         if (sub === "remove") {
           if (id !== "infisical" || !rest[1]) return die("logins remove infisical <profile>");
@@ -149,10 +151,7 @@ export const run: Run = async (cmd, [sub, ...rest], opts) => {
           return console.log(`Infisical profile ${rest[1]} removed here and from every machine`);
         }
         if (sub === "forget") {
-          lg.forgetLogin(
-            s,
-            id ?? die("logins forget github|infisical|infisical-identity|opencode|antigravity|vercel|gcloud"),
-          );
+          lg.forgetLogin(s, id ?? die(`logins forget ${loginIds.join("|")}`));
           return console.log(
             id === "infisical-identity"
               ? "ok; removed from every machine"
@@ -167,7 +166,7 @@ export const run: Run = async (cmd, [sub, ...rest], opts) => {
       const list = lg.listLogins(s);
       if (!list.length) {
         return console.log(
-          "No shared logins. Share this machine's gh, Infisical, agy and Vercel logins, gcloud's application-default login and OpenCode API keys with: agentgate logins share",
+          `No shared logins. Share this machine's ${sharedLoginIds.map((id) => LOGIN_KINDS[id].name).join(", ")} logins with: agentgate logins share`,
         );
       }
 
@@ -191,7 +190,7 @@ export const run: Run = async (cmd, [sub, ...rest], opts) => {
         for (const p of l.problems.filter((p) => p.node !== s.nodeId)) {
           console.log(`${"".padEnd(10)} not working on ${p.node}: ${p.problem}`);
         }
-        if ((l.id === "infisical" || l.id === "gcloud") && l.problems.length) {
+        if (isSignInLogin(l.id) && l.problems.length) {
           const profile = l.id === "infisical" ? " [profile]" : "";
           console.log(
             `${"".padEnd(10)} to fix, on a machine with a browser: agentgate logins signin ${l.id}${profile}`,
