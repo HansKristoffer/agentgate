@@ -81,6 +81,22 @@ test("the file gives every POSIX shell each value exactly, and a removal leaves 
   expect(shellEnvText(s)).not.toContain("TRICKY");
 });
 
+test("NODE_OPTIONS gets the shared flags added, so a bash -c through BASH_ENV keeps the flags its parent set", () => {
+  const s = node("a");
+  setShellVars(s, { NODE_OPTIONS: "--max-old-space-size=8192" });
+  const file = join(tmp(), "shell-env.sh");
+  writeShellEnv(s, file);
+  const run = (shell: string, env: Record<string, string>) =>
+    Bun.spawnSync([shell, "-c", `. "${file}"; . "${file}"; printf '%s' "$NODE_OPTIONS"`], { env }).stdout.toString();
+  for (const shell of ["sh", "bash"]) {
+    expect(run(shell, {})).toBe("--max-old-space-size=8192");
+    expect(run(shell, { NODE_OPTIONS: "--max-old-space-size=8192 --disable-warning=X" })).toBe(
+      "--max-old-space-size=8192 --disable-warning=X",
+    );
+    expect(run(shell, { NODE_OPTIONS: "--disable-warning=X" })).toBe("--disable-warning=X --max-old-space-size=8192");
+  }
+});
+
 test("variables sync by name, a removal holds against an older copy, and backups without secrets leave them out", () => {
   const a = node("a");
   const b = node("b");
