@@ -102,6 +102,37 @@ test("the daemon's state decides, so a login this machine refreshes asks for no 
   ]);
 });
 
+test("an Infisical login with profiles names the profiles that need a sign-in", () => {
+  const why = "work: the Infisical session expired on 2026-10-27; acme: Infisical rejected the session; it was revoked";
+  const [found] = problems({
+    accounts: [],
+    servers: [],
+    skillHealth: { errors: [] },
+    skillConflicts: [],
+    skillRepos: [],
+    fileErrors: {},
+    nodes: [],
+    logins: [
+      {
+        id: "infisical",
+        account: "me@example.com",
+        profiles: [
+          { name: "me", email: "me@example.com" },
+          { name: "work", problem: "the Infisical session expired on 2026-10-27" },
+          { name: "acme", problem: "Infisical rejected the session; it was revoked" },
+        ],
+        from: "laptop",
+        signedIn: true,
+        problems: [
+          { node: "laptop", problem: why },
+          { node: "server", problem: why },
+        ],
+      },
+    ],
+  });
+  expect(found).toMatchObject({ detail: "work, acme need a new sign-in", signIn: true });
+});
+
 test("agentgate status prints each problem on one line, and nothing when all is well", () => {
   const status = {
     accounts: [account("work", { refreshError: "invalid_grant" })],

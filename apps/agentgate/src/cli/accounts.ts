@@ -145,6 +145,11 @@ export const run: Run = async (cmd, [sub, ...rest], opts) => {
           const profile = await lg.signInInfisical(s, { profile: rest[1], add, terminal: true });
           return console.log(`Infisical profile ${profile} signed in and shared; every machine signs in with it`);
         }
+        if (sub === "remove") {
+          if (id !== "infisical" || !rest[1]) return die("logins remove infisical <profile>");
+          await lg.removeInfisicalProfile(s, rest[1]);
+          return console.log(`Infisical profile ${rest[1]} removed here and from every machine`);
+        }
         if (sub === "forget") {
           lg.forgetLogin(s, id ?? die("logins forget github|infisical|infisical-identity|opencode|antigravity"));
           return console.log(

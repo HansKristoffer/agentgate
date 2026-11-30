@@ -56,6 +56,7 @@ const HELP = `agentgate — pooled Claude, Codex and Cursor subscriptions and pe
   logins share [github|infisical|opencode|antigravity]   share this machine's logins; every machine signs in with them
   logins signin infisical [profile]           sign an Infisical CLI profile here in again (default: the next expired one), then share it
   logins signin infisical <profile> --new     sign in to another Infisical account or organization as a new profile, then share it
+  logins remove infisical <profile>           delete an Infisical CLI profile here and revoke its session, then share the rest
   logins forget github|infisical|opencode|antigravity   stop sharing (machines stay signed in)
   logins identity --client-id <id> [--site <url>]   an Infisical machine identity for every machine (asks for the secret; the site defaults to the Infisical CLI's)
   logins forget infisical-identity            remove it from every machine

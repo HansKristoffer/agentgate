@@ -605,6 +605,13 @@ function SharedLogins({ data, connection, perform, local }: ViewProps) {
         const broken = login?.problems.find((p) => p.node === data.node)?.problem;
         const remoteProblems = login?.problems.filter((p) => p.node !== data.node) ?? [];
         const needsAttention = !!login?.error || !!login?.problems.length;
+        // A shared login usually breaks the same way everywhere (an Infisical session expires on every machine at once),
+        // so a machine with this machine's problem is named, not repeated.
+        const sameElsewhere = broken ? remoteProblems.filter((p) => p.problem === broken).map((p) => p.node) : [];
+        const otherProblems = remoteProblems.filter((p) => !sameElsewhere.includes(p.node));
+        // Infisical's profile rows carry its problems here, one each.
+        const expired = login?.profiles?.filter((p) => p.problem).length ?? 0;
+        const problem = login?.error ?? (login?.profiles ? undefined : broken);
         const row = (
           <div className="item" key={id}>
             <div className="machine-icon">
@@ -631,8 +638,18 @@ function SharedLogins({ data, connection, perform, local }: ViewProps) {
                 )}
               </div>
               <small>{login ? `${login.account || "Signed in"} · shared from ${login.from}` : "Not shared"}</small>
-              {(login?.error ?? broken) && <small className="danger">{login?.error ?? broken}</small>}
-              {remoteProblems.map((p) => (
+              {problem && <small className="danger">{problem}</small>}
+              {!login?.error && login?.profiles && expired > 0 && (
+                <small className="danger">
+                  {expired === 1 ? "1 profile needs" : `${expired} profiles need`} a new sign-in
+                </small>
+              )}
+              {sameElsewhere.length > 0 && (
+                <small className="muted">
+                  {problem || expired ? "Same on" : "Also not working on"} {sameElsewhere.join(", ")}
+                </small>
+              )}
+              {otherProblems.map((p) => (
                 <small className="danger" key={p.node}>
                   {p.node}: {p.problem}
                 </small>
@@ -702,23 +719,50 @@ function InfisicalProfiles({
   const [adding, setAdding] = useState(false);
   const signIn = (body: { profile: string; add?: boolean }) =>
     perform(() => signInToInfisical(connection, body), INFISICAL_SIGNIN_STARTED);
+  const profiles = login?.profiles ?? [];
   return (
     <>
-      {login?.profiles?.map((p) => (
+      {profiles.map((p) => (
         <div className="item" key={p.name}>
           <div className="grow">
-            <strong>{p.name}</strong>
-            <small>{p.email ?? "Infisical profile"}</small>
+            <div className="row">
+              <strong>{p.name}</strong>
+              {!p.problem && <Badge good>Signed in</Badge>}
+            </div>
+            {/* A profile named after its account would repeat the email. */}
+            <small>
+              {[p.email !== p.name && p.email, p.organization].filter(isTruthy).join(" · ") || "Infisical profile"}
+            </small>
             {p.problem && <small className="danger">{p.problem}</small>}
           </div>
-          <Button
-            size="sm"
-            variant={p.problem ? "primary" : "tertiary"}
-            isDisabled={!local}
-            onPress={() => void signIn({ profile: p.name })}
-          >
-            Sign in
-          </Button>
+          {p.problem && (
+            <Button size="sm" variant="primary" isDisabled={!local} onPress={() => void signIn({ profile: p.name })}>
+              Sign in
+            </Button>
+          )}
+          {local && (
+            <RowMenu
+              label={`More for ${p.name}`}
+              items={[
+                !p.problem && { label: "Sign in again", onAction: () => void signIn({ profile: p.name }) },
+                profiles.length > 1 && {
+                  label: "Remove profile",
+                  danger: true,
+                  onAction: async () => {
+                    const confirmed = await confirmDialog(
+                      `Remove the Infisical profile ${p.name} from every machine? Its session is signed out, and you can add it again with Add sign-in.`,
+                      { destructive: true, okLabel: "Remove" },
+                    );
+                    if (confirmed)
+                      void perform(
+                        () => request(connection, `/logins/infisical/profiles/${encodeURIComponent(p.name)}`, "DELETE"),
+                        `Removed ${p.name} from every machine`,
+                      );
+                  },
+                },
+              ]}
+            />
+          )}
         </div>
       ))}
       <div className="item">
