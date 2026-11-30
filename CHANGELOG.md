@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.50.1](https://github.com/HansKristoffer/agentgate/compare/v0.50.0...v0.50.1) (2026-11-30)
+
+
+### Bug Fixes
+
+* **env:** keep a shell's own NODE_OPTIONS flags when loading shared variables ([#209](https://github.com/HansKristoffer/agentgate/issues/209)) ([34ac0ff](https://github.com/HansKristoffer/agentgate/commit/34ac0ffe93dbd56c3b3972a63e5b19684d86b8d8))
+
 ## [0.50.0](https://github.com/HansKristoffer/agentgate/compare/v0.49.2...v0.50.0) (2026-11-30)
 
 
