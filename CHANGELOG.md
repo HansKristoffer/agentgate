@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.47.0](https://github.com/HansKristoffer/agentgate/compare/v0.46.0...v0.47.0) (2026-11-30)
+
+
+### Features
+
+* **logins:** one catalog entry and adapter per shared login, and Vercel's login held like a pool account ([#194](https://github.com/HansKristoffer/agentgate/issues/194)) ([6cbf576](https://github.com/HansKristoffer/agentgate/commit/6cbf5760e5bf63b8c67eac8f54dbc7f4845722ec))
+* one T3 setup script per worktree, flag a T3 service that needs a restart, and keep the PATH copy of agentgate current ([#197](https://github.com/HansKristoffer/agentgate/issues/197)) ([cadb9c7](https://github.com/HansKristoffer/agentgate/commit/cadb9c7e88b71b86cef14aa654213872135916db))
+
 ## [0.46.0](https://github.com/HansKristoffer/agentgate/compare/v0.45.0...v0.46.0) (2026-11-30)
 
 
