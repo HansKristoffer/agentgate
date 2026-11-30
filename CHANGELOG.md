@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.50.0](https://github.com/HansKristoffer/agentgate/compare/v0.49.2...v0.50.0) (2026-11-30)
+
+
+### Features
+
+* new T3 Code worktrees get synced files and Infisical profile as they appear, and project show lists a repo's full setup ([#207](https://github.com/HansKristoffer/agentgate/issues/207)) ([8c692a5](https://github.com/HansKristoffer/agentgate/commit/8c692a55e859d14f75820e681d7db378ed305e26))
+
 ## [0.49.2](https://github.com/HansKristoffer/agentgate/compare/v0.49.1...v0.49.2) (2026-11-30)
 
 
