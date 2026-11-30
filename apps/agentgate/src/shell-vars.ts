@@ -80,6 +80,15 @@ export const host = {
 export const shellEnvFile = (s: Store) => join(dirname(s.db.filename), "shell-env.sh");
 
 const quote = (v: string) => `'${v.replaceAll("'", `'\\''`)}'`;
+
+/** Lists of flags a process extends for its children, as a dev tool adds a Node flag to NODE_OPTIONS. A `bash -c` reads
+ * the file again through BASH_ENV, so replacing the list there would drop that flag: the shared value is added only when
+ * the list lacks it. */
+const FLAG_LISTS = new Set(["NODE_OPTIONS"]);
+const exportLine = (name: string, value: string) =>
+  FLAG_LISTS.has(name) && value.trim()
+    ? `case " \${${name}-} " in *${quote(` ${value} `)}*) ;; *) export ${name}="\${${name}:+\$${name} }"${quote(value)} ;; esac`
+    : `export ${name}=${quote(value)}`;
 const read = (path: string) => {
   try {
     return readFileSync(path, "utf8");
@@ -139,14 +148,14 @@ export function setShellVars(s: Store, vars: Record<string, string | null>) {
   return { names };
 }
 
-/** The file's text: one single-quoted `export` per variable, which every POSIX shell reads literally, then this
- * machine's own local-env.sh beside it, for what only it needs (a Node version manager, JAVA_HOME) in shells that read
- * no startup file. agentgate never writes that one. */
+/** The file's text: one single-quoted `export` per variable (FLAG_LISTS add to theirs), which every POSIX shell reads
+ * literally, then this machine's own local-env.sh beside it, for what only it needs (a Node version manager, JAVA_HOME)
+ * in shells that read no startup file. agentgate never writes that one. */
 export function shellEnvText(s: Store, file = shellEnvFile(s)) {
   const lines = s
     .list("shellVar")
-    .map((v) => `export ${v.id}=${quote(v.value)}`)
-    .sort();
+    .sort((a, b) => (a.id < b.id ? -1 : 1))
+    .map((v) => exportLine(v.id, v.value));
   const local = quote(join(dirname(file), "local-env.sh"));
   return [
     "# Shell variables agentgate shares with every machine (agentgate env). This file is rewritten on every change.",
