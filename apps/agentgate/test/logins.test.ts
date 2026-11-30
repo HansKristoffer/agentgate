@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { exportBackup, Store } from "../src/store.ts";
 import {
+  bindCheckouts,
   forgetLogin,
   host,
   listLogins,
@@ -56,10 +57,13 @@ const on = (home: string) => {
     if (args[0] === "login" && args[1] === "--help")
       return { ok: true, out: "Usage: infisical login\n  --profile string" };
     if (args[1] === "status") {
+      const profile = args[args.indexOf("--profile") + 1];
+      const status = (args.includes("--profile") && cli.profiles?.[profile!]) || cli.status;
       const session = {
         principalType: "user",
+        ...(args.includes("--profile") && { profile }),
         email: "me@example.com",
-        status: cli.status,
+        status,
         token: { exp: 1793109462 },
       };
       return { ok: cli.status === "authenticated", out: JSON.stringify({ sessions: [session] }) };
@@ -104,9 +108,12 @@ const key = (id: string, integrationID: string, k: string, active = true): Openc
 const keys = (home: string) =>
   opencode.get(home)!.credentials.map((c) => [c.id, c.integrationID, c.value.key ?? c.value.type, c.active]);
 /** A fake Infisical CLI per home: its version, its session's state, and every command it ran. */
-const infisicalCli = new Map<string, { version: string; status: string; calls: string[][] }>();
+const infisicalCli = new Map<
+  string,
+  { version: string; status: string; profiles?: Record<string, string>; calls: string[][] }
+>();
 const cli = (home: string, status = "authenticated", version = "0.43.145") => {
-  const me = { version, status, calls: [] as string[][] };
+  const me = { version, status, profiles: undefined as Record<string, string> | undefined, calls: [] as string[][] };
   infisicalCli.set(home, me);
   return me;
 };
@@ -224,6 +231,256 @@ test("an Infisical CLI with profiles shares its active profile's session", async
   expect(readFileSync(join(homeB, "infisical-keyring/me@example.com--org"), "utf8")).toBe("session-org");
   const config = JSON.parse(readFileSync(join(homeB, ".infisical/infisical-config.json"), "utf8"));
   expect(config.profiles).toEqual([{ name: "me@example.com--org", email: "me@example.com" }]);
+});
+
+/** Two accounts on A's Infisical CLI, one of them in two organizations, and A's own directory binding. */
+const profilesOn = (home: string) => {
+  mkdirSync(join(home, ".infisical"), { recursive: true });
+  mkdirSync(join(home, "infisical-keyring"), { recursive: true });
+  writeFileSync(
+    join(home, ".infisical/infisical-config.json"),
+    JSON.stringify({
+      loggedInUserEmail: "",
+      loggedInUsers: [{ email: "me@example.com" }, { email: "work@example.com" }, { email: "gone@example.com" }],
+      vaultBackendType: "file",
+      activeProfile: "me--acme",
+      profiles: [
+        { name: "me--acme", email: "me@example.com", organizationSlug: "acme" },
+        { name: "me--globex", email: "me@example.com", organizationSlug: "globex" },
+        { name: "work", email: "work@example.com", domain: "https://eu.infisical.com" },
+        // Listed, but signed out: there is no session to share.
+        { name: "gone", email: "gone@example.com" },
+      ],
+      directoryProfiles: { "/Users/me/code/globex": "me--globex" },
+    }),
+  );
+  for (const name of ["me--acme", "me--globex", "work"]) {
+    writeFileSync(join(home, "infisical-keyring", name), `session-${name}`);
+  }
+};
+const current = (s: Store) => {
+  for (const id of ["a", "b"]) s.put("node", id, { id, protocol: 13 });
+  return s;
+};
+
+test("every signed-in Infisical profile reaches every machine, which keeps its own directory bindings", async () => {
+  const a = current(node("a")),
+    b = current(node("b")),
+    homeA = join(temp, "multi-a"),
+    homeB = join(temp, "multi-b");
+  on(homeA);
+  profilesOn(homeA);
+  expect((await shareLogins(a, "infisical"))[0]).toMatchObject({ account: "me@example.com, work@example.com" });
+
+  // B binds one checkout to a profile A shares and another to one of its own, which the shared login replaces.
+  on(homeB);
+  mkdirSync(join(homeB, ".infisical"), { recursive: true });
+  writeFileSync(
+    join(homeB, ".infisical/infisical-config.json"),
+    JSON.stringify({ directoryProfiles: { "/home/me/work": "work", "/home/me/mine": "mine" } }),
+  );
+  sync(a, b);
+  await syncLogins(b);
+  for (const name of ["me--acme", "me--globex", "work"]) {
+    expect(readFileSync(join(homeB, "infisical-keyring", name), "utf8")).toBe(`session-${name}`);
+  }
+  expect(existsSync(join(homeB, "infisical-keyring/gone"))).toBe(false);
+  const config = JSON.parse(readFileSync(join(homeB, ".infisical/infisical-config.json"), "utf8"));
+  expect(config.activeProfile).toBe("me--acme");
+  expect(config.profiles.map((p: { name: string }) => p.name)).toEqual(["me--acme", "me--globex", "work"]);
+  expect(config.loggedInUsers).toEqual([{ email: "me@example.com" }, { email: "work@example.com" }]);
+  expect(config.directoryProfiles).toEqual({ "/home/me/work": "work" });
+  expect(listLogins(b)[0]).toMatchObject({
+    signedIn: true,
+    profiles: [
+      { name: "me--acme", email: "me@example.com" },
+      { name: "me--globex", email: "me@example.com" },
+      { name: "work", email: "work@example.com" },
+    ],
+  });
+});
+
+test("an Infisical login only carries the default profile while a machine runs an agentgate without profiles", async () => {
+  const a = current(node("a")),
+    homeA = join(temp, "multi-old");
+  a.put("node", "b", { id: "b", protocol: 12 });
+  on(homeA);
+  profilesOn(homeA);
+  await shareLogins(a, "infisical");
+  const shared = a.get("login", "infisical")!;
+  expect(shared).toMatchObject({ account: "me@example.com", keyring: "session-me--acme" });
+  expect("sessions" in shared).toBe(false);
+
+  // Once b runs a current agentgate, the sharing machine's next round shares every profile.
+  a.put("node", "b", { id: "b", protocol: 13 });
+  await syncLogins(a);
+  expect(Object.keys((a.get("login", "infisical") as { sessions: object }).sessions)).toEqual([
+    "me--acme",
+    "me--globex",
+    "work",
+  ]);
+});
+
+test("an expired Infisical profile is named where it fails, and signing in picks it", async () => {
+  const a = current(node("a")),
+    b = current(node("b")),
+    homeA = join(temp, "multi-exp-a"),
+    homeB = join(temp, "multi-exp-b");
+  on(homeA);
+  profilesOn(homeA);
+  const cliA = cli(homeA);
+  cliA.profiles = { work: "expired" };
+  await shareLogins(a, "infisical");
+  await syncLogins(a);
+  sync(a, b);
+  on(homeB);
+  cli(homeB).profiles = { work: "expired" };
+  await syncLogins(b);
+  sync(b, a);
+  const expired = "work: the Infisical session expired on 2026-10-27";
+  expect(listLogins(a)[0]!.problems).toEqual([
+    { node: "a", problem: expired },
+    { node: "b", problem: expired },
+  ]);
+  expect(cliA.calls).toContainEqual(["login", "status", "--json", "--profile", "me--globex"]);
+  expect(listLogins(a)[0]!.profiles).toEqual([
+    { name: "me--acme", email: "me@example.com" },
+    { name: "me--globex", email: "me@example.com" },
+    { name: "work", email: "work@example.com", problem: "the Infisical session expired on 2026-10-27" },
+  ]);
+
+  on(homeA);
+  const fake = host.infisical;
+  host.infisical = async (args, o = {}) => {
+    if (args[0] !== "login" || args[1] !== "--profile") return fake(args, o);
+    cliA.calls.push(args);
+    writeFileSync(join(homeA, "infisical-keyring/work"), "session-work-new");
+    cliA.profiles = {};
+    return { ok: true, out: "" };
+  };
+  expect(await signInInfisical(a)).toBe("work");
+  expect(cliA.calls).toContainEqual(["login", "--profile", "work"]);
+  expect((a.get("login", "infisical") as { sessions: Record<string, string> }).sessions.work).toBe("session-work-new");
+  await expect(signInInfisical(a, { profile: "nobody" })).rejects.toThrow("has no profile nobody");
+});
+
+test("signing in to another Infisical account adds it as a new profile and shares it", async () => {
+  const a = current(node("a")),
+    homeA = join(temp, "multi-add-a");
+  on(homeA);
+  profilesOn(homeA);
+  const cliA = cli(homeA);
+  const fake = host.infisical;
+  host.infisical = async (args, o = {}) => {
+    if (args[0] === "login" && args[1] === "--help")
+      return { ok: true, out: "Usage: infisical login\n  --profile string\n  --save-as string" };
+    if (args[0] !== "login" || args[1] !== "--save-as") return fake(args, o);
+    cliA.calls.push(args);
+    const path = join(homeA, ".infisical/infisical-config.json");
+    const config = JSON.parse(readFileSync(path, "utf8"));
+    config.profiles.push({ name: args[2], email: "client@example.com" });
+    writeFileSync(path, JSON.stringify(config));
+    writeFileSync(join(homeA, "infisical-keyring", args[2]!), "session-client");
+    return { ok: true, out: "" };
+  };
+
+  // Nothing is shared yet: adding a sign-in is also the way to the first one.
+  expect(await signInInfisical(a, { profile: "client", add: true })).toBe("client");
+  expect(cliA.calls).toContainEqual(["login", "--save-as", "client"]);
+  const login = a.get("login", "infisical") as { account: string; sessions: Record<string, string> };
+  expect(login.account).toBe("me@example.com"); // the CLI's default stays the default
+  expect(Object.keys(login.sessions)).toEqual(["me--acme", "me--globex", "work", "client"]);
+  expect(listLogins(a)[0]!.profiles!.at(-1)).toEqual({ name: "client", email: "client@example.com" });
+
+  await expect(signInInfisical(a, { profile: "work", add: true })).rejects.toThrow("already has a profile work");
+  await expect(signInInfisical(a, { profile: "-x", add: true })).rejects.toThrow("name the new Infisical profile");
+});
+
+/** A registered checkout of `project` at `main`, with a git worktree per extra path. */
+const checkout = (s: Store, project: string, main: string, ...worktrees: string[]) => {
+  mkdirSync(join(main, ".git"), { recursive: true });
+  for (const [i, tree] of worktrees.entries()) {
+    mkdirSync(tree, { recursive: true });
+    mkdirSync(join(main, ".git/worktrees", `wt${i}`), { recursive: true });
+    writeFileSync(join(main, ".git/worktrees", `wt${i}`, "gitdir"), `${join(tree, ".git")}\n`);
+  }
+  s.setLocal("checkouts", JSON.stringify({ ...JSON.parse(s.local("checkouts") ?? "{}"), [main]: project }));
+};
+const bindings = (home: string) =>
+  JSON.parse(readFileSync(join(home, ".infisical/infisical-config.json"), "utf8")).directoryProfiles;
+
+test("a repository bound to an Infisical profile on the sharing machine is bound in every checkout and worktree", async () => {
+  const a = current(node("a")),
+    b = current(node("b")),
+    homeA = join(temp, "repo-a"),
+    homeB = join(temp, "repo-b");
+  on(homeA);
+  profilesOn(homeA);
+  const mainA = join(homeA, "code/globex"),
+    treeA = join(homeA, ".t3/worktrees/globex/feature");
+  checkout(a, "acme/globex", mainA, treeA);
+  checkout(a, "acme/plain", join(homeA, "code/plain"));
+  const configA = join(homeA, ".infisical/infisical-config.json");
+  const bindA = (directoryProfiles: object) =>
+    writeFileSync(configA, JSON.stringify({ ...JSON.parse(readFileSync(configA, "utf8")), directoryProfiles }));
+  bindA({ [mainA]: "me--globex" });
+  await shareLogins(a, "infisical");
+  const repos = (s: Store) => (s.get("login", "infisical") as { repos?: object }).repos;
+  expect(repos(a)).toEqual({ "acme/globex": "me--globex" });
+  // The sharing machine's own worktree gets the binding too; the user's stays as it was.
+  await syncLogins(a);
+  expect(bindings(homeA)).toEqual({ [mainA]: "me--globex", [treeA]: "me--globex" });
+
+  // Unbinding the checkout on the sharing machine unbinds the repository, and binding it again brings it back.
+  bindA({ [treeA]: "me--globex" });
+  await syncLogins(a);
+  expect(repos(a)).toBeUndefined();
+  expect(bindings(homeA)).toBeUndefined();
+  bindA({ [mainA]: "me--globex" });
+  await syncLogins(a);
+  expect(repos(a)).toEqual({ "acme/globex": "me--globex" });
+
+  on(homeB);
+  const mainB = join(homeB, "src/globex"),
+    treeB = join(homeB, ".t3/worktrees/globex/fix"),
+    otherB = join(homeB, "src/elsewhere");
+  checkout(b, "acme/globex", mainB, treeB);
+  mkdirSync(join(homeB, ".infisical"), { recursive: true });
+  const configB = join(homeB, ".infisical/infisical-config.json");
+  writeFileSync(configB, JSON.stringify({ directoryProfiles: { [otherB]: "work" } }));
+  sync(a, b);
+  await syncLogins(b);
+  expect(bindings(homeB)).toEqual({ [mainB]: "me--globex", [otherB]: "work", [treeB]: "me--globex" });
+
+  // Signing in again on B, which shares from there, keeps the repository binding B never made itself.
+  await shareLogins(b, "infisical");
+  expect(repos(b)).toEqual({ "acme/globex": "me--globex" });
+  sync(b, a);
+  on(homeA);
+  await syncLogins(a);
+  expect(bindings(homeA)).toEqual({ [mainA]: "me--globex", [treeA]: "me--globex" });
+
+  // A removed worktree loses its binding; a directory the user binds themselves keeps their choice.
+  on(homeB);
+  rmSync(treeB, { recursive: true });
+  const edited = JSON.parse(readFileSync(configB, "utf8"));
+  edited.directoryProfiles[mainB] = "work";
+  writeFileSync(configB, JSON.stringify(edited));
+  bindCheckouts(b);
+  expect(bindings(homeB)).toEqual({ [mainB]: "work", [otherB]: "work" });
+  // A new worktree is bound on the next pass.
+  const newB = join(homeB, ".t3/worktrees/globex/fix-2");
+  checkout(b, "acme/globex", mainB, newB);
+  bindCheckouts(b);
+  expect(bindings(homeB)[newB]).toBe("me--globex");
+
+  // Forgetting the login takes agentgate's bindings away everywhere and leaves the user's.
+  forgetLogin(b, "infisical");
+  expect(bindings(homeB)).toEqual({ [mainB]: "work", [otherB]: "work" });
+  sync(b, a);
+  on(homeA);
+  await syncLogins(a);
+  expect(bindings(homeA)).toEqual({ [mainA]: "me--globex" });
 });
 
 test("a machine without gh reports it and signs in once gh is installed", async () => {

@@ -605,7 +605,7 @@ function SharedLogins({ data, connection, perform, local }: ViewProps) {
         const broken = login?.problems.find((p) => p.node === data.node)?.problem;
         const remoteProblems = login?.problems.filter((p) => p.node !== data.node) ?? [];
         const needsAttention = !!login?.error || !!login?.problems.length;
-        return (
+        const row = (
           <div className="item" key={id}>
             <div className="machine-icon">
               <KeyRound size={16} />
@@ -638,7 +638,7 @@ function SharedLogins({ data, connection, perform, local }: ViewProps) {
                 </small>
               ))}
             </div>
-            {id === "infisical" && login?.problems.length ? (
+            {id === "infisical" && !login?.profiles && login?.problems.length ? (
               <Button
                 size="sm"
                 variant="tertiary"
@@ -677,9 +677,87 @@ function SharedLogins({ data, connection, perform, local }: ViewProps) {
             )}
           </div>
         );
+        return id === "infisical" ? (
+          <div className="item stack login-profiles" key={id}>
+            {row}
+            <InfisicalProfiles login={login} connection={connection} perform={perform} local={local} />
+          </div>
+        ) : (
+          row
+        );
       })}
       <InfisicalIdentity data={data} connection={connection} perform={perform} local={local} />
     </Panel>
+  );
+}
+
+/** One row per shared Infisical CLI profile with its own sign-in, as each session expires on its own, and a way to sign
+ * in to another account or organization as a new profile. */
+function InfisicalProfiles({
+  login,
+  connection,
+  perform,
+  local,
+}: Pick<ViewProps, "connection" | "perform" | "local"> & { login?: SharedLogin }) {
+  const [adding, setAdding] = useState(false);
+  const signIn = (body: { profile: string; add?: boolean }) =>
+    perform(() => signInToInfisical(connection, body), INFISICAL_SIGNIN_STARTED);
+  return (
+    <>
+      {login?.profiles?.map((p) => (
+        <div className="item" key={p.name}>
+          <div className="grow">
+            <strong>{p.name}</strong>
+            <small>{p.email ?? "Infisical profile"}</small>
+            {p.problem && <small className="danger">{p.problem}</small>}
+          </div>
+          <Button
+            size="sm"
+            variant={p.problem ? "primary" : "tertiary"}
+            isDisabled={!local}
+            onPress={() => void signIn({ profile: p.name })}
+          >
+            Sign in
+          </Button>
+        </div>
+      ))}
+      <div className="item">
+        <div className="grow">
+          <small>Sign in to another Infisical account or organization; every machine gets it as a new profile</small>
+        </div>
+        <Button size="sm" variant="tertiary" isDisabled={!local} onPress={() => setAdding(true)}>
+          <Plus size={14} />
+          Add sign-in
+        </Button>
+      </div>
+      {adding && (
+        <Modal title="Add an Infisical sign-in" close={() => setAdding(false)}>
+          <p className="muted">
+            Pick the account and organization in your browser. Bind a repository to the profile with infisical profile
+            bind in its checkout, and every machine's checkouts of it use the profile.
+          </p>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              const profile = field(new FormData(e.currentTarget), "profile");
+              setAdding(false);
+              void signIn({ profile, add: true });
+            }}
+          >
+            <Field
+              label="Profile name"
+              name="profile"
+              isRequired
+              placeholder="work"
+              description="Letters, digits and @ . _ + -, starting with a letter or digit"
+            />
+            <Button type="submit" size="sm">
+              Sign in
+            </Button>
+          </form>
+        </Modal>
+      )}
+    </>
   );
 }
 

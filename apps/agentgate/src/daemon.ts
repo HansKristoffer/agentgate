@@ -1,5 +1,6 @@
 import { Hono, type MiddlewareHandler } from "hono";
 import { safeEqual } from "hanzio/crypto";
+import { getErrorMessage } from "hanzio";
 import { HTTPException } from "hono/http-exception";
 import { z, ZodError } from "zod";
 import { homedir } from "node:os";
@@ -40,7 +41,7 @@ import { HealthSampler, healthPeerRoutes } from "./health.ts";
 import { SkillImports } from "./skill-import.ts";
 import { relaySync, stopRelay, syncAll } from "./relay.ts";
 import { NODE_PROTOCOL, RemoteEndpoints } from "./remote.ts";
-import { syncLogins } from "./logins.ts";
+import { bindCheckouts, syncLogins } from "./logins.ts";
 import { keepMcp, PRIMARY_CLAUDE_DIR, publishRouting } from "./setup.ts";
 import { Handoffs, type HandoffOptions } from "./handoff/jobs.ts";
 import { handoffRoutes, relayedRoutes } from "./handoff/routes.ts";
@@ -291,6 +292,12 @@ export function app(ctx: Ctx) {
       .strict()
       .parse(await jsonInput(c.req.raw));
     const checkout = ctx.skills.register(f.path, f.project) ?? null;
+    // A new worktree gets its repository's Infisical profile before the session runs the CLI there.
+    try {
+      if (!DEV) bindCheckouts(s);
+    } catch (e) {
+      console.error(`infisical bindings: ${getErrorMessage(e)}`);
+    }
     return c.json({ checkout, errors: ctx.skills.health().errors });
   });
 
@@ -419,6 +426,7 @@ export async function serve(
   }, 30_000);
 
   schedule(logins, 10 * 60_000);
+  if (!DEV) schedule(() => bindCheckouts(s), 30_000);
   schedule(() => ctx.remote.reconcile(), 30_000);
   schedule(() => ctx.skills.sync(), 30_000);
   schedule(() => ctx.files.sync(), 30_000);

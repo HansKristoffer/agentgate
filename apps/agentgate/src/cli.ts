@@ -54,7 +54,8 @@ const HELP = `agentgate — pooled Claude, Codex and Cursor subscriptions and pe
   handoffs cancel <id> [--node <node>]        give up a handoff stuck waiting for its destination
   logins                                      GitHub (gh), Infisical and Antigravity (agy) CLI logins and OpenCode API keys shared with every machine
   logins share [github|infisical|opencode|antigravity]   share this machine's logins; every machine signs in with them
-  logins signin infisical                     sign the Infisical CLI here in again (browser, or paste its token), then share it
+  logins signin infisical [profile]           sign an Infisical CLI profile here in again (default: the next expired one), then share it
+  logins signin infisical <profile> --new     sign in to another Infisical account or organization as a new profile, then share it
   logins forget github|infisical|opencode|antigravity   stop sharing (machines stay signed in)
   logins identity --client-id <id> [--site <url>]   an Infisical machine identity for every machine (asks for the secret; the site defaults to the Infisical CLI's)
   logins forget infisical-identity            remove it from every machine
@@ -98,6 +99,7 @@ const OPTIONS = {
   file: { type: "string" },
   tailscale: { type: "boolean" },
   "client-id": { type: "string" },
+  new: { type: "boolean" },
   site: { type: "string" },
   to: { type: "string" },
   url: { type: "string" },
@@ -117,7 +119,7 @@ const COMMAND_OPTIONS: Record<string, (keyof typeof OPTIONS)[]> = {
   proxy: ["model"],
   requests: ["provider", "account", "model", "outcome", "failure", "search", "since", "until", "limit", "cursor"],
   skills: ["skill", "project", "yes"],
-  logins: ["client-id", "site"],
+  logins: ["client-id", "site", "new"],
   t3: ["node", "url", "token", "tailscale"],
   threads: ["node"],
   handoff: ["to", "no-wait"],

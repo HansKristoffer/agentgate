@@ -572,12 +572,19 @@ select.factory-select:not(.factory-select-wrap > select) {
 }
 
 /* A virtual project row with its endpoint rows underneath. */
-.item.stack.virtual-project {
+.item.stack.virtual-project,
+.item.stack.login-profiles {
   padding: 0;
   gap: 0;
 }
-.virtual-project > .item + .item {
+.virtual-project > .item + .item,
+.login-profiles > .item + .item {
   border-top: 1px dashed var(--border);
+}
+/* A shared login's profiles line up with the login's name, past its icon. */
+.login-profiles > .item + .item {
+  padding-left: 56px;
+  min-height: 44px;
 }
 .virtual-project > .note {
   margin: 0;

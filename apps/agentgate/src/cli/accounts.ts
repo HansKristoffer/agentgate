@@ -139,9 +139,11 @@ export const run: Run = async (cmd, [sub, ...rest], opts) => {
           return;
         }
         if (sub === "signin") {
-          if (id !== "infisical") return die("logins signin infisical");
-          const account = await lg.signInInfisical(s, { terminal: true });
-          return console.log(`Infisical signed in as ${account} and shared; every machine signs in with it`);
+          if (id !== "infisical") return die("logins signin infisical [profile] [--new]");
+          const add = opts.new === true;
+          if (add && !rest[1]) return die("logins signin infisical <profile> --new");
+          const profile = await lg.signInInfisical(s, { profile: rest[1], add, terminal: true });
+          return console.log(`Infisical profile ${profile} signed in and shared; every machine signs in with it`);
         }
         if (sub === "forget") {
           lg.forgetLogin(s, id ?? die("logins forget github|infisical|infisical-identity|opencode|antigravity"));
@@ -176,11 +178,17 @@ export const run: Run = async (cmd, [sub, ...rest], opts) => {
           `${l.id.padEnd(10)} ${(l.account || "-").padEnd(28)} from ${l.from.padEnd(12)} ${here}${l.error ? `: ${l.error}` : ""}`,
         );
 
+        for (const p of l.profiles ?? []) {
+          const why = p.problem ? `: not working here: ${p.problem}` : "";
+          console.log(`${"".padEnd(10)} profile ${p.name}${p.email ? ` (${p.email})` : ""}${why}`);
+        }
         for (const p of l.problems.filter((p) => p.node !== s.nodeId)) {
           console.log(`${"".padEnd(10)} not working on ${p.node}: ${p.problem}`);
         }
         if (l.id === "infisical" && l.problems.length) {
-          console.log(`${"".padEnd(10)} to fix, on a machine with a browser: agentgate logins signin infisical`);
+          console.log(
+            `${"".padEnd(10)} to fix, on a machine with a browser: agentgate logins signin infisical [profile]`,
+          );
         }
       }
       return;
