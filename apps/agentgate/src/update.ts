@@ -258,11 +258,13 @@ export const pathCopyHost = {
 /**
  * The app keeps its own copy current, and `agentgate update` refuses to touch it, so nothing updated a global npm or
  * bun install of agentgate on PATH: it stayed on an old CLI. The app's daemon brings every such copy to its own release
- * when it starts. Every PATH folder is looked at, as the service's PATH puts the app's own bin folder first.
+ * when it starts. Every PATH folder is looked at, as the service's PATH puts the app's own bin folder first. Returns
+ * whether every copy is now on this release.
  */
 export async function refreshPathCopy(path = globalPath()) {
   const own = resolve(CONFIG_DIR, "bin");
   const seen = new Set<string>();
+  let current = true;
   for (const dir of path.split(":")) {
     if (!dir || resolve(dir) === own) continue;
     const copy = pathCopy(join(dir, "agentgate"));
@@ -271,12 +273,29 @@ export async function refreshPathCopy(path = globalPath()) {
     if (copy.version === packageInfo.version) continue;
     const command = copy.install(packageInfo.version);
     const ok = await pathCopyHost.install(command);
+    current &&= ok;
     console.log(
       ok
         ? `updated ${copy.path} from agentgate ${copy.version ?? "(unknown)"} to ${packageInfo.version}`
         : `${copy.path} is agentgate ${copy.version ?? "(unknown)"}, and updating it failed; run ${command.join(" ")}`,
     );
   }
+  return current;
+}
+
+/** The app updates from GitHub Releases, often before npm has the release, so a failed refresh is tried again a few
+ * times. `sleep` is a seam for tests. */
+export async function refreshPathCopyRetrying(
+  stopped: () => boolean,
+  path = globalPath(),
+  sleep: (ms: number) => Promise<unknown> = Bun.sleep,
+) {
+  for (const minutes of [0, 2, 5, 15, 60]) {
+    if (minutes) await sleep(minutes * 60_000);
+    if (stopped()) return false;
+    if (await refreshPathCopy(path).catch(() => false)) return true;
+  }
+  return false;
 }
 
 /** A global npm or bun install of agentgate that PATH finds, its version, and the command that installs another. */

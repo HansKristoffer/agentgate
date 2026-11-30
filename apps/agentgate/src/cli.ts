@@ -20,6 +20,7 @@ const HELP = `agentgate — pooled Claude, Codex and Cursor subscriptions and pe
 
   init [--always-on] [--name srv]             create the store, name this node
   serve                                       run the daemon in the foreground
+  version | --version                         print this copy's version
   status                                      quota bars, active accounts, nodes
   login claude|codex|cursor [--label work]    log in in a temporary dir and import it (cursor: browser sign-in)
   accounts                                    list the pooled accounts
@@ -200,6 +201,7 @@ const FAMILIES: Record<string, Run> = {
 
 async function main() {
   let argv = Bun.argv.slice(2);
+  if (argv.length === 1 && ["--version", "-V", "version"].includes(argv[0]!)) return console.log(packageInfo.version);
   // Bare `env` lists, like `env ls`.
   if (argv.length === 1 && argv[0] === "env") argv = ["env", "ls"];
   // A registered operation parses its own words (ops/).
