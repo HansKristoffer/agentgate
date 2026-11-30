@@ -129,6 +129,12 @@ export function ShellVariables({ data, connection, perform, local }: ViewProps) 
               BASH_ENV is set to something else here, so commands agents run with bash -c miss them.
             </small>
           )}
+          {setup.restart?.map((service) => (
+            <small className="danger" key={service}>
+              {service} started before the variables were set up, so its agent sessions miss them. Restart it: systemctl
+              --user restart {service}
+            </small>
+          ))}
         </div>
         {local && !ready && (
           <Button size="sm" variant="tertiary" onPress={() => runSetup(false)}>

@@ -12,12 +12,15 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { outdatedNodes } from "@agentgate/protocol";
+import packageInfo from "../../../package.json";
 import { host, isServiceProcess } from "../src/service.ts";
 import { Store } from "../src/store.ts";
 import {
   installLatest,
   nodeUpdate,
   pathCopy,
+  pathCopyHost,
+  refreshPathCopy,
   routeNode,
   updateNode,
   updateTracked,
@@ -162,7 +165,7 @@ test("updating a paired node asks it over the peer channel and explains a node t
   }
 });
 
-test("a CLI that is not the daemon's release says how to fix the copy that is stale", () => {
+test("a CLI that is not the daemon's release says how to fix the copy that is stale, and the app's daemon updates it", async () => {
   const bun = "/Users/me/.bun/install/global/node_modules/agentpool-darwin-arm64/bin/agentgate";
   expect(versionNotice("0.21.0", "0.20.0", bun)).toEndWith(
     "update this copy with bun add -g @hanskristoffer/agentpool@0.21.0",
@@ -185,6 +188,22 @@ test("a CLI that is not the daemon's release says how to fix the copy that is st
   expect(copy.version).toBe("0.20.0");
   expect(copy.install("0.21.0")).toEqual(["bun", "add", "-g", "@hanskristoffer/agentpool@0.21.0"]);
   expect(pathCopy("/usr/local/bin/agentgate-not-there")).toBeUndefined();
+
+  // The app's daemon brings that copy to its own release, and leaves a copy already on it alone.
+  const installs: string[][] = [];
+  const realInstall = pathCopyHost.install;
+  pathCopyHost.install = async (command) => !!installs.push(command);
+  const log = spyOn(console, "log").mockImplementation(() => {});
+  try {
+    await refreshPathCopy(join(home, ".bun", "bin", "agentgate"));
+    expect(installs).toEqual([["bun", "add", "-g", `@hanskristoffer/agentpool@${packageInfo.version}`]]);
+    writeFileSync(join(pkg, "package.json"), JSON.stringify({ version: packageInfo.version }));
+    await refreshPathCopy(join(home, ".bun", "bin", "agentgate"));
+    expect(installs).toHaveLength(1);
+  } finally {
+    pathCopyHost.install = realInstall;
+    log.mockRestore();
+  }
   rmSync(home, { recursive: true, force: true });
 });
 

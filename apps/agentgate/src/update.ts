@@ -1,10 +1,12 @@
 import { chmodSync, readFileSync, realpathSync, renameSync, rmSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { nodeUpdateSchema, type NodeUpdate } from "@agentgate/protocol";
 import { z } from "zod";
 import packageInfo from "../../../package.json";
 import { PeerError, peerCall } from "./handoff/jobs.ts";
 import { defineLocal } from "./local-state.ts";
+import { killGroup } from "./runtime.ts";
 import { isServiceProcess, serviceRuns } from "./service.ts";
 import { routeHere, selfCommand } from "./setup.ts";
 import { CONFIG_DIR, liveOnly, type Store } from "./store.ts";
@@ -69,7 +71,7 @@ export async function updateSelf() {
 
   const target = selfCommand()[0]!;
   // The app reinstalls its bundled copy whenever it differs, which would undo this update.
-  if (process.platform === "darwin" && target === resolve(CONFIG_DIR, "bin", "agentgate")) {
+  if (appOwned()) {
     throw new UpdateError("This copy belongs to the Agentgate app, which keeps it up to date. Update the app instead.");
   }
   if (target.includes("/node_modules/")) {
@@ -221,6 +223,53 @@ export function versionNotice(daemon: string, mine = packageInfo.version, exec =
     else fix = "update this copy with agentgate update";
   }
   return `this agentgate is ${mine} (${exec}) but the daemon runs ${daemon}; ${fix}`;
+}
+
+/** Whether this binary is the copy the Agentgate app installs and keeps current. */
+export const appOwned = () =>
+  process.platform === "darwin" && selfCommand()[0] === resolve(CONFIG_DIR, "bin", "agentgate");
+
+/** Where a global npm or bun install puts its commands, which a service's PATH can lack. */
+const globalPath = () =>
+  [
+    process.env.PATH,
+    join(homedir(), ".bun", "bin"),
+    join(homedir(), ".local", "bin"),
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+  ]
+    .filter(Boolean)
+    .join(":");
+
+/** Runs the install of another release over a stale copy: npm and bun can start children of their own, so it runs in
+ * its own group, which goes at the deadline. A seam for tests. */
+export const pathCopyHost = {
+  async install(command: string[]) {
+    const child = Bun.spawn(command, {
+      stdio: ["ignore", "ignore", "ignore"],
+      env: { ...process.env, PATH: globalPath() },
+      detached: true,
+    });
+    const timer = setTimeout(() => killGroup(child), 3 * 60_000);
+    return (await child.exited.finally(() => clearTimeout(timer))) === 0;
+  },
+};
+
+/**
+ * The app keeps its own copy current, and `agentgate update` refuses to touch it, so nothing updated a global npm or
+ * bun install of agentgate that a terminal's PATH finds first: it stayed on an old CLI. The app's daemon brings that
+ * copy to its own release when it starts.
+ */
+export async function refreshPathCopy(found = Bun.which("agentgate", { PATH: globalPath() })) {
+  const copy = pathCopy(found);
+  if (!copy || copy.version === packageInfo.version) return;
+  const command = copy.install(packageInfo.version);
+  const ok = await pathCopyHost.install(command);
+  console.log(
+    ok
+      ? `updated ${copy.path} from agentgate ${copy.version ?? "(unknown)"} to ${packageInfo.version}`
+      : `${copy.path} is agentgate ${copy.version ?? "(unknown)"}, and updating it failed; run ${command.join(" ")}`,
+  );
 }
 
 /** A global npm or bun install of agentgate that PATH finds, its version, and the command that installs another. */
