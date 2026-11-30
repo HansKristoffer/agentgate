@@ -3,14 +3,17 @@ import { Bot, Boxes, FileKey, FolderGit2, FolderOpen, Globe, Pencil, Plus, Spark
 import { open } from "@tauri-apps/plugin-dialog";
 import { isVirtual, type PublicProject, type ToolPreview } from "@agentgate/protocol";
 import { Button, Input, TextField } from "@heroui/react";
-import { Badge, Empty, Field, Modal, Panel, HeaderActions, RowMenu, Segmented } from "../components/ui.tsx";
+import { Badge, Empty, Modal, Panel, HeaderActions, RowMenu, Segmented } from "../components/ui.tsx";
 import { ProjectForm, type Editing } from "../components/ProjectForm.tsx";
+import { EnvFileEditor } from "../components/EnvFileEditor.tsx";
 import type { ViewProps } from "../types.ts";
 import { control, openExternal, request } from "../api.ts";
 import { ago, idPath, confirmDelete } from "./utils.ts";
 import { EndpointDetails } from "./RemoteEndpoint.tsx";
 
 const FILES_GUIDE = "https://github.com/HansKristoffer/agentgate#env-files-between-machines";
+/** The sha256 of an empty file: creating with it refuses to replace a file saved in the meantime. */
+const EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
 export function Projects(props: ViewProps) {
   const { data, connection, perform, local } = props;
@@ -34,8 +37,9 @@ export function Projects(props: ViewProps) {
   /** The project whose env files are open. */
   const [files, setFiles] = useState<string>();
   const filesOf = (id: string) => data.projects.find((p) => p.id === id)?.files ?? [];
-  /** The env file whose contents are open for editing, with the text this machine's store has. */
-  const [fileEdit, setFileEdit] = useState<{ path: string; content: string; sha256: string }>();
+  /** The env file whose contents are open for editing, with the text this machine's store has; no path while creating
+   * one. */
+  const [fileEdit, setFileEdit] = useState<{ path?: string; content: string; sha256: string }>();
   const fileUrl = (project: string, path: string) =>
     `/projects/files/content?id=${idPath(project)}&path=${encodeURIComponent(path)}`;
   const editFile = (project: string, path: string) =>
@@ -353,7 +357,7 @@ export function Projects(props: ViewProps) {
       )}
       {files && (
         <Modal
-          title={fileEdit ? fileEdit.path : `Env files for ${files}`}
+          title={fileEdit ? (fileEdit.path ?? `New env file for ${files}`) : `Env files for ${files}`}
           size={fileEdit ? "lg" : undefined}
           close={() => {
             setFiles(undefined);
@@ -361,43 +365,26 @@ export function Projects(props: ViewProps) {
           }}
         >
           {fileEdit ? (
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                // Untrimmed: an env file's whitespace is its own.
-                const content = String(new FormData(e.currentTarget).get("content") ?? "");
-                void perform(async () => {
-                  await control(connection, "project files set", {
-                    project: files,
-                    path: fileEdit.path,
-                    content,
-                    sha256: fileEdit.sha256,
-                  });
-                  setFileEdit(undefined);
-                }, "Saved for every machine");
-              }}
-            >
-              <p className="muted">
-                Saved for every machine. Checkouts with the previous version update automatically; local edits are
-                preserved.
-              </p>
-              <Field
-                multiline
-                className="field skill-md"
-                label={fileEdit.path}
-                name="content"
-                defaultValue={fileEdit.content}
-                placeholder="KEY=value"
-              />
-              <div className="inline-form">
-                <Button type="submit" size="sm">
-                  Save
-                </Button>
-                <Button size="sm" variant="tertiary" onPress={() => setFileEdit(undefined)}>
-                  Cancel
-                </Button>
-              </div>
-            </form>
+            <EnvFileEditor
+              path={fileEdit.path}
+              content={fileEdit.content}
+              taken={filesOf(files).map((f) => f.path)}
+              cancel={() => setFileEdit(undefined)}
+              save={(path, content) =>
+                void perform(
+                  async () => {
+                    await control(connection, "project files set", {
+                      project: files,
+                      path,
+                      content,
+                      sha256: fileEdit.sha256,
+                    });
+                    setFileEdit(undefined);
+                  },
+                  fileEdit.path ? "Saved for every machine" : `${path} created for every machine`,
+                )
+              }
+            />
           ) : (
             <>
               <p className="muted">
@@ -437,16 +424,25 @@ export function Projects(props: ViewProps) {
                   <Empty>
                     <FileKey size={22} />
                     <strong>No env files yet</strong>
-                    <p>Add one from a checkout on this machine, or save one with buncargo.</p>
+                    <p>
+                      {local
+                        ? "Create one by entering its variables, or add one from a checkout on this machine."
+                        : "Create or add one in the app on that machine, or save one with buncargo."}
+                    </p>
                   </Empty>
                 )}
               </div>
               <div className="inline-form">
                 {local && (
-                  <Button size="sm" onPress={() => addFile(files)}>
-                    <Plus size={15} />
-                    Add a file
-                  </Button>
+                  <>
+                    <Button size="sm" onPress={() => setFileEdit({ content: "", sha256: EMPTY_SHA256 })}>
+                      <Plus size={15} />
+                      Create env file
+                    </Button>
+                    <Button size="sm" variant="tertiary" onPress={() => addFile(files)}>
+                      Add from a checkout
+                    </Button>
+                  </>
                 )}
                 <Button size="sm" variant="tertiary" onPress={() => void openExternal(FILES_GUIDE)}>
                   How it works

@@ -423,6 +423,30 @@ test("editing a file in the app saves it for every machine and updates this mach
   expect(contents(join(a.root, KEY))[".env"]).toBe("NEW=2\n");
 });
 
+test("creating a file in the app lists it for every machine and writes it into checkouts that lack one", async () => {
+  const a = node("a");
+  pair(a);
+  const without = tmp();
+  const ownCopy = tmp();
+  writeFileSync(join(ownCopy, ".env.local"), "MINE=1\n");
+  a.s.setLocal(
+    "checkouts",
+    JSON.stringify({ [without]: "bliss-budget/budget-app", [ownCopy]: "bliss-budget/budget-app" }),
+  );
+
+  const created = await setFileContent(a.s, a.root, "bliss-budget/budget-app", ".env.local", "TOKEN=1\n", sha(""));
+  expect(created.checkouts).toMatchObject({ updated: 1, kept: 1 });
+  expect(readFileSync(join(without, ".env.local"), "utf8")).toBe("TOKEN=1\n");
+  expect(readFileSync(join(ownCopy, ".env.local"), "utf8")).toBe("MINE=1\n");
+  const project = a.s.get("project", "bliss-budget/budget-app")!;
+  expect(project.fileList).toEqual([".env.local"]);
+  expect(project.files!.map((f) => f.path)).toEqual([".env.local"]);
+  // Creating again with the empty file's sha256 refuses to replace what was saved.
+  await expect(
+    setFileContent(a.s, a.root, "bliss-budget/budget-app", ".env.local", "OTHER=1\n", sha("")),
+  ).rejects.toThrow("changed since you opened it");
+});
+
 test("file contents stay out of the API's project view and backups without secrets", () => {
   const { s } = node("a");
   const project = s.put("project", "o/r", {

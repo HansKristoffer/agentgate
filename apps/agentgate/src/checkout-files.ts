@@ -712,9 +712,9 @@ async function checkoutsOf(s: Store, project: string, key: string): Promise<stri
 
 type Followed = "updated" | "kept" | "pulled" | "failed";
 
-/** Save a file's new text (now, as a deliberate save) for every machine. This machine's checkouts of the repository that
- * hold the previous version, or none, get the new one (through buncargo's pull where they use it); a checkout with its
- * own edits keeps them. With `expected` (fileContent's sha256), it refuses to replace a version saved in the meantime.
+/** Save a file's new text (now, as a deliberate save) for every machine, creating it when it is not saved yet. This
+ * machine's checkouts of the repository that hold the previous version, or none, get the new one (through buncargo's
+ * pull where they use it); a checkout with its own edits keeps them. With `expected` (fileContent's sha256), it refuses to replace a version saved in the meantime.
  * Logs one line with what each checkout did, never the contents. */
 export async function setFileContent(
   s: Store,
@@ -750,6 +750,9 @@ export async function setFileContent(
   }
 
   writeStore(join(root, key), [{ path, data, updatedAt: iso(s.now()) }], [], s.now());
+  // A file created here is listed like one `add` saved, so handoffs carry a checkout's edits to it.
+  const p = s.get("project", id) ?? projectSchema.parse({ id });
+  if (!f && !p.fileList?.includes(path)) s.put("project", id, { ...p, fileList: [...(p.fileList ?? []), path].sort() });
   reconcile(s, root, key);
   // Buncargo keeps its own record of each checkout's copy, so its pull decides whether a checkout takes the new one.
   for (const cwd of checkouts) {
