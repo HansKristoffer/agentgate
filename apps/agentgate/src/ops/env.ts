@@ -23,7 +23,9 @@ controlOp({
         ? vars.map((v) => `${v.name.padEnd(36)} set on ${v.from}, ${ago(v.updatedAt)}`)
         : ["No shell variables. Add one with: agentgate env set NAME"];
       const off = setup.hooks.filter((h) => !h.on);
-      if (off.length || setup.bashEnv === "off") {
+      if (setup.off) {
+        lines.push("", "You stopped loading them on this machine. Turn it back on with: agentgate env setup");
+      } else if (off.length || setup.bashEnv === "off") {
         lines.push("", "This machine's shells don't read them yet. Run: agentgate env setup");
       } else if (setup.bashEnv === "taken") {
         lines.push("", "BASH_ENV is set to something else here, so commands agents run with bash -c miss them.");
@@ -98,7 +100,8 @@ controlOp({
 // Loopback-only: it edits this machine's shell startup files, which a remote connection must not do.
 controlOp({
   name: "env setup",
-  summary: "make this machine's shells, and the agent sessions they start, read the shell variables (--undo: stop)",
+  summary:
+    "make this machine's shells and agent sessions read the shell variables, as the daemon does by itself (--undo: stop for good)",
   input: z.object({ undo: z.boolean().optional() }),
   needs: "store",
   loopbackOnly: true,

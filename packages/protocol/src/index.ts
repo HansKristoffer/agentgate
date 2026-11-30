@@ -372,6 +372,8 @@ export const shellVarsSchema = z.object({
     /** Linux: whether user services, T3 Code's agent sessions among them, get BASH_ENV pointing at the file; `taken`
      * when the user set BASH_ENV to something else. Absent where it does not apply. */
     bashEnv: z.enum(["on", "off", "taken"]).optional(),
+    /** The user took the hooks out on this node, so its daemon no longer puts them in by itself. */
+    off: z.boolean().optional(),
   }),
 });
 export type ShellVars = z.infer<typeof shellVarsSchema>;

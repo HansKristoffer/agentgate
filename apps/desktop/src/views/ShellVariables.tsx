@@ -75,7 +75,7 @@ export function ShellVariables({ data, connection, perform, local }: ViewProps) 
       foot={
         local
           ? undefined
-          : "Values can only be seen and edited on that machine: in the app there, or with agentgate env set in a terminal. Setting up a machine's shells is done there too."
+          : "Values can only be seen and edited on that machine: in the app there, or with agentgate env set in a terminal."
       }
     >
       {vars.map((v) => (
@@ -114,13 +114,15 @@ export function ShellVariables({ data, connection, perform, local }: ViewProps) 
           <div className="row">
             <strong>This machine</strong>
             <Badge good={ready} tone={setup.bashEnv === "taken" ? "warning" : undefined}>
-              {ready ? "Shells read them" : "Not set up"}
+              {ready ? "Shells read them" : setup.off ? "Off" : "Not set up"}
             </Badge>
           </div>
           <small>
             {ready
               ? `Loaded from ${setup.file} by ${setup.hooks.map((h) => h.path.split("/").pop()).join(", ")}${setup.bashEnv === "on" ? " and BASH_ENV" : ""}`
-              : "Setup adds one line to your shell startup files that loads them; undo takes it out again."}
+              : setup.off
+                ? "You stopped loading them on this machine, so its shells don't get them."
+                : "Each machine adds a line that loads them to its shell startup files by itself once there is a variable."}
           </small>
           {setup.bashEnv === "taken" && (
             <small className="danger">
@@ -130,7 +132,7 @@ export function ShellVariables({ data, connection, perform, local }: ViewProps) 
         </div>
         {local && !ready && (
           <Button size="sm" variant="tertiary" onPress={() => runSetup(false)}>
-            Set up
+            {setup.off ? "Turn on" : "Set up"}
           </Button>
         )}
         {local && anyHook && (

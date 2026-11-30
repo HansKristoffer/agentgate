@@ -42,7 +42,7 @@ import { SkillImports } from "./skill-import.ts";
 import { relaySync, stopRelay, syncAll } from "./relay.ts";
 import { NODE_PROTOCOL, RemoteEndpoints } from "./remote.ts";
 import { bindCheckouts, syncLogins } from "./logins.ts";
-import { writeShellEnv } from "./shell-vars.ts";
+import { autoSetupShell, writeShellEnv } from "./shell-vars.ts";
 import { keepMcp, PRIMARY_CLAUDE_DIR, publishRouting } from "./setup.ts";
 import { Handoffs, type HandoffOptions } from "./handoff/jobs.ts";
 import { handoffRoutes, relayedRoutes } from "./handoff/routes.ts";
@@ -344,6 +344,9 @@ export async function serve(
     if (s.db.filename === ":memory:") return;
     try {
       writeShellEnv(s);
+      // A checkout's dev daemon must not edit this machine's shell startup files.
+      const setup = DEV ? undefined : autoSetupShell(s);
+      if (setup?.changes.length) console.log(`shell variables: ${[...setup.changes, ...setup.notes].join(". ")}`);
     } catch (e) {
       console.error(`shell variables: ${getErrorMessage(e)}`);
     }
