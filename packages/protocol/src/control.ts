@@ -1,4 +1,5 @@
 import type { AccountOps } from "./control-accounts.ts";
+import type { EnvOps } from "./control-env.ts";
 import type { NodeOps } from "./control-nodes.ts";
 import type { ProjectOps } from "./control-projects.ts";
 import type { ServerOps } from "./control-servers.ts";
@@ -9,7 +10,7 @@ import type { SkillOps } from "./control-skills.ts";
  * CLI words, such as `nodes always-on`. The daemon registers each operation in `apps/agentgate/src/ops`, where
  * `controlOp` checks the ones named here against these types. Each family keeps its entries in its own file.
  */
-export interface ControlOps extends AccountOps, ServerOps, NodeOps, SkillOps, ProjectOps {}
+export interface ControlOps extends AccountOps, ServerOps, NodeOps, SkillOps, ProjectOps, EnvOps {}
 
 /** The operation `words` name: the one with the longest name they start with, so `remote enable X` is `remote enable`
  * and not `remote`. */

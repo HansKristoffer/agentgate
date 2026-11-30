@@ -14,6 +14,16 @@ export const die = (msg: string): never => {
 };
 
 /** Thrown for words no command reads; `cli.ts` prints the help. */
+/** A secret typed at the terminal without echo, so it stays out of shell history, process lists and the screen. */
+export function typedSecret(label: string) {
+  Bun.spawnSync(["stty", "-echo"], { stdin: "inherit" });
+  try {
+    return prompt(label) ?? "";
+  } finally {
+    Bun.spawnSync(["stty", "echo"], { stdin: "inherit" });
+    console.log();
+  }
+}
 export class ShowHelp extends Error {}
 export const showHelp = (): never => {
   throw new ShowHelp();

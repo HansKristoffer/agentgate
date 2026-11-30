@@ -26,6 +26,8 @@ export interface ControlOp<S extends z.ZodType = z.ZodType, O = unknown, N exten
     /** The CLI reads stdin only for an operation that says so, so a command run under an agent or a cron job, whose
      * stdin stays open and silent, never waits on it. */
     stdin?: boolean;
+    /** With `stdin`: the prompt for a secret the CLI asks for without echo when stdin is a terminal. */
+    secretPrompt?: (words: string[]) => string;
     /** The input from the words after the name. Throws a UserError for words it cannot read, which prints the usage. */
     parse(args: string[], stdin: string | undefined, cwd: string | undefined): { input: unknown; json?: boolean };
     print(result: O, asked: { input: z.output<S>; json?: boolean }): string[] | { lines: string[]; code: number };

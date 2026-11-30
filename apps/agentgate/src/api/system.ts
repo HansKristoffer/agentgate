@@ -15,6 +15,7 @@ import { accountStatus, unknownQuota } from "../llm/pool.ts";
 import { providerCapabilities, providerLogins, providers } from "../llm/providers.ts";
 import { listLogins } from "../logins.ts";
 import { serverHealth } from "../mcp/gateway.ts";
+import { shellVarsStatus } from "../shell-vars.ts";
 import { readableEndpoint } from "../mcp/templates.ts";
 import { relayStatus, via } from "../relay.ts";
 import { agentsMdPath } from "../skill-links.ts";
@@ -142,6 +143,7 @@ export function system(ctx: Ctx) {
       })),
       relay: relayStatus(s),
       logins: listLogins(s),
+      shellVars: shellVarsStatus(s),
       unknownQuota: unknownQuota(s, Object.values(providers)),
     };
     return c.json(status);

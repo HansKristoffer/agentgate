@@ -2,7 +2,7 @@ import { loginIdSchema, type RequestPage } from "@agentgate/protocol";
 import { buildQueryString, getErrorMessage } from "hanzio";
 import { providerLogins } from "../llm/providers.ts";
 import { store } from "../store.ts";
-import { die, initialized, management, noDaemon, showHelp, stringOption, type Run } from "./common.ts";
+import { die, initialized, management, noDaemon, showHelp, stringOption, typedSecret, type Run } from "./common.ts";
 
 /** login, the account list and checks, proxy, tokens, requests and logins. Account writes are operations
  * (ops/accounts.ts). */
@@ -111,16 +111,8 @@ export const run: Run = async (cmd, [sub, ...rest], opts) => {
             "logins identity --client-id <id> [--site https://eu.infisical.com] (the client secret comes from stdin)";
           const clientId = str("client-id") ?? die(usage);
           // From stdin so it stays out of shell history and process lists.
-          const typed = () => {
-            Bun.spawnSync(["stty", "-echo"], { stdin: "inherit" });
-            try {
-              return prompt("Client secret:") ?? "";
-            } finally {
-              Bun.spawnSync(["stty", "echo"], { stdin: "inherit" });
-              console.log();
-            }
-          };
-          const clientSecret = (process.stdin.isTTY ? typed() : await Bun.stdin.text()).trim() || die(usage);
+          const clientSecret =
+            (process.stdin.isTTY ? typedSecret("Client secret:") : await Bun.stdin.text()).trim() || die(usage);
           const siteUrl = str("site") ?? lg.infisicalSite();
           await lg.setInfisicalIdentity(s, { clientId, clientSecret, siteUrl });
           return console.log(

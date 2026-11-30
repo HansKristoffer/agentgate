@@ -715,6 +715,39 @@ select.factory-select:not(.factory-select-wrap > select) {
   font-family: var(--mono);
   font-size: 12px;
 }
+/* The env file editor: a name and a value per row, the value wider. */
+.env-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.env-toolbar .segmented {
+  margin-bottom: 0;
+}
+.env-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.env-row {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 3fr) auto;
+  gap: 6px;
+  align-items: center;
+}
+.env-row input.mono {
+  font-family: var(--mono);
+  font-size: 12px;
+}
+.dialog form .env-add {
+  margin: 10px 0 14px;
+}
+.env-problem {
+  display: block;
+  margin-bottom: 10px;
+}
 .tool-list > .row .grow {
   min-width: 0;
 }
