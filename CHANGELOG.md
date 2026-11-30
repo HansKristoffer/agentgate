@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.44.0](https://github.com/HansKristoffer/agentgate/compare/v0.43.0...v0.44.0) (2026-11-30)
+
+
+### Features
+
+* **projects:** choose a repository's Infisical profile in the app, and every machine's checkouts use it ([#188](https://github.com/HansKristoffer/agentgate/issues/188)) ([d53f2c0](https://github.com/HansKristoffer/agentgate/commit/d53f2c0eea1b4e510ddbe49a28b5f4154fd53675))
+
 ## [0.43.0](https://github.com/HansKristoffer/agentgate/compare/v0.42.0...v0.43.0) (2026-11-30)
 
 
