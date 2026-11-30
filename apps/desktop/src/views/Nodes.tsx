@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { isTruthy } from "hanzio";
 import { Copy, Globe, KeyRound, Monitor, Network, Plus } from "lucide-react";
 import { Button, Spinner, toast } from "@heroui/react";
-import { outdatedNodes, type SharedLogin } from "@agentgate/protocol";
+import { isSignInLogin, LOGIN_KINDS, outdatedNodes, sharedLoginIds, type SharedLogin } from "@agentgate/protocol";
 import { confirmDialog } from "@hanskristoffer/taurio/runtime";
 import {
   Badge,
@@ -16,14 +16,7 @@ import {
   usePending,
 } from "../components/ui.tsx";
 import type { ViewProps } from "../types.ts";
-import {
-  GCLOUD_SIGNIN_STARTED,
-  INFISICAL_SIGNIN_STARTED,
-  control,
-  request,
-  signInToGcloud,
-  signInToInfisical,
-} from "../api.ts";
+import { control, request, signInStarted, signInTo } from "../api.ts";
 import { useDaemon } from "../useDaemon.ts";
 import { MachineHealth } from "./MachineHealth.tsx";
 import { ShellVariables } from "./ShellVariables.tsx";
@@ -576,17 +569,7 @@ function HandoffFolders({ data, connection, perform }: ViewProps) {
   );
 }
 
-const LOGINS = [
-  { id: "github", name: "GitHub" },
-  { id: "infisical", name: "Infisical" },
-  { id: "opencode", name: "OpenCode" },
-  { id: "antigravity", name: "Antigravity" },
-  { id: "vercel", name: "Vercel" },
-  { id: "gcloud", name: "Google Cloud (application default)" },
-] as const;
-
-/** The gh, Infisical, Antigravity and Vercel CLI logins, gcloud's application-default login and OpenCode API keys one
- * machine shares; every other machine signs in with them. */
+/** The logins one machine shares (LOGIN_KINDS); every other machine signs in with them. */
 function SharedLogins({ data, connection, perform, local }: ViewProps) {
   const share = (id: SharedLogin["id"]) =>
     void perform(async () => {
@@ -611,8 +594,14 @@ function SharedLogins({ data, connection, perform, local }: ViewProps) {
           : "Sharing and signing in use this machine's own logins, so they are only available on the daemon's own machine. To sign in to Infisical on a server without a browser, run agentgate logins signin infisical there in a terminal."
       }
     >
-      {LOGINS.map(({ id, name }) => {
+      {sharedLoginIds.map((id) => {
+        const { name } = LOGIN_KINDS[id];
         const login = data.logins.find((l) => l.id === id);
+        // Infisical's profile rows each carry their own sign-in.
+        const signIn =
+          isSignInLogin(id) && !login?.profiles
+            ? () => void perform(() => signInTo(connection, id), signInStarted(id))
+            : undefined;
         const fromHere = login?.from === data.node;
         const broken = login?.problems.find((p) => p.node === data.node)?.problem;
         const remoteProblems = login?.problems.filter((p) => p.node !== data.node) ?? [];
@@ -649,7 +638,11 @@ function SharedLogins({ data, connection, perform, local }: ViewProps) {
                   </Badge>
                 )}
               </div>
-              <small>{login ? `${login.account || "Signed in"} · shared from ${login.from}` : "Not shared"}</small>
+              <small>
+                {login
+                  ? `${login.account || "Signed in"} · shared from ${login.from}${login.holder ? ` · refreshed by ${login.holder}` : ""}`
+                  : "Not shared"}
+              </small>
               {problem && <small className="danger">{problem}</small>}
               {!login?.error && login?.profiles && expired > 0 && (
                 <small className="danger">
@@ -667,23 +660,8 @@ function SharedLogins({ data, connection, perform, local }: ViewProps) {
                 </small>
               ))}
             </div>
-            {id === "infisical" && !login?.profiles && login?.problems.length ? (
-              <Button
-                size="sm"
-                variant="tertiary"
-                isDisabled={!local}
-                onPress={() => void perform(() => signInToInfisical(connection), INFISICAL_SIGNIN_STARTED)}
-              >
-                Sign in again
-              </Button>
-            ) : null}
-            {id === "gcloud" && login?.problems.length ? (
-              <Button
-                size="sm"
-                variant="tertiary"
-                isDisabled={!local}
-                onPress={() => void perform(() => signInToGcloud(connection), GCLOUD_SIGNIN_STARTED)}
-              >
+            {signIn && login?.problems.length ? (
+              <Button size="sm" variant="tertiary" isDisabled={!local} onPress={signIn}>
                 Sign in again
               </Button>
             ) : null}
@@ -696,13 +674,8 @@ function SharedLogins({ data, connection, perform, local }: ViewProps) {
               <RowMenu
                 label={`More for ${name}`}
                 items={[
-                  // Its login ends daily for some Google Workspace organizations, before anyone sees a problem.
-                  id === "gcloud" &&
-                    !login.problems.length &&
-                    local && {
-                      label: "Sign in again",
-                      onAction: () => void perform(() => signInToGcloud(connection), GCLOUD_SIGNIN_STARTED),
-                    },
+                  // A session can end before anyone sees a problem, such as gcloud's daily one in some organizations.
+                  !!signIn && !login.problems.length && local && { label: "Sign in again", onAction: signIn },
                   {
                     label: "Stop sharing",
                     danger: true,
@@ -747,7 +720,7 @@ function InfisicalProfiles({
 }: Pick<ViewProps, "connection" | "perform" | "local"> & { login?: SharedLogin }) {
   const [adding, setAdding] = useState(false);
   const signIn = (body: { profile: string; add?: boolean }) =>
-    perform(() => signInToInfisical(connection, body), INFISICAL_SIGNIN_STARTED);
+    perform(() => signInTo(connection, "infisical", body), signInStarted("infisical"));
   const profiles = login?.profiles ?? [];
   /** The repositories bound to a profile, chosen per repository under Projects. */
   const repos = (profile: string) =>
