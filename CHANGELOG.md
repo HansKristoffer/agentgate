@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.46.0](https://github.com/HansKristoffer/agentgate/compare/v0.45.0...v0.46.0) (2026-11-30)
+
+
+### Features
+
+* share Vercel and gcloud logins, fill synced files into new worktrees, and set a repository's T3 setup command ([#192](https://github.com/HansKristoffer/agentgate/issues/192)) ([758938b](https://github.com/HansKristoffer/agentgate/commit/758938bec647a88bc1524931cacdf9d0d047bbe0))
+
 ## [0.45.0](https://github.com/HansKristoffer/agentgate/compare/v0.44.0...v0.45.0) (2026-11-30)
 
 
