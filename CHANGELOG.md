@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.49.0](https://github.com/HansKristoffer/agentgate/compare/v0.48.0...v0.49.0) (2026-11-30)
+
+
+### Features
+
+* **mcp:** a Figma preset connects to the Figma desktop app ([#201](https://github.com/HansKristoffer/agentgate/issues/201)) ([19ba9ed](https://github.com/HansKristoffer/agentgate/commit/19ba9ed483ea85f1725a795d29255c8afad18eb3))
+
 ## [0.48.0](https://github.com/HansKristoffer/agentgate/compare/v0.47.0...v0.48.0) (2026-11-30)
 
 
