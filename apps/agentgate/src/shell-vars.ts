@@ -15,9 +15,9 @@ import { liveOnly, requireNodeProtocol, type Store } from "./store.ts";
  *
  * Once there is a variable, the daemon hooks the file into this machine's shells by itself (autoSetupShell), until
  * `agentgate env setup --undo` turns that off on this machine. zsh reads ~/.zshenv in every shell, scripts and agents'
- * commands included. Bash reads ~/.bashrc only when interactive (terminals, T3 Code's setup scripts) and the login
- * profile for `bash -l` (Codex), and a plain `bash -c`, which Claude Code runs commands with, reads no file at all but
- * honours BASH_ENV. On Linux, setup therefore also puts BASH_ENV in the systemd user environment, which T3 Code's
+ * commands included. Bash reads ~/.bashrc when interactive (terminals, T3 Code's setup scripts) or when stdin is a
+ * socket (Claude Code's commands), the login profile for `bash -l` (Codex), and otherwise a plain `bash -c` reads no
+ * file at all but honours BASH_ENV. On Linux, setup therefore also puts BASH_ENV in the systemd user environment, which T3 Code's
  * service and the agent sessions it starts inherit.
  */
 
@@ -309,6 +309,13 @@ export function setupShell(s: Store, undo = false, file = shellEnvFile(s)) {
       if (rest.trim()) writeFileSync(path, rest);
       else rmSync(path, { force: true });
       changes.push(`${path} no longer loads the shell variables`);
+    } else if (basename(path) === ".bashrc") {
+      // First, above the `case $- in *i*) ;; *) return;; esac` Ubuntu's .bashrc starts with: bash reads .bashrc
+      // instead of BASH_ENV when stdin is a socket and SHLVL < 2 (its rshd/sshd case), which is how Claude Code runs
+      // its commands, and that non-interactive shell returns at the guard before a block at the end.
+      if (text?.startsWith(block(file))) continue;
+      writeFileSync(path, block(file) + (text ?? "").replace(BLOCK, ""));
+      changes.push(`${path} loads the shell variables`);
     } else if (!text?.includes(block(file))) {
       const base = (text ?? "").replace(BLOCK, "");
       const gap = base ? (base.endsWith("\n") ? "\n" : "\n\n") : "";

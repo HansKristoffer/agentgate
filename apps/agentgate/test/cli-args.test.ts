@@ -1,9 +1,18 @@
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
+import packageInfo from "../../../package.json";
 import { parseFor } from "../src/cli.ts";
 import { terminalOpFor } from "../src/ops/index.ts";
 
 const words = (line: string) => line.match(/"[^"]*"|\S+/g)!.map((w) => w.replace(/^"|"$/g, ""));
+
+test("--version, -V and version print the version", () => {
+  for (const flag of ["--version", "-V", "version"]) {
+    const r = Bun.spawnSync([process.execPath, join(import.meta.dir, "../src/cli.ts"), flag]);
+    expect(r.exitCode).toBe(0);
+    expect(r.stdout.toString().trim()).toBe(packageInfo.version);
+  }
+});
 
 describe("parseFor", () => {
   test("a misspelt --no-secrets is rejected instead of exporting secrets", () => {

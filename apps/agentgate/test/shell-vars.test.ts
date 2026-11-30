@@ -122,7 +122,7 @@ test("setup hooks bash's startup files and BASH_ENV once, an interactive bash th
   expect(first.changes).toHaveLength(3);
   expect(first.notes.join(" ")).toContain("Restart T3 Code");
   expect(existsSync(join(host.home, ".zshenv"))).toBe(false);
-  expect(readFileSync(bashrc, "utf8")).toStartWith(original);
+  expect(readFileSync(bashrc, "utf8")).toEndWith(original);
   expect(lstatSync(join(host.home, ".profile")).isSymbolicLink()).toBe(true);
   expect(readFileSync(join(dotfiles, "profile"), "utf8")).toContain(file);
   expect(readFileSync(join(host.home, ".config", "environment.d", "agentgate.conf"), "utf8")).toContain(
@@ -151,10 +151,42 @@ test("setup hooks bash's startup files and BASH_ENV once, an interactive bash th
     return args[0] === "show-environment" ? `BASH_ENV=${file}\n` : "";
   };
   expect(setupShell(s, true, file).changes).toHaveLength(3);
-  expect(readFileSync(bashrc, "utf8")).toBe(`${original}\n`);
+  expect(readFileSync(bashrc, "utf8")).toBe(original);
   expect(readFileSync(join(dotfiles, "profile"), "utf8")).toBe("export EDITOR=vi\n");
   expect(existsSync(join(host.home, ".config", "environment.d", "agentgate.conf"))).toBe(false);
   expect(calls).toContainEqual(["unset-environment", "BASH_ENV"]);
+});
+
+test("setup puts the .bashrc block above Ubuntu's non-interactive return, moves one left at the end, and undo restores the file", () => {
+  const s = node("a");
+  setShellVars(s, { TOKEN: "abc" });
+  const file = join(tmp(), "shell-env.sh");
+  const bashrc = join(host.home, ".bashrc");
+  const ubuntu =
+    "# ~/.bashrc\n\n# If not running interactively, don't do anything\ncase $- in\n    *i*) ;;\n      *) return;;\nesac\n\nalias ll='ls -l'\n";
+  // What 0.48 and earlier wrote: the block at the end, after the return.
+  writeFileSync(
+    bashrc,
+    `${ubuntu}\n# >>> agentgate shell variables >>>\nif [ -f '${file}' ]; then . '${file}'; fi\n# <<< agentgate shell variables <<<\n`,
+  );
+
+  expect(setupShell(s, false, file).changes).toContain(`${bashrc} loads the shell variables`);
+  const text = readFileSync(bashrc, "utf8");
+  expect(text).toStartWith("# >>> agentgate shell variables >>>");
+  expect(text.match(/>>> agentgate/g)).toHaveLength(1);
+  expect(text.indexOf("<<< agentgate")).toBeLessThan(text.indexOf("case $- in"));
+  expect(setupShell(s, false, file).changes).toEqual([]);
+  expect(readFileSync(bashrc, "utf8")).toBe(text);
+  expect(shellVarsStatus(s, file).setup.hooks).toContainEqual({ path: bashrc, on: true });
+
+  // A non-interactive bash that reads .bashrc, as for Claude Code's commands, gets the variables before the return.
+  const sourced = Bun.spawnSync(["bash", "-c", `. '${bashrc}'; printf "%s" "$TOKEN"`], {
+    env: { HOME: host.home, PATH: process.env.PATH },
+  });
+  expect(sourced.stdout.toString()).toBe("abc");
+
+  setupShell(s, true, file);
+  expect(readFileSync(bashrc, "utf8")).toBe(`${ubuntu}`);
 });
 
 test("setup leaves a BASH_ENV the user set alone, and on a Mac hooks zsh's ~/.zshenv", () => {

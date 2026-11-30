@@ -21,6 +21,7 @@ import {
   pathCopy,
   pathCopyHost,
   refreshPathCopy,
+  refreshPathCopyRetrying,
   routeNode,
   updateNode,
   updateTracked,
@@ -202,9 +203,33 @@ test("a CLI that is not the daemon's release says how to fix the copy that is st
     const bunBin = join(home, ".bun", "bin");
     await refreshPathCopy([appBin, bunBin, bunBin].join(":"));
     expect(installs).toEqual([["bun", "add", "-g", `@hanskristoffer/agentpool@${packageInfo.version}`]]);
+    // npm can lag the GitHub release the app updated from: a failed install is tried again later, until it works.
+    let fails = 2;
+    pathCopyHost.install = async (command) => (installs.push(command), fails-- <= 0);
+    const sleeps: number[] = [];
+    expect(
+      await refreshPathCopyRetrying(
+        () => false,
+        bunBin,
+        async (ms) => sleeps.push(ms),
+      ),
+    ).toBe(true);
+    expect(sleeps).toEqual([2 * 60_000, 5 * 60_000]);
+    expect(installs).toHaveLength(4);
+    // A daemon that stops in the meantime gives up.
+    fails = 99;
+    expect(
+      await refreshPathCopyRetrying(
+        () => sleeps.length > 2,
+        bunBin,
+        async (ms) => sleeps.push(ms),
+      ),
+    ).toBe(false);
+    expect(installs).toHaveLength(5);
+
     writeFileSync(join(pkg, "package.json"), JSON.stringify({ version: packageInfo.version }));
-    await refreshPathCopy(bunBin);
-    expect(installs).toHaveLength(1);
+    expect(await refreshPathCopy(bunBin)).toBe(true);
+    expect(installs).toHaveLength(5);
   } finally {
     pathCopyHost.install = realInstall;
     log.mockRestore();
