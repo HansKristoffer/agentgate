@@ -874,6 +874,33 @@ function loginFailure(profile: string, printed: string) {
 }
 
 /**
+ * Bind every machine's checkouts and worktrees of `project` to the shared Infisical profile `profile`, or with no
+ * profile, let them use the CLI's default again. It changes the shared login's repository bindings, which bindCheckouts
+ * applies on each machine; the sharing machine keeps them when it shares again (sharedRepos). A repository its own
+ * `infisical profile bind` covers there follows that binding instead, so it is refused here.
+ */
+export function bindInfisicalRepo(s: Store, project: string, profile: string | undefined) {
+  const l = s.get("login", "infisical");
+  if (l?.id !== "infisical") throw new Error("Infisical is not shared; share it from the machine with its login first");
+  if (!l.sessions) throw new Error("update agentgate on every machine to bind repositories to Infisical profiles");
+  if (profile !== undefined && !(profile in l.sessions)) {
+    throw new Error(
+      `${profile} is not a shared Infisical profile; the shared ones are ${Object.keys(l.sessions).join(", ")}`,
+    );
+  }
+  const same = (p: string) => p.toLowerCase() === project.toLowerCase();
+  const own = Object.entries(l.from === s.nodeId ? (ownReposLocal.get(s) ?? {}) : {}).find(([p]) => same(p))?.[1];
+  if (own && own !== profile) {
+    throw new Error(
+      `a checkout of ${project} here is bound to ${own} with infisical profile bind; run infisical profile unbind in it first`,
+    );
+  }
+  const repos = Object.fromEntries(Object.entries(l.repos ?? {}).filter(([p]) => !same(p)));
+  if (profile) repos[project] = profile;
+  s.put("login", "infisical", { ...l, repos: Object.keys(repos).length ? repos : undefined });
+}
+
+/**
  * Delete an Infisical CLI profile here, which also revokes its session with Infisical, then share the profiles left with
  * every machine; they take the shared CLI config, so the profile leaves them too. The last profile stays: stop sharing
  * Infisical instead.
@@ -937,6 +964,7 @@ export function listLogins(s: Store) {
       id: l.id,
       account: shownAccount(l),
       ...(profiles && { profiles }),
+      ...(l.id === "infisical" && l.repos && { repos: l.repos }),
       from: l.from,
       signedIn,
       error: local.error,

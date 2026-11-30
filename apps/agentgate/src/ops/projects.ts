@@ -15,6 +15,7 @@ import {
 import { revision } from "../configuration.ts";
 import type { Ctx } from "../daemon.ts";
 import { aliasesFor, canonicalProject, parseRemote, toolName } from "../mcp/gateway.ts";
+import { bindInfisicalRepo } from "../logins.ts";
 import { saveProject } from "../operations.ts";
 import { deleteProject, disableRemote, enableRemote, regenerate, rotateSecret } from "../remote.ts";
 import type { Store } from "../store.ts";
@@ -202,6 +203,30 @@ controlOp({
     print: ({ checkouts }, { input }) => [
       `${input.on ? "Sharing" : "No longer sharing"} repository skills between Claude and Codex in:`,
       ...checkouts.map((path) => `  ${path}`),
+    ],
+  },
+});
+
+controlOp({
+  name: "project infisical",
+  summary: "bind a repository's checkouts on every machine to a shared Infisical profile",
+  input: z.object({ project: projectIdSchema, profile: z.string().min(1).max(64).nullable() }).strict(),
+  needs: "store",
+  run({ project, profile }, { s }) {
+    const id = canonicalProject(s, project);
+    asUserError(() => bindInfisicalRepo(s, id, profile ?? undefined));
+    return { project: id, profile };
+  },
+  terminal: {
+    usage: "project infisical <owner/repo> <profile>|default",
+    parse([project, profile, ...extra]) {
+      if (!project || !profile || extra.length) throw new UserError();
+      return { input: { project, profile: profile === "default" ? null : profile } };
+    },
+    print: ({ project, profile }) => [
+      profile
+        ? `${project} uses the Infisical profile ${profile} on every machine`
+        : `${project} uses the Infisical CLI's default profile again`,
     ],
   },
 });

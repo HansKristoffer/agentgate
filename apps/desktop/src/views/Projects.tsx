@@ -3,12 +3,12 @@ import { Bot, Boxes, FileKey, FolderGit2, FolderOpen, Globe, Pencil, Plus, Spark
 import { open } from "@tauri-apps/plugin-dialog";
 import { isVirtual, type PublicProject, type ToolPreview } from "@agentgate/protocol";
 import { Button, Input, TextField } from "@heroui/react";
-import { Badge, Empty, Modal, Panel, HeaderActions, RowMenu, Segmented } from "../components/ui.tsx";
+import { Badge, Choice, Empty, Modal, Panel, HeaderActions, RowMenu, Segmented } from "../components/ui.tsx";
 import { ProjectForm, type Editing } from "../components/ProjectForm.tsx";
 import { EnvFileEditor } from "../components/EnvFileEditor.tsx";
 import type { ViewProps } from "../types.ts";
 import { control, openExternal, request } from "../api.ts";
-import { ago, idPath, confirmDelete } from "./utils.ts";
+import { ago, field, idPath, confirmDelete } from "./utils.ts";
 import { EndpointDetails } from "./RemoteEndpoint.tsx";
 
 const FILES_GUIDE = "https://github.com/HansKristoffer/agentgate#env-files-between-machines";
@@ -34,6 +34,11 @@ export function Projects(props: ViewProps) {
       setQuery("");
     });
   const [tools, setTools] = useState<ToolPreview[]>();
+  /** The repository whose Infisical profile is being chosen. */
+  const [infisicalFor, setInfisicalFor] = useState<string>();
+  const infisical = data.logins.find((l) => l.id === "infisical");
+  const infisicalProfile = (id: string) =>
+    Object.entries(infisical?.repos ?? {}).find(([p]) => p.toLowerCase() === id.toLowerCase())?.[1];
   /** The project whose env files are open. */
   const [files, setFiles] = useState<string>();
   const filesOf = (id: string) => data.projects.find((p) => p.id === id)?.files ?? [];
@@ -150,6 +155,7 @@ export function Projects(props: ViewProps) {
               {data.fileErrors[p.id] && (
                 <small className="danger">Env files not syncing: {data.fileErrors[p.id]}</small>
               )}
+              {infisicalProfile(p.id) && <small>Infisical profile {infisicalProfile(p.id)}</small>}
             </div>
             <Button isIconOnly size="sm" variant="ghost" aria-label={`Edit ${p.id}`} onPress={() => setEdit(p)}>
               <Pencil size={15} />
@@ -163,6 +169,8 @@ export function Projects(props: ViewProps) {
                     void perform(async () => setTools(await control(connection, "project tools", { id: p.id }))),
                 },
                 { label: "Env files", onAction: () => setFiles(p.id) },
+                // Only once Infisical shares its profiles; a single default profile leaves nothing to choose.
+                !!infisical?.profiles?.length && { label: "Infisical profile", onAction: () => setInfisicalFor(p.id) },
                 mirrorItem(p.id),
                 {
                   label: "Delete",
@@ -450,6 +458,42 @@ export function Projects(props: ViewProps) {
               </div>
             </>
           )}
+        </Modal>
+      )}
+      {infisicalFor && (
+        <Modal title={`Infisical profile for ${infisicalFor}`} close={() => setInfisicalFor(undefined)}>
+          <p className="muted">
+            Every machine's checkouts and worktrees of this repository use the profile, so infisical there needs no
+            --profile. A checkout you bound yourself with infisical profile bind keeps its own.
+          </p>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              const profile = field(new FormData(e.currentTarget), "profile") || null;
+              const project = infisicalFor;
+              setInfisicalFor(undefined);
+              void perform(
+                () => control(connection, "project infisical", { project, profile }),
+                profile ? `${project} uses ${profile} on every machine` : `${project} uses the default profile again`,
+              );
+            }}
+          >
+            <Choice
+              label="Profile"
+              name="profile"
+              defaultSelectedKey={infisicalProfile(infisicalFor) ?? ""}
+              options={[
+                { id: "", label: "Default (the Infisical CLI's own)" },
+                ...(infisical?.profiles ?? []).map((p) => ({
+                  id: p.name,
+                  label: p.organization ? `${p.name} · ${p.organization}` : p.name,
+                })),
+              ]}
+            />
+            <Button type="submit" size="sm">
+              Save
+            </Button>
+          </form>
         </Modal>
       )}
       {tools && (

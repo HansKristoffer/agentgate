@@ -722,6 +722,11 @@ function InfisicalProfiles({
   const signIn = (body: { profile: string; add?: boolean }) =>
     perform(() => signInToInfisical(connection, body), INFISICAL_SIGNIN_STARTED);
   const profiles = login?.profiles ?? [];
+  /** The repositories bound to a profile, chosen per repository under Projects. */
+  const repos = (profile: string) =>
+    Object.entries(login?.repos ?? {})
+      .filter(([, name]) => name === profile)
+      .map(([repo]) => repo);
   return (
     <>
       {profiles.map((p) => (
@@ -735,6 +740,7 @@ function InfisicalProfiles({
             <small>
               {[p.email !== p.name && p.email, p.organization].filter(isTruthy).join(" · ") || "Infisical profile"}
             </small>
+            {repos(p.name).length > 0 && <small>Used by {repos(p.name).join(", ")}</small>}
             {p.problem && <small className="danger">{p.problem}</small>}
           </div>
           {p.problem && (
