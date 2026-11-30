@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.48.0](https://github.com/HansKristoffer/agentgate/compare/v0.47.0...v0.48.0) (2026-11-30)
+
+
+### Features
+
+* wait for worktree setup, update every stale PATH copy, and give Claude Code shell variables right away ([#199](https://github.com/HansKristoffer/agentgate/issues/199)) ([d7bfa1f](https://github.com/HansKristoffer/agentgate/commit/d7bfa1f5857152a144aae2d64283c44520e9db3d))
+
 ## [0.47.0](https://github.com/HansKristoffer/agentgate/compare/v0.46.0...v0.47.0) (2026-11-30)
 
 
