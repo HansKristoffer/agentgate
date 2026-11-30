@@ -256,12 +256,12 @@ Set an environment variable once and every machine's terminals, T3 Code setup sc
 agentgate env set GITHUB_PACKAGES_AUTH_TOKEN   # asks for the value (or pipe it in)
 agentgate env                                  # names, and whether this machine's shells read them
 agentgate env rm GITHUB_PACKAGES_AUTH_TOKEN
-agentgate env setup                            # once on each machine
+agentgate env setup --undo                     # stop loading them on this machine
 ```
 
-In the app, **Shell variables** on the Machines screen lists them; **Edit** shows and changes the values on that machine (paste `NAME=value` lines to add several), and **Set up** does `env setup`.
+In the app, **Shell variables** on the Machines screen lists them; **Edit** shows and changes the values on that machine (paste `NAME=value` lines to add several).
 
-Every machine keeps the variables in `shell-env.sh` in its agentgate home, but your shells only read it after `agentgate env setup` on that machine, because that edits your own startup files: it adds a block that loads the file to `~/.zshenv`, and for bash to `~/.bashrc` and your login profile. On Linux it also sets `BASH_ENV` for systemd user services, because Claude Code runs commands with `bash -c`, which reads no startup file; restart T3 Code once afterwards so the agent sessions it starts get them. A change reaches new shells right away; shells already open keep what they had. `agentgate env setup --undo` takes it all out again. Fish isn't supported. The values sync like MCP secrets, and `agentgate export --no-secrets` leaves them out. Every machine must run a version of agentgate that knows shell variables before one can be set.
+Every machine keeps the variables in `shell-env.sh` in its agentgate home, and once there is a variable, each machine's daemon makes your shells read it by itself: it adds a block that loads the file to `~/.zshenv`, and for bash to `~/.bashrc` and your login profile. On Linux it also sets `BASH_ENV` for systemd user services, because Claude Code runs commands with `bash -c`, which reads no startup file; T3 Code's agent sessions get them once T3 Code next restarts (`systemctl --user restart t3code`). A change reaches new shells right away; shells already open keep what they had. `agentgate env setup --undo` takes it all out again and keeps it out on that machine, until `agentgate env setup` (or **Turn on** in the app) puts it back. Fish isn't supported. The values sync like MCP secrets, and `agentgate export --no-secrets` leaves them out. Every machine must run a version of agentgate that knows shell variables before one can be set.
 
 ## Your MCP servers and skills in Grok
 

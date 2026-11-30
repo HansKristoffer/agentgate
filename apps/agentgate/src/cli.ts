@@ -62,7 +62,7 @@ const HELP = `agentgate — pooled Claude, Codex and Cursor subscriptions and pe
   logins forget infisical-identity            remove it from every machine
   env [ls]                                    shell variables shared with every machine (names only)
   env set NAME | rm NAME... | get NAME        set one (asks for the value, or reads stdin), remove some, or print one
-  env setup [--undo]                          make this machine's shells and agent sessions read them
+  env setup [--undo]                          load them in this machine's shells, as the daemon does by itself (--undo: stop)
   setup --primary [off] [--node <node>]       route your normal ~/.claude and ~/.codex (and Cursor's and Antigravity's MCP) through agentgate,
                                               here or on a paired node; the first service install does this for you
   setup --mcp [off]                           only agentgate's MCP servers, in Claude Code, Claude Desktop's Code tab, Cursor and Antigravity

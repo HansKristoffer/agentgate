@@ -11,11 +11,12 @@ import { liveOnly, requireNodeProtocol, type Store } from "./store.ts";
  * every node writes them all as `export` lines to shell-env.sh in its agentgate home, and every shell started afterwards
  * reads the file fresh, so a change needs no restart.
  *
- * Nothing reads the file until `agentgate env setup` hooks it into this machine's shells, since that edits the user's
- * own startup files. zsh reads ~/.zshenv in every shell, scripts and agents' commands included. Bash reads ~/.bashrc
- * only when interactive (terminals, T3 Code's setup scripts) and the login profile for `bash -l` (Codex), and a plain
- * `bash -c`, which Claude Code runs commands with, reads no file at all but honours BASH_ENV. On Linux, setup therefore
- * also puts BASH_ENV in the systemd user environment, which T3 Code's service and the agent sessions it starts inherit.
+ * Once there is a variable, the daemon hooks the file into this machine's shells by itself (autoSetupShell), until
+ * `agentgate env setup --undo` turns that off on this machine. zsh reads ~/.zshenv in every shell, scripts and agents'
+ * commands included. Bash reads ~/.bashrc only when interactive (terminals, T3 Code's setup scripts) and the login
+ * profile for `bash -l` (Codex), and a plain `bash -c`, which Claude Code runs commands with, reads no file at all but
+ * honours BASH_ENV. On Linux, setup therefore also puts BASH_ENV in the systemd user environment, which T3 Code's
+ * service and the agent sessions it starts inherit.
  */
 
 /** The node protocol that understands `shellVar` records (see NODE_PROTOCOL in remote.ts). */
@@ -194,15 +195,28 @@ function bashEnvState(file: string): "on" | "off" | "taken" | undefined {
   return on ? "on" : "off";
 }
 
+/** Node-local: set by `env setup --undo`, so the daemon stops hooking this machine's shells by itself. */
+const OFF = "shellVars:off";
+
+/** The daemon's, at start and on every change: once there is a variable, hooks this machine's shells, unless the user
+ * took them out here. Setting a variable is the ask; until then no startup file is touched. */
+export function autoSetupShell(s: Store, file = shellEnvFile(s)) {
+  if (!s.list("shellVar").length || s.local(OFF)) return;
+  return setupShell(s, false, file);
+}
+
 /** The variables' names and how this machine's shells read them, for `/status` and `env ls`. */
 export function shellVarsStatus(s: Store, file = shellEnvFile(s)): ShellVars {
   const hooks = hookPaths().map((path) => ({ path, on: !!read(path)?.includes(BEGIN) }));
   const bashEnv = bashEnvState(file);
-  return { vars: listShellVars(s), setup: { file, hooks, ...(bashEnv && { bashEnv }) } };
+  return {
+    vars: listShellVars(s),
+    setup: { file, hooks, ...(bashEnv && { bashEnv }), ...(s.local(OFF) && { off: true }) },
+  };
 }
 
-/** Hooks the file into this machine's shells, or with `undo` takes every hook out again. Says what it changed, and
- * what still needs the user. Startup files are edited in place, so a symlinked dotfile stays a symlink. */
+/** Hooks the file into this machine's shells, or with `undo` takes every hook out again and keeps the daemon from
+ * putting them back. Says what it changed, and what still needs the user. Startup files are edited in place, so a symlinked dotfile stays a symlink. */
 export function setupShell(s: Store, undo = false, file = shellEnvFile(s)) {
   if (host.home === homedir()) {
     liveOnly(undo ? "Taking shell variables out of your shells" : "Hooking shell variables into your shells");
@@ -264,5 +278,6 @@ export function setupShell(s: Store, undo = false, file = shellEnvFile(s)) {
     );
   }
   if (!undo && changes.length) notes.push("Terminals opened from now on have the variables.");
+  s.setLocal(OFF, undo ? "1" : undefined);
   return { changes, notes };
 }

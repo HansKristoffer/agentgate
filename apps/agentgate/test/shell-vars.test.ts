@@ -2,7 +2,15 @@ import { afterAll, afterEach, beforeEach, expect, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync, lstatSync } from "node:fs";
 import { join } from "node:path";
 import { tmp, removeTmp } from "./fixtures/git.ts";
-import { host, setShellVars, setupShell, shellEnvText, shellVarsStatus, writeShellEnv } from "../src/shell-vars.ts";
+import {
+  autoSetupShell,
+  host,
+  setShellVars,
+  setupShell,
+  shellEnvText,
+  shellVarsStatus,
+  writeShellEnv,
+} from "../src/shell-vars.ts";
 import { Store, exportBackup } from "../src/store.ts";
 
 afterAll(removeTmp);
@@ -159,4 +167,28 @@ test("setup leaves a BASH_ENV the user set alone, and on a Mac hooks zsh's ~/.zs
   const mac = setupShell(s, false, file);
   expect(mac.changes).toEqual([`${join(host.home, ".zshenv")} loads the shell variables`]);
   expect(shellVarsStatus(s, file).setup.bashEnv).toBeUndefined();
+});
+
+test("the daemon hooks a machine's shells once there is a variable, and an undo there keeps them out until set up again", () => {
+  const s = node("a");
+  const file = join(tmp(), "shell-env.sh");
+  const bashrc = join(host.home, ".bashrc");
+  writeFileSync(bashrc, "# mine\n");
+  expect(autoSetupShell(s, file)).toBeUndefined();
+  expect(readFileSync(bashrc, "utf8")).toBe("# mine\n");
+
+  setShellVars(s, { TOKEN: "abc" });
+  expect(autoSetupShell(s, file)?.changes.length).toBeGreaterThan(0);
+  expect(shellVarsStatus(s, file).setup.hooks.every((h) => h.on)).toBe(true);
+  expect(autoSetupShell(s, file)?.changes).toEqual([]);
+
+  setupShell(s, true, file);
+  expect(shellVarsStatus(s, file).setup.off).toBe(true);
+  setShellVars(s, { OTHER: "x" });
+  expect(autoSetupShell(s, file)).toBeUndefined();
+  expect(readFileSync(bashrc, "utf8")).toBe("# mine\n");
+
+  setupShell(s, false, file);
+  expect(shellVarsStatus(s, file).setup.off).toBeUndefined();
+  expect(readFileSync(bashrc, "utf8")).toContain("agentgate shell variables");
 });
