@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.49.2](https://github.com/HansKristoffer/agentgate/compare/v0.49.1...v0.49.2) (2026-11-30)
+
+
+### Bug Fixes
+
+* **mcp:** a sign-in that cannot start says why instead of "request failed" ([#205](https://github.com/HansKristoffer/agentgate/issues/205)) ([02eb62c](https://github.com/HansKristoffer/agentgate/commit/02eb62c551dcd2d70be7f602897ffec3d7fc537e))
+
 ## [0.49.1](https://github.com/HansKristoffer/agentgate/compare/v0.49.0...v0.49.1) (2026-11-30)
 
 
