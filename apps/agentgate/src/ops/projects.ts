@@ -379,7 +379,7 @@ controlOp({
 // Local only: a file's contents are secrets.
 controlOp({
   name: "project files set",
-  summary: "replace a synced file's contents; --if-sha <sha256> refuses a newer version than cat printed",
+  summary: "create a synced file or replace its contents; --if-sha <sha256> refuses a newer version than cat printed",
   input: filesTarget({ path: filePath, content: z.string().max(1024 * 1024), sha256: z.string().max(64).optional() }),
   needs: "store",
   loopbackOnly: true,

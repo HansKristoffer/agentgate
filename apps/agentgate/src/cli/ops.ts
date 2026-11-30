@@ -1,7 +1,7 @@
 import { ConfigurationConflict, SkillConflict } from "@agentgate/protocol";
 import { runTerminal, shownError, type TerminalOp, type TerminalResult } from "../ops/index.ts";
 import { store } from "../store.ts";
-import { die, initialized, management, noDaemon } from "./common.ts";
+import { die, initialized, management, noDaemon, typedSecret } from "./common.ts";
 
 /**
  * `agentgate <words>` for a registered control operation. It goes through the running daemon, so the daemon's memory
@@ -9,7 +9,15 @@ import { die, initialized, management, noDaemon } from "./common.ts";
  */
 export async function runOp(op: TerminalOp, words: string[]): Promise<never> {
   // Stdin is read only for an operation that takes it: any other must answer while its stdin stays open and silent.
-  const stdin = op.terminal.stdin && !process.stdin.isTTY ? await Bun.stdin.text() : undefined;
+  // At a terminal, an operation that names a secret prompt asks for it without echo instead.
+  const { stdin: reads, secretPrompt } = op.terminal;
+  const stdin = !reads
+    ? undefined
+    : !process.stdin.isTTY
+      ? await Bun.stdin.text()
+      : secretPrompt
+        ? typedSecret(secretPrompt(words))
+        : undefined;
   const cwd = process.cwd();
   const answer = await management<TerminalResult>("/ops-terminal", "POST", {
     words,

@@ -59,6 +59,9 @@ const HELP = `agentgate — pooled Claude, Codex and Cursor subscriptions and pe
   logins forget github|infisical|opencode|antigravity   stop sharing (machines stay signed in)
   logins identity --client-id <id> [--site <url>]   an Infisical machine identity for every machine (asks for the secret; the site defaults to the Infisical CLI's)
   logins forget infisical-identity            remove it from every machine
+  env [ls]                                    shell variables shared with every machine (names only)
+  env set NAME | rm NAME... | get NAME        set one (asks for the value, or reads stdin), remove some, or print one
+  env setup [--undo]                          make this machine's shells and agent sessions read them
   setup --primary [off] [--node <node>]       route your normal ~/.claude and ~/.codex (and Cursor's and Antigravity's MCP) through agentgate,
                                               here or on a paired node; the first service install does this for you
   setup --mcp [off]                           only agentgate's MCP servers, in Claude Code, Claude Desktop's Code tab, Cursor and Antigravity
@@ -194,7 +197,9 @@ const FAMILIES: Record<string, Run> = {
 };
 
 async function main() {
-  const argv = Bun.argv.slice(2);
+  let argv = Bun.argv.slice(2);
+  // Bare `env` lists, like `env ls`.
+  if (argv.length === 1 && argv[0] === "env") argv = ["env", "ls"];
   // A registered operation parses its own words (ops/).
   const op = terminalOpFor(argv);
   if (op) return runOp(op, argv);

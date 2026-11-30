@@ -19,6 +19,7 @@ import type { ViewProps } from "../types.ts";
 import { INFISICAL_SIGNIN_STARTED, control, request, signInToInfisical } from "../api.ts";
 import { useDaemon } from "../useDaemon.ts";
 import { MachineHealth } from "./MachineHealth.tsx";
+import { ShellVariables } from "./ShellVariables.tsx";
 import { field, relative } from "./utils.ts";
 
 type Method = "tailnet" | "relay";
@@ -257,6 +258,7 @@ export function Nodes({ data, connection, perform, local }: ViewProps) {
         })}
       </Panel>
       <SharedLogins data={data} connection={connection} perform={perform} local={local} />
+      <ShellVariables data={data} connection={connection} perform={perform} local={local} />
       {relay && (
         <Panel
           title="Relay"
