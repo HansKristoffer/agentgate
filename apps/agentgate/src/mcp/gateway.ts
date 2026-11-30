@@ -450,6 +450,10 @@ export function capResult(result: CallToolResult, max: number): CallToolResult {
 const callTool = (client: Client, params: CallToolRequest["params"], options: RequestOptions) =>
   client.request({ method: "tools/call", params }, options) as Promise<CallToolResult>;
 
+/** The size of a tool's definition as the gateway offers it (`offer`), which an agent loads before calling it. */
+export const definitionChars = ({ name, description, inputSchema }: Tool) =>
+  JSON.stringify({ name, description, inputSchema }).length;
+
 /** A source's tools as the session sees them: past its allowlist, under their full names. */
 function offer(src: Source, tools: Tool[]) {
   const offered = src.instance?.tools && new Set(src.instance.tools);

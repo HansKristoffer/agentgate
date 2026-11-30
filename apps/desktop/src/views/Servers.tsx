@@ -1,6 +1,13 @@
 import { useMemo, useState } from "react";
 import { ArrowRight, Boxes, Plus } from "lucide-react";
-import { slugify, type Connection, type Preset, type ServerSummary } from "@agentgate/protocol";
+import {
+  definitionSize,
+  LARGE_TOOL_DEFINITION,
+  slugify,
+  type Connection,
+  type Preset,
+  type ServerSummary,
+} from "@agentgate/protocol";
 import type { ControlOps } from "@agentgate/protocol/control";
 import { Button, Input, TextField, toast } from "@heroui/react";
 import {
@@ -391,6 +398,9 @@ function ToolSettings({
     tuning.instructions === undefined ? "own" : tuning.instructions ? "replace" : "hide",
   );
   const [serverLimit, setServerLimit] = useState<number | undefined>(tuning.maxResultChars);
+  // A remote daemon from before definition sizes sends none.
+  const measured = tools.some((t) => t.chars !== undefined);
+  const offeredChars = tools.reduce((n, t) => n + (offered.has(t.name) ? (t.chars ?? 0) : 0), 0);
   const needle = query.trim().toLowerCase();
   const shown = needle ? tools.filter((t) => `${t.name} ${t.description ?? ""}`.toLowerCase().includes(needle)) : tools;
 
@@ -437,6 +447,7 @@ function ToolSettings({
         <div className="tool-toolbar">
           <small>
             {offered.size} of {tools.length} offered
+            {measured && ` · ${definitionSize(offeredChars)} of definitions`}
           </small>
           <div className="row">
             <Button
@@ -465,6 +476,9 @@ function ToolSettings({
               <div key={t.name}>
                 <Check isSelected={offered.has(t.name)} onChange={(on) => toggleTool(t.name, on)}>
                   <code>{t.name}</code>
+                  {(t.chars ?? 0) > LARGE_TOOL_DEFINITION && (
+                    <Badge tone="warning">{definitionSize(t.chars!)} definition</Badge>
+                  )}
                 </Check>
                 {t.description && <p>{t.description}</p>}
                 <Disclosure summary="Limit and default arguments" defaultOpen={hasOverride}>

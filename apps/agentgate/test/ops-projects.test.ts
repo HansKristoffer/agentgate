@@ -134,13 +134,35 @@ test("project tools lists the tools a project offers, from the CLI and the app",
   s.put("project", "owner/repo", { id: "owner/repo", mcp: { fx: "fixture", local: "local" }, inheritDefaults: false });
 
   expect((await op("project tools", { id: "owner/repo" })).body).toEqual([
-    { name: "fx__cwd" },
-    { name: "fx__env" },
+    { name: "fx__cwd", chars: expect.any(Number) },
+    { name: "fx__env", chars: expect.any(Number) },
     { name: "local__*", description: "Starts inside each session's worktree" },
   ]);
   const { code, out } = await cli(tmp(), port, "project", "tools", "owner/repo");
   expect(code).toBe(0);
-  expect(out.split("\n").map((line) => line.split(" ")[0])).toEqual(["fx__cwd", "fx__env", "local__*", ""]);
+  expect(out.split("\n").map((line) => line.split(" ")[0])).toEqual(["fx__cwd", "fx__env", "local__*", "", "2", ""]);
+});
+
+test("project tools totals the definitions agents load and names the large ones", async () => {
+  const { s, port } = daemon();
+  s.put(
+    "mcp",
+    "fixture",
+    newInstance({
+      id: "fixture",
+      command: process.execPath,
+      args: [join(import.meta.dir, "fixtures/mcp.ts"), "--large=env"],
+    }),
+  );
+  s.put("project", "owner/repo", { id: "owner/repo", mcp: { fx: "fixture" }, inheritDefaults: false });
+
+  const { code, out } = await cli(tmp(), port, "project", "tools", "owner/repo");
+
+  expect(code).toBe(0);
+  const summary = out.trimEnd().split("\n").slice(-3);
+  expect(summary[0]).toMatch(/^3 tools, 10 KB of definitions$/);
+  expect(summary[1]).toStartWith("Large definitions");
+  expect(summary[2]).toMatch(/^ {2}fx__env +10 KB$/);
 });
 
 test("a project save naming a stale revision is refused the same way from the app and the CLI", async () => {

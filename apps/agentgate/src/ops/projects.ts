@@ -1,4 +1,11 @@
-import { ConfigurationConflict, projectIdSchema, skillIdSchema, type ToolPreview } from "@agentgate/protocol";
+import {
+  ConfigurationConflict,
+  definitionSize,
+  LARGE_TOOL_DEFINITION,
+  projectIdSchema,
+  skillIdSchema,
+  type ToolPreview,
+} from "@agentgate/protocol";
 import { readdir, readFile, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
@@ -14,7 +21,7 @@ import {
 } from "../checkout-files.ts";
 import { revision } from "../configuration.ts";
 import type { Ctx } from "../daemon.ts";
-import { aliasesFor, canonicalProject, parseRemote, toolName } from "../mcp/gateway.ts";
+import { aliasesFor, canonicalProject, definitionChars, parseRemote, toolName } from "../mcp/gateway.ts";
 import { bindInfisicalRepo } from "../logins.ts";
 import { saveProject } from "../operations.ts";
 import { setSetupScript } from "../t3-scripts.ts";
@@ -342,7 +349,7 @@ controlOp({
         if (!inst) throw new Error("missing server");
         for (const t of await toolList(ctx, inst)) {
           if (!inst.tools || inst.tools.includes(t.name)) {
-            result.push({ name: toolName(alias, t.name), description: t.description });
+            result.push({ name: toolName(alias, t.name), description: t.description, chars: definitionChars(t) });
           }
         }
       } catch {
@@ -359,10 +366,34 @@ controlOp({
     },
     print: (tools, { input }) =>
       tools.length
-        ? tools.map((t) => `${t.name.padEnd(40)} ${t.error ?? t.description ?? ""}`.trimEnd())
+        ? [
+            ...tools.map((t) => `${t.name.padEnd(40)} ${t.error ?? t.description ?? ""}`.trimEnd()),
+            "",
+            ...definitionSummary(tools),
+          ]
         : [`No tools mapped to ${input.id}`],
   },
 });
+
+/** The total size of a project's tool definitions, and the large ones, largest first. */
+function definitionSummary(tools: ToolPreview[]) {
+  // Per-session servers and servers that failed to connect have a row but no definition to measure.
+  const measured = tools.filter((t) => t.chars !== undefined);
+  const chars = measured.reduce((n, t) => n + t.chars!, 0);
+  const large = measured
+    .filter((t) => t.chars! > LARGE_TOOL_DEFINITION)
+    .sort((a, b) => b.chars! - a.chars!)
+    .map((t) => `  ${t.name.padEnd(40)} ${definitionSize(t.chars!)}`);
+  return [
+    `${measured.length} tools, ${definitionSize(chars)} of definitions`,
+    ...(large.length
+      ? [
+          "Large definitions, which an agent loads in full before calling the tool (offer fewer with mcp tools):",
+          ...large,
+        ]
+      : []),
+  ];
+}
 
 /** The checkout the CLI ran a file command in, its project, and the paths it was given made relative to the checkout. */
 async function inCheckout(s: Store, dir: string, files: string[]) {

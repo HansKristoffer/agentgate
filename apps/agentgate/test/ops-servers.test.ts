@@ -81,12 +81,11 @@ test("tool settings made in the CLI show in the app's preview, and the app's sho
     await control("mcp limit", { id: "fs", tool: "slow", chars: 0 }),
   ])
     expect(res.status).toBe(200);
-  expect((await cli("mcp", "test", "fs")).lines).toEqual([
-    "fs: 3 tools  (instructions hidden, limit 500, 1 tool settings)",
-    "  cwd",
-    "  slow  (limit off)",
-    "  env",
-  ]);
+  const { lines } = await cli("mcp", "test", "fs");
+  expect(lines[0]).toMatch(
+    /^fs: 3 tools, 0\.\d KB of definitions offered {2}\(instructions hidden, limit 500, 1 tool settings\)$/,
+  );
+  expect(lines.slice(1)).toEqual(["  cwd", "  slow  (limit off)", "  env"]);
 });
 
 test("the tools preview of a local command uses the connection sessions share instead of starting it again", async () => {
