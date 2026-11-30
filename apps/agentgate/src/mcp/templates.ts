@@ -24,6 +24,14 @@ export const presets: Preset[] = [
   { id: "neon", label: "Neon", url: "https://mcp.neon.tech/mcp" },
   { id: "railway", label: "Railway", url: "https://mcp.railway.com" },
   { id: "context7", label: "Context7", url: "https://mcp.context7.com/mcp" },
+  // Figma's hosted server (mcp.figma.com) registers only clients on its allowlist, and refuses agentgate
+  // (checked 2026-11-30). The desktop app's server needs no login: each node reaches the Figma app on itself.
+  {
+    id: "figma",
+    label: "Figma",
+    url: "http://127.0.0.1:3845/mcp",
+    note: "the Figma desktop app on this machine: open a file, switch to Dev Mode and enable the desktop MCP server",
+  },
   // Shopify's documented server is local: its docs and Admin/Storefront API schemas, no login.
   {
     id: "shopify",
