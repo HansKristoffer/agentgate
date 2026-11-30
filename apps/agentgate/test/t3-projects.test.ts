@@ -238,6 +238,7 @@ test("a repository's setup command becomes its T3 projects' setup script, and re
     command: "pnpm install",
     icon: "configure",
     runOnWorktreeCreate: true,
+    async: false,
   };
   // The command's script is the only one that runs when T3 creates a worktree.
   const off = <T extends object>(x: T) => ({ ...x, runOnWorktreeCreate: false });

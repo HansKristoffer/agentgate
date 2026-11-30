@@ -257,19 +257,26 @@ export const pathCopyHost = {
 
 /**
  * The app keeps its own copy current, and `agentgate update` refuses to touch it, so nothing updated a global npm or
- * bun install of agentgate that a terminal's PATH finds first: it stayed on an old CLI. The app's daemon brings that
- * copy to its own release when it starts.
+ * bun install of agentgate on PATH: it stayed on an old CLI. The app's daemon brings every such copy to its own release
+ * when it starts. Every PATH folder is looked at, as the service's PATH puts the app's own bin folder first.
  */
-export async function refreshPathCopy(found = Bun.which("agentgate", { PATH: globalPath() })) {
-  const copy = pathCopy(found);
-  if (!copy || copy.version === packageInfo.version) return;
-  const command = copy.install(packageInfo.version);
-  const ok = await pathCopyHost.install(command);
-  console.log(
-    ok
-      ? `updated ${copy.path} from agentgate ${copy.version ?? "(unknown)"} to ${packageInfo.version}`
-      : `${copy.path} is agentgate ${copy.version ?? "(unknown)"}, and updating it failed; run ${command.join(" ")}`,
-  );
+export async function refreshPathCopy(path = globalPath()) {
+  const own = resolve(CONFIG_DIR, "bin");
+  const seen = new Set<string>();
+  for (const dir of path.split(":")) {
+    if (!dir || resolve(dir) === own) continue;
+    const copy = pathCopy(join(dir, "agentgate"));
+    if (!copy || seen.has(copy.script)) continue;
+    seen.add(copy.script);
+    if (copy.version === packageInfo.version) continue;
+    const command = copy.install(packageInfo.version);
+    const ok = await pathCopyHost.install(command);
+    console.log(
+      ok
+        ? `updated ${copy.path} from agentgate ${copy.version ?? "(unknown)"} to ${packageInfo.version}`
+        : `${copy.path} is agentgate ${copy.version ?? "(unknown)"}, and updating it failed; run ${command.join(" ")}`,
+    );
+  }
 }
 
 /** A global npm or bun install of agentgate that PATH finds, its version, and the command that installs another. */
@@ -288,5 +295,5 @@ export function pathCopy(found = Bun.which("agentgate")) {
     // An unreadable package.json leaves the version unknown, which the caller prints as such.
   }
   const manager = script.includes("/.bun/install/global/") ? ["bun", "add", "-g"] : ["npm", "install", "-g"];
-  return { path: found!, version, install: (to: string) => [...manager, `${NPM}@${to}`] };
+  return { path: found!, script, version, install: (to: string) => [...manager, `${NPM}@${to}`] };
 }

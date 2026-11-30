@@ -66,7 +66,15 @@ export async function syncSetupScripts(s: Store, call: Call, projects: { repo: s
 
     let next: Script[] | null;
     if (command) {
-      const setup = { id: SCRIPT_ID, name: "Setup", command, icon: "configure", runOnWorktreeCreate: true };
+      // T3 starts the agent alongside a script without `async: false`, before the install it does has finished.
+      const setup = {
+        id: SCRIPT_ID,
+        name: "Setup",
+        command,
+        icon: "configure",
+        runOnWorktreeCreate: true,
+        async: false,
+      };
       const turnedOff = others.filter((x) => x.runOnWorktreeCreate).map((x) => x.id);
       next = [setup, ...others.map((x) => (x.runOnWorktreeCreate ? { ...x, runOnWorktreeCreate: false } : x))];
       paused[id] = [...new Set([...was, ...turnedOff])].filter((x) => others.some((o) => o.id === x));

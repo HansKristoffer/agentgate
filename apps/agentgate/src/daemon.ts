@@ -75,7 +75,7 @@ export interface Ctx {
   /** Handoff, factory proxy and health calls from relay group members, answered by the same peer routes as Tailscale. */
   channel: NodeChannel;
   health: HealthSampler;
-  /** Local skill-factory origin (`http://127.0.0.1:4400` by default). */
+  /** Local skill-factory origin (`http://127.0.0.1:4440` by default). */
   factoryUrl: string;
   /** What changed, for `/api/changes` and the daemon's reactions to record writes. */
   changes: Changes;

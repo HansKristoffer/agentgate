@@ -195,10 +195,15 @@ test("a CLI that is not the daemon's release says how to fix the copy that is st
   pathCopyHost.install = async (command) => !!installs.push(command);
   const log = spyOn(console, "log").mockImplementation(() => {});
   try {
-    await refreshPathCopy(join(home, ".bun", "bin", "agentgate"));
+    // The service's PATH finds the app's own copy first; the bun copy after it still gets updated, once.
+    const appBin = join(home, ".config", "agentgate", "bin");
+    mkdirSync(appBin, { recursive: true });
+    writeFileSync(join(appBin, "agentgate"), "");
+    const bunBin = join(home, ".bun", "bin");
+    await refreshPathCopy([appBin, bunBin, bunBin].join(":"));
     expect(installs).toEqual([["bun", "add", "-g", `@hanskristoffer/agentpool@${packageInfo.version}`]]);
     writeFileSync(join(pkg, "package.json"), JSON.stringify({ version: packageInfo.version }));
-    await refreshPathCopy(join(home, ".bun", "bin", "agentgate"));
+    await refreshPathCopy(bunBin);
     expect(installs).toHaveLength(1);
   } finally {
     pathCopyHost.install = realInstall;
