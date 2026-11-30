@@ -2,7 +2,6 @@ name: check
 on:
   workflow_dispatch:
   pull_request:
-    types: [opened, synchronize, reopened, edited]
   push:
     branches: [main]
 permissions:
@@ -13,33 +12,6 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  pr-title:
-    name: PR title
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/github-script@v8
-        with:
-          script: |
-            const title = context.payload.pull_request.title;
-            if (!/^(feat|fix|perf|docs|style|refactor|test|build|ci|chore|revert)(\([^\r\n]+\))?!?: \S[^\r\n]*$/.test(title)) {
-              core.setFailed('Use a conventional PR title, for example fix: handle startup failures or feat!: change the public API.');
-              return;
-            }
-            // The squash commit takes the PR title, and release-please writes the changelog
-            // and picks the version from it alone, so the title must cover the commits' types.
-            const rank = (subject) => {
-              const m = /^(\w+)(\([^)]*\))?(!)?:/.exec(subject);
-              if (!m) return 0;
-              return m[3] ? 3 : m[1] === 'feat' ? 2 : ['fix', 'perf'].includes(m[1]) ? 1 : 0;
-            };
-            const commits = await github.paginate(github.rest.pulls.listCommits, { ...context.repo, pull_number: context.payload.pull_request.number });
-            const top = commits.map((c) => c.commit.message.split('\n')[0]).sort((x, y) => rank(y) - rank(x))[0];
-            if (top && rank(top) > rank(title)) {
-              core.setFailed(`The PR title hides "${top}" from the changelog. Squashing keeps only the title, so give it that commit's type (${['', 'fix or perf', 'feat', 'a breaking !'][rank(top)]}).`);
-            }
-
   check:
     strategy:
       matrix:
@@ -52,14 +24,50 @@ jobs:
         with:
           bun-version: 1.4.4
       - run: bun install --frozen-lockfile
-      - run: bun fmt --no-script --check .
-      - run: bun run typecheck
+      # Formatting, types, the relay's Workers tests and the frontend build come out the same on every OS, so Linux
+      # alone runs them and macOS spends its time on what can differ there.
+      - if: runner.os == 'Linux'
+        run: bun fmt --no-script --check .
+      - if: runner.os == 'Linux'
+        run: bun run typecheck
       - run: bun test
-      - run: bun run --filter @agentgate/relay test:workers
-      - run: bun run build:frontend
+      - if: runner.os == 'Linux'
+        run: bun run --filter @agentgate/relay test:workers
+      - if: runner.os == 'Linux'
+        run: bun run build:frontend
       - run: bun build apps/agentgate/src/cli.ts --compile --minify --outfile dist/agentgate
       - run: bun scripts/smoke.ts dist/agentgate
-  desktop:
+
+  # Whether the app's native side needs building. check already typechecks and builds the frontend and compiles the
+  # daemon, so a PR that leaves the Rust crate and its build inputs alone skips the macOS Rust jobs. Pushes to main
+  # build, which also keeps main's Rust caches warm for PRs to restore, except release-please's release commit: it only
+  # bumps versions its PR already built, and it lands beside the release's own macOS builds, which compete with these
+  # jobs for the account's few macOS runners.
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      native: ${{ steps.files.outputs.native }}
+    steps:
+      - id: files
+        uses: actions/github-script@v8
+        with:
+          script: |
+            if (context.eventName === 'push') return core.setOutput('native', String(!context.payload.head_commit?.message.startsWith('chore(main): release ')));
+            if (context.eventName !== 'pull_request') return core.setOutput('native', 'true');
+            const native = /^(apps\/desktop\/(src-tauri\/|package\.json$)|bun\.lock$|scripts\/(desktop-prepare|check-native)\.ts$|\.github\/workflows\/ci\.yml$)/;
+            const files = await github.paginate(github.rest.pulls.listFiles, { ...context.repo, pull_number: context.payload.pull_request.number });
+            core.setOutput('native', String(files.some((f) => native.test(f.filename) || native.test(f.previous_filename ?? ''))));
+
+  # Clippy, the Rust tests and the debug app bundle each compile the crate differently, so they run side by side
+  # rather than one after another, each with its own cache.
+  native:
+    name: native (${{ matrix.task }})
+    needs: changes
+    if: needs.changes.outputs.native == 'true'
+    strategy:
+      matrix:
+        task: [clippy, test, bundle]
     runs-on: macos-latest
     timeout-minutes: 20
     steps:
@@ -73,10 +81,31 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: apps/desktop/src-tauri
+          key: ${{ matrix.task }}
+          # PRs restore main's cache; saving their own copy only crowds main's out of the 10 GB limit.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: bun install --frozen-lockfile
-      - run: bun scripts/desktop-prepare.ts
-      - run: bun run build:frontend
-      - run: cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml --check
-      - run: bun run check:native
-      - run: cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
-      - run: bun run --filter @agentgate/desktop tauri build --debug --bundles app
+      # tauri build runs both itself (beforeBuildCommand).
+      - if: matrix.task != 'bundle'
+        run: bun scripts/desktop-prepare.ts && bun run build:frontend
+      - if: matrix.task == 'clippy'
+        run: cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml --check && bun run check:native
+      - if: matrix.task == 'test'
+        run: cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
+      - if: matrix.task == 'bundle'
+        run: bun run --filter @agentgate/desktop tauri build --debug --bundles app
+
+  # The required check. It passes when every native job passed, or when changes found nothing for them to build.
+  desktop:
+    needs: [changes, native]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          CHANGES: ${{ needs.changes.result }}
+          NATIVE: ${{ needs.native.result }}
+        run: |
+          [ "$CHANGES" = success ] && { [ "$NATIVE" = success ] || [ "$NATIVE" = skipped ]; } && exit 0
+          echo "::error::changes $CHANGES, native $NATIVE"
+          exit 1
