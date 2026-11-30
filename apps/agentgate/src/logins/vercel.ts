@@ -1,15 +1,19 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
+import { tokenRequest } from "../credentials.ts";
 import { atomicWrite } from "../files.ts";
 import { fileText, host } from "./host.ts";
-import { defineLogin } from "./kind.ts";
+import { defineLogin, type Login } from "./kind.ts";
 
 /**
  * The Vercel CLI's login: `auth.json` in its data folder (`getGlobalPathConfig` in @vercel/cli-config), unless its
- * `config.json` moved it to the system keyring. An OAuth login holds an access token with `expiresAt` (seconds) and a
- * refresh token. Vercel rotates the refresh token on every refresh and revokes the old one, so only the sharing machine
- * may ever refresh: other machines get the access token alone, and its own CLI renews it there (read).
+ * `config.json` moved it to the system keyring. An OAuth login (`vercel login`) holds an access token, `expiresAt` in
+ * seconds and a refresh token. Vercel rotates the refresh token on every refresh and revokes the old one, so this is a
+ * held login: sharing hands the refresh token to agentgate, whose holder refreshes it for every machine
+ * (credentials.ts), and every machine's auth.json, the sharing one's included, keeps the access token alone, so no CLI
+ * or @vercel/oidc ever refreshes it behind the holder's back. A token without a refresh token (an older login) is
+ * shared as it is.
  * ponytail: the CLI also reads a legacy `~/.now` when its data folder is missing; that one is neither read nor written.
  */
 const vercelDir = () =>
@@ -44,46 +48,97 @@ function vercelKeyring() {
     return false;
   }
 }
-/** The sharing machine renews the Vercel token this long before it expires, so other machines keep a working one. */
-const VERCEL_RENEW_MS = 30 * 60_000;
 const VERCEL_KEYRING =
   'the Vercel CLI keeps its login in the system keyring; set "credStorage": "file" in its config.json, then vercel login';
+/** The Vercel CLI's OAuth client (`VERCEL_CLI_CLIENT_ID` in CLI 68), a public client, and the token endpoint
+ * https://vercel.com/.well-known/openid-configuration names. */
+const CLIENT_ID = "cl_HYyOPBNtFMfHhaUn9L4QPfTZz6TP47bp";
+const TOKEN_ENDPOINT = "https://api.vercel.com/login/oauth/token";
+
+/** The access token alone into this machine's auth.json, so its CLI uses it and never refreshes. */
+function writeAuth(l: Login<"vercel">) {
+  const auth = {
+    "// Note": "This is your Vercel credentials file. DO NOT SHARE!",
+    "// Docs": "https://vercel.com/docs/projects/project-configuration/global-configuration#auth.json",
+    token: l.token,
+    ...(l.expiresAt && { expiresAt: Math.floor(l.expiresAt / 1000) }),
+  };
+  atomicWrite(join(vercelDir(), "auth.json"), JSON.stringify(auth, null, 2));
+}
 
 export const vercel = defineLogin("vercel", {
   async read(s) {
     if (vercelKeyring()) return VERCEL_KEYRING;
-    let login = vercelLogin();
-    if (!login) return "the Vercel CLI is not logged in (vercel login)";
-    // Vercel's own CLI renews its access token when it runs, which is the only refresh any machine does.
-    if (login.refreshToken && login.expiresAt && login.expiresAt * 1000 - s.now() < VERCEL_RENEW_MS) {
-      await host.vercel(["whoami"]);
-      login = vercelLogin();
-      if (!login) return "the Vercel login expired (vercel login)";
-    }
+    const cli = vercelLogin();
     const shared = s.get("login", "vercel");
-    const known = shared?.id === "vercel" && shared.from === s.nodeId ? shared.account : undefined;
+    // The login agentgate holds stays until the CLI here has a login of its own again: `vercel login` writes a
+    // refresh token, which agentgate takes over (and stale strips from auth.json).
+    if (
+      shared?.id === "vercel" &&
+      shared.refreshToken &&
+      !(cli?.refreshToken && cli.refreshToken !== shared.refreshToken)
+    ) {
+      return { ...shared };
+    }
+    if (!cli) return "the Vercel CLI is not logged in (vercel login)";
     const whoami = async () => (await host.vercel(["whoami"]))?.out.split("\n").at(-1)?.trim().slice(0, 320);
-    const account = login.cachedUser?.username || known || (await whoami()) || "";
-    const { token, expiresAt } = login;
-    return { id: "vercel", from: s.nodeId, account, token, ...(expiresAt && { expiresAt }) };
-  },
-  apply(l) {
-    if (vercelKeyring()) throw new Error(VERCEL_KEYRING);
-    if (vercelLogin()?.token === l.token) return;
-    // No refresh token: a machine that refreshed would revoke the sharing machine's (vercelDir).
-    const auth = {
-      "// Note": "This is your Vercel credentials file. DO NOT SHARE!",
-      "// Docs": "https://vercel.com/docs/projects/project-configuration/global-configuration#auth.json",
-      token: l.token,
-      ...(l.expiresAt && { expiresAt: l.expiresAt }),
+    const known = shared?.id === "vercel" && shared.from === s.nodeId ? shared.account : undefined;
+    const account = cli.cachedUser?.username || known || (await whoami()) || "";
+    const { token, expiresAt, refreshToken } = cli;
+    return {
+      id: "vercel",
+      from: s.nodeId,
+      account,
+      token,
+      ...(expiresAt && { expiresAt: expiresAt * 1000 }),
+      ...(refreshToken && { refreshToken, holder: s.nodeId }),
     };
-    atomicWrite(join(vercelDir(), "auth.json"), JSON.stringify(auth, null, 2));
   },
-  // The Vercel CLI empties auth.json once the shared token has expired, so a renewed one is written again.
-  stale: (l) => vercelLogin()?.token !== l.token,
-  // Only the sharing machine renews it, so it lapses elsewhere while that machine sleeps or is offline.
-  check: async (l, now) =>
-    l.expiresAt && l.expiresAt * 1000 < now
-      ? { problem: `the shared Vercel token expired; ${l.from} renews it once it is online` }
-      : {},
+  apply(l, s) {
+    if (vercelKeyring()) throw new Error(VERCEL_KEYRING);
+    // Another machine's `vercel login` is a session of its own, which overwriting would lose.
+    if (l.from !== s.nodeId && vercelLogin()?.refreshToken) {
+      throw new Error(
+        "the Vercel CLI here has a login of its own; vercel logout to use the shared one, or agentgate logins share vercel here to share this one",
+      );
+    }
+    writeAuth(l);
+  },
+  stale(l, s) {
+    if (vercelKeyring()) return false;
+    const cli = vercelLogin();
+    // On the sharing machine, a refresh token read leaves auth.json at once. Elsewhere, a login of that machine's own
+    // (`vercel login` there) is left alone; an emptied or older file gets the shared token again.
+    if (l.from === s.nodeId) return !!cli?.refreshToken || (!!l.refreshToken && cli?.token !== l.token);
+    return !cli?.refreshToken && cli?.token !== l.token;
+  },
+  async check(l, now) {
+    if (l.needsLogin) {
+      return {
+        problem:
+          "Vercel refused the shared login; run vercel login on one machine, then agentgate logins share vercel there",
+      };
+    }
+    if (!l.expiresAt || l.expiresAt >= now) return {};
+    // A held login lapses only while its holder is away; one without a refresh token cannot be renewed at all.
+    return {
+      problem: l.holder
+        ? `the shared Vercel token expired; ${l.holder} refreshes it once it is online`
+        : `the shared Vercel token expired; run vercel login on ${l.from}, then agentgate logins share vercel`,
+    };
+  },
+  async refresh(l, s) {
+    if (!l.refreshToken) throw new Error("the shared Vercel login has no refresh token");
+    const t = await tokenRequest(
+      TOKEN_ENDPOINT,
+      { client_id: CLIENT_ID, grant_type: "refresh_token", refresh_token: l.refreshToken },
+      true,
+    );
+    return {
+      ...l,
+      token: t.access_token,
+      refreshToken: t.refresh_token ?? l.refreshToken,
+      expiresAt: t.expires_in ? s.now() + t.expires_in * 1000 : undefined,
+    };
+  },
 });

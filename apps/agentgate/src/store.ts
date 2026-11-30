@@ -103,7 +103,7 @@ export const schemas = {
     loginId: id.optional(),
   }),
   refreshRequest: z.object({
-    targetKind: z.enum(["credential", "mcpCredential"]),
+    targetKind: z.enum(["credential", "mcpCredential", "login"]),
     targetId: id,
     tokenHash: id,
     requestedAt: timestamp,
@@ -595,7 +595,7 @@ export class Store {
             this.nextSeq(),
           ]);
           this.log(
-            r.kind === "credential" ? "oauth" : "mcp",
+            r.kind === "credential" ? "oauth" : r.kind === "login" ? r.id : "mcp",
             r.id,
             "",
             0,
@@ -664,7 +664,12 @@ export class Store {
 /** sha256 of a credential record's refresh token, if it has one. */
 export function refreshHash(kind: Kind, data: unknown): string | undefined {
   const d = data as { refreshToken?: unknown; tokens?: { refresh_token?: unknown } } | null;
-  const token = kind === "credential" ? d?.refreshToken : kind === "mcpCredential" ? d?.tokens?.refresh_token : "";
+  const token =
+    kind === "credential" || kind === "login"
+      ? d?.refreshToken
+      : kind === "mcpCredential"
+        ? d?.tokens?.refresh_token
+        : "";
   return typeof token === "string" && token ? new Bun.CryptoHasher("sha256").update(token).digest("hex") : undefined;
 }
 
@@ -682,7 +687,7 @@ export const rotatedAway = (s: Store, kind: Kind, id: string) => rotations.get(s
 /** Whether `incoming` carries a refresh token this node rotated away from while its own copy holds newer, working
  * tokens. A new login has a token this node never rotated, so it always wins. */
 function staleRotation(s: Store, incoming: Rec) {
-  if ((incoming.kind !== "credential" && incoming.kind !== "mcpCredential") || incoming.deleted) return false;
+  if (!["credential", "mcpCredential", "login"].includes(incoming.kind) || incoming.deleted) return false;
   const cur = s.record(incoming.kind, incoming.id);
   if (!cur || cur.deleted) return false;
   const ours = JSON.parse(cur.data);

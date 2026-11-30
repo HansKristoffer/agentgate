@@ -638,7 +638,11 @@ function SharedLogins({ data, connection, perform, local }: ViewProps) {
                   </Badge>
                 )}
               </div>
-              <small>{login ? `${login.account || "Signed in"} · shared from ${login.from}` : "Not shared"}</small>
+              <small>
+                {login
+                  ? `${login.account || "Signed in"} · shared from ${login.from}${login.holder ? ` · refreshed by ${login.holder}` : ""}`
+                  : "Not shared"}
+              </small>
               {problem && <small className="danger">{problem}</small>}
               {!login?.error && login?.profiles && expired > 0 && (
                 <small className="danger">

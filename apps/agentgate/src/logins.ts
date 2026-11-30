@@ -1,11 +1,15 @@
 import {
+  isHeldLogin,
   LOGIN_KINDS,
   loginIds,
   sharedLoginIds,
   type LoginId,
+  type HeldLoginId,
   type LoginRecord,
   type SignInLoginId,
 } from "@agentgate/protocol";
+import { canRefresh, isHeld, reclaimHolder, refreshOwned, tokenHash, type HeldLogin } from "./credentials.ts";
+import { syncAll } from "./relay.ts";
 import { getErrorMessage } from "hanzio";
 import { nodesBelow, requireNodeProtocol, type Store } from "./store.ts";
 import { antigravity } from "./logins/antigravity.ts";
@@ -108,6 +112,7 @@ export async function setInfisicalIdentity(
 export function forgetLogin(s: Store, id: LoginId) {
   if (!s.get("login", id)) throw new Error(`${id} is not shared`);
   s.del("login", id);
+  if (s.get("refreshRequest", `login:${id}`)) s.del("refreshRequest", `login:${id}`);
   adapter(id).tidy?.(s, undefined);
   setLoginState(s, id, undefined);
   publish(s);
@@ -138,11 +143,20 @@ export async function syncLogins(s: Store) {
         continue;
       }
       if (hash(current) !== hash(l)) s.put("login", l.id, current);
+      // A login agentgate owns here too (a held one) is written back once the tool changed it.
+      if (own.stale?.(current, s)) {
+        try {
+          await own.apply(current, s);
+        } catch (e) {
+          setLoginState(s, l.id, { error: getErrorMessage(e) });
+          continue;
+        }
+      }
       setLoginState(s, l.id, { hash: hash(current), ...(await own.check?.(current, s.now())) });
       continue;
     }
 
-    if (loginState(s, l.id).hash !== hash(l) || own.stale?.(l)) {
+    if (loginState(s, l.id).hash !== hash(l) || own.stale?.(l, s)) {
       try {
         await own.apply(l, s);
         s.log(l.id, l.account, "", 0, 0, `signed in with the login shared from ${l.from}`);
@@ -156,6 +170,36 @@ export async function syncLogins(s: Store) {
   }
   for (const id of loginIds) adapter(id).tidy?.(s, s.get("login", id));
   publish(s);
+}
+
+/**
+ * Refresh a held login (LOGIN_KINDS `held`) the way pool accounts and MCP logins are refreshed: only its holder does,
+ * a while before it expires or when another machine asked for it, an always-on node takes the holder role from one
+ * that sleeps, and a refresh token the provider refused marks it as needing a login (credentials.ts).
+ */
+export async function refreshLogin(
+  s: Store,
+  id: HeldLoginId,
+  force = false,
+  pull: () => Promise<unknown> = () => syncAll(s),
+) {
+  const l = s.get("login", id);
+  if (!l || !isHeld(l) || l.needsLogin) return;
+  const requested = s.get("refreshRequest", `login:${id}`)?.tokenHash === tokenHash(l);
+  const valid = l.expiresAt === undefined || l.expiresAt > s.now();
+  if (!force && !canRefresh(s, l) && !(requested && l.holder === s.nodeId) && valid) return;
+  const refresh = ADAPTERS[id].refresh;
+  await refreshOwned(s, "login", id, (c) => refresh(c, s) as Promise<HeldLogin>, pull, force || requested);
+}
+
+/** One minute's round of every held login, as tickMcp does for MCP logins. `pull` hears from the other machines. */
+export async function tickLogins(s: Store, signal?: AbortSignal, pull?: () => Promise<unknown>) {
+  for (const l of s.list("login")) {
+    if (signal?.aborted) break;
+    if (!isHeldLogin(l.id) || !isHeld(l) || l.needsLogin) continue;
+    reclaimHolder(s, "login", l.id, l);
+    await refreshLogin(s, l.id, false, pull).catch(() => {});
+  }
 }
 
 /**
@@ -230,6 +274,7 @@ export function listLogins(s: Store) {
       account: shownAccount(l),
       ...(profiles && { profiles }),
       ...(l.id === "infisical" && l.repos && { repos: l.repos }),
+      ...(isHeld(l) && { holder: l.holder }),
       from: l.from,
       signedIn,
       error: local.error,

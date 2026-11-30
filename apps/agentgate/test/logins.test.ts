@@ -16,6 +16,7 @@ import {
   signInInfisical,
   startInfisicalSignIn,
   syncLogins,
+  tickLogins,
 } from "../src/logins.ts";
 
 const temp = mkdtempSync(join(tmpdir(), "agentgate-logins-"));
@@ -968,84 +969,150 @@ const protocol15 = (...stores: Store[]) => {
   for (const s of stores) for (const id of ["a", "b", "c"]) s.put("node", id, { id, protocol: 15 });
 };
 
-test("Vercel's access token reaches every machine without its refresh token, and the sharing Mac renews it", async () => {
+test("Vercel's login is held: its holder refreshes it for every machine, and no machine's CLI keeps the refresh token", async () => {
   const a = node("a"),
     b = node("b");
-  protocol15(a, b);
-  const homeA = join(temp, "vercel-a"),
-    homeB = join(temp, "vercel-b");
+  for (const s of [a, b]) for (const id of ["a", "b"]) s.put("node", id, { id, protocol: 16 });
+  const homeA = join(temp, "held-a"),
+    homeB = join(temp, "held-b");
   const macAuth = join(homeA, "Library/Application Support/com.vercel.cli/auth.json");
-  const now = Math.floor(a.now() / 1000);
-  const saved = (token: string, expiresAt: number) => {
-    mkdirSync(join(macAuth, ".."), { recursive: true });
-    writeFileSync(
-      macAuth,
-      JSON.stringify({ token, expiresAt, refreshToken: `r-${token}`, cachedUser: { username: "kp" } }),
+  const linuxAuth = join(homeB, ".local/share/com.vercel.cli/auth.json");
+  const auth = (file: string) => JSON.parse(readFileSync(file, "utf8"));
+  const login = (file: string, token: string, refreshToken?: string) => {
+    mkdirSync(join(file, ".."), { recursive: true });
+    const expiresAt = Math.floor(a.now() / 1000) + 8 * 3600;
+    writeFileSync(file, JSON.stringify({ token, expiresAt, refreshToken, cachedUser: { username: "kp" } }));
+  };
+  // Vercel's token endpoint: each refresh answers a new pair, and a refresh token it refused stays refused.
+  const refreshed: string[] = [];
+  let refuse = false;
+  const before = globalThis.fetch;
+  globalThis.fetch = (async (url: string, init?: RequestInit) => {
+    if (String(url) !== "https://api.vercel.com/login/oauth/token") return new Response("{}");
+    const body = new URLSearchParams(String(init?.body));
+    expect(body.get("client_id")).toBe("cl_HYyOPBNtFMfHhaUn9L4QPfTZz6TP47bp");
+    refreshed.push(body.get("refresh_token")!);
+    if (refuse) return new Response(JSON.stringify({ error: "invalid_grant" }), { status: 400 });
+    const n = refreshed.length + 1;
+    return new Response(JSON.stringify({ access_token: `t${n}`, refresh_token: `r${n}`, expires_in: 28800 }));
+  }) as unknown as typeof fetch;
+  // Both machines have been awake and syncing for a while, and each heard from the other just now.
+  for (const [s, other] of [
+    [a, "b"],
+    [b, "a"],
+  ] as const) {
+    for (const [key, ago] of [
+      ["sync:round", 0],
+      ["sync:listeningSince", 5],
+      ["sync:turn", 0],
+      ["sync:awakeSince", 5],
+    ] as const) {
+      s.setLocal(key, String(s.now() - ago * 60_000));
+    }
+    s.setLocal(`seen:${other}`, String(s.now()));
+  }
+  const held = (s: Store) =>
+    s.get("login", "vercel") as {
+      token: string;
+      refreshToken?: string;
+      holder?: string;
+      expiresAt?: number;
+      needsLogin?: boolean;
+    };
+  try {
+    // The Mac shares its CLI login: agentgate takes the refresh token over and leaves the CLI the access token alone.
+    on(homeA);
+    host.platform = "darwin";
+    login(macAuth, "t1", "r1");
+    expect((await shareLogins(a, "vercel"))[0]).toEqual({ id: "vercel", account: "kp" });
+    expect(held(a)).toMatchObject({ token: "t1", refreshToken: "r1", holder: "a" });
+    await syncLogins(a);
+    expect(auth(macAuth).token).toBe("t1");
+    expect(auth(macAuth).refreshToken).toBeUndefined();
+    await syncLogins(a);
+    expect(held(a)).toMatchObject({ token: "t1", refreshToken: "r1" });
+
+    // A server gets the access token alone, so its CLI can never refresh it.
+    sync(a, b);
+    on(homeB);
+    host.platform = "linux";
+    await syncLogins(b);
+    expect(auth(linuxAuth).token).toBe("t1");
+    expect(auth(linuxAuth).refreshToken).toBeUndefined();
+
+    // Near its expiry the holder refreshes; the server neither refreshes nor takes over while it hears from the holder.
+    for (const s of [a, b]) s.put("login", "vercel", { ...held(a), expiresAt: a.now() + 5 * 60_000 } as never);
+    await tickLogins(b);
+    expect(refreshed).toEqual([]);
+    on(homeA);
+    host.platform = "darwin";
+    // Just back from sleep, the holder first waits to hear from the others, as another machine may have taken over and
+    // rotated the token: with its own still valid, it does not refresh yet.
+    const awake = ["sync:round", "sync:listeningSince", "sync:turn", "sync:awakeSince"].map(
+      (k) => [k, a.local(k)] as const,
     );
-  };
-  const whoami: string[] = [];
-  host.vercel = async () => {
-    whoami.push(host.home);
-    // Like the CLI: an access token about to expire is refreshed into auth.json.
-    if (host.home === homeA) saved("t2", now + 7200);
-    return { ok: true, out: "kp" };
-  };
+    for (const [k] of awake) a.setLocal(k, undefined);
+    await tickLogins(a, undefined, async () => ["b: no answer"]);
+    expect(refreshed).toEqual([]);
+    for (const [k, v] of awake) a.setLocal(k, v);
+    await tickLogins(a);
+    expect(refreshed).toEqual(["r1"]);
+    expect(held(a)).toMatchObject({ token: "t2", refreshToken: "r2", holder: "a" });
+    await syncLogins(a);
+    expect(auth(macAuth)).toMatchObject({ token: "t2" });
+    sync(a, b);
+    on(homeB);
+    host.platform = "linux";
+    await syncLogins(b);
+    expect(auth(linuxAuth).token).toBe("t2");
 
-  on(homeA);
-  host.platform = "darwin";
-  expect((await shareLogins(a, "vercel"))[0]!.skipped).toBe("the Vercel CLI is not logged in (vercel login)");
-  saved("t1", now + 7200);
-  expect((await shareLogins(a, "vercel"))[0]).toEqual({ id: "vercel", account: "kp" });
-  expect(a.get("login", "vercel")).toMatchObject({ token: "t1", expiresAt: now + 7200 });
-  expect(JSON.stringify(a.get("login", "vercel"))).not.toContain("r-t1");
-  expect(whoami).toEqual([]);
+    // An always-on server takes the holder role from the laptop while no refresh is near.
+    b.put("node", "b", { ...b.get("node", "b")!, alwaysOn: true });
+    await tickLogins(b);
+    expect(held(b).holder).toBe("b");
 
-  // A Linux server gets an auth.json the CLI reads there, which it can never refresh.
-  sync(a, b);
-  on(homeB);
-  host.platform = "linux";
-  await syncLogins(b);
-  const file = join(homeB, ".local/share/com.vercel.cli/auth.json");
-  expect(JSON.parse(readFileSync(file, "utf8"))).toMatchObject({ token: "t1", expiresAt: now + 7200 });
-  expect(readFileSync(file, "utf8")).not.toContain("refreshToken");
-  expect(listLogins(b)[0]).toMatchObject({ id: "vercel", signedIn: true });
-  // The CLI empties auth.json once the token has expired; the shared token is written again.
-  writeFileSync(file, "{}");
-  await syncLogins(b);
-  expect(JSON.parse(readFileSync(file, "utf8")).token).toBe("t1");
+    // A login of the server's own (vercel login there) is kept, and the server says why it does not use the shared one.
+    login(linuxAuth, "own", "own-refresh");
+    await syncLogins(b);
+    expect(auth(linuxAuth).token).toBe("own");
+    expect(listLogins(b)[0]!.error).toContain("has a login of its own");
+    // vercel logout there: the shared login comes back.
+    rmSync(linuxAuth);
+    await syncLogins(b);
+    expect(auth(linuxAuth).token).toBe("t2");
 
-  // Near its expiry the sharing Mac's own CLI renews it, and the new token goes out.
-  on(homeA);
-  host.platform = "darwin";
-  saved("t1", now + 60);
-  await syncLogins(a);
-  expect(whoami).toEqual([homeA]);
-  expect(a.get("login", "vercel")).toMatchObject({ token: "t2", expiresAt: now + 7200 });
-  sync(a, b);
-  on(homeB);
-  host.platform = "linux";
-  await syncLogins(b);
-  expect(JSON.parse(readFileSync(file, "utf8")).token).toBe("t2");
+    // Vercel refuses the refresh token: every machine shows it, and nobody sends it again.
+    refuse = true;
+    b.put("login", "vercel", { ...held(b), expiresAt: b.now() + 60_000 } as never);
+    await tickLogins(b);
+    expect(held(b).needsLogin).toBe(true);
+    await tickLogins(b);
+    expect(refreshed).toEqual(["r1", "r2"]);
+    await syncLogins(b);
+    expect(listLogins(b)[0]!.problems[0]!.problem).toContain("run vercel login on one machine");
 
-  // While the sharing Mac sleeps, the token lapses on the server, which says so and never renews it itself.
-  b.put("login", "vercel", { ...b.get("login", "vercel")!, token: "t3", expiresAt: now - 60 } as never);
-  await syncLogins(b);
-  expect(whoami).toEqual([homeA]);
-  expect(listLogins(b)[0]!.problems[0]!.problem).toBe("the shared Vercel token expired; a renews it once it is online");
-  // The Mac wakes with an expired token: its CLI renews it at once.
-  on(homeA);
-  host.platform = "darwin";
-  saved("t1", now - 3600);
-  await syncLogins(a);
-  expect(whoami).toEqual([homeA, homeA]);
-  expect(a.get("login", "vercel")).toMatchObject({ token: "t2", expiresAt: now + 7200 });
+    // Signing in again on the Mac shares the new login, which agentgate holds again.
+    refuse = false;
+    sync(b, a);
+    on(homeA);
+    host.platform = "darwin";
+    login(macAuth, "t9", "r9");
+    await syncLogins(a);
+    expect(held(a)).toMatchObject({ token: "t9", refreshToken: "r9", holder: "a" });
+    expect(held(a).needsLogin).toBeUndefined();
+    expect(auth(macAuth).refreshToken).toBeUndefined();
 
-  // A Vercel CLI that keeps its login in the keyring cannot be shared.
-  writeFileSync(join(macAuth, "../config.json"), JSON.stringify({ credStorage: "keyring" }));
-  on(homeA);
-  host.platform = "darwin";
-  expect((await shareLogins(a, "vercel"))[0]!.skipped).toContain('"credStorage": "file"');
-  host.platform = original.platform;
+    // A record from 0.46.0 keeps working: its seconds read as milliseconds.
+    a.put("login", "vercel", { id: "vercel", from: "a", account: "kp", token: "old", expiresAt: 1_800_000_000 });
+    expect(held(a).expiresAt).toBe(1_800_000_000_000);
+
+    // The CLI keeping its login in the keyring cannot be shared.
+    writeFileSync(join(macAuth, "../config.json"), JSON.stringify({ credStorage: "keyring" }));
+    expect((await shareLogins(a, "vercel"))[0]!.skipped).toContain('"credStorage": "file"');
+  } finally {
+    globalThis.fetch = before;
+    host.platform = original.platform;
+  }
 });
 
 test("gcloud's application-default login reaches every machine, shows when Google ends it, and signing in shares a new one", async () => {

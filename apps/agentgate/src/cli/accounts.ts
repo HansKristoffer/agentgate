@@ -180,7 +180,7 @@ export const run: Run = async (cmd, [sub, ...rest], opts) => {
               ? "signed in here"
               : "not signed in here yet";
         console.log(
-          `${l.id.padEnd(10)} ${(l.account || "-").padEnd(28)} from ${l.from.padEnd(12)} ${here}${l.error ? `: ${l.error}` : ""}`,
+          `${l.id.padEnd(10)} ${(l.account || "-").padEnd(28)} from ${l.from.padEnd(12)} ${here}${l.error ? `: ${l.error}` : ""}${l.holder ? ` (refreshed by ${l.holder})` : ""}`,
         );
 
         for (const p of l.profiles ?? []) {

@@ -15,6 +15,9 @@ interface LoginKind<Id extends string> {
   since: number;
   /** Signing in again in a browser on the daemon's own machine fixes it once it stops working. */
   signIn?: true;
+  /** Its refresh token rotates, so one node, the record's `holder`, refreshes it for every machine and the others never
+   * do; the record then carries `token`, `expiresAt` (ms), `refreshToken`, `holder` and `needsLogin`. */
+  held?: true;
   /** The record every node keeps, made by `loginRecord` with the same id. Every field is a secret except `account`,
    * which the app shows, and `from`, the node that shared it. */
   record: z.ZodType<{ id: Id; from: string; account: string }>;
@@ -128,13 +131,26 @@ export const LOGIN_KINDS = defineLogins({
   vercel: {
     name: "Vercel",
     shared: true,
-    since: 15,
-    /** The Vercel CLI's access token, without its refresh token, which only the sharing node uses; `expiresAt` is in
-     * seconds, absent for a token that does not expire. */
+    since: 16,
+    held: true,
+    /** The Vercel CLI's OAuth login. Vercel rotates the refresh token on every refresh and revokes the old one, so one
+     * node, `holder`, refreshes it for every machine (credentials.ts), and every machine's CLI gets the access token
+     * alone. A record from 0.46.0 has no refresh token: its sharing node's own CLI renewed it. */
     record: loginRecord("vercel", {
       account: z.string().max(320),
       token: z.string().min(1).max(4096),
-      expiresAt: z.number().int().positive().optional(),
+      /** When `token` expires, in milliseconds; a record from 0.46.0 has seconds, read as milliseconds here. Absent for
+       * a token that does not expire. */
+      expiresAt: z
+        .number()
+        .int()
+        .positive()
+        .transform((at) => (at < 1e11 ? at * 1000 : at))
+        .optional(),
+      refreshToken: z.string().min(1).max(4096).optional(),
+      holder: z.string().min(1).max(512).optional(),
+      /** Vercel refused the refresh token: someone has to run vercel login and share it again. */
+      needsLogin: z.boolean().optional(),
     }),
   },
   gcloud: {
@@ -162,6 +178,8 @@ export const sharedLoginIds = loginIds.filter((id) => LOGIN_KINDS[id].shared);
 export const signInLoginIds = loginIds.filter((id) => "signIn" in LOGIN_KINDS[id]);
 export type SignInLoginId = { [K in LoginId]: (typeof LOGIN_KINDS)[K] extends { signIn: true } ? K : never }[LoginId];
 export const isSignInLogin = (id: LoginId): id is SignInLoginId => "signIn" in LOGIN_KINDS[id];
+export type HeldLoginId = { [K in LoginId]: (typeof LOGIN_KINDS)[K] extends { held: true } ? K : never }[LoginId];
+export const isHeldLogin = (id: LoginId): id is HeldLoginId => "held" in LOGIN_KINDS[id];
 
 type RecordSchema = (typeof LOGIN_KINDS)[LoginId]["record"];
 /** A shared login as every node stores it (the `login` record kind). */

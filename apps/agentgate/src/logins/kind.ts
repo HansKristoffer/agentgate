@@ -1,4 +1,4 @@
-import type { LoginId, LoginRecord, SignInLoginId } from "@agentgate/protocol";
+import type { HeldLoginId, LoginId, LoginRecord, SignInLoginId } from "@agentgate/protocol";
 import type { Store, Stored } from "../store.ts";
 
 /** A shared login as this node stores it. */
@@ -26,8 +26,9 @@ interface Adapter<Id extends LoginId> {
   apply(l: Login<Id>, s: Store): Promise<void> | void;
   /** Whether the login in place here works. */
   check?(l: Login<Id>, now: number): Promise<Health>;
-  /** The tool undid the login here, so it is applied again although the record did not change. */
-  stale?(l: Login<Id>): boolean;
+  /** The tool undid or changed the login here, so it is applied again although the record did not change, on the
+   * sharing machine too. */
+  stale?(l: Login<Id>, s: Store): boolean;
   /** After every round and once the login is forgotten, with the record that is left, if any. */
   tidy?(s: Store, l: Login<Id> | undefined): void;
   /** Who it signs in as, for listings, when that is more than `account`. */
@@ -38,7 +39,14 @@ interface Adapter<Id extends LoginId> {
  * the tool's browser login here, after which the login is shared again. It answers with what it signed in, when that
  * is more than the shared account (an Infisical profile). */
 export type LoginAdapter<Id extends LoginId> = Adapter<Id> &
-  (Id extends SignInLoginId ? { signIn(s: Store, o: SignInOptions): Promise<string | undefined> } : { signIn?: never });
+  (Id extends SignInLoginId
+    ? { signIn(s: Store, o: SignInOptions): Promise<string | undefined> }
+    : { signIn?: never }) &
+  (Id extends HeldLoginId ? { refresh: Refresh<Id> } : { refresh?: never });
+
+/** A held login's refresh (LOGIN_KINDS `held`), run only by its holder (refreshLogin in logins.ts): the record with the
+ * tokens the provider answered. A refresh token the provider refused throws InvalidGrant (credentials.ts). */
+type Refresh<Id extends LoginId> = (l: Login<Id>, s: Store) => Promise<LoginRecord<Id>>;
 
 /** Types an adapter by its login, so `read` and `apply` see that login's own record. */
 export const defineLogin = <Id extends LoginId>(_id: Id, adapter: LoginAdapter<Id>) => adapter;
