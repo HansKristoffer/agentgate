@@ -383,6 +383,9 @@ export const shellVarsSchema = z.object({
     /** Linux: whether user services, T3 Code's agent sessions among them, get BASH_ENV pointing at the file; `taken`
      * when the user set BASH_ENV to something else. Absent where it does not apply. */
     bashEnv: z.enum(["on", "off", "taken"]).optional(),
+    /** Linux: user services that started before BASH_ENV was set, so the agent sessions they start miss the variables
+     * until they restart. */
+    restart: z.array(z.string()).optional(),
     /** The user took the hooks out on this node, so its daemon no longer puts them in by itself. */
     off: z.boolean().optional(),
   }),

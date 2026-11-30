@@ -23,6 +23,7 @@ const node = (id: string, online: boolean, state: object) => ({
 
 test("needs attention lists what the user must fix and leaves out what clears on its own", () => {
   const found = problems({
+    node: "laptop",
     accounts: [
       account("signed-out", { needsLogin: true }),
       account("expired-here", { expired: true }),
@@ -86,6 +87,7 @@ test("needs attention lists what the user must fix and leaves out what clears on
 test("the daemon's state decides, so a login this machine refreshes asks for no sign-in", () => {
   const found = (accounts: AccountStatus[]) =>
     problems({
+      node: "laptop",
       accounts,
       servers: [],
       skillHealth: { errors: [] },
@@ -105,6 +107,7 @@ test("the daemon's state decides, so a login this machine refreshes asks for no 
 test("an Infisical login with profiles names the profiles that need a sign-in", () => {
   const why = "work: the Infisical session expired on 2026-10-27; acme: Infisical rejected the session; it was revoked";
   const [found] = problems({
+    node: "laptop",
     accounts: [],
     servers: [],
     skillHealth: { errors: [] },
@@ -135,6 +138,7 @@ test("an Infisical login with profiles names the profiles that need a sign-in", 
 
 test("agentgate status prints each problem on one line, and nothing when all is well", () => {
   const status = {
+    node: "laptop",
     accounts: [account("work", { refreshError: "invalid_grant" })],
     servers: [],
     skillHealth: { errors: [] },

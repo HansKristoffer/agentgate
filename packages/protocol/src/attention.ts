@@ -67,6 +67,8 @@ export function problems(
     | "nodes"
     | "relay"
     | "logins"
+    | "node"
+    | "shellVars"
   >,
 ): Problem[] {
   const list: Problem[] = [];
@@ -138,6 +140,16 @@ export function problems(
       page: "nodes",
       title: `${outdated.length} ${outdated.length === 1 ? "machine" : "machines"} on an older version`,
       detail: `${outdated.map((n) => n.id).join(", ")}. Paired machines work best on the same release.`,
+    });
+  }
+
+  // A running service keeps the environment it started with: only a restart gives its agent sessions the variables.
+  for (const service of data.shellVars?.setup.restart ?? []) {
+    list.push({
+      key: `restart:${service}`,
+      page: "nodes",
+      title: `${service} on ${data.node} started before the shell variables, so its agent sessions miss them`,
+      detail: `Restart it: systemctl --user restart ${service}`,
     });
   }
 

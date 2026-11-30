@@ -5,6 +5,7 @@ import { tmp, removeTmp } from "./fixtures/git.ts";
 import {
   autoSetupShell,
   host,
+  noteStaleServices,
   setShellVars,
   setupShell,
   shellEnvText,
@@ -191,4 +192,29 @@ test("the daemon hooks a machine's shells once there is a variable, and an undo 
   setupShell(s, false, file);
   expect(shellVarsStatus(s, file).setup.off).toBeUndefined();
   expect(readFileSync(bashrc, "utf8")).toContain("agentgate shell variables");
+});
+
+test("a T3 Code service started before BASH_ENV was set shows as needing a restart, until it restarts", () => {
+  const s = node("a");
+  setShellVars(s, { TOKEN: "abc" });
+  const file = join(tmp(), "shell-env.sh");
+  setupShell(s, false, file);
+  let pid = "4242";
+  let environ = ["HOME=/home/dev", "PATH=/usr/bin"];
+  host.systemctl = (args) => (args[0] === "show" && args[1] === "t3code" ? `${pid}\n` : "");
+  host.environ = (p) => (p === pid ? environ : undefined);
+
+  noteStaleServices(s, file);
+  expect(shellVarsStatus(s, file).setup.restart).toEqual(["t3code"]);
+
+  // Restarted: the new process has BASH_ENV from the user manager.
+  pid = "5151";
+  environ = [...environ, `BASH_ENV=${file}`];
+  noteStaleServices(s, file);
+  expect(shellVarsStatus(s, file).setup.restart).toBeUndefined();
+
+  // No T3 Code service running, or not Linux: nothing to restart.
+  pid = "0";
+  noteStaleServices(s, file);
+  expect(shellVarsStatus(s, file).setup.restart).toBeUndefined();
 });

@@ -42,7 +42,8 @@ import { SkillImports } from "./skill-import.ts";
 import { relaySync, stopRelay, syncAll } from "./relay.ts";
 import { NODE_PROTOCOL, RemoteEndpoints } from "./remote.ts";
 import { bindCheckouts, syncLogins } from "./logins.ts";
-import { autoSetupShell, writeShellEnv } from "./shell-vars.ts";
+import { autoSetupShell, noteStaleServices, writeShellEnv } from "./shell-vars.ts";
+import { appOwned, refreshPathCopy } from "./update.ts";
 import { keepMcp, PRIMARY_CLAUDE_DIR, publishRouting } from "./setup.ts";
 import { Handoffs, type HandoffOptions } from "./handoff/jobs.ts";
 import { handoffRoutes, relayedRoutes } from "./handoff/routes.ts";
@@ -442,6 +443,10 @@ export async function serve(
   }, 30_000);
 
   schedule(logins, 10 * 60_000);
+  if (!DEV) schedule(() => noteStaleServices(s), 60_000);
+  // The app owns this binary, so `agentgate update` never runs to bring a stale global copy on PATH along.
+  if (!DEV && appOwned())
+    void refreshPathCopy().catch(() => console.error("background task: refreshing the PATH copy failed"));
   if (!DEV) schedule(() => bindCheckouts(s), 30_000);
   schedule(() => ctx.remote.reconcile(), 30_000);
   schedule(() => ctx.skills.sync(), 30_000);
