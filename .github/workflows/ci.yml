@@ -24,11 +24,17 @@ jobs:
         with:
           bun-version: 1.4.4
       - run: bun install --frozen-lockfile
-      - run: bun fmt --no-script --check .
-      - run: bun run typecheck
+      # Formatting, types, the relay's Workers tests and the frontend build come out the same on every OS, so Linux
+      # alone runs them and macOS spends its time on what can differ there.
+      - if: runner.os == 'Linux'
+        run: bun fmt --no-script --check .
+      - if: runner.os == 'Linux'
+        run: bun run typecheck
       - run: bun test
-      - run: bun run --filter @agentgate/relay test:workers
-      - run: bun run build:frontend
+      - if: runner.os == 'Linux'
+        run: bun run --filter @agentgate/relay test:workers
+      - if: runner.os == 'Linux'
+        run: bun run build:frontend
       - run: bun build apps/agentgate/src/cli.ts --compile --minify --outfile dist/agentgate
       - run: bun scripts/smoke.ts dist/agentgate
 
