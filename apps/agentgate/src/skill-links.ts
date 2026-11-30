@@ -159,6 +159,12 @@ const mirrorLocal = defineLocal("skillMirror:", z.string(), { topic: "status" })
 const checkoutsLocal = defineLocal("checkouts", z.record(z.string(), z.string()), { topic: "status" });
 /** Main checkout path → project, for every checkout this node registered (`SkillLinks.register`). */
 export const registeredCheckouts = (s: Store) => checkoutsLocal.get(s) ?? {};
+/** Every registered checkout's project with its main checkout and worktrees, read from git's files without running git. */
+export const checkoutTrees = (s: Store) =>
+  Object.entries(registeredCheckouts(s)).map(([main, project]) => ({
+    project,
+    trees: [main, ...worktrees(join(main, ".git"))],
+  }));
 const conflictsLocal = defineLocal("skillConflicts", z.array(z.string()), { topic: "status" });
 const keptLocal = defineLocal("skillKept", z.array(z.string()), { topic: "status" });
 // The digest of the AGENTS.md text the file and the store last agreed on: a file that differs from it was edited here.

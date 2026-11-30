@@ -82,7 +82,11 @@ export function accounts(ctx: Ctx) {
   // The browser login answers on this machine's loopback, so it signs in where the app's browser is: loopback only.
   app.post("/logins/infisical/signin", async (c) => {
     local(c.env.listener);
-    const url = await inputAsync(() => startInfisicalSignIn(s, ctx.abort.signal));
+    const f = z
+      .object({ profile: z.string().min(1).max(320).optional(), add: z.boolean().optional() })
+      .strict()
+      .parse(await optionalJson(c.req.raw));
+    const url = await inputAsync(() => startInfisicalSignIn(s, { signal: ctx.abort.signal, ...f }));
     // On macOS the Infisical CLI opens the browser itself.
     return c.json({ url, opened: process.platform === "darwin" });
   });

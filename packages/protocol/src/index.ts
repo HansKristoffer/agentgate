@@ -339,6 +339,10 @@ export const loginIdSchema = z.enum(["github", "infisical", "infisical-identity"
 const sharedLoginSchema = z.object({
   id: loginIdSchema,
   account: z.string(),
+  /** Infisical: every shared CLI profile, the default first, and why it does not work on this machine. */
+  profiles: z
+    .array(z.object({ name: z.string(), email: z.string().optional(), problem: z.string().optional() }))
+    .optional(),
   from: z.string(),
   signedIn: z.boolean(),
   error: z.string().optional(),

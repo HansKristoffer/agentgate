@@ -7,6 +7,7 @@ import {
   quotaWindowSchema,
   tokenProviderSchema,
   loginIdSchema,
+  projectIdSchema,
   usageSourceSchema,
   MAX_RECORD,
   type Topic,
@@ -81,6 +82,18 @@ const OAuth = z.object({
   client: OAuthClientInformationSchema.passthrough().optional(),
   tokens: OAuthTokensSchema.passthrough().optional(),
 });
+
+/** An Infisical CLI keyring file name, which comes from another machine and becomes a file name there. */
+const keyringName = z
+  .string()
+  .min(1)
+  .max(320)
+  .regex(/^[^/\\\0]+$/)
+  .refine((a) => a !== "." && a !== "..");
+const keyringEntry = z
+  .string()
+  .min(1)
+  .max(64 * 1024);
 
 export const schemas = {
   account: accountSchema,
@@ -164,13 +177,8 @@ export const schemas = {
     z.object({
       id: z.literal(loginIdSchema.enum.infisical),
       from: id,
-      // Names the keyring file the Infisical CLI keeps the session in, so it must stay a plain file name.
-      account: z
-        .string()
-        .min(1)
-        .max(320)
-        .regex(/^[^/\\\0]+$/)
-        .refine((a) => a !== "." && a !== ".."),
+      // The default profile's email, which names its keyring file in a config from before profiles.
+      account: keyringName,
       config: z
         .string()
         .max(64 * 1024)
@@ -181,10 +189,20 @@ export const schemas = {
             return false;
           }
         }),
-      keyring: z
-        .string()
-        .min(1)
-        .max(64 * 1024),
+      /** The default profile's session, all an older node reads. */
+      keyring: keyringEntry,
+      /** Every shared profile's session by profile name, the name of its keyring file. Written only once every node runs
+       * node protocol 13, since older daemons drop it (INFISICAL_PROFILES_PROTOCOL in logins.ts). */
+      sessions: z
+        .record(keyringName, keyringEntry)
+        .refine((r) => Object.keys(r).length <= 50, "more than 50 Infisical profiles")
+        .optional(),
+      /** The profile the sharing machine binds each repository to (`infisical profile bind`), which every machine binds
+       * its checkouts and worktrees of it to. Written with `sessions`. */
+      repos: z
+        .record(projectIdSchema, keyringName)
+        .refine((r) => Object.keys(r).length <= 1000, "more than 1000 Infisical repository bindings")
+        .optional(),
     }),
     /** An Infisical machine identity (Universal Auth) set in agentgate; `account` is its client id. */
     z.object({
