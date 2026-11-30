@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.45.0](https://github.com/HansKristoffer/agentgate/compare/v0.44.0...v0.45.0) (2026-11-30)
+
+
+### Features
+
+* **env:** every machine loads shell variables by itself, no setup click ([#190](https://github.com/HansKristoffer/agentgate/issues/190)) ([154290a](https://github.com/HansKristoffer/agentgate/commit/154290ac755d18acde27f290e3398b77c728f551))
+
 ## [0.44.0](https://github.com/HansKristoffer/agentgate/compare/v0.43.0...v0.44.0) (2026-11-30)
 
 
