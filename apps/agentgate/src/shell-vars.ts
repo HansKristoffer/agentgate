@@ -1,0 +1,268 @@
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { homedir, userInfo } from "node:os";
+import { basename, dirname, join } from "node:path";
+import { SHELL_VAR_NAME, type ShellVars } from "@agentgate/protocol";
+import { atomicWrite } from "./files.ts";
+import { UserError } from "./ops/registry.ts";
+import { liveOnly, requireNodeProtocol, type Store } from "./store.ts";
+
+/**
+ * Shell variables shared with every machine, such as a registry token `pnpm install` reads. Each is a `shellVar` record;
+ * every node writes them all as `export` lines to shell-env.sh in its agentgate home, and every shell started afterwards
+ * reads the file fresh, so a change needs no restart.
+ *
+ * Nothing reads the file until `agentgate env setup` hooks it into this machine's shells, since that edits the user's
+ * own startup files. zsh reads ~/.zshenv in every shell, scripts and agents' commands included. Bash reads ~/.bashrc
+ * only when interactive (terminals, T3 Code's setup scripts) and the login profile for `bash -l` (Codex), and a plain
+ * `bash -c`, which Claude Code runs commands with, reads no file at all but honours BASH_ENV. On Linux, setup therefore
+ * also puts BASH_ENV in the systemd user environment, which T3 Code's service and the agent sessions it starts inherit.
+ */
+
+/** The node protocol that understands `shellVar` records (see NODE_PROTOCOL in remote.ts). */
+export const SHELL_VARS_PROTOCOL = 14;
+
+/** Names the system, the shells or agentgate set: sharing one would break the machines that read it. */
+const RESERVED = new Set([
+  "PATH",
+  "HOME",
+  "USER",
+  "LOGNAME",
+  "SHELL",
+  "PWD",
+  "OLDPWD",
+  "IFS",
+  "PS1",
+  "PS2",
+  "PS4",
+  "ENV",
+  "BASH_ENV",
+  "ZDOTDIR",
+  "TERM",
+  "SHLVL",
+  "TMPDIR",
+]);
+const RESERVED_PREFIX = /^(LD_|DYLD_|BASH_FUNC_|AGENTGATE_)/;
+
+/** The user's home, shell and systemd user manager; tests point them elsewhere. */
+export const host = {
+  home: homedir(),
+  platform: process.platform as string,
+  shell(): string {
+    try {
+      return userInfo().shell ?? "";
+    } catch {
+      return process.env.SHELL ?? "";
+    }
+  },
+  /** `systemctl --user` output, or undefined where it fails or there is no user manager. */
+  systemctl(args: string[]): string | undefined {
+    try {
+      const r = Bun.spawnSync(["systemctl", "--user", ...args], { stdout: "pipe", stderr: "ignore", timeout: 5000 });
+      return r.exitCode === 0 ? r.stdout.toString() : undefined;
+    } catch {
+      return undefined;
+    }
+  },
+};
+
+/** The file of `export` lines, in the agentgate home whose store it is written from. */
+export const shellEnvFile = (s: Store) => join(dirname(s.db.filename), "shell-env.sh");
+
+const quote = (v: string) => `'${v.replaceAll("'", `'\\''`)}'`;
+const read = (path: string) => {
+  try {
+    return readFileSync(path, "utf8");
+  } catch {
+    return undefined;
+  }
+};
+
+/** Every variable's name, the machine that last set it and when. Never the values. */
+export function listShellVars(s: Store): ShellVars["vars"] {
+  return s
+    .list("shellVar")
+    .map((v) => {
+      const r = s.record("shellVar", v.id);
+      return { name: v.id, from: r?.node ?? s.nodeId, updatedAt: r?.updated_at ?? 0 };
+    })
+    .sort((a, b) => a.name.localeCompare(b.name));
+}
+
+/** The values, for editing on this machine. */
+export function shellVarValues(s: Store, names?: string[]): Record<string, string> {
+  return Object.fromEntries(
+    s.list("shellVar").flatMap((v) => (!names || names.includes(v.id) ? [[v.id, v.value]] : [])),
+  );
+}
+
+/** Sets each variable to its value, or removes it for null, on every machine. */
+export function setShellVars(s: Store, vars: Record<string, string | null>) {
+  const names = Object.keys(vars).sort();
+  if (!names.length) throw new UserError("Name a variable");
+  for (const name of names) {
+    if (!SHELL_VAR_NAME.test(name)) {
+      throw new UserError(
+        `${name} is not a variable name: use letters, digits and underscores, not starting with a digit`,
+      );
+    }
+    if (RESERVED.has(name) || RESERVED_PREFIX.test(name)) {
+      throw new UserError(`${name} is set by your system or by agentgate, so it can't be shared`);
+    }
+    const value = vars[name];
+    if (value?.includes("\0")) throw new UserError(`${name} holds a NUL byte, which shells cannot carry`);
+    if (value && value.length > 32 * 1024) throw new UserError(`${name} is longer than 32 KB`);
+  }
+  s.transaction(() => {
+    if (names.some((n) => vars[n] !== null)) {
+      requireNodeProtocol(s, SHELL_VARS_PROTOCOL, "can't keep shell variables");
+    }
+    for (const name of names) {
+      const value = vars[name];
+      if (value === null || value === undefined) {
+        if (s.get("shellVar", name)) s.del("shellVar", name);
+      } else if (s.get("shellVar", name)?.value !== value) {
+        s.put("shellVar", name, { id: name, value });
+      }
+    }
+  });
+  return { names };
+}
+
+/** The file's text: one single-quoted `export` per variable, which every POSIX shell reads literally. */
+export function shellEnvText(s: Store) {
+  const lines = s
+    .list("shellVar")
+    .map((v) => `export ${v.id}=${quote(v.value)}`)
+    .sort();
+  return [
+    "# Shell variables agentgate shares with every machine (agentgate env). This file is rewritten on every change.",
+    ...lines,
+    "",
+  ].join("\n");
+}
+
+/** Brings the file up to date. Returns whether it changed. */
+export function writeShellEnv(s: Store, file = shellEnvFile(s)) {
+  const text = shellEnvText(s);
+  if (read(file) === text) return false;
+  atomicWrite(file, text);
+  return true;
+}
+
+const BEGIN = "# >>> agentgate shell variables >>>";
+const END = "# <<< agentgate shell variables <<<";
+const BLOCK = new RegExp(`\\n?${BEGIN}\\n[\\s\\S]*?${END}\\n?`);
+const block = (file: string) =>
+  `${BEGIN}\n# Shared with every machine (agentgate env); \`agentgate env setup --undo\` removes this block.\nif [ -f ${quote(file)} ]; then . ${quote(file)}; fi\n${END}\n`;
+
+/** The startup files that should load the file, for the shells this user has. */
+function hookPaths() {
+  const shell = basename(host.shell());
+  const has = (name: string) => existsSync(join(host.home, name));
+  const names: string[] = [];
+  if (shell === "zsh" || host.platform === "darwin" || has(".zshenv")) names.push(".zshenv");
+  if (shell === "bash" || has(".bashrc")) {
+    // Bash's login shell reads the first of these that exists.
+    names.push(".bashrc", [".bash_profile", ".bash_login", ".profile"].find(has) ?? ".profile");
+  }
+  return names.map((name) => join(host.home, name));
+}
+const ALL_HOOKS = [".zshenv", ".bashrc", ".bash_profile", ".bash_login", ".profile"];
+
+const envConf = () => join(host.home, ".config", "environment.d", "agentgate.conf");
+const bashEnvLine = (file: string) => `BASH_ENV=${file}`;
+
+/** Linux only: whether the systemd user environment points BASH_ENV at the file, as environment.d says. */
+function bashEnvState(file: string): "on" | "off" | "taken" | undefined {
+  if (host.platform !== "linux") return;
+  const dir = dirname(envConf());
+  let names: string[] = [];
+  try {
+    names = readdirSync(dir).filter((n) => n.endsWith(".conf"));
+  } catch {
+    // No environment.d folder sets nothing.
+  }
+  let on = false;
+  for (const name of names) {
+    const line = read(join(dir, name))
+      ?.split("\n")
+      .find((l) => /^\s*BASH_ENV\s*=/.test(l));
+    if (!line) continue;
+    if (name === basename(envConf()) && line.trim() === bashEnvLine(file)) on = true;
+    else return "taken";
+  }
+  return on ? "on" : "off";
+}
+
+/** The variables' names and how this machine's shells read them, for `/status` and `env ls`. */
+export function shellVarsStatus(s: Store, file = shellEnvFile(s)): ShellVars {
+  const hooks = hookPaths().map((path) => ({ path, on: !!read(path)?.includes(BEGIN) }));
+  const bashEnv = bashEnvState(file);
+  return { vars: listShellVars(s), setup: { file, hooks, ...(bashEnv && { bashEnv }) } };
+}
+
+/** Hooks the file into this machine's shells, or with `undo` takes every hook out again. Says what it changed, and
+ * what still needs the user. Startup files are edited in place, so a symlinked dotfile stays a symlink. */
+export function setupShell(s: Store, undo = false, file = shellEnvFile(s)) {
+  if (host.home === homedir()) {
+    liveOnly(undo ? "Taking shell variables out of your shells" : "Hooking shell variables into your shells");
+  }
+  const changes: string[] = [];
+  const notes: string[] = [];
+  if (!undo) writeShellEnv(s, file);
+
+  for (const path of undo ? ALL_HOOKS.map((name) => join(host.home, name)) : hookPaths()) {
+    const text = read(path);
+    if (undo) {
+      if (!text?.includes(BEGIN)) continue;
+      const rest = text.replace(BLOCK, "");
+      if (rest.trim()) writeFileSync(path, rest);
+      else rmSync(path, { force: true });
+      changes.push(`${path} no longer loads the shell variables`);
+    } else if (!text?.includes(block(file))) {
+      const base = (text ?? "").replace(BLOCK, "");
+      const gap = base ? (base.endsWith("\n") ? "\n" : "\n\n") : "";
+      writeFileSync(path, base + gap + block(file));
+      changes.push(`${path} loads the shell variables`);
+    }
+  }
+
+  if (host.platform === "linux") {
+    const conf = envConf();
+    const current = host
+      .systemctl(["show-environment"])
+      ?.split("\n")
+      .find((l) => l.startsWith("BASH_ENV="))
+      ?.slice("BASH_ENV=".length);
+    if (undo) {
+      if (read(conf)?.includes(bashEnvLine(file))) {
+        rmSync(conf, { force: true });
+        if (current === file) host.systemctl(["unset-environment", "BASH_ENV"]);
+        changes.push(`${conf} no longer sets BASH_ENV`);
+      }
+    } else if (bashEnvState(file) === "taken" || (current && current !== file)) {
+      notes.push(
+        "BASH_ENV is already set to something else, so agentgate left it alone. Agent sessions that run commands with bash -c won't get the variables.",
+      );
+    } else if (bashEnvState(file) === "off") {
+      mkdirSync(dirname(conf), { recursive: true });
+      writeFileSync(
+        conf,
+        `# agentgate: bash -c reads the shared shell variables (agentgate env)\n${bashEnvLine(file)}\n`,
+      );
+      const set = host.systemctl(["set-environment", bashEnvLine(file)]) !== undefined;
+      changes.push(`${conf} sets BASH_ENV for user services`);
+      notes.push(
+        set
+          ? "Restart T3 Code (systemctl --user restart t3code) and other services so the agent sessions they start get the variables."
+          : "Log out and in again so user services, and the agent sessions they start, get the variables.",
+      );
+    }
+  } else if (!undo && host.platform === "darwin" && basename(host.shell()) === "bash") {
+    notes.push(
+      "Agent sessions run commands with your shell; with bash they read no startup file, so use zsh for them.",
+    );
+  }
+  if (!undo && changes.length) notes.push("Terminals opened from now on have the variables.");
+  return { changes, notes };
+}

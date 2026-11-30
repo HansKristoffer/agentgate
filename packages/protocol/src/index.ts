@@ -350,6 +350,22 @@ const sharedLoginSchema = z.object({
   problems: z.array(z.object({ node: z.string(), problem: z.string() })).default([]),
 });
 export type SharedLogin = z.infer<typeof sharedLoginSchema>;
+/** A shell variable's name: what POSIX shells accept, which every machine exports. */
+export const SHELL_VAR_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
+/** Shell variables shared with every machine (names only), and how this node's shells read them. */
+export const shellVarsSchema = z.object({
+  vars: z.array(z.object({ name: z.string(), from: z.string(), updatedAt: z.number() })),
+  setup: z.object({
+    /** The file of `export` lines this node keeps up to date. */
+    file: z.string(),
+    /** The shell startup files that should load it, and whether each does. */
+    hooks: z.array(z.object({ path: z.string(), on: z.boolean() })),
+    /** Linux: whether user services, T3 Code's agent sessions among them, get BASH_ENV pointing at the file; `taken`
+     * when the user set BASH_ENV to something else. Absent where it does not apply. */
+    bashEnv: z.enum(["on", "off", "taken"]).optional(),
+  }),
+});
+export type ShellVars = z.infer<typeof shellVarsSchema>;
 /** An update this node started on another one (or itself), until that node runs the new release. */
 export const nodeUpdateSchema = z.object({
   /** `installed`: the node has the release but its service does not run that binary; restart agentgate there. */
@@ -489,5 +505,7 @@ export const statusSchema = z.object({
     .optional(),
   /** GitHub and Infisical CLI logins shared with every machine, and whether this one is signed in. No tokens. */
   logins: z.array(sharedLoginSchema).default([]),
+  /** Absent on daemons from before shell variables. */
+  shellVars: shellVarsSchema.optional(),
 });
 export type Status = z.infer<typeof statusSchema>;

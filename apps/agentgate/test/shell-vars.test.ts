@@ -1,0 +1,162 @@
+import { afterAll, afterEach, beforeEach, expect, test } from "bun:test";
+import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync, lstatSync } from "node:fs";
+import { join } from "node:path";
+import { tmp, removeTmp } from "./fixtures/git.ts";
+import { host, setShellVars, setupShell, shellEnvText, shellVarsStatus, writeShellEnv } from "../src/shell-vars.ts";
+import { Store, exportBackup } from "../src/store.ts";
+
+afterAll(removeTmp);
+
+const stores: Store[] = [];
+afterEach(() => {
+  for (const s of stores.splice(0)) s.close();
+});
+function node(name: string, protocol = 14) {
+  const s = new Store(":memory:");
+  s.setLocal("node", name);
+  s.put("node", name, { id: name, protocol });
+  stores.push(s);
+  return s;
+}
+const copy = (from: Store, to: Store) => {
+  for (const r of from.changePage(0).records) to.merge(r);
+};
+
+const real = { ...host };
+let calls: string[][];
+beforeEach(() => {
+  calls = [];
+  Object.assign(host, {
+    home: tmp(),
+    platform: "linux",
+    shell: () => "/bin/bash",
+    systemctl: (args: string[]) => {
+      calls.push(args);
+      return args[0] === "show-environment" ? "HOME=/x\n" : "";
+    },
+  });
+});
+afterEach(() => Object.assign(host, real));
+
+test("a variable is named like a shell's, never one the system sets, and waits for every machine to know the kind", () => {
+  const s = node("a");
+  expect(() => setShellVars(s, { "MY-TOKEN": "x" })).toThrow("not a variable name");
+  expect(() => setShellVars(s, { PATH: "x" })).toThrow("can't be shared");
+  expect(() => setShellVars(s, { LD_PRELOAD: "x" })).toThrow("can't be shared");
+  expect(() => setShellVars(s, { A: "x\0y" })).toThrow("NUL");
+
+  s.put("node", "old", { id: "old", protocol: 13 });
+  expect(() => setShellVars(s, { TOKEN: "x" })).toThrow("Update agentgate on old first");
+});
+
+test("the file gives every POSIX shell each value exactly, and a removal leaves the others", () => {
+  const s = node("a");
+  const tricky = `it's $HOME "quoted" \`cmd\` back\\slash`;
+  setShellVars(s, { GITHUB_PACKAGES_AUTH_TOKEN: "ghp_1", TRICKY: tricky });
+  const file = join(tmp(), "shell-env.sh");
+  expect(writeShellEnv(s, file)).toBe(true);
+  expect(writeShellEnv(s, file)).toBe(false);
+  expect((lstatSync(file).mode & 0o777).toString(8)).toBe("600");
+  const run = (shell: string) =>
+    Bun.spawnSync([shell, "-c", `. "${file}"; printf '%s|%s' "$GITHUB_PACKAGES_AUTH_TOKEN" "$TRICKY"`], {
+      env: {},
+    }).stdout.toString();
+  expect(run("sh")).toBe(`ghp_1|${tricky}`);
+  expect(run("bash")).toBe(`ghp_1|${tricky}`);
+
+  setShellVars(s, { TRICKY: null });
+  expect(shellEnvText(s)).toContain("export GITHUB_PACKAGES_AUTH_TOKEN='ghp_1'");
+  expect(shellEnvText(s)).not.toContain("TRICKY");
+});
+
+test("variables sync by name, a removal holds against an older copy, and backups without secrets leave them out", () => {
+  const a = node("a");
+  const b = node("b");
+  for (const s of [a, b]) for (const n of ["a", "b"]) s.put("node", n, { id: n, protocol: 14 });
+  setShellVars(a, { ONE: "1" });
+  setShellVars(b, { TWO: "2" });
+  copy(a, b);
+  copy(b, a);
+  expect(shellEnvText(a)).toBe(shellEnvText(b));
+  expect(shellVarsStatus(a).vars.map((v) => [v.name, v.from])).toEqual([
+    ["ONE", "a"],
+    ["TWO", "b"],
+  ]);
+
+  const stale = node("c");
+  copy(a, stale);
+  setShellVars(a, { ONE: null });
+  copy(a, b);
+  copy(stale, b);
+  expect(b.get("shellVar", "ONE")).toBeUndefined();
+
+  expect(JSON.stringify(exportBackup(b, false))).not.toContain("TWO");
+  expect(JSON.stringify(exportBackup(b, true))).toContain("TWO");
+});
+
+test("setup hooks bash's startup files and BASH_ENV once, an interactive bash then has the variables, and undo restores every file", () => {
+  const s = node("a");
+  setShellVars(s, { TOKEN: "abc" });
+  const file = join(tmp(), "shell-env.sh");
+  const bashrc = join(host.home, ".bashrc");
+  const original = "# my bashrc\nalias ll='ls -l'";
+  writeFileSync(bashrc, original);
+  // A dotfile managed elsewhere stays a symlink.
+  const dotfiles = tmp();
+  writeFileSync(join(dotfiles, "profile"), "export EDITOR=vi\n");
+  symlinkSync(join(dotfiles, "profile"), join(host.home, ".profile"));
+
+  const first = setupShell(s, false, file);
+  expect(first.changes).toHaveLength(3);
+  expect(first.notes.join(" ")).toContain("Restart T3 Code");
+  expect(existsSync(join(host.home, ".zshenv"))).toBe(false);
+  expect(readFileSync(bashrc, "utf8")).toStartWith(original);
+  expect(lstatSync(join(host.home, ".profile")).isSymbolicLink()).toBe(true);
+  expect(readFileSync(join(dotfiles, "profile"), "utf8")).toContain(file);
+  expect(readFileSync(join(host.home, ".config", "environment.d", "agentgate.conf"), "utf8")).toContain(
+    `BASH_ENV=${file}`,
+  );
+  expect(calls).toContainEqual(["set-environment", `BASH_ENV=${file}`]);
+  expect(shellVarsStatus(s, file).setup).toEqual({
+    file,
+    hooks: [
+      { path: bashrc, on: true },
+      { path: join(host.home, ".profile"), on: true },
+    ],
+    bashEnv: "on",
+  });
+  expect(setupShell(s, false, file).changes).toEqual([]);
+
+  const interactive = Bun.spawnSync(["bash", "-ic", 'printf "%s" "$TOKEN"'], {
+    env: { HOME: host.home, PATH: process.env.PATH },
+    stderr: "ignore",
+  });
+  expect(interactive.stdout.toString()).toBe("abc");
+
+  calls = [];
+  host.systemctl = (args) => {
+    calls.push(args);
+    return args[0] === "show-environment" ? `BASH_ENV=${file}\n` : "";
+  };
+  expect(setupShell(s, true, file).changes).toHaveLength(3);
+  expect(readFileSync(bashrc, "utf8")).toBe(`${original}\n`);
+  expect(readFileSync(join(dotfiles, "profile"), "utf8")).toBe("export EDITOR=vi\n");
+  expect(existsSync(join(host.home, ".config", "environment.d", "agentgate.conf"))).toBe(false);
+  expect(calls).toContainEqual(["unset-environment", "BASH_ENV"]);
+});
+
+test("setup leaves a BASH_ENV the user set alone, and on a Mac hooks zsh's ~/.zshenv", () => {
+  const s = node("a");
+  const file = join(tmp(), "shell-env.sh");
+  mkdirSync(join(host.home, ".config", "environment.d"), { recursive: true });
+  writeFileSync(join(host.home, ".config", "environment.d", "mine.conf"), "BASH_ENV=/home/me/.bashenv\n");
+  const linux = setupShell(s, false, file);
+  expect(linux.notes.join(" ")).toContain("BASH_ENV is already set");
+  expect(existsSync(join(host.home, ".config", "environment.d", "agentgate.conf"))).toBe(false);
+  expect(shellVarsStatus(s, file).setup.bashEnv).toBe("taken");
+
+  Object.assign(host, { home: tmp(), platform: "darwin", shell: () => "/bin/zsh" });
+  const mac = setupShell(s, false, file);
+  expect(mac.changes).toEqual([`${join(host.home, ".zshenv")} loads the shell variables`]);
+  expect(shellVarsStatus(s, file).setup.bashEnv).toBeUndefined();
+});

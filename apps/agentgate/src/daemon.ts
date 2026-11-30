@@ -42,6 +42,7 @@ import { SkillImports } from "./skill-import.ts";
 import { relaySync, stopRelay, syncAll } from "./relay.ts";
 import { NODE_PROTOCOL, RemoteEndpoints } from "./remote.ts";
 import { bindCheckouts, syncLogins } from "./logins.ts";
+import { writeShellEnv } from "./shell-vars.ts";
 import { keepMcp, PRIMARY_CLAUDE_DIR, publishRouting } from "./setup.ts";
 import { Handoffs, type HandoffOptions } from "./handoff/jobs.ts";
 import { handoffRoutes, relayedRoutes } from "./handoff/routes.ts";
@@ -339,6 +340,15 @@ export async function serve(
   const jobs = new Set<Promise<unknown>>();
   // Signing in changes this machine's gh and Infisical setup, which a checkout's dev daemon must not do.
   const logins = DEV ? async () => {} : serialTask(() => syncLogins(s));
+  const shellEnv = () => {
+    if (s.db.filename === ":memory:") return;
+    try {
+      writeShellEnv(s);
+    } catch (e) {
+      console.error(`shell variables: ${getErrorMessage(e)}`);
+    }
+  };
+  shellEnv();
   // Subscribed before the startup `node` write below, so peers hear about that write too.
   ctx.changes.onRecords((kinds) => {
     if (stopped) return;
@@ -353,6 +363,7 @@ export async function serve(
     // A project another machine's T3 Code has, or the sync switch, arrived: add it now rather than next round.
     if (any("project", "setting")) void ctx.handoffs.syncProjects().catch(() => {});
     if (any("login")) void logins().catch(() => {});
+    if (any("shellVar")) shellEnv();
   });
   const listen = (hostname: string, listener: Listener, port: number) =>
     Bun.serve({

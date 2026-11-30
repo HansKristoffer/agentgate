@@ -10,6 +10,7 @@ import {
   projectIdSchema,
   usageSourceSchema,
   MAX_RECORD,
+  SHELL_VAR_NAME,
   type Topic,
 } from "@agentgate/protocol";
 import { getErrorMessage, isRecord, nonEmpty, typedKeys } from "hanzio";
@@ -260,6 +261,14 @@ export const schemas = {
       )
       .max(20000),
   }),
+  /** A shell variable every node exports to its shells, by name (shell-vars.ts). */
+  shellVar: z.object({
+    id: z.string().regex(SHELL_VAR_NAME),
+    value: z
+      .string()
+      .max(32 * 1024)
+      .refine((v) => !v.includes("\0"), "a shell variable cannot hold a NUL byte"),
+  }),
 };
 
 /** Record kinds the software factory wrote before it was removed. Older peers and backups may still carry them: sync
@@ -284,7 +293,7 @@ export function requireNodeProtocol(s: Store, protocol: number, what: string) {
 }
 
 /** Kinds whose data is a credential through and through: `export --no-secrets` and the seeded dev store leave them out. */
-export const SECRET_KINDS: Kind[] = ["credential", "mcpCredential", "refreshRequest", "login"];
+export const SECRET_KINDS: Kind[] = ["credential", "mcpCredential", "refreshRequest", "login", "shellVar"];
 
 export type Kind = keyof typeof schemas;
 export type Data<K extends Kind> = z.infer<(typeof schemas)[K]>;

@@ -237,14 +237,31 @@ Gitignored files such as `.env.local` or `apps/expo-app/.env` follow a repositor
 agentgate project files add .env.local apps/expo-app/.env   # save them for every machine
 agentgate project files ls
 agentgate project files cat .env.local                      # print the saved contents
-agentgate project files set .env.local < new.env            # replace them on every machine
+agentgate project files set .env.local < new.env            # create or replace it on every machine
 agentgate project files set .env.local --if-sha <sha256> < new.env   # unless saved again since (cat | shasum -a 256)
 agentgate project files rm .env.local
 ```
 
-In the app, choose **Env files** in a repository's menu on the Projects page to see its files, add one from a checkout on that machine, edit one's contents, or stop syncing one; a repository's row lists its files and says when they are not syncing. Run `add` again to save a newer version; the newest save of each file wins. An edit in the app or with `set` also updates that machine's checkouts, and every worktree of them, that still hold the previous version; a checkout with its own changes to the file keeps them. A checkout agentgate creates, through a handoff or a clone, gets the files: buncargo's `files pull` where the repository uses buncargo, otherwise each file that is missing, never replacing one that is there. A handoff also carries the thread's own changes to those files. Files buncargo marks as machine-only stay on their machine.
+In the app, choose **Env files** in a repository's menu on the Projects page to see its files, create one by entering its variables (or paste `NAME=value` lines), add one from a checkout on that machine, edit one's variables or text, or stop syncing one; a repository's row lists its files and says when they are not syncing. Run `add` again to save a newer version; the newest save of each file wins. A file created or edited in the app or with `set` also reaches that machine's checkouts, and every worktree of them, that have no copy yet or still hold the previous version; a checkout with its own changes to the file keeps them. A checkout agentgate creates, through a handoff or a clone, gets the files: buncargo's `files pull` where the repository uses buncargo, otherwise each file that is missing, never replacing one that is there. A handoff also carries the thread's own changes to those files. Files buncargo marks as machine-only stay on their machine.
 
 Only github.com repositories sync, and all of a repository's files together can be about 700 KiB. Every machine must run agentgate 0.20.0 or later, because older versions drop the files when they save a project: until then none are saved, and the app and `project files ls` name the machine to update. The files sync like MCP secrets: end-to-end encrypted through the relay, and stored unencrypted in each machine's `agentgate.db`. `agentgate export --no-secrets` leaves them out.
+
+An env file only reaches tools that read it. For a token a tool reads from your shell, such as one `.npmrc` uses for `pnpm install`, use a shell variable instead.
+
+## Shell variables on every machine
+
+Set an environment variable once and every machine's terminals, T3 Code setup scripts and agent sessions get it:
+
+```sh
+agentgate env set GITHUB_PACKAGES_AUTH_TOKEN   # asks for the value (or pipe it in)
+agentgate env                                  # names, and whether this machine's shells read them
+agentgate env rm GITHUB_PACKAGES_AUTH_TOKEN
+agentgate env setup                            # once on each machine
+```
+
+In the app, **Shell variables** on the Machines screen lists them; **Edit** shows and changes the values on that machine (paste `NAME=value` lines to add several), and **Set up** does `env setup`.
+
+Every machine keeps the variables in `shell-env.sh` in its agentgate home, but your shells only read it after `agentgate env setup` on that machine, because that edits your own startup files: it adds a block that loads the file to `~/.zshenv`, and for bash to `~/.bashrc` and your login profile. On Linux it also sets `BASH_ENV` for systemd user services, because Claude Code runs commands with `bash -c`, which reads no startup file; restart T3 Code once afterwards so the agent sessions it starts get them. A change reaches new shells right away; shells already open keep what they had. `agentgate env setup --undo` takes it all out again. Fish isn't supported. The values sync like MCP secrets, and `agentgate export --no-secrets` leaves them out. Every machine must run a version of agentgate that knows shell variables before one can be set.
 
 ## Your MCP servers and skills in Grok
 
