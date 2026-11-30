@@ -40,7 +40,9 @@ jobs:
 
   # Whether the app's native side needs building. check already typechecks and builds the frontend and compiles the
   # daemon, so a PR that leaves the Rust crate and its build inputs alone skips the macOS Rust jobs. Pushes to main
-  # always build, which also keeps main's Rust caches warm for PRs to restore.
+  # build, which also keeps main's Rust caches warm for PRs to restore, except release-please's release commit: it only
+  # bumps versions its PR already built, and it lands beside the release's own macOS builds, which compete with these
+  # jobs for the account's few macOS runners.
   changes:
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -51,6 +53,7 @@ jobs:
         uses: actions/github-script@v8
         with:
           script: |
+            if (context.eventName === 'push') return core.setOutput('native', String(!context.payload.head_commit?.message.startsWith('chore(main): release ')));
             if (context.eventName !== 'pull_request') return core.setOutput('native', 'true');
             const native = /^(apps\/desktop\/(src-tauri\/|package\.json$)|bun\.lock$|scripts\/(desktop-prepare|check-native)\.ts$|\.github\/workflows\/ci\.yml$)/;
             const files = await github.paginate(github.rest.pulls.listFiles, { ...context.repo, pull_number: context.payload.pull_request.number });
