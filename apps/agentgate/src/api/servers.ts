@@ -3,7 +3,7 @@ import type { Ctx, Env } from "../daemon.ts";
 import { startLogin } from "../mcp/oauth.ts";
 import { presets } from "../mcp/templates.ts";
 import { toolList } from "../ops/servers.ts";
-import { required } from "./http.ts";
+import { inputAsync, required } from "./http.ts";
 
 /** A server's tools over the gateway's shared connection (`toolList`), or a 404 when there is no such server. */
 export const tools = async (ctx: Ctx, id: string) => {
@@ -20,7 +20,8 @@ export function servers(ctx: Ctx) {
   // A route, not an operation: the sign-in returns to the address the caller reached this daemon on.
   app.post("/servers/:id/login", async (c) => {
     required(s.get("mcp", c.req.param("id")), "server");
-    const url = await startLogin(s, c.req.param("id"), `${new URL(c.req.url).origin}/oauth/callback`);
+    // Its failures name the server and why, never the error's text (signInFailure in oauth.ts).
+    const url = await inputAsync(() => startLogin(s, c.req.param("id"), `${new URL(c.req.url).origin}/oauth/callback`));
     return c.json({ url: url?.href, ok: !url });
   });
   return app;

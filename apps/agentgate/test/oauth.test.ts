@@ -12,6 +12,8 @@ const access = new Set<string>();
 const refresh = new Set<string>();
 let n = 0;
 let tokenEndpointDown = false;
+// Refuses registration, as a server that admits only the clients on its own list does.
+let registrationRefused = false;
 // Client ids the server still knows. It can forget one, as a server that sweeps unused registrations does.
 const clients = new Set<string>();
 const issue = () => {
@@ -42,6 +44,7 @@ const server = Bun.serve({
           authorization_response_iss_parameter_supported: true,
         });
       case "/register": {
+        if (registrationRefused) return new Response("Forbidden", { status: 403 });
         const clientId = `client-${++n}`;
         clients.add(clientId);
         return Response.json({ ...((await req.json()) as object), client_id: clientId }, { status: 201 });
@@ -148,6 +151,28 @@ test("URL + name: login through the server's OAuth, then tools work and refresh 
 
   // A reused state is refused.
   await expect(finishLogin(s, back.searchParams.get("state")!, "x")).rejects.toThrow();
+});
+
+test("a sign-in that cannot start says why, without the server's URL", async () => {
+  const s = new Store(":memory:");
+  s.setLocal("node", "n");
+  const closed = Bun.serve({ port: 0, fetch: () => new Response() });
+  const url = `http://127.0.0.1:${closed.port}/mcp?key=secret-value`;
+  await closed.stop(true);
+  s.put("mcp", "gone", newInstance({ id: "gone", url }));
+  const failure = await startLogin(s, "gone", "http://localhost/oauth/callback").catch((e: Error) => e.message);
+  expect(failure).toBe("Could not reach gone. Check that the server is running and its URL is right.");
+
+  s.put("mcp", "fake", newInstance({ id: "fake", url: `http://127.0.0.1:${server.port}/mcp` }));
+  registrationRefused = true;
+  try {
+    await expect(startLogin(s, "fake", "http://localhost/oauth/callback")).rejects.toThrow(
+      "fake does not let agentgate register for a sign-in",
+    );
+  } finally {
+    registrationRefused = false;
+  }
+  s.close();
 });
 
 test("a new login registers again, so a registration the server dropped cannot block it", async () => {
