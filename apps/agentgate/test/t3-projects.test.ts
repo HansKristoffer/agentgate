@@ -8,6 +8,7 @@ import { syncT3Projects } from "../src/handoff/projects.ts";
 import { connectT3, t3State } from "../src/handoff/t3.ts";
 import { SkillLinks } from "../src/skill-links.ts";
 import { Store } from "../src/store.ts";
+import { setSetupScript } from "../src/t3-scripts.ts";
 
 afterAll(removeTmp);
 
@@ -203,4 +204,53 @@ test("nothing moves with the setting off, but T3 Code's checkouts still get thei
   await syncT3Projects(a.h);
   expect(a.s.list("project")).toHaveLength(0);
   expect(a.skills.checkouts()).toEqual({ [realpathSync(r.a)]: repo });
+});
+
+test("a repository's setup command becomes its T3 projects' setup script, and removing it restores T3's defaults", async () => {
+  const r = repos("a", "b");
+  const repo = r.url.match(/github\.com\/(.+)\.git$/)![1]!;
+  const a = await node("a");
+  const defaults = [
+    { id: "bun-install", name: "bun install", command: "bun install", icon: "build", runOnWorktreeCreate: true },
+  ];
+  const dev = { id: "dev", name: "Dev", command: "pnpm dev", icon: "play", runOnWorktreeCreate: false };
+  a.t3.settings.defaultProjectScripts = defaults;
+  const plain = a.t3.addProject(r.a);
+  const other = a.t3.addProject(r.b);
+  a.t3.settings.projectScriptOverrides = { [other.id]: [dev], unrelated: [dev] };
+  for (const s of ["a"]) a.s.put("node", s, { id: s, protocol: 15 });
+  await syncT3Projects(a.h);
+  expect(a.t3.reads.get("server.getSettings") ?? 0).toBe(0);
+
+  setSetupScript(a.s, repo, "pnpm install");
+  await syncT3Projects(a.h);
+  const setup = {
+    id: "agentgate-setup",
+    name: "Setup",
+    command: "pnpm install",
+    icon: "configure",
+    runOnWorktreeCreate: true,
+  };
+  expect(a.t3.settings.projectScriptOverrides).toEqual({
+    [plain.id]: [setup, ...defaults],
+    [other.id]: [setup, dev],
+    unrelated: [dev],
+  });
+  // Nothing changed: nothing is written.
+  const before = a.t3.reads.get("server.updateSettings");
+  expect(before).toBe(1);
+  await syncT3Projects(a.h);
+  expect(a.t3.reads.get("server.updateSettings")).toBe(before);
+
+  setSetupScript(a.s, repo, undefined);
+  await syncT3Projects(a.h);
+  expect(a.t3.settings.projectScriptOverrides).toEqual({ [plain.id]: null, [other.id]: [dev], unrelated: [dev] });
+  expect(a.s.local("t3:setupScripts")).toBeUndefined();
+});
+
+test("a setup command waits until every machine keeps it", () => {
+  const s = new Store(":memory:");
+  s.put("node", "old", { id: "old", protocol: 14 });
+  expect(() => setSetupScript(s, "acme/app", "pnpm install")).toThrow("Update agentgate on old first");
+  s.close();
 });

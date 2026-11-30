@@ -17,6 +17,7 @@ import type { Ctx } from "../daemon.ts";
 import { aliasesFor, canonicalProject, parseRemote, toolName } from "../mcp/gateway.ts";
 import { bindInfisicalRepo } from "../logins.ts";
 import { saveProject } from "../operations.ts";
+import { setSetupScript } from "../t3-scripts.ts";
 import { deleteProject, disableRemote, enableRemote, regenerate, rotateSecret } from "../remote.ts";
 import type { Store } from "../store.ts";
 import { asUserError, controlOp, onOff, UserError } from "./registry.ts";
@@ -227,6 +228,32 @@ controlOp({
       profile
         ? `${project} uses the Infisical profile ${profile} on every machine`
         : `${project} uses the Infisical CLI's default profile again`,
+    ],
+  },
+});
+
+controlOp({
+  name: "project setup",
+  summary: "set the command T3 Code runs in each new worktree of a repository, on every machine",
+  input: z.object({ project: projectIdSchema, command: z.string().max(4096).nullable() }).strict(),
+  needs: "store",
+  run({ project, command }, { s }) {
+    const id = canonicalProject(s, project);
+    const trimmed = command?.trim() || null;
+    asUserError(() => setSetupScript(s, id, trimmed ?? undefined));
+    return { project: id, command: trimmed };
+  },
+  terminal: {
+    usage: 'project setup <owner/repo> "<command>"|none',
+    parse([project, ...words]) {
+      if (!project || !words.length) throw new UserError();
+      const command = words.join(" ");
+      return { input: { project, command: command === "none" ? null : command } };
+    },
+    print: ({ project, command }) => [
+      command
+        ? `T3 Code runs \`${command}\` in each new worktree of ${project} on every machine`
+        : `${project} has no setup command; T3 Code's own project scripts apply again`,
     ],
   },
 });

@@ -3,7 +3,7 @@ import { Bot, Boxes, FileKey, FolderGit2, FolderOpen, Globe, Pencil, Plus, Spark
 import { open } from "@tauri-apps/plugin-dialog";
 import { isVirtual, type PublicProject, type ToolPreview } from "@agentgate/protocol";
 import { Button, Input, TextField } from "@heroui/react";
-import { Badge, Choice, Empty, Modal, Panel, HeaderActions, RowMenu, Segmented } from "../components/ui.tsx";
+import { Badge, Choice, Empty, Field, Modal, Panel, HeaderActions, RowMenu, Segmented } from "../components/ui.tsx";
 import { ProjectForm, type Editing } from "../components/ProjectForm.tsx";
 import { EnvFileEditor } from "../components/EnvFileEditor.tsx";
 import type { ViewProps } from "../types.ts";
@@ -39,6 +39,8 @@ export function Projects(props: ViewProps) {
   const infisical = data.logins.find((l) => l.id === "infisical");
   const infisicalProfile = (id: string) =>
     Object.entries(infisical?.repos ?? {}).find(([p]) => p.toLowerCase() === id.toLowerCase())?.[1];
+  /** The repository whose setup command is being edited. */
+  const [setupFor, setSetupFor] = useState<PublicProject>();
   /** The project whose env files are open. */
   const [files, setFiles] = useState<string>();
   const filesOf = (id: string) => data.projects.find((p) => p.id === id)?.files ?? [];
@@ -156,6 +158,7 @@ export function Projects(props: ViewProps) {
                 <small className="danger">Env files not syncing: {data.fileErrors[p.id]}</small>
               )}
               {infisicalProfile(p.id) && <small>Infisical profile {infisicalProfile(p.id)}</small>}
+              {p.setupScript && <small>Setup command {p.setupScript}</small>}
             </div>
             <Button isIconOnly size="sm" variant="ghost" aria-label={`Edit ${p.id}`} onPress={() => setEdit(p)}>
               <Pencil size={15} />
@@ -171,6 +174,7 @@ export function Projects(props: ViewProps) {
                 { label: "Env files", onAction: () => setFiles(p.id) },
                 // Only once Infisical shares its profiles; a single default profile leaves nothing to choose.
                 !!infisical?.profiles?.length && { label: "Infisical profile", onAction: () => setInfisicalFor(p.id) },
+                !isVirtual(p.id) && { label: "Setup command", onAction: () => setSetupFor(p) },
                 mirrorItem(p.id),
                 {
                   label: "Delete",
@@ -489,6 +493,36 @@ export function Projects(props: ViewProps) {
                   label: p.organization ? `${p.name} · ${p.organization}` : p.name,
                 })),
               ]}
+            />
+            <Button type="submit" size="sm">
+              Save
+            </Button>
+          </form>
+        </Modal>
+      )}
+      {setupFor && (
+        <Modal title={`Setup command for ${setupFor.id}`} close={() => setSetupFor(undefined)}>
+          <p className="muted">
+            T3 Code runs it in each new worktree of this repository on every machine, instead of its default project
+            script. Leave it empty to use T3 Code's own scripts again.
+          </p>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              const command = field(new FormData(e.currentTarget), "command") || null;
+              const project = setupFor.id;
+              setSetupFor(undefined);
+              void perform(
+                () => control(connection, "project setup", { project, command }),
+                command ? `New worktrees of ${project} run ${command}` : `${project} has no setup command`,
+              );
+            }}
+          >
+            <Field
+              label="Command"
+              name="command"
+              placeholder="pnpm install"
+              defaultValue={setupFor.setupScript ?? ""}
             />
             <Button type="submit" size="sm">
               Save

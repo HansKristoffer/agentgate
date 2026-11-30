@@ -16,7 +16,14 @@ import {
   usePending,
 } from "../components/ui.tsx";
 import type { ViewProps } from "../types.ts";
-import { INFISICAL_SIGNIN_STARTED, control, request, signInToInfisical } from "../api.ts";
+import {
+  GCLOUD_SIGNIN_STARTED,
+  INFISICAL_SIGNIN_STARTED,
+  control,
+  request,
+  signInToGcloud,
+  signInToInfisical,
+} from "../api.ts";
 import { useDaemon } from "../useDaemon.ts";
 import { MachineHealth } from "./MachineHealth.tsx";
 import { ShellVariables } from "./ShellVariables.tsx";
@@ -574,9 +581,12 @@ const LOGINS = [
   { id: "infisical", name: "Infisical" },
   { id: "opencode", name: "OpenCode" },
   { id: "antigravity", name: "Antigravity" },
+  { id: "vercel", name: "Vercel" },
+  { id: "gcloud", name: "Google Cloud (application default)" },
 ] as const;
 
-/** The gh, Infisical and Antigravity CLI logins and OpenCode API keys one machine shares; every other machine signs in with them. */
+/** The gh, Infisical, Antigravity and Vercel CLI logins, gcloud's application-default login and OpenCode API keys one
+ * machine shares; every other machine signs in with them. */
 function SharedLogins({ data, connection, perform, local }: ViewProps) {
   const share = (id: SharedLogin["id"]) =>
     void perform(async () => {
@@ -667,6 +677,16 @@ function SharedLogins({ data, connection, perform, local }: ViewProps) {
                 Sign in again
               </Button>
             ) : null}
+            {id === "gcloud" && login?.problems.length ? (
+              <Button
+                size="sm"
+                variant="tertiary"
+                isDisabled={!local}
+                onPress={() => void perform(() => signInToGcloud(connection), GCLOUD_SIGNIN_STARTED)}
+              >
+                Sign in again
+              </Button>
+            ) : null}
             {(!login || fromHere) && (
               <Button size="sm" variant="tertiary" isDisabled={!local} onPress={() => share(id)}>
                 {login ? "Share again" : "Share"}
@@ -676,6 +696,13 @@ function SharedLogins({ data, connection, perform, local }: ViewProps) {
               <RowMenu
                 label={`More for ${name}`}
                 items={[
+                  // Its login ends daily for some Google Workspace organizations, before anyone sees a problem.
+                  id === "gcloud" &&
+                    !login.problems.length &&
+                    local && {
+                      label: "Sign in again",
+                      onAction: () => void perform(() => signInToGcloud(connection), GCLOUD_SIGNIN_STARTED),
+                    },
                   {
                     label: "Stop sharing",
                     danger: true,

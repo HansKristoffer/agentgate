@@ -10,9 +10,10 @@ import { checkoutTrees } from "./skill-links.ts";
 import { liveOnly, nodesBelow, requireNodeProtocol, type Data, type Store, type Stored } from "./store.ts";
 
 /**
- * The GitHub CLI (gh), Infisical CLI and Antigravity CLI (agy) logins and OpenCode's API keys of one machine, shared with
- * every paired machine so a new server clones, reads secrets and reaches the same models as the user. Nothing is
- * shared until `agentgate logins share` runs on a machine that has the login.
+ * The GitHub CLI (gh), Infisical CLI, Antigravity CLI (agy) and Vercel CLI logins, gcloud's application-default
+ * credentials and OpenCode's API keys of one machine, shared with every paired machine so a new server clones, reads
+ * secrets and reaches the same models and clouds as the user. Nothing is shared until `agentgate logins share` runs on a
+ * machine that has the login.
  * The sharing node re-reads it each round, so a refreshed or replaced login follows; every other node signs in with it
  * whenever it changes.
  *
@@ -38,13 +39,20 @@ export const OPENCODE_PROTOCOL = 10;
 export const ANTIGRAVITY_PROTOCOL = 12;
 /** The node protocol that understands every Infisical CLI profile (`sessions`) in the `infisical` login. */
 export const INFISICAL_PROFILES_PROTOCOL = 13;
+/** The node protocol that understands the `vercel` and `gcloud` logins. */
+export const CLOUD_LOGINS_PROTOCOL = 15;
 type Login = Data<"login">;
 type StoredLogin = Stored<Login>;
 type LoginId = Login["id"];
 /** Logins read from this machine's own tools; the machine identity is entered instead. */
-const SHAREABLE = ["github", "infisical", "opencode", "antigravity"] as const;
+const SHAREABLE = ["github", "infisical", "opencode", "antigravity", "vercel", "gcloud"] as const;
 /** Logins a node only syncs from this protocol on; older nodes would reject the record. */
-const SINCE: Partial<Record<LoginId, number>> = { opencode: OPENCODE_PROTOCOL, antigravity: ANTIGRAVITY_PROTOCOL };
+const SINCE: Partial<Record<LoginId, number>> = {
+  opencode: OPENCODE_PROTOCOL,
+  antigravity: ANTIGRAVITY_PROTOCOL,
+  vercel: CLOUD_LOGINS_PROTOCOL,
+  gcloud: CLOUD_LOGINS_PROTOCOL,
+};
 const IDENTITY = "infisical-identity";
 
 /** What a `gh` run came to. `exit` and `err` let a caller tell why it failed; `err` is absent when gh printed none. */
@@ -70,7 +78,41 @@ function ghAnswer(run: { exit: number; stdout: string; stderr: string }): GhAnsw
   return { ok: run.exit === 0, out: run.stdout.trim(), exit: run.exit, ...(err && { err }) };
 }
 
-/** The user's home, the macOS Keychain and the `gh`, `infisical`, `opencode` and `agy` commands; tests point them elsewhere. */
+type CliOptions = { terminal?: boolean; timeout?: number; signal?: AbortSignal; stderr?: (text: string) => void };
+
+/** A CLI on the PATH, or where Homebrew and the usual installers put it, which a service's PATH can lack. */
+const findCli = (name: string) =>
+  Bun.which(name) ??
+  ["/opt/homebrew/bin", "/usr/local/bin", join(host.home, ".local", "bin"), join(host.home, "google-cloud-sdk", "bin")]
+    .map((dir) => join(dir, name))
+    .find((file) => existsSync(file));
+
+/** Runs a CLI on `home`. `terminal` hands it this process's terminal; otherwise `stderr` sees its output. Undefined when
+ * it is not installed. */
+async function runCli(name: string, args: string[], o: CliOptions = {}) {
+  const bin = findCli(name);
+  if (!bin) return undefined;
+  const io = o.terminal ? "inherit" : "pipe";
+  const child = Bun.spawn([bin, ...args], {
+    stdin: o.terminal ? "inherit" : "ignore",
+    stdout: io,
+    stderr: io,
+    env: { ...process.env, HOME: host.home },
+    timeout: o.timeout ?? 15_000,
+    signal: o.signal,
+  });
+  const stderr = async () => {
+    if (!child.stderr || typeof child.stderr === "number") return;
+    const decoder = new TextDecoder();
+    for await (const chunk of child.stderr) o.stderr?.(decoder.decode(chunk, { stream: true }));
+  };
+  const stdout = child.stdout && typeof child.stdout !== "number" ? new Response(child.stdout).text() : "";
+  const [out, code] = await Promise.all([stdout, child.exited, stderr()]);
+  return { ok: code === 0, out: out.trim() };
+}
+
+/** The user's home, the macOS Keychain and the `gh`, `infisical`, `opencode`, `agy`, `vercel` and `gcloud` commands;
+ * tests point them elsewhere. */
 export const host = {
   home: homedir(),
   platform: process.platform as string,
@@ -117,30 +159,10 @@ export const host = {
     const exit = await child.exited.finally(() => clearTimeout(timer));
     return exit === 0;
   },
-  /** Runs the Infisical CLI on `home`. `terminal` hands it this process's terminal; otherwise `stderr` sees its output. */
-  async infisical(
-    args: string[],
-    o: { terminal?: boolean; timeout?: number; signal?: AbortSignal; stderr?: (text: string) => void } = {},
-  ): Promise<{ ok: boolean; out: string } | undefined> {
-    if (!Bun.which("infisical")) return undefined;
-    const io = o.terminal ? "inherit" : "pipe";
-    const child = Bun.spawn(["infisical", ...args], {
-      stdin: o.terminal ? "inherit" : "ignore",
-      stdout: io,
-      stderr: io,
-      env: { ...process.env, HOME: host.home },
-      timeout: o.timeout ?? 15_000,
-      signal: o.signal,
-    });
-    const stderr = async () => {
-      if (!child.stderr || typeof child.stderr === "number") return;
-      const decoder = new TextDecoder();
-      for await (const chunk of child.stderr) o.stderr?.(decoder.decode(chunk, { stream: true }));
-    };
-    const stdout = child.stdout && typeof child.stdout !== "number" ? new Response(child.stdout).text() : "";
-    const [out, code] = await Promise.all([stdout, child.exited, stderr()]);
-    return { ok: code === 0, out: out.trim() };
-  },
+  infisical: (args: string[], o?: CliOptions) => runCli("infisical", args, o),
+  /** The Vercel CLI, which refreshes its own login when it runs. */
+  vercel: (args: string[]) => runCli("vercel", args, { timeout: 60_000 }),
+  gcloud: (args: string[], o?: CliOptions) => runCli("gcloud", args, o),
   async gh(args: string[], stdin?: string): Promise<GhAnswer | undefined> {
     if (!Bun.which("gh")) return undefined;
     const child = Bun.spawn(["gh", ...args], {
@@ -266,6 +288,96 @@ async function googleEmail(accessToken?: string) {
   return res?.ok ? z.object({ email: z.email() }).safeParse(body).data?.email : undefined;
 }
 
+/**
+ * The Vercel CLI's login: `auth.json` in its data folder (`getGlobalPathConfig` in @vercel/cli-config), unless its
+ * `config.json` moved it to the system keyring. An OAuth login holds an access token with `expiresAt` (seconds) and a
+ * refresh token. Vercel rotates the refresh token on every refresh and revokes the old one, so only the sharing machine
+ * may ever refresh: other machines get the access token alone, and its own CLI renews it there (read).
+ * ponytail: the CLI also reads a legacy `~/.now` when its data folder is missing; that one is neither read nor written.
+ */
+const vercelDir = () =>
+  host.platform === "darwin"
+    ? join(host.home, "Library", "Application Support", "com.vercel.cli")
+    : join(
+        (host.home === homedir() && process.env.XDG_DATA_HOME) || join(host.home, ".local", "share"),
+        "com.vercel.cli",
+      );
+const vercelAuth = z
+  .object({
+    token: z.string().min(1).max(4096),
+    expiresAt: z.number().int().positive().optional(),
+    refreshToken: z.string().optional(),
+    cachedUser: z
+      .object({ username: z.string().max(320) })
+      .partial()
+      .optional(),
+  })
+  .passthrough();
+function vercelLogin() {
+  try {
+    return vercelAuth.parse(JSON.parse(fileText(join(vercelDir(), "auth.json")) ?? "null"));
+  } catch {
+    return undefined;
+  }
+}
+function vercelKeyring() {
+  try {
+    return JSON.parse(fileText(join(vercelDir(), "config.json")) ?? "{}").credStorage === "keyring";
+  } catch {
+    return false;
+  }
+}
+/** The sharing machine renews the Vercel token this long before it expires, so other machines keep a working one. */
+const VERCEL_RENEW_MS = 30 * 60_000;
+const VERCEL_KEYRING =
+  'the Vercel CLI keeps its login in the system keyring; set "credStorage": "file" in its config.json, then vercel login';
+
+/**
+ * gcloud's application-default credentials, which Google's client libraries and `gcloud auth application-default
+ * print-access-token` read: an `authorized_user` refresh token for gcloud's own OAuth client. Google does not rotate
+ * it, so every machine can use the same one; a Workspace session policy can still end it, daily for some
+ * organizations. gcloud's own account login is separate and left alone.
+ */
+const adcFile = () =>
+  join(
+    (host.home === homedir() && process.env.CLOUDSDK_CONFIG) || join(host.home, ".config", "gcloud"),
+    "application_default_credentials.json",
+  );
+const adcSchema = z
+  .object({
+    type: z.literal("authorized_user"),
+    client_id: z.string().min(1),
+    client_secret: z.string().min(1),
+    refresh_token: z.string().min(1),
+    account: z.string().optional(),
+  })
+  .passthrough();
+const adc = (text: string | undefined) => {
+  try {
+    return adcSchema.parse(JSON.parse(text ?? "null"));
+  } catch {
+    return undefined;
+  }
+};
+/** What Google's token endpoint answers to an application-default refresh token: an access token, or why not. */
+async function googleToken(c: z.infer<typeof adcSchema>) {
+  const res = await fetch("https://oauth2.googleapis.com/token", {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      client_id: c.client_id,
+      client_secret: c.client_secret,
+      refresh_token: c.refresh_token,
+      grant_type: "refresh_token",
+    }),
+    signal: AbortSignal.timeout(15_000),
+  }).catch(() => undefined);
+  const body = z
+    .object({ access_token: z.string().optional(), error: z.string().optional() })
+    .safeParse(await res?.json().catch(() => undefined)).data;
+  return { status: res?.status, token: res?.ok ? body?.access_token : undefined, error: body?.error };
+}
+
 /** This machine's login, or why it has none to share. */
 async function read(s: Store, id: (typeof SHAREABLE)[number]): Promise<Login | string> {
   const old = nodesBelow(s, SINCE[id] ?? 0);
@@ -287,6 +399,33 @@ async function read(s: Store, id: (typeof SHAREABLE)[number]): Promise<Login | s
     const known = shared?.id === id && shared.refreshToken === refreshToken ? shared.account : undefined;
     const account = login.id_token_email ?? (known || (await googleEmail(login.token.access_token))) ?? "";
     return { id, from: s.nodeId, account, refreshToken, authMethod: login.auth_method ?? "consumer" };
+  }
+  if (id === "vercel") {
+    if (vercelKeyring()) return VERCEL_KEYRING;
+    let login = vercelLogin();
+    if (!login) return "the Vercel CLI is not logged in (vercel login)";
+    // Vercel's own CLI renews its access token when it runs, which is the only refresh any machine does.
+    if (login.refreshToken && login.expiresAt && login.expiresAt * 1000 - s.now() < VERCEL_RENEW_MS) {
+      await host.vercel(["whoami"]);
+      login = vercelLogin();
+      if (!login) return "the Vercel login expired (vercel login)";
+    }
+    const shared = s.get("login", id);
+    const known = shared?.id === id && shared.from === s.nodeId ? shared.account : undefined;
+    const whoami = async () => (await host.vercel(["whoami"]))?.out.split("\n").at(-1)?.trim().slice(0, 320);
+    const account = login.cachedUser?.username || known || (await whoami()) || "";
+    return { id, from: s.nodeId, account, token: login.token, ...(login.expiresAt && { expiresAt: login.expiresAt }) };
+  }
+  if (id === "gcloud") {
+    const credentials = fileText(adcFile());
+    const login = adc(credentials);
+    if (!credentials || !login) {
+      return "gcloud has no application-default login (gcloud auth application-default login)";
+    }
+    const shared = s.get("login", id);
+    const same = shared?.id === id && adc(shared.credentials)?.refresh_token === login.refresh_token;
+    const account = login.account || (same && shared.account) || (await googleEmail((await googleToken(login)).token));
+    return { id, from: s.nodeId, account: account || "", credentials };
   }
   if (id === "opencode") {
     let credentials;
@@ -533,6 +672,24 @@ async function apply(l: StoredLogin) {
         throw new Error("the Antigravity login could not be saved in the Keychain");
       }
     },
+    vercel: (l) => {
+      if (vercelKeyring()) throw new Error(VERCEL_KEYRING);
+      if (vercelLogin()?.token === l.token) return;
+      // No refresh token: a machine that refreshed would revoke the sharing machine's (vercelDir).
+      const auth = {
+        "// Note": "This is your Vercel credentials file. DO NOT SHARE!",
+        "// Docs": "https://vercel.com/docs/projects/project-configuration/global-configuration#auth.json",
+        token: l.token,
+        ...(l.expiresAt && { expiresAt: l.expiresAt }),
+      };
+      atomicWrite(join(vercelDir(), "auth.json"), JSON.stringify(auth, null, 2));
+    },
+    gcloud: (l) => {
+      const file = adcFile();
+      if (fileText(file) === l.credentials) return;
+      if (existsSync(file) && !existsSync(`${file}.before-agentgate`)) copyFileSync(file, `${file}.before-agentgate`);
+      atomicWrite(file, l.credentials);
+    },
     infisical: (l) => {
       const files = infisical();
       const sessions = sharedSessions(l);
@@ -566,7 +723,7 @@ const INFISICAL_STATUS = "0.43.86";
  * is no telling (offline, or no Infisical CLI that can check), with the Infisical profiles to sign in to again. Never
  * includes a token, and never starts a login.
  */
-async function check(l: StoredLogin): Promise<Pick<State, "problem" | "expired">> {
+async function check(l: StoredLogin, now: number): Promise<Pick<State, "problem" | "expired">> {
   if (l.id === "github") {
     const res = await fetch("https://api.github.com/user", {
       headers: { authorization: `token ${l.token}`, "user-agent": "agentgate" },
@@ -576,6 +733,21 @@ async function check(l: StoredLogin): Promise<Pick<State, "problem" | "expired">
     return res?.status === 401
       ? {
           problem: `GitHub rejected the shared token; run gh auth login on ${l.from}, then agentgate logins share github`,
+        }
+      : {};
+  }
+  if (l.id === "vercel") {
+    // Only the sharing machine renews it, so it lapses elsewhere while that machine sleeps or is offline.
+    return l.expiresAt && l.expiresAt * 1000 < now
+      ? { problem: `the shared Vercel token expired; ${l.from} renews it once it is online` }
+      : {};
+  }
+  if (l.id === "gcloud") {
+    const login = adc(l.credentials);
+    const answer = login ? await googleToken(login) : undefined;
+    return answer?.status === 400 && /^invalid_(grant|rapt)$/.test(answer.error ?? "")
+      ? {
+          problem: `Google ended the gcloud application-default login; run agentgate logins signin gcloud on a machine with a browser`,
         }
       : {};
   }
@@ -752,11 +924,13 @@ export async function syncLogins(s: Store) {
         continue;
       }
       if (hash(current) !== hash(l)) s.put("login", l.id, current);
-      setState(s, l.id, { hash: hash(current), ...(await check(current)) });
+      setState(s, l.id, { hash: hash(current), ...(await check(current, s.now())) });
       continue;
     }
 
-    if (state(s, l.id).hash !== hash(l)) {
+    // The Vercel CLI empties auth.json when the shared token has expired, so a renewed one is written again.
+    const missing = l.id === "vercel" && vercelLogin()?.token !== l.token;
+    if (state(s, l.id).hash !== hash(l) || missing) {
       try {
         await apply(l);
         s.log(l.id, l.account, "", 0, 0, `signed in with the login shared from ${l.from}`);
@@ -766,7 +940,7 @@ export async function syncLogins(s: Store) {
       }
     }
     // Signed in is not the same as working: a shared Infisical session expires on every machine at once.
-    setState(s, l.id, { hash: hash(l), ...(await check(l)) });
+    setState(s, l.id, { hash: hash(l), ...(await check(l, s.now())) });
   }
   // A forgotten machine identity must stop being used here too, or tools keep authenticating with it.
   if (!s.get("login", IDENTITY) && s.local(`login:${IDENTITY}`)) {
@@ -918,35 +1092,98 @@ export async function removeInfisicalProfile(s: Store, profile: string) {
   if (result?.skipped) throw new Error(result.skipped);
 }
 
-let signingIn: { promise: Promise<string | undefined>; profile?: string } | undefined;
-/** Starts signInInfisical in the daemon and answers with the browser address once the CLI prints it. The login waits
- * for the browser after the request ends, so `signal` (the daemon stopping) is what ends it early. One runs at a time,
- * as the CLI's browser login answers on one port. */
-export function startInfisicalSignIn(s: Store, o: { signal?: AbortSignal; profile?: string; add?: boolean } = {}) {
-  if (signingIn && signingIn.profile !== o.profile) {
-    throw new Error(
-      `a sign-in to ${signingIn.profile ?? "Infisical"} is still waiting for the browser; finish that first`,
-    );
+/**
+ * Sign gcloud's application-default login here in again with `gcloud auth application-default login`, then share it
+ * with every machine. Like Infisical's, the browser login answers on this machine's loopback: from the app on its own
+ * machine, where gcloud opens the browser on macOS and `url` gets the address, or in a `terminal`.
+ */
+export async function signInGcloud(
+  s: Store,
+  o: { terminal?: boolean; signal?: AbortSignal; url?: (url: string) => void } = {},
+) {
+  realHome("Signing in to Google Cloud");
+  let printed = "";
+  let report = o.url;
+  const login = await host.gcloud(["auth", "application-default", "login"], {
+    terminal: o.terminal,
+    signal: o.signal,
+    timeout: 11 * 60_000,
+    stderr: (text) => {
+      const url = (printed += text).match(/(https:\/\/accounts\.google\.com\/\S+)\s/)?.[1];
+      if (url && report) {
+        report(url);
+        report = undefined;
+      }
+    },
+  });
+  if (!login) throw new Error("install the Google Cloud CLI (gcloud) to sign in");
+  if (!login.ok) {
+    // gcloud's errors name the step that failed, never a token.
+    const last = printed.trim().split("\n").at(-1)?.trim().slice(0, 200);
+    throw new Error(last ? `the gcloud login did not finish: ${last}` : "the gcloud login did not finish");
+  }
+  const [result] = await shareLogins(s, "gcloud");
+  if (result?.skipped) throw new Error(result.skipped);
+  return result?.account ?? "";
+}
+
+let signingIn: { promise: Promise<string | undefined>; what: string } | undefined;
+/** Starts a browser sign-in in the daemon and answers with its address once the CLI prints it. The login waits for the
+ * browser after the request ends, so `signal` (the daemon stopping) is what ends it early. One runs at a time, as a
+ * CLI's browser login answers on a fixed loopback port. */
+function startSignIn(
+  s: Store,
+  o: { id: LoginId; what: string; name: string; done: string },
+  signIn: (url: (url: string) => void) => Promise<string>,
+) {
+  if (signingIn && signingIn.what !== o.what) {
+    throw new Error(`a sign-in to ${signingIn.what} is still waiting for the browser; finish that first`);
   }
   if (signingIn) return signingIn.promise;
   const promise = new Promise<string | undefined>((resolve, reject) => {
-    signInInfisical(s, { ...o, url: resolve })
+    signIn(resolve)
       .then(
         (signedIn) => {
-          s.log("infisical", signedIn, "", 0, 0, "signed in to Infisical again and shared it with every machine");
+          s.log(o.id, signedIn, "", 0, 0, o.done);
           resolve(undefined);
         },
         (e) => {
-          const account = s.get("login", "infisical")?.account ?? "";
-          s.log("infisical", account, "", 0, 0, `Infisical sign-in failed: ${getErrorMessage(e)}`);
+          const account = s.get("login", o.id)?.account ?? "";
+          s.log(o.id, account, "", 0, 0, `${o.name} sign-in failed: ${getErrorMessage(e)}`);
           reject(e);
         },
       )
       .finally(() => (signingIn = undefined));
   });
-  signingIn = { promise, profile: o.profile };
+  signingIn = { promise, what: o.what };
   return promise;
 }
+
+/** signInInfisical in the daemon (startSignIn). */
+export const startInfisicalSignIn = (s: Store, o: { signal?: AbortSignal; profile?: string; add?: boolean } = {}) =>
+  startSignIn(
+    s,
+    {
+      id: "infisical",
+      what: o.profile ?? "Infisical",
+      name: "Infisical",
+      done: "signed in to Infisical again and shared it with every machine",
+    },
+    (url) => signInInfisical(s, { ...o, url }),
+  );
+
+/** signInGcloud in the daemon (startSignIn). */
+export const startGcloudSignIn = (s: Store, o: { signal?: AbortSignal } = {}) =>
+  startSignIn(
+    s,
+    {
+      id: "gcloud",
+      what: "Google Cloud",
+      name: "gcloud",
+      done: "signed in to gcloud's application-default login again and shared it with every machine",
+    },
+    (url) => signInGcloud(s, { ...o, url }),
+  );
 
 /** Shared logins, whether this machine uses them, and the machines where they do not work. Never includes the secrets. */
 export function listLogins(s: Store) {

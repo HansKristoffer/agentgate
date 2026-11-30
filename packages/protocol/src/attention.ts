@@ -1,14 +1,16 @@
 import { outdatedNodes, type AccountState, type AccountStatus, type SharedLogin, type Status } from "./index.ts";
 
 export type Page = "accounts" | "servers" | "skills" | "projects" | "nodes";
-/** `signIn`: signing in to Infisical again, from the daemon's own machine, fixes it. */
-export type Problem = { key: string; page: Page; title: string; detail?: string; signIn?: boolean };
+/** `signIn`: signing in to this login again, from the daemon's own machine, fixes it. */
+export type Problem = { key: string; page: Page; title: string; detail?: string; signIn?: "infisical" | "gcloud" };
 const loginName = {
   github: "GitHub",
   infisical: "Infisical",
   "infisical-identity": "Infisical machine identity",
   opencode: "OpenCode",
   antigravity: "Antigravity",
+  vercel: "Vercel",
+  gcloud: "Google Cloud",
 } satisfies Record<SharedLogin["id"], string>;
 
 /** The daemon's `state`, or for a daemon too old to send one, the derivation the app used before it did. */
@@ -163,7 +165,7 @@ export function problems(
       detail: expired.length
         ? `${expired.join(", ")} ${expired.length === 1 ? "needs" : "need"} a new sign-in`
         : `${l.account}: ${why}`,
-      signIn: l.id === "infisical",
+      ...((l.id === "infisical" || l.id === "gcloud") && { signIn: l.id }),
     });
   }
   const relay = data.relay?.pushError ?? data.relay?.pullError;

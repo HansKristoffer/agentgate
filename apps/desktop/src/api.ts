@@ -34,6 +34,13 @@ export async function signInToInfisical(connection: Connection, body?: { profile
   const r = await request<{ url?: string; opened: boolean }>(connection, "/logins/infisical/signin", "POST", body);
   if (r.url && !r.opened) await openExternal(r.url);
 }
+export const GCLOUD_SIGNIN_STARTED =
+  "Finish signing in to Google in your browser. Every machine gets gcloud's application-default login once you're done.";
+/** Starts `gcloud auth application-default login` on the daemon's own machine, which then shares it with every machine. */
+export async function signInToGcloud(connection: Connection) {
+  const r = await request<{ url?: string; opened: boolean }>(connection, "/logins/gcloud/signin", "POST");
+  if (r.url && !r.opened) await openExternal(r.url);
+}
 /** The commands `local_action` in src-tauri/src/lib.rs runs with this machine's own CLI. */
 export type LocalAction =
   "install" | "start" | "stop" | "setup" | "primary-on" | "primary-off" | "mcp-on" | "mcp-off" | "admin-token";
