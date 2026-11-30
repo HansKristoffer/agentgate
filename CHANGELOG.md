@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.49.1](https://github.com/HansKristoffer/agentgate/compare/v0.49.0...v0.49.1) (2026-11-30)
+
+
+### Bug Fixes
+
+* load shell variables at the top of .bashrc, retry stale PATH copies, and add --version ([#203](https://github.com/HansKristoffer/agentgate/issues/203)) ([03dc2ab](https://github.com/HansKristoffer/agentgate/commit/03dc2ab3af82e425a0348fbf986b8244a4f1b542))
+
 ## [0.49.0](https://github.com/HansKristoffer/agentgate/compare/v0.48.0...v0.49.0) (2026-11-30)
 
 
