@@ -1,9 +1,17 @@
-import { isVirtual, projectChangeSchema, projectIdSchema, slugify, type ProjectChange } from "@agentgate/protocol";
+import {
+  definitionSize,
+  isVirtual,
+  LARGE_TOOL_DEFINITION,
+  projectChangeSchema,
+  projectIdSchema,
+  slugify,
+  type ProjectChange,
+} from "@agentgate/protocol";
 import type { ControlOps } from "@agentgate/protocol/control";
 import { getUniqueValues } from "hanzio";
 import { z } from "zod";
 import type { Ctx } from "../daemon.ts";
-import { canonicalProject, listAllTools, needsLogin, serverTools } from "../mcp/gateway.ts";
+import { canonicalProject, definitionChars, listAllTools, needsLogin, serverTools } from "../mcp/gateway.ts";
 import { fromPreset, newInstance, parseHeaders, preset, validId } from "../mcp/templates.ts";
 import { saveProject } from "../operations.ts";
 import { sent, type Data, type McpInstance, type Project, type Store, type Stored } from "../store.ts";
@@ -502,7 +510,7 @@ controlOp({
       );
     });
     return {
-      tools: tools.map((t) => ({ name: t.name, description: t.description })),
+      tools: tools.map((t) => ({ name: t.name, description: t.description, chars: definitionChars(t) })),
       tuning: tuningOf(inst),
     };
   },
@@ -514,12 +522,15 @@ controlOp({
       return { input: { id: name } };
     },
     print({ tools, tuning }) {
+      const offered = tools.filter((t) => !tuning.tools || tuning.tools.includes(t.name));
+      const chars = offered.reduce((n, t) => n + (t.chars ?? 0), 0);
       return [
-        `${tuning.id}: ${tools.length} tools${tuningNotes(tuning)}`,
+        `${tuning.id}: ${tools.length} tools, ${definitionSize(chars)} of definitions offered${tuningNotes(tuning)}`,
         ...tools.map((t) => {
           const o = tuning.toolOptions?.[t.name];
           const notes = [
             tuning.tools && !tuning.tools.includes(t.name) && "not offered",
+            (t.chars ?? 0) > LARGE_TOOL_DEFINITION && `large definition, ${definitionSize(t.chars!)}`,
             o?.maxResultChars !== undefined && `limit ${o.maxResultChars || "off"}`,
             o?.defaults && `defaults ${JSON.stringify(o.defaults)}`,
           ].filter(Boolean);

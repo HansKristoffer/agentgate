@@ -186,7 +186,7 @@ agentgate mcp limit railway 10000 [--tool get-logs]                   # cut long
 agentgate mcp defaults railway get-logs '{"limit": 30}'               # arguments a call gets unless the agent passes them
 ```
 
-A tool result longer than 20,000 characters is cut there, with a note telling the agent to ask for less. `agentgate mcp test <name>` lists a server's tools with these settings (it asks the running daemon, over the connection sessions use), `agentgate project tools <owner/repo>` lists every tool that repo's sessions see, and `agentgate service logs` shows one line per tool call with its server, tool, time and result size.
+A tool result longer than 20,000 characters is cut there, with a note telling the agent to ask for less. `agentgate mcp test <name>` lists a server's tools with these settings (it asks the running daemon, over the connection sessions use), `agentgate project tools <owner/repo>` lists every tool that repo's sessions see with the size of their definitions (agents load a tool's whole definition before calling it, so the large ones are named), and `agentgate service logs` shows one line per tool call with its server, tool, time and result size.
 
 ## Skills per repo
 

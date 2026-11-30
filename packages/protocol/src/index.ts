@@ -420,7 +420,17 @@ export interface ToolPreview {
   name: string;
   description?: string;
   error?: string;
+  /** Characters of the definition an agent loads to call the tool: its name, description and input schema. */
+  chars?: number;
 }
+/**
+ * A tool definition past this many characters (about 2,000 tokens) is flagged in previews. Claude Code, Codex, Cursor
+ * and Antigravity show the agent tool names and load a tool's whole definition when it wants to call the tool.
+ */
+export const LARGE_TOOL_DEFINITION = 8_000;
+/** A definition size for people: 1.2 KB, 42 KB. */
+export const definitionSize = (chars: number) =>
+  `${chars < 10_000 ? (chars / 1000).toFixed(1) : Math.round(chars / 1000)} KB`;
 export interface Connection {
   url: string;
   token?: string;

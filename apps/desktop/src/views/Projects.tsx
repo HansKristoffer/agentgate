@@ -1,7 +1,13 @@
 import { useMemo, useState } from "react";
 import { Bot, Boxes, FileKey, FolderGit2, FolderOpen, Globe, Pencil, Plus, Sparkles } from "lucide-react";
 import { open } from "@tauri-apps/plugin-dialog";
-import { isVirtual, type PublicProject, type ToolPreview } from "@agentgate/protocol";
+import {
+  definitionSize,
+  isVirtual,
+  LARGE_TOOL_DEFINITION,
+  type PublicProject,
+  type ToolPreview,
+} from "@agentgate/protocol";
 import { Button, Input, TextField } from "@heroui/react";
 import { Badge, Choice, Empty, Field, Modal, Panel, HeaderActions, RowMenu, Segmented } from "../components/ui.tsx";
 import { ProjectForm, type Editing } from "../components/ProjectForm.tsx";
@@ -532,11 +538,15 @@ export function Projects(props: ViewProps) {
       )}
       {tools && (
         <Modal title="Tools visible to this project" size="lg" close={() => setTools(undefined)}>
+          <DefinitionTotal tools={tools} />
           <div className="tool-list">
             {tools.length ? (
               tools.map((t) => (
                 <div key={t.name}>
                   <code>{t.name}</code>
+                  {(t.chars ?? 0) > LARGE_TOOL_DEFINITION && (
+                    <Badge tone="warning">{definitionSize(t.chars!)} definition</Badge>
+                  )}
                   <p>{t.error ?? t.description}</p>
                 </div>
               ))
@@ -547,6 +557,20 @@ export function Projects(props: ViewProps) {
         </Modal>
       )}
     </>
+  );
+}
+
+/** How many tools a project offers and how big their definitions are. Per-session servers and servers that failed to
+ * connect have no definition to measure, and a remote daemon from before definition sizes sends none. */
+function DefinitionTotal({ tools }: { tools: ToolPreview[] }) {
+  const measured = tools.filter((t) => t.chars !== undefined);
+  if (!measured.length) return null;
+  return (
+    <div className="tool-toolbar">
+      <small>
+        {measured.length} tools · {definitionSize(measured.reduce((n, t) => n + t.chars!, 0))} of definitions
+      </small>
+    </div>
   );
 }
 

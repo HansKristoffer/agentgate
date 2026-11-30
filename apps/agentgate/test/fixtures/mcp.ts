@@ -1,8 +1,14 @@
 import { Server } from "@modelcontextprotocol/server";
 import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
 const server = new Server({ name: "fixture", version: "1" }, { capabilities: { tools: {} } });
+// `--large=<tool>` gives that tool a 10,000-character description.
+const large = process.argv.find((a) => a.startsWith("--large="))?.slice("--large=".length);
 server.setRequestHandler("tools/list", async () => ({
-  tools: ["cwd", "slow", "env"].map((name) => ({ name, inputSchema: { type: "object" as const } })),
+  tools: ["cwd", "slow", "env"].map((name) => ({
+    name,
+    ...(name === large && { description: "x".repeat(10_000) }),
+    inputSchema: { type: "object" as const },
+  })),
 }));
 server.setRequestHandler("tools/call", async (request, ctx) => {
   if (request.params.name === "env")
