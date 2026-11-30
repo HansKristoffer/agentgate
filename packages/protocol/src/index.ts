@@ -350,6 +350,8 @@ const sharedLoginSchema = z.object({
       }),
     )
     .optional(),
+  /** Infisical: the profile each repository's checkouts use on every machine, by project id. */
+  repos: z.record(z.string(), z.string()).optional(),
   from: z.string(),
   signedIn: z.boolean(),
   error: z.string().optional(),

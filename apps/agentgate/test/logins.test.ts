@@ -10,6 +10,7 @@ import {
   listLogins,
   setInfisicalIdentity,
   shareLogins,
+  bindInfisicalRepo,
   removeInfisicalProfile,
   signInInfisical,
   startInfisicalSignIn,
@@ -528,6 +529,52 @@ test("a repository bound to an Infisical profile on the sharing machine is bound
   on(homeA);
   await syncLogins(a);
   expect(bindings(homeA)).toEqual({ [mainA]: "me--globex" });
+});
+
+test("a repository bound to an Infisical profile from agentgate is bound on every machine and kept when sharing again", async () => {
+  const a = current(node("a")),
+    b = current(node("b")),
+    homeA = join(temp, "bind-a"),
+    homeB = join(temp, "bind-b");
+  on(homeA);
+  profilesOn(homeA);
+  const mainA = join(homeA, "code/globex");
+  checkout(a, "acme/globex", mainA);
+  await shareLogins(a, "infisical");
+  const repos = (s: Store) => (s.get("login", "infisical") as { repos?: object }).repos;
+
+  expect(() => bindInfisicalRepo(a, "acme/globex", "nobody")).toThrow("nobody is not a shared Infisical profile");
+  bindInfisicalRepo(a, "acme/globex", "work");
+  expect(listLogins(a)[0]!.repos).toEqual({ "acme/globex": "work" });
+  // The sharing machine keeps the binding when it reads its login again, and binds its own checkout.
+  await syncLogins(a);
+  expect(repos(a)).toEqual({ "acme/globex": "work" });
+  expect(bindings(homeA)[mainA]).toBe("work");
+
+  on(homeB);
+  const mainB = join(homeB, "src/globex");
+  checkout(b, "acme/globex", mainB);
+  sync(a, b);
+  await syncLogins(b);
+  expect(bindings(homeB)).toEqual({ [mainB]: "work" });
+
+  // The default again, chosen on another machine, unbinds it everywhere.
+  bindInfisicalRepo(b, "Acme/Globex", undefined);
+  await syncLogins(b);
+  expect(bindings(homeB)).toBeUndefined();
+  sync(b, a);
+  on(homeA);
+  await syncLogins(a);
+  expect(repos(a)).toBeUndefined();
+  expect(bindings(homeA)[mainA]).toBeUndefined();
+
+  // A repository the sharing machine binds with infisical profile bind follows that binding, so agentgate refuses another.
+  const configA = join(homeA, ".infisical/infisical-config.json");
+  const config = JSON.parse(readFileSync(configA, "utf8"));
+  writeFileSync(configA, JSON.stringify({ ...config, directoryProfiles: { [mainA]: "me--globex" } }));
+  await syncLogins(a);
+  expect(() => bindInfisicalRepo(a, "acme/globex", undefined)).toThrow("run infisical profile unbind in it first");
+  bindInfisicalRepo(a, "acme/globex", "me--globex");
 });
 
 test("a machine without gh reports it and signs in once gh is installed", async () => {

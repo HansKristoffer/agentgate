@@ -20,6 +20,11 @@ export interface ProjectOps {
   };
   "project rm": { input: { id: string }; result: { id: string } };
   "project mirroring": { input: { project: string; on: boolean }; result: { checkouts: string[] } };
+  /** Binds a repository's checkouts on every machine to a shared Infisical profile; null goes back to the default. */
+  "project infisical": {
+    input: { project: string; profile: string | null };
+    result: { project: string; profile: string | null };
+  };
   "project scan": { input: { dir: string }; result: { repos: { repo: string; path: string }[] } };
   "project tools": { input: { id: string }; result: ToolPreview[] };
   "project files add": { input: FilesTarget & { paths: string[] }; result: { project: string } };
