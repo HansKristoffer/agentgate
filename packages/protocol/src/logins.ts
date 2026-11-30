@@ -27,7 +27,7 @@ interface LoginKind<Id extends string> {
 const loginRecord = <Id extends string, Shape extends z.ZodRawShape>(id: Id, shape: Shape) =>
   z.object({ id: z.literal(id), from: z.string().min(1).max(512) }).extend(shape);
 /** Checks that each login's record carries its own id. */
-const defineLogins = <T extends { [Id in keyof T]: LoginKind<Id & string> }>(kinds: T) => kinds;
+const defineLogins = <const T extends { [Id in keyof T]: LoginKind<Id & string> }>(kinds: T) => kinds;
 
 /** An Infisical CLI keyring file name, which comes from another machine and becomes a file name there. */
 const keyringName = z
@@ -48,7 +48,8 @@ const parses = (check: (value: unknown) => boolean) => (text: string) => {
   }
 };
 /** An OpenCode credential or integration id, which goes on OpenCode's command line, so it can never read as a flag. */
-const opencodeId = z.string().regex(/^[A-Za-z0-9_][\w.:@-]{0,255}$/);
+export const OPENCODE_ID = /^[A-Za-z0-9_][\w.:@-]{0,255}$/;
+const opencodeId = z.string().regex(OPENCODE_ID);
 
 export const LOGIN_KINDS = defineLogins({
   github: {
@@ -172,14 +173,20 @@ export const LOGIN_KINDS = defineLogins({
 export type LoginId = keyof typeof LOGIN_KINDS;
 export const loginIds = Object.keys(LOGIN_KINDS) as [LoginId, ...LoginId[]];
 export const loginIdSchema = z.enum(loginIds);
-/** The logins `logins share` reads from this machine's own tools, in catalog order. */
-export const sharedLoginIds = loginIds.filter((id) => LOGIN_KINDS[id].shared);
-/** The logins a browser sign-in on the daemon's own machine renews. */
-export const signInLoginIds = loginIds.filter((id) => "signIn" in LOGIN_KINDS[id]);
-export type SignInLoginId = { [K in LoginId]: (typeof LOGIN_KINDS)[K] extends { signIn: true } ? K : never }[LoginId];
+/** The logins whose catalog entry has `Flag`. */
+type LoginIdWith<Flag> = { [K in LoginId]: (typeof LOGIN_KINDS)[K] extends Flag ? K : never }[LoginId];
+/** Read from this machine's own tools by `logins share`. */
+export type SharedLoginId = LoginIdWith<{ shared: true }>;
+/** Renewed by a browser sign-in on the daemon's own machine. */
+export type SignInLoginId = LoginIdWith<{ signIn: true }>;
+/** Refreshed by one holder for every machine. */
+export type HeldLoginId = LoginIdWith<{ held: true }>;
+export const isSharedLogin = (id: LoginId): id is SharedLoginId => LOGIN_KINDS[id].shared;
 export const isSignInLogin = (id: LoginId): id is SignInLoginId => "signIn" in LOGIN_KINDS[id];
-export type HeldLoginId = { [K in LoginId]: (typeof LOGIN_KINDS)[K] extends { held: true } ? K : never }[LoginId];
 export const isHeldLogin = (id: LoginId): id is HeldLoginId => "held" in LOGIN_KINDS[id];
+/** In catalog order, the order `logins share` reads them in. */
+export const sharedLoginIds = loginIds.filter(isSharedLogin);
+export const signInLoginIds = loginIds.filter(isSignInLogin);
 
 type RecordSchema = (typeof LOGIN_KINDS)[LoginId]["record"];
 /** A shared login as every node stores it (the `login` record kind). */

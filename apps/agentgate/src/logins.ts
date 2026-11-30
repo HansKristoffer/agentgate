@@ -5,10 +5,12 @@ import {
   sharedLoginIds,
   type LoginId,
   type HeldLoginId,
+  isSharedLogin,
   type LoginRecord,
+  type SharedLoginId,
   type SignInLoginId,
 } from "@agentgate/protocol";
-import { canRefresh, isHeld, reclaimHolder, refreshOwned, tokenHash, type HeldLogin } from "./credentials.ts";
+import { canRefresh, isHeld, reclaimHolder, refreshOwned, tokenHash } from "./credentials.ts";
 import { syncAll } from "./relay.ts";
 import { getErrorMessage } from "hanzio";
 import { nodesBelow, requireNodeProtocol, type Store } from "./store.ts";
@@ -37,7 +39,6 @@ export { bindCheckouts, bindInfisicalRepo, infisicalSite } from "./logins/infisi
 
 /** The node protocol that understands `login` records (see NODE_PROTOCOL in remote.ts). */
 export const LOGINS_PROTOCOL = 4;
-export const ANTIGRAVITY_PROTOCOL = LOGIN_KINDS.antigravity.since;
 
 /** Each login's adapter. Adding a login to LOGIN_KINDS without one here does not compile. */
 const ADAPTERS = {
@@ -55,19 +56,17 @@ const adapter = (id: LoginId) => ADAPTERS[id] as LoginAdapter<LoginId>;
 const hash = (l: Login) => new Bun.CryptoHasher("sha256").update(JSON.stringify(l)).digest("hex");
 
 /** This machine's login, or why it has none to share. */
-async function read(s: Store, id: LoginId): Promise<LoginRecord | string> {
+async function read(s: Store, id: SharedLoginId): Promise<LoginRecord | string> {
   const old = nodesBelow(s, LOGIN_KINDS[id].since);
   if (old.length) return `update agentgate on ${old.join(", ")} first`;
-  const own = adapter(id).read;
-  if (!own) throw new Error(`the ${LOGIN_KINDS[id].name} is entered, not shared`);
-  return own(s);
+  return ADAPTERS[id].read(s);
 }
 
 /** Share this machine's logins with every node. Logins this machine does not use are skipped, never shared. */
 export async function shareLogins(s: Store, only?: LoginId) {
   realHome("Sharing this machine's logins");
   requireNodeProtocol(s, LOGINS_PROTOCOL, "can't sync this login");
-  if (only && !LOGIN_KINDS[only].shared) {
+  if (only && !isSharedLogin(only)) {
     throw new Error("set the Infisical machine identity with agentgate logins identity");
   }
 
@@ -136,7 +135,7 @@ function publish(s: Store) {
 export async function syncLogins(s: Store) {
   for (const l of s.list("login")) {
     const own = adapter(l.id);
-    if (l.from === s.nodeId && own.read) {
+    if (l.from === s.nodeId && isSharedLogin(l.id)) {
       const current = await read(s, l.id);
       if (typeof current === "string") {
         setLoginState(s, l.id, { error: `${current}; other machines keep the last shared login` });
@@ -189,7 +188,7 @@ export async function refreshLogin(
   const valid = l.expiresAt === undefined || l.expiresAt > s.now();
   if (!force && !canRefresh(s, l) && !(requested && l.holder === s.nodeId) && valid) return;
   const refresh = ADAPTERS[id].refresh;
-  await refreshOwned(s, "login", id, (c) => refresh(c, s) as Promise<HeldLogin>, pull, force || requested);
+  await refreshOwned(s, "login", id, (c) => refresh(c, s), pull, force || requested);
 }
 
 /** One minute's round of every held login, as tickMcp does for MCP logins. `pull` hears from the other machines. */
@@ -213,8 +212,6 @@ export async function signInLogin(s: Store, id: SignInLoginId, o: SignInOptions 
   if (result?.skipped) throw new Error(result.skipped);
   return signedIn ?? result?.account ?? "";
 }
-export const signInInfisical = (s: Store, o: SignInOptions = {}) => signInLogin(s, "infisical", o);
-export const signInGcloud = (s: Store, o: SignInOptions = {}) => signInLogin(s, "gcloud", o);
 
 /** Delete an Infisical CLI profile here, which also revokes its session with Infisical, then share the profiles left
  * with every machine; they take the shared CLI config, so the profile leaves them too. */
@@ -231,8 +228,8 @@ let signingIn: { promise: Promise<string | undefined>; what: string } | undefine
  * tool's browser login answers on a fixed loopback port.
  */
 export function startSignIn(s: Store, id: SignInLoginId, o: Omit<SignInOptions, "terminal" | "url"> = {}) {
-  const name = id === "infisical" ? "Infisical" : LOGIN_KINDS[id].name;
-  const what = id === "infisical" ? (o.profile ?? name) : name;
+  const name = LOGIN_KINDS[id].name;
+  const what = o.profile ?? name;
   if (signingIn && signingIn.what !== what) {
     throw new Error(`a sign-in to ${signingIn.what} is still waiting for the browser; finish that first`);
   }
@@ -254,8 +251,6 @@ export function startSignIn(s: Store, id: SignInLoginId, o: Omit<SignInOptions, 
   signingIn = { promise, what };
   return promise;
 }
-export const startInfisicalSignIn = (s: Store, o: Omit<SignInOptions, "terminal" | "url"> = {}) =>
-  startSignIn(s, "infisical", o);
 
 /** Shared logins, whether this machine uses them, and the machines where they do not work. Never includes the secrets. */
 export function listLogins(s: Store) {

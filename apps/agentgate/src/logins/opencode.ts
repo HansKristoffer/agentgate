@@ -1,11 +1,9 @@
-import type { LoginRecord } from "@agentgate/protocol";
+import { OPENCODE_ID, type LoginRecord } from "@agentgate/protocol";
 import { getErrorMessage } from "hanzio";
 import { host } from "./host.ts";
 import { defineLogin } from "./kind.ts";
 
 type OpencodeKey = LoginRecord<"opencode">["credentials"][number];
-/** A credential or integration id goes on OpenCode's command line, so it can never read as a flag. */
-const OPENCODE_ID = /^[A-Za-z0-9_][\w.:@-]{0,255}$/;
 /**
  * The API keys OpenCode keeps on this machine (`opencode auth export`), sorted so an unchanged set hashes the same, or
  * undefined without OpenCode. OAuth logins stay behind: they refresh, and two machines refreshing one rotating token log

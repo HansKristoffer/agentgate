@@ -71,19 +71,18 @@ export const vercel = defineLogin("vercel", {
     if (vercelKeyring()) return VERCEL_KEYRING;
     const cli = vercelLogin();
     const shared = s.get("login", "vercel");
-    // The login agentgate holds stays until the CLI here has a login of its own again: `vercel login` writes a
-    // refresh token, which agentgate takes over (and stale strips from auth.json).
-    if (
-      shared?.id === "vercel" &&
-      shared.refreshToken &&
-      !(cli?.refreshToken && cli.refreshToken !== shared.refreshToken)
-    ) {
-      return { ...shared };
-    }
+    const held = shared?.id === "vercel" && shared.refreshToken ? shared : undefined;
+
+    // `vercel login` here writes a refresh token agentgate does not hold: a new login, which it takes over (and stale
+    // then strips from auth.json). Until then, the login it holds stays.
+    const newLogin = !!cli?.refreshToken && cli.refreshToken !== held?.refreshToken;
+    if (held && !newLogin) return { ...held };
     if (!cli) return "the Vercel CLI is not logged in (vercel login)";
+
     const whoami = async () => (await host.vercel(["whoami"]))?.out.split("\n").at(-1)?.trim().slice(0, 320);
     const known = shared?.id === "vercel" && shared.from === s.nodeId ? shared.account : undefined;
     const account = cli.cachedUser?.username || known || (await whoami()) || "";
+
     const { token, expiresAt, refreshToken } = cli;
     return {
       id: "vercel",
@@ -107,10 +106,12 @@ export const vercel = defineLogin("vercel", {
   stale(l, s) {
     if (vercelKeyring()) return false;
     const cli = vercelLogin();
-    // On the sharing machine, a refresh token read leaves auth.json at once. Elsewhere, a login of that machine's own
-    // (`vercel login` there) is left alone; an emptied or older file gets the shared token again.
-    if (l.from === s.nodeId) return !!cli?.refreshToken || (!!l.refreshToken && cli?.token !== l.token);
-    return !cli?.refreshToken && cli?.token !== l.token;
+    const behind = cli?.token !== l.token;
+    // On the sharing machine, a refresh token read leaves auth.json at once, and a held login's refreshed token goes in.
+    if (l.from === s.nodeId) return !!cli?.refreshToken || (!!l.refreshToken && behind);
+    // Elsewhere, a login of that machine's own (`vercel login` there) is left alone; an emptied or older file gets the
+    // shared token again.
+    return !cli?.refreshToken && behind;
   },
   async check(l, now) {
     if (l.needsLogin) {
@@ -128,7 +129,6 @@ export const vercel = defineLogin("vercel", {
     };
   },
   async refresh(l, s) {
-    if (!l.refreshToken) throw new Error("the shared Vercel login has no refresh token");
     const t = await tokenRequest(
       TOKEN_ENDPOINT,
       { client_id: CLIENT_ID, grant_type: "refresh_token", refresh_token: l.refreshToken },

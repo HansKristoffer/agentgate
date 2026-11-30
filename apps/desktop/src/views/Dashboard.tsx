@@ -74,7 +74,7 @@ export function Dashboard({
       </div>
       {issues.length > 0 && (
         <Panel title="Needs attention" detail="Items Agentgate can't resolve on its own">
-          {issues.map((p) => (
+          {issues.map(({ signIn, ...p }) => (
             <div className="item" key={p.key}>
               <div className="status-icon warning" aria-hidden="true">
                 <TriangleAlert size={16} />
@@ -83,14 +83,11 @@ export function Dashboard({
                 <strong>{p.title}</strong>
                 {p.detail && <small>{p.detail}</small>}
               </div>
-              {p.signIn && local ? (
+              {signIn && local ? (
                 // The CLI's browser login answers on the daemon's machine, which is this one.
                 <Button
                   size="sm"
-                  onPress={() => {
-                    const id = p.signIn!;
-                    void perform(() => signInTo(connection, id), signInStarted(id));
-                  }}
+                  onPress={() => void perform(() => signInTo(connection, signIn), signInStarted(signIn))}
                 >
                   Sign in
                 </Button>

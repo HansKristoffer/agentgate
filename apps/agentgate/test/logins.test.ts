@@ -12,9 +12,8 @@ import {
   shareLogins,
   bindInfisicalRepo,
   removeInfisicalProfile,
-  signInGcloud,
-  signInInfisical,
-  startInfisicalSignIn,
+  signInLogin,
+  startSignIn,
   syncLogins,
   tickLogins,
 } from "../src/logins.ts";
@@ -370,10 +369,10 @@ test("an expired Infisical profile is named where it fails, and signing in picks
     cliA.profiles = {};
     return { ok: true, out: "" };
   };
-  expect(await signInInfisical(a)).toBe("work");
+  expect(await signInLogin(a, "infisical")).toBe("work");
   expect(cliA.calls).toContainEqual(["login", "--profile", "work"]);
   expect((a.get("login", "infisical") as { sessions: Record<string, string> }).sessions.work).toBe("session-work-new");
-  await expect(signInInfisical(a, { profile: "nobody" })).rejects.toThrow("has no profile nobody");
+  await expect(signInLogin(a, "infisical", { profile: "nobody" })).rejects.toThrow("has no profile nobody");
 
   // A browser already signed in as another account finishes the login at once, and the CLI refuses to store it.
   host.infisical = async (args, o = {}) => {
@@ -383,7 +382,7 @@ test("an expired Infisical profile is named where it fails, and signing in picks
     );
     return { ok: false, out: "" };
   };
-  await expect(signInInfisical(a, { profile: "work" })).rejects.toThrow(
+  await expect(signInLogin(a, "infisical", { profile: "work" })).rejects.toThrow(
     "the browser is signed in to Infisical as me@example.com, not the account of profile work",
   );
 });
@@ -409,7 +408,7 @@ test("signing in to another Infisical account adds it as a new profile and share
   };
 
   // Nothing is shared yet: adding a sign-in is also the way to the first one.
-  expect(await signInInfisical(a, { profile: "client", add: true })).toBe("client");
+  expect(await signInLogin(a, "infisical", { profile: "client", add: true })).toBe("client");
   // A new profile has no instance yet, so it gets the default profile's instead of the CLI asking on a terminal.
   expect(cliA.calls).toContainEqual(["login", "--save-as", "client", "--domain", "https://eu.infisical.com/api"]);
   const login = a.get("login", "infisical") as { account: string; sessions: Record<string, string> };
@@ -417,8 +416,12 @@ test("signing in to another Infisical account adds it as a new profile and share
   expect(Object.keys(login.sessions)).toEqual(["me--acme", "me--globex", "work", "client"]);
   expect(listLogins(a)[0]!.profiles!.at(-1)).toEqual({ name: "client", email: "client@example.com" });
 
-  await expect(signInInfisical(a, { profile: "work", add: true })).rejects.toThrow("already has a profile work");
-  await expect(signInInfisical(a, { profile: "-x", add: true })).rejects.toThrow("name the new Infisical profile");
+  await expect(signInLogin(a, "infisical", { profile: "work", add: true })).rejects.toThrow(
+    "already has a profile work",
+  );
+  await expect(signInLogin(a, "infisical", { profile: "-x", add: true })).rejects.toThrow(
+    "name the new Infisical profile",
+  );
 });
 
 test("removing an Infisical profile deletes it here and shares the profiles left with every machine", async () => {
@@ -746,7 +749,7 @@ test("signing in to Infisical again shares the fresh session, after which every 
   };
 
   // The daemon answers with the browser address while the login waits for the browser.
-  expect(await startInfisicalSignIn(a)).toBe("https://eu.infisical.com/login?callback_port=4242");
+  expect(await startSignIn(a, "infisical")).toBe("https://eu.infisical.com/login?callback_port=4242");
   expect(cliA.calls).toContainEqual(["login", "--profile", "me@example.com"]);
   finish();
   // The share follows the finished login in the background.
@@ -776,7 +779,7 @@ test("signing in with an older Infisical CLI explains the required CLI upgrade b
     writeFileSync(join(home, "infisical-keyring/me@example.com"), "session-new");
     return { ok: true, out: "" };
   };
-  await expect(signInInfisical(a)).rejects.toThrow("update the Infisical CLI");
+  await expect(signInLogin(a, "infisical")).rejects.toThrow("update the Infisical CLI");
   expect(a.get("login", "infisical")).toMatchObject({ keyring: "session-old" });
 });
 
@@ -791,7 +794,7 @@ test("signing in to Infisical fails plainly when the CLI here has no login for t
     join(home, ".infisical/infisical-config.json"),
     JSON.stringify({ loggedInUserEmail: "other@example.com", vaultBackendType: "file" }),
   );
-  await expect(signInInfisical(a)).rejects.toThrow("has no login for me@example.com");
+  await expect(signInLogin(a, "infisical")).rejects.toThrow("has no login for me@example.com");
 });
 
 test("a GitHub token GitHub no longer accepts shows as not working", async () => {
@@ -1175,7 +1178,7 @@ test("gcloud's application-default login reaches every machine, shows when Googl
       writeFileSync(adcPath(homeA), adc("1//r2"));
       return { ok: true, out: "" };
     };
-    expect(await signInGcloud(a, { url: (u) => (opened = u) })).toBe("hk@example.com");
+    expect(await signInLogin(a, "gcloud", { url: (u) => (opened = u) })).toBe("hk@example.com");
     expect(opened).toBe("https://accounts.google.com/o/oauth2/auth?x=1");
     sync(a, b);
     on(homeB);

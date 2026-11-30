@@ -1,4 +1,4 @@
-import type { HeldLoginId, LoginId, LoginRecord, SignInLoginId } from "@agentgate/protocol";
+import type { HeldLoginId, LoginId, LoginRecord, SharedLoginId, SignInLoginId } from "@agentgate/protocol";
 import type { Store, Stored } from "../store.ts";
 
 /** A shared login as this node stores it. */
@@ -19,9 +19,6 @@ export type SignInOptions = {
 };
 
 interface Adapter<Id extends LoginId> {
-  /** On the machine sharing it: this machine's login as its record, or why it has none to share. Absent for a login
-   * the user enters instead (the Infisical machine identity). */
-  read?(s: Store): Promise<LoginRecord<Id> | string>;
   /** On every other machine: sign this machine in with the shared login. */
   apply(l: Login<Id>, s: Store): Promise<void> | void;
   /** Whether the login in place here works. */
@@ -39,6 +36,9 @@ interface Adapter<Id extends LoginId> {
  * the tool's browser login here, after which the login is shared again. It answers with what it signed in, when that
  * is more than the shared account (an Infisical profile). */
 export type LoginAdapter<Id extends LoginId> = Adapter<Id> &
+  /** On the machine sharing it: this machine's login as its record, or why it has none to share. A login the user
+   * enters instead (the Infisical machine identity) has none. */
+  (Id extends SharedLoginId ? { read(s: Store): Promise<LoginRecord<Id> | string> } : { read?: never }) &
   (Id extends SignInLoginId
     ? { signIn(s: Store, o: SignInOptions): Promise<string | undefined> }
     : { signIn?: never }) &
@@ -46,7 +46,8 @@ export type LoginAdapter<Id extends LoginId> = Adapter<Id> &
 
 /** A held login's refresh (LOGIN_KINDS `held`), run only by its holder (refreshLogin in logins.ts): the record with the
  * tokens the provider answered. A refresh token the provider refused throws InvalidGrant (credentials.ts). */
-type Refresh<Id extends LoginId> = (l: Login<Id>, s: Store) => Promise<LoginRecord<Id>>;
+type Held<T> = T & { refreshToken: string; holder: string };
+type Refresh<Id extends LoginId> = (l: Held<Login<Id>>, s: Store) => Promise<Held<LoginRecord<Id>>>;
 
 /** Types an adapter by its login, so `read` and `apply` see that login's own record. */
 export const defineLogin = <Id extends LoginId>(_id: Id, adapter: LoginAdapter<Id>) => adapter;
