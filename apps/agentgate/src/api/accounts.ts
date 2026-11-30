@@ -12,6 +12,7 @@ import {
   removeInfisicalProfile,
   setInfisicalIdentity,
   shareLogins,
+  startGcloudSignIn,
   startInfisicalSignIn,
 } from "../logins.ts";
 import { input, inputAsync, local, optionalJson, required, signal } from "./http.ts";
@@ -95,6 +96,13 @@ export function accounts(ctx: Ctx) {
       .parse(await optionalJson(c.req.raw));
     const url = await inputAsync(() => startInfisicalSignIn(s, { signal: ctx.abort.signal, ...f }));
     // On macOS the Infisical CLI opens the browser itself.
+    return c.json({ url, opened: process.platform === "darwin" });
+  });
+  // Like Infisical's: gcloud's browser login answers on this machine's loopback.
+  app.post("/logins/gcloud/signin", async (c) => {
+    local(c.env.listener);
+    const url = await inputAsync(() => startGcloudSignIn(s, { signal: ctx.abort.signal }));
+    // On macOS gcloud opens the browser itself.
     return c.json({ url, opened: process.platform === "darwin" });
   });
   // Runs this machine's Infisical CLI and shares its config, like signing in: loopback only.

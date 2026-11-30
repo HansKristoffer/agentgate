@@ -171,6 +171,14 @@ export function fakeT3(options: {
         ...api.settings,
       },
     }),
+    "server.getSettings": () => api.settings,
+    // Like T3 Code, a patch merges into the settings record by record; a project's script list is replaced whole.
+    "server.updateSettings": (p) => {
+      const patch = (p.patch ?? {}) as { projectScriptOverrides?: Record<string, unknown> };
+      const current = (api.settings.projectScriptOverrides ?? {}) as Record<string, unknown>;
+      api.settings.projectScriptOverrides = { ...current, ...patch.projectScriptOverrides };
+      return api.settings;
+    },
     "orchestration.getThreadProjection": (p) => {
       const t = threads.get(String(p.threadId));
       if (!t) throw { _tag: "OrchestrationV2ThreadNotFoundError", message: "thread not found" };

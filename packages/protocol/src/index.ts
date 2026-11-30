@@ -95,6 +95,9 @@ export const projectSchema = z.object({
   /** Global defaults only: the AGENTS.md every Claude Code and Codex session reads, on every machine (skill-links.ts).
    * Written only once every node runs node protocol 11, since older daemons drop it when they save the project. */
   agentsMd: z.string().max(MAX_AGENTS_MD).optional(),
+  /** The command T3 Code runs in each new worktree of this repository, on every machine (t3-scripts.ts). Written only
+   * once every node runs node protocol 15, since older daemons drop it when they save the project. */
+  setupScript: z.string().min(1).max(4096).optional(),
 });
 /** A virtual project's endpoint as the API shows it: no key material, plus the serving node's live state. */
 const remoteSummarySchema = z.object({
@@ -335,7 +338,15 @@ export interface Preset {
   args?: string[];
   note?: string;
 }
-export const loginIdSchema = z.enum(["github", "infisical", "infisical-identity", "opencode", "antigravity"]);
+export const loginIdSchema = z.enum([
+  "github",
+  "infisical",
+  "infisical-identity",
+  "opencode",
+  "antigravity",
+  "vercel",
+  "gcloud",
+]);
 const sharedLoginSchema = z.object({
   id: loginIdSchema,
   account: z.string(),

@@ -26,8 +26,9 @@ import { nodesBelow, requireNodeProtocol, sent, type Data, type Project, type St
  * (checkout-files.ts), 7 the health dashboard setting on node records, since removed, 8 and 9 the software factory, since
  * removed, 10 the `opencode` login (logins.ts), 11 the global AGENTS.md on Global defaults (agents-md.ts), 12 the
  * `antigravity` login (logins.ts), 13 every Infisical CLI profile in the `infisical` login (logins.ts), 14 `shellVar`
- * records (shell-vars.ts). A feature waits until every node reports its protocol. */
-export const NODE_PROTOCOL = 14;
+ * records (shell-vars.ts), 15 the `vercel` and `gcloud` logins (logins.ts), `setupScript` on project records
+ * (t3-scripts.ts). A feature waits until every node reports its protocol. */
+export const NODE_PROTOCOL = 15;
 const REMOTE_PROTOCOL = 2;
 
 type Remote = NonNullable<Project["remote"]>;

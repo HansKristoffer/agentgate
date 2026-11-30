@@ -522,3 +522,37 @@ test("a SQLite write that fails says which write, which database and what the di
   expect(error?.message).toMatch(/GiB free in .*GiB free in /);
   expect(error?.message).not.toContain("xxxx");
 });
+
+test("a worktree made in a registered checkout gets the repository's files once, without buncargo", () => {
+  const a = node("a");
+  fixtureStore(join(a.root, KEY), { ".env": { data: "STORE=1\n", updatedAt: "2026-10-01T00:00:00.000Z" } });
+  const f = files(a);
+  f.sync();
+  const main = tmp();
+  sh(main, "init", "-b", "main");
+  writeFileSync(join(main, ".gitignore"), ".env\ncore/.env\n");
+  sh(main, "add", "-A");
+  sh(main, "commit", "-m", "init");
+  writeFileSync(join(main, ".env"), "MINE=1\n");
+  a.s.setLocal("checkouts", JSON.stringify({ [main]: "bliss-budget/budget-app" }));
+  f.sync();
+  expect(readFileSync(join(main, ".env"), "utf8")).toBe("MINE=1\n");
+
+  // T3 Code makes a worktree outside the checkout, as it does under ~/.t3/worktrees.
+  const wt = join(tmp(), "feature");
+  sh(main, "worktree", "add", "-b", "feature", wt);
+  f.sync();
+  expect(readFileSync(join(wt, ".env"), "utf8")).toBe("STORE=1\n");
+
+  // A file deleted there stays deleted; a file the repository gains later still arrives.
+  rmSync(join(wt, ".env"));
+  fixtureStore(join(a.root, KEY), {
+    ".env": { data: "STORE=1\n", updatedAt: "2026-10-01T00:00:00.000Z" },
+    "core/.env": { data: "PORT=8085\n", updatedAt: "2026-10-02T00:00:00.000Z" },
+  });
+  f.sync();
+  expect(existsSync(join(wt, ".env"))).toBe(false);
+  expect(readFileSync(join(wt, "core/.env"), "utf8")).toBe("PORT=8085\n");
+  expect(readFileSync(join(main, "core/.env"), "utf8")).toBe("PORT=8085\n");
+  expect(readFileSync(join(main, ".env"), "utf8")).toBe("MINE=1\n");
+});

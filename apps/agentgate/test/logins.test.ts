@@ -12,6 +12,7 @@ import {
   shareLogins,
   bindInfisicalRepo,
   removeInfisicalProfile,
+  signInGcloud,
   signInInfisical,
   startInfisicalSignIn,
   syncLogins,
@@ -143,6 +144,8 @@ test("a machine without gh or Infisical shares nothing", async () => {
     { id: "infisical", skipped: "the Infisical CLI is not logged in" },
     { id: "opencode", skipped: "update agentgate on a, b first" },
     { id: "antigravity", skipped: "update agentgate on a, b first" },
+    { id: "vercel", skipped: "update agentgate on a, b first" },
+    { id: "gcloud", skipped: "update agentgate on a, b first" },
   ]);
   expect(a.list("login")).toEqual([]);
   // Infisical in the system keychain cannot be read; the user is told how to move it.
@@ -959,4 +962,160 @@ test("a server where agy cannot be installed says how to install it", async () =
   expect(listLogins(b)[0]!.error).toStartWith("installing the Antigravity CLI failed");
   expect(existsSync(join(temp, "agy-e/.gemini"))).toBe(false);
   host.platform = original.platform;
+});
+
+const protocol15 = (...stores: Store[]) => {
+  for (const s of stores) for (const id of ["a", "b", "c"]) s.put("node", id, { id, protocol: 15 });
+};
+
+test("Vercel's access token reaches every machine without its refresh token, and the sharing Mac renews it", async () => {
+  const a = node("a"),
+    b = node("b");
+  protocol15(a, b);
+  const homeA = join(temp, "vercel-a"),
+    homeB = join(temp, "vercel-b");
+  const macAuth = join(homeA, "Library/Application Support/com.vercel.cli/auth.json");
+  const now = Math.floor(a.now() / 1000);
+  const saved = (token: string, expiresAt: number) => {
+    mkdirSync(join(macAuth, ".."), { recursive: true });
+    writeFileSync(
+      macAuth,
+      JSON.stringify({ token, expiresAt, refreshToken: `r-${token}`, cachedUser: { username: "kp" } }),
+    );
+  };
+  const whoami: string[] = [];
+  host.vercel = async () => {
+    whoami.push(host.home);
+    // Like the CLI: an access token about to expire is refreshed into auth.json.
+    if (host.home === homeA) saved("t2", now + 7200);
+    return { ok: true, out: "kp" };
+  };
+
+  on(homeA);
+  host.platform = "darwin";
+  expect((await shareLogins(a, "vercel"))[0]!.skipped).toBe("the Vercel CLI is not logged in (vercel login)");
+  saved("t1", now + 7200);
+  expect((await shareLogins(a, "vercel"))[0]).toEqual({ id: "vercel", account: "kp" });
+  expect(a.get("login", "vercel")).toMatchObject({ token: "t1", expiresAt: now + 7200 });
+  expect(JSON.stringify(a.get("login", "vercel"))).not.toContain("r-t1");
+  expect(whoami).toEqual([]);
+
+  // A Linux server gets an auth.json the CLI reads there, which it can never refresh.
+  sync(a, b);
+  on(homeB);
+  host.platform = "linux";
+  await syncLogins(b);
+  const file = join(homeB, ".local/share/com.vercel.cli/auth.json");
+  expect(JSON.parse(readFileSync(file, "utf8"))).toMatchObject({ token: "t1", expiresAt: now + 7200 });
+  expect(readFileSync(file, "utf8")).not.toContain("refreshToken");
+  expect(listLogins(b)[0]).toMatchObject({ id: "vercel", signedIn: true });
+  // The CLI empties auth.json once the token has expired; the shared token is written again.
+  writeFileSync(file, "{}");
+  await syncLogins(b);
+  expect(JSON.parse(readFileSync(file, "utf8")).token).toBe("t1");
+
+  // Near its expiry the sharing Mac's own CLI renews it, and the new token goes out.
+  on(homeA);
+  host.platform = "darwin";
+  saved("t1", now + 60);
+  await syncLogins(a);
+  expect(whoami).toEqual([homeA]);
+  expect(a.get("login", "vercel")).toMatchObject({ token: "t2", expiresAt: now + 7200 });
+  sync(a, b);
+  on(homeB);
+  host.platform = "linux";
+  await syncLogins(b);
+  expect(JSON.parse(readFileSync(file, "utf8")).token).toBe("t2");
+
+  // While the sharing Mac sleeps, the token lapses on the server, which says so and never renews it itself.
+  b.put("login", "vercel", { ...b.get("login", "vercel")!, token: "t3", expiresAt: now - 60 } as never);
+  await syncLogins(b);
+  expect(whoami).toEqual([homeA]);
+  expect(listLogins(b)[0]!.problems[0]!.problem).toBe("the shared Vercel token expired; a renews it once it is online");
+  // The Mac wakes with an expired token: its CLI renews it at once.
+  on(homeA);
+  host.platform = "darwin";
+  saved("t1", now - 3600);
+  await syncLogins(a);
+  expect(whoami).toEqual([homeA, homeA]);
+  expect(a.get("login", "vercel")).toMatchObject({ token: "t2", expiresAt: now + 7200 });
+
+  // A Vercel CLI that keeps its login in the keyring cannot be shared.
+  writeFileSync(join(macAuth, "../config.json"), JSON.stringify({ credStorage: "keyring" }));
+  on(homeA);
+  host.platform = "darwin";
+  expect((await shareLogins(a, "vercel"))[0]!.skipped).toContain('"credStorage": "file"');
+  host.platform = original.platform;
+});
+
+test("gcloud's application-default login reaches every machine, shows when Google ends it, and signing in shares a new one", async () => {
+  const a = node("a"),
+    b = node("b");
+  protocol15(a, b);
+  const homeA = join(temp, "gcloud-a"),
+    homeB = join(temp, "gcloud-b");
+  const adcPath = (home: string) => join(home, ".config/gcloud/application_default_credentials.json");
+  const adc = (refresh: string) =>
+    JSON.stringify({
+      type: "authorized_user",
+      client_id: "cid",
+      client_secret: "csecret",
+      refresh_token: refresh,
+      account: "",
+      universe_domain: "googleapis.com",
+    });
+  const revoked = new Set<string>();
+  const before = globalThis.fetch;
+  globalThis.fetch = (async (url: string, init?: RequestInit) => {
+    if (String(url).includes("oauth2.googleapis.com")) {
+      const refresh = new URLSearchParams(String(init?.body)).get("refresh_token")!;
+      return revoked.has(refresh)
+        ? new Response(JSON.stringify({ error: "invalid_grant" }), { status: 400 })
+        : new Response(JSON.stringify({ access_token: `ya29.${refresh}` }));
+    }
+    return new Response(JSON.stringify({ email: "hk@example.com" }));
+  }) as unknown as typeof fetch;
+  try {
+    on(homeA);
+    expect((await shareLogins(a, "gcloud"))[0]!.skipped).toContain("gcloud auth application-default login");
+    mkdirSync(join(adcPath(homeA), ".."), { recursive: true });
+    writeFileSync(adcPath(homeA), adc("1//r1"));
+    expect((await shareLogins(a, "gcloud"))[0]).toEqual({ id: "gcloud", account: "hk@example.com" });
+
+    // Another machine's own ADC file is kept aside the first time.
+    mkdirSync(join(adcPath(homeB), ".."), { recursive: true });
+    writeFileSync(adcPath(homeB), adc("1//mine"));
+    sync(a, b);
+    on(homeB);
+    await syncLogins(b);
+    expect(readFileSync(adcPath(homeB), "utf8")).toBe(adc("1//r1"));
+    expect(readFileSync(`${adcPath(homeB)}.before-agentgate`, "utf8")).toBe(adc("1//mine"));
+    expect(listLogins(b)[0]).toMatchObject({ id: "gcloud", signedIn: true, problems: [] });
+
+    // Google ends the session: every machine says so and how to fix it.
+    revoked.add("1//r1");
+    await syncLogins(b);
+    sync(b, a);
+    expect(listLogins(a)[0]!.problems[0]).toMatchObject({ node: "b" });
+    expect(listLogins(a)[0]!.problems[0]!.problem).toContain("agentgate logins signin gcloud");
+
+    // Signing in again runs gcloud's browser login here and shares the new login.
+    on(homeA);
+    let opened: string | undefined;
+    host.gcloud = async (args, o) => {
+      expect(args).toEqual(["auth", "application-default", "login"]);
+      o?.stderr?.("Your browser has been opened to visit:\n\n    https://accounts.google.com/o/oauth2/auth?x=1\n");
+      writeFileSync(adcPath(homeA), adc("1//r2"));
+      return { ok: true, out: "" };
+    };
+    expect(await signInGcloud(a, { url: (u) => (opened = u) })).toBe("hk@example.com");
+    expect(opened).toBe("https://accounts.google.com/o/oauth2/auth?x=1");
+    sync(a, b);
+    on(homeB);
+    await syncLogins(b);
+    expect(readFileSync(adcPath(homeB), "utf8")).toBe(adc("1//r2"));
+    expect(listLogins(b)[0]!.problems).toEqual([]);
+  } finally {
+    globalThis.fetch = before;
+  }
 });

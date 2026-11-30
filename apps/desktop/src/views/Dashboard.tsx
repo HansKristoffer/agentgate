@@ -5,7 +5,7 @@ import { AccountQuota } from "../features/proxy/AccountQuota.tsx";
 import { TokenCalendar } from "../features/proxy/TokenCalendar.tsx";
 import { TokenUsage } from "../features/proxy/TokenUsage.tsx";
 import type { ViewProps } from "../types.ts";
-import { INFISICAL_SIGNIN_STARTED, signInToInfisical } from "../api.ts";
+import { GCLOUD_SIGNIN_STARTED, INFISICAL_SIGNIN_STARTED, signInToGcloud, signInToInfisical } from "../api.ts";
 import { accountProblem, problems, type Page } from "@agentgate/protocol/attention";
 import { providerName, toolName } from "./utils.ts";
 
@@ -87,7 +87,11 @@ export function Dashboard({
                 // The CLI's browser login answers on the daemon's machine, which is this one.
                 <Button
                   size="sm"
-                  onPress={() => void perform(() => signInToInfisical(connection), INFISICAL_SIGNIN_STARTED)}
+                  onPress={() =>
+                    void (p.signIn === "gcloud"
+                      ? perform(() => signInToGcloud(connection), GCLOUD_SIGNIN_STARTED)
+                      : perform(() => signInToInfisical(connection), INFISICAL_SIGNIN_STARTED))
+                  }
                 >
                   Sign in
                 </Button>

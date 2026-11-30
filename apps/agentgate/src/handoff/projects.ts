@@ -6,6 +6,7 @@ import { canonicalProject, parseRemote, scanRepos } from "../mcp/gateway.ts";
 import { z } from "zod";
 import { defineLocal } from "../local-state.ts";
 import { registeredCheckouts } from "../skill-links.ts";
+import { syncSetupScripts } from "../t3-scripts.ts";
 import { run } from "./code.ts";
 import type { Handoffs } from "./jobs.ts";
 import { T3PermissionError, t3Client, t3Local, t3State, type T3 } from "./t3.ts";
@@ -26,6 +27,8 @@ const OLD_KNOWN = defineLocal("t3:knownRepos", z.string());
 /** Clones this node started, as lowercase `owner/repo` → destination. Whatever arrives there counts, even when its
  * origin names another repository: GitHub redirects a renamed one, so a clone of `old/name` checks out `new/name`. */
 const CLONES = defineLocal("t3:clones", z.record(z.string(), z.string()));
+/** Set while this node's T3 Code may hold a setup script agentgate wrote, so a removed command is taken out again. */
+const SETUP = defineLocal("t3:setupScripts", z.literal(true));
 
 /** T3 projects on this node, with the GitHub `owner/repo` and origin URL of those whose checkout has one. */
 async function t3Projects(t3: T3) {
@@ -77,7 +80,20 @@ export async function syncT3Projects(h: Handoffs) {
   const fresh = here.filter((p) => !isRegistered(p.project.workspaceRoot, p.repo));
   if (fresh.length) h.register(fresh.map((p) => ({ path: p.project.workspaceRoot, project: p.repo })));
 
-  if (!s.settings().t3ProjectSync) return report([]);
+  // Repositories' setup commands go into this T3 Code's settings, whatever the project sync setting.
+  const setupErrors: string[] = [];
+  const withSetup = here.some((p) => s.get("project", canonicalProject(s, p.repo))?.setupScript);
+  if (withSetup || SETUP.get(s)) {
+    try {
+      const projects = here.map((p) => ({ repo: p.repo, id: p.project.id }));
+      await t3.rpc((call) => syncSetupScripts(s, call, projects));
+      if (!!SETUP.get(s) !== withSetup) SETUP.set(s, undefined, withSetup || undefined);
+    } catch (e) {
+      setupErrors.push(`setup commands: ${getErrorMessage(e)}`);
+    }
+  }
+
+  if (!s.settings().t3ProjectSync) return report(setupErrors);
   OLD_KNOWN.set(s, undefined, undefined);
   const known = new Set(KNOWN.get(s));
   const remember = (repo: string) => {
@@ -155,7 +171,7 @@ export async function syncT3Projects(h: Handoffs) {
   }
 
   const messages = [...errors].map(([message, repos]) => `${repos.join(", ")}: ${message}`);
-  report([...(denied ? [denied] : []), ...messages]);
+  report([...setupErrors, ...(denied ? [denied] : []), ...messages]);
 }
 
 /** This node's main checkouts by lowercase `owner/repo`: registered ones, then clones in the clone folder. */

@@ -79,7 +79,7 @@ test("needs attention lists what the user must fix and leaves out what clears on
   ]);
   expect(found.at(-1)).toMatchObject({
     detail: "me@example.com: the Infisical session expired on 2026-10-27",
-    signIn: true,
+    signIn: "infisical",
   });
 });
 
@@ -130,7 +130,7 @@ test("an Infisical login with profiles names the profiles that need a sign-in", 
       },
     ],
   });
-  expect(found).toMatchObject({ detail: "work, acme need a new sign-in", signIn: true });
+  expect(found).toMatchObject({ detail: "work, acme need a new sign-in", signIn: "infisical" });
 });
 
 test("agentgate status prints each problem on one line, and nothing when all is well", () => {

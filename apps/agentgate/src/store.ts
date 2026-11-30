@@ -167,7 +167,8 @@ export const schemas = {
   project: projectSchema,
   node: nodeSchema,
   setting: settingsSchema,
-  /** A GitHub, Infisical or Antigravity CLI login, an Infisical machine identity, or OpenCode's API keys, shared with every node (logins.ts). */
+  /** A GitHub, Infisical, Antigravity or Vercel CLI login, gcloud's application-default credentials, an Infisical machine
+   * identity, or OpenCode's API keys, shared with every node (logins.ts). */
   login: z.discriminatedUnion("id", [
     z.object({
       id: z.literal(loginIdSchema.enum.github),
@@ -239,6 +240,31 @@ export const schemas = {
       account: z.string().max(320),
       refreshToken: z.string().min(1).max(4096),
       authMethod: z.string().max(64),
+    }),
+    /** The Vercel CLI's access token, without its refresh token, which only the sharing node uses; `expiresAt` is in
+     * seconds, absent for a token that does not expire. */
+    z.object({
+      id: z.literal(loginIdSchema.enum.vercel),
+      from: id,
+      account: z.string().max(320),
+      token: z.string().min(1).max(4096),
+      expiresAt: z.number().int().positive().optional(),
+    }),
+    /** gcloud's application-default credentials file, as JSON text; `account` is its Google account when known. */
+    z.object({
+      id: z.literal(loginIdSchema.enum.gcloud),
+      from: id,
+      account: z.string().max(320),
+      credentials: z
+        .string()
+        .max(16 * 1024)
+        .refine((c) => {
+          try {
+            return JSON.parse(c)?.type === "authorized_user";
+          } catch {
+            return false;
+          }
+        }),
     }),
   ]),
   /** One node's hourly token totals for one UTC day, `<node>:<YYYY-MM-DD>`, written only by that node (llm/token-history.ts). */

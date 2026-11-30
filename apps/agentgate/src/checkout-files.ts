@@ -25,7 +25,7 @@ import { defineLocal } from "./local-state.ts";
 import { canonicalProject } from "./mcp/gateway.ts";
 import { CONFIG_DIR, DEV, nodesBelow, sqliteDetail, timerSync, type Store, type Stored } from "./store.ts";
 import { killGroup } from "./runtime.ts";
-import { registeredCheckouts } from "./skill-links.ts";
+import { checkoutTrees, registeredCheckouts } from "./skill-links.ts";
 
 /** Checkout files (docs/internals/checkout-files.md): buncargo's per-machine file store of a repository's gitignored
  * files, carried between machines on the synced `project` record. Buncargo owns what happens inside a checkout; this
@@ -308,6 +308,8 @@ function dbWrite<T>(s: Store, what: string, fn: () => T): T {
  * deleted here. Node-local. */
 const baseLocal = defineLocal("checkoutFiles:base:", z.array(checkoutFileSchema));
 const createdLocal = defineLocal("checkoutFiles:checkouts", z.record(z.string(), z.string()));
+/** Per checkout or worktree path, the store files it was given or already had (fillTrees). Node-local. */
+const filledLocal = defineLocal("checkoutFiles:filled", z.record(z.string(), z.array(z.string())));
 
 /** Bring one repository's store and record together. Returns whether the store changed. Throws StoreBusy to retry. */
 export function reconcile(s: Store, root: string, key: string): boolean {
@@ -437,6 +439,33 @@ export class CheckoutFiles {
         if (!(e instanceof StoreBusy)) console.error(`checkout files: ${key}: ${getErrorMessage(e)}`);
       }
     }
+    this.fillTrees(root);
+  }
+
+  /** Every checkout and worktree of a repository this node registered, such as a worktree T3 Code just made, gets each
+   * of the repository's files it has not had yet, once: one it has is never replaced, and one deleted there stays
+   * deleted. */
+  private fillTrees(root: string) {
+    const filled = filledLocal.get(this.s) ?? {};
+    const next: Record<string, string[]> = {};
+    for (const { project, trees } of checkoutTrees(this.s)) {
+      const id = canonicalProject(this.s, project);
+      const key = this.s.get("project", id)?.files?.length ? keyForProject(id) : undefined;
+      const store = key ? readStore(join(root, key)) : undefined;
+      const paths = [...(store?.files ?? [])].filter(([, f]) => !f.machine).map(([path]) => path);
+      for (const tree of trees) {
+        const had = filled[tree] ?? [];
+        const fresh = paths.filter((path) => !had.includes(path));
+        if (had.length || fresh.length) next[tree] = [...had, ...fresh].sort();
+        if (!fresh.length) continue;
+        void fillCheckout(root, tree, key!, fresh).catch((e) =>
+          console.error(`checkout files: ${tree}: ${getErrorMessage(e)}`),
+        );
+      }
+    }
+    if (JSON.stringify(next) !== JSON.stringify(filled)) {
+      filledLocal.set(this.s, undefined, Object.keys(next).length ? next : undefined);
+    }
   }
 
   private fill(key: string) {
@@ -523,15 +552,16 @@ async function buncargo(root: string, cwd: string, args: string[]): Promise<stri
   return out;
 }
 
-/** The store's files into a checkout: buncargo's pull where the checkout uses it, else each missing file, never
- * overwriting one. */
-export async function fillCheckout(root: string, cwd: string, key: string) {
+/** The store's files into a checkout: buncargo's pull where the checkout uses it, else each missing file (of `only`,
+ * when given), never overwriting one. */
+export async function fillCheckout(root: string, cwd: string, key: string, only?: readonly string[]) {
   if (usesBuncargo(cwd)) {
     await buncargo(root, cwd, ["files", "pull"]);
     return;
   }
   for (const [path, f] of readStore(join(root, key)).files) {
     const target = join(cwd, path);
+    if (only && !only.includes(path)) continue;
     if (f.machine || !f.data || lstatSync(target, { throwIfNoEntry: false })) continue;
     mkdirSync(dirname(target), { recursive: true });
     writeFileSync(target, f.data, { mode: 0o600, flag: "wx" });

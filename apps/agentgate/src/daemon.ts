@@ -293,6 +293,8 @@ export function app(ctx: Ctx) {
       .strict()
       .parse(await jsonInput(c.req.raw));
     const checkout = ctx.skills.register(f.path, f.project) ?? null;
+    // A new worktree, which T3 Code may have made just now, gets its repository's synced files.
+    ctx.files.soon();
     // A new worktree gets its repository's Infisical profile before the session runs the CLI there.
     try {
       if (!DEV) bindCheckouts(s);

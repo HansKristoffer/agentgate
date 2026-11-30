@@ -25,6 +25,11 @@ export interface ProjectOps {
     input: { project: string; profile: string | null };
     result: { project: string; profile: string | null };
   };
+  /** Sets the command T3 Code runs in each new worktree of a repository, on every machine; null removes it. */
+  "project setup": {
+    input: { project: string; command: string | null };
+    result: { project: string; command: string | null };
+  };
   "project scan": { input: { dir: string }; result: { repos: { repo: string; path: string }[] } };
   "project tools": { input: { id: string }; result: ToolPreview[] };
   "project files add": { input: FilesTarget & { paths: string[] }; result: { project: string } };
