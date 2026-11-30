@@ -1,5 +1,6 @@
 import {
   auth,
+  RegistrationRejectedError,
   type OAuthClientInformationMixed,
   type OAuthClientMetadata,
   type OAuthClientProvider,
@@ -248,8 +249,27 @@ export async function startLogin(s: Store, id: string, callbackUrl: string): Pro
   const result = await auth(provider, {
     serverUrl: resolve(inst).url!,
     fetchFn: (url, init) => fetchHeaders(url, { ...init, signal }),
+  }).catch((e) => {
+    s.log("mcp", id, "", 0, 0, `sign-in failed: ${errorName(e)}`);
+    throw new Error(signInFailure(id, e));
   });
   return result === "REDIRECT" ? provider.authUrl : undefined;
+}
+
+/** The error's class and code: its message can quote the server's URL, and with it a credential in the query. */
+const errorName = (e: unknown) =>
+  e instanceof Error ? `${e.name}${"code" in e && typeof e.code === "string" ? ` ${e.code}` : ""}` : "error";
+
+/** Why a sign-in could not start, in words that hold none of the error's text. */
+function signInFailure(id: string, e: unknown) {
+  if (e instanceof RegistrationRejectedError)
+    return `${id} does not let agentgate register for a sign-in. If it takes an API key, add it as a header.`;
+  // fetch could not reach it (refused, unknown host: a TypeError with a code) or the deadline passed.
+  const unreachable =
+    e instanceof Unavailable ||
+    (e instanceof Error && (e.name === "TimeoutError" || (e instanceof TypeError && "code" in e)));
+  if (unreachable) return `Could not reach ${id}. Check that the server is running and its URL is right.`;
+  return `${id} did not start a sign-in. If it takes an API key, add it as a header.`;
 }
 
 export async function finishLogin(s: Store, state: string, code: string, iss?: string): Promise<string> {
