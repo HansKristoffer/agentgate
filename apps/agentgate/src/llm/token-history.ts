@@ -1,5 +1,6 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { LOGIN_KINDS } from "@agentgate/protocol";
 import { groupBy, typedEntries } from "hanzio";
 import {
   antigravityMtime,
@@ -12,7 +13,6 @@ import {
 } from "llm-usage-extraction";
 import { z } from "zod";
 import { defineLocal } from "../local-state.ts";
-import { ANTIGRAVITY_PROTOCOL } from "../logins.ts";
 import { CLAUDE_DIR, CODEX_DIR, PRIMARY_CLAUDE_DIR, PRIMARY_CODEX_DIR } from "../setup.ts";
 import { nodesBelow, parseData, type Data, type Rec, type Store } from "../store.ts";
 import type { Tokens } from "./telemetry.ts";
@@ -220,7 +220,7 @@ export function publishTokens(s: Store) {
   if (!s.has("node", s.nodeId) || nodesBelow(s, TOKENS_PROTOCOL).length) return;
   // and rejects a record with Antigravity's rows, which therefore wait. The first round with every node on a version
   // that knows them sends the whole history with them.
-  const antigravity = !nodesBelow(s, ANTIGRAVITY_PROTOCOL).length;
+  const antigravity = !nodesBelow(s, LOGIN_KINDS.antigravity.since).length;
   if (antigravity && !s.local("tokens:antigravityPublished")) {
     s.setLocal("tokens:published", undefined);
     s.setLocal("tokens:antigravityPublished", "1");

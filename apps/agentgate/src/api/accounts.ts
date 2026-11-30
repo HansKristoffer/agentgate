@@ -1,4 +1,4 @@
-import { failureSchema, loginIdSchema, modelIdSchema, providerSchema } from "@agentgate/protocol";
+import { failureSchema, isSignInLogin, loginIdSchema, modelIdSchema, providerSchema } from "@agentgate/protocol";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
@@ -12,8 +12,7 @@ import {
   removeInfisicalProfile,
   setInfisicalIdentity,
   shareLogins,
-  startGcloudSignIn,
-  startInfisicalSignIn,
+  startSignIn,
 } from "../logins.ts";
 import { input, inputAsync, local, optionalJson, required, signal } from "./http.ts";
 
@@ -87,22 +86,17 @@ export function accounts(ctx: Ctx) {
       .parse(await json(c.req.raw));
     return c.json({ results: await inputAsync(() => shareLogins(s, f.id)) });
   });
-  // The browser login answers on this machine's loopback, so it signs in where the app's browser is: loopback only.
-  app.post("/logins/infisical/signin", async (c) => {
+  // A tool's browser login answers on this machine's loopback, so it signs in where the app's browser is: loopback only.
+  app.post("/logins/:id/signin", async (c) => {
     local(c.env.listener);
+    const id = loginIdSchema.parse(c.req.param("id"));
+    if (!isSignInLogin(id)) throw new HTTPException(400, { message: `${id} has no browser sign-in` });
     const f = z
       .object({ profile: z.string().min(1).max(320).optional(), add: z.boolean().optional() })
       .strict()
       .parse(await optionalJson(c.req.raw));
-    const url = await inputAsync(() => startInfisicalSignIn(s, { signal: ctx.abort.signal, ...f }));
-    // On macOS the Infisical CLI opens the browser itself.
-    return c.json({ url, opened: process.platform === "darwin" });
-  });
-  // Like Infisical's: gcloud's browser login answers on this machine's loopback.
-  app.post("/logins/gcloud/signin", async (c) => {
-    local(c.env.listener);
-    const url = await inputAsync(() => startGcloudSignIn(s, { signal: ctx.abort.signal }));
-    // On macOS gcloud opens the browser itself.
+    const url = await inputAsync(() => startSignIn(s, id, { signal: ctx.abort.signal, ...f }));
+    // On macOS the CLI opens the browser itself.
     return c.json({ url, opened: process.platform === "darwin" });
   });
   // Runs this machine's Infisical CLI and shares its config, like signing in: loopback only.

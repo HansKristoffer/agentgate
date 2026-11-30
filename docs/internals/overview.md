@@ -95,6 +95,12 @@ two minutes awake (`awakeFor`). A refused refresh token is never sent again, and
 only once every machine answered or this one has been awake two minutes, since another may hold the newer copy. A local lease stops the CLI and daemon on one machine from
 refreshing at once. During a network partition two nodes can still race; that is accepted, not solved.
 
+The same holds for a shared login whose refresh token rotates (LOGIN_KINDS `held` in `packages/protocol`, so far
+Vercel's): the login record carries the holder and the refresh token, and every machine's own tool gets the access token
+alone, since a tool that refreshed by itself would revoke the holder's token. A login whose token does not rotate
+(gcloud's application-default credentials, agy's Google login) is plainly copied, and each machine refreshes its own
+access token.
+
 ## Proxy
 
 The proxy picks an account by quota, policy and pin (`llm/routing.ts`, `llm/pool.ts`) and moves on when

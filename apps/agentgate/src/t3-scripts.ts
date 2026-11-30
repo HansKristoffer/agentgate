@@ -1,6 +1,7 @@
 import { projectSchema } from "@agentgate/protocol";
 import { z } from "zod";
 import type { Call } from "./handoff/t3.ts";
+import { defineLocal } from "./local-state.ts";
 import { canonicalProject } from "./mcp/gateway.ts";
 import { requireNodeProtocol, type Store } from "./store.ts";
 
@@ -21,7 +22,10 @@ export function setSetupScript(s: Store, project: string, command: string | unde
 /** T3 Code runs the first of a project's scripts marked `runOnWorktreeCreate` when it creates a worktree, so this one
  * goes first in the project's own script list. */
 const SCRIPT_ID = "agentgate-setup";
-const script = z.object({ id: z.string() }).passthrough();
+const script = z.object({ id: z.string(), runOnWorktreeCreate: z.boolean().optional() }).passthrough();
+/** Per T3 project, the scripts whose `runOnWorktreeCreate` agentgate turned off, so its own setup runs alone; they get
+ * it back once the command is removed. Node-local, as T3's settings are. */
+const pausedLocal = defineLocal("t3:setupPaused", z.record(z.string(), z.array(z.string())));
 type Script = z.infer<typeof script>;
 /** The parts of T3's settings this reads. Newer T3 keeps a project's scripts in `projectSettingsOverrides`, older T3 in
  * `projectScriptOverrides`; a patch of the older key works on both, as newer T3 translates it. */
@@ -40,30 +44,43 @@ const settingsSchema = z
       .optional(),
   })
   .passthrough();
-const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+/** Equal whatever the key order: parsing puts known keys first. */
+const same = (a: unknown, b: unknown) => Bun.deepEquals(a, b);
 
 /**
- * Give each T3 project of a repository with a setup command that command as its setup script, and take it out again
- * once the command is removed: a project left with exactly T3's default scripts goes back to using the defaults. Other
- * projects, scripts and settings stay as they are.
+ * Give each T3 project of a repository with a setup command that command as its only setup script: the project's other
+ * scripts stay, without `runOnWorktreeCreate`, since a T3 that runs every such script would otherwise also run the one
+ * this command replaces (`bun install` in a pnpm repository). Once the command is removed, they get it back, and a
+ * project left with exactly T3's default scripts goes back to using the defaults. Other projects stay as they are.
  */
 export async function syncSetupScripts(s: Store, call: Call, projects: { repo: string; id: string }[]) {
   const settings = settingsSchema.parse(await call("server.getSettings", {}));
   const patch: Record<string, Script[] | null> = {};
+  const paused = { ...pausedLocal.get(s) };
   for (const { repo, id } of projects) {
     const command = s.get("project", canonicalProject(s, repo))?.setupScript;
     const current =
       settings.projectSettingsOverrides?.[id]?.defaultProjectScripts ?? settings.projectScriptOverrides?.[id] ?? null;
     const others = (current ?? settings.defaultProjectScripts).filter((x) => x.id !== SCRIPT_ID);
+    const was = paused[id] ?? [];
+
     let next: Script[] | null;
     if (command) {
-      next = [{ id: SCRIPT_ID, name: "Setup", command, icon: "configure", runOnWorktreeCreate: true }, ...others];
+      const setup = { id: SCRIPT_ID, name: "Setup", command, icon: "configure", runOnWorktreeCreate: true };
+      const turnedOff = others.filter((x) => x.runOnWorktreeCreate).map((x) => x.id);
+      next = [setup, ...others.map((x) => (x.runOnWorktreeCreate ? { ...x, runOnWorktreeCreate: false } : x))];
+      paused[id] = [...new Set([...was, ...turnedOff])].filter((x) => others.some((o) => o.id === x));
     } else if (current?.some((x) => x.id === SCRIPT_ID)) {
-      next = same(others, settings.defaultProjectScripts) ? null : others;
+      const restored = others.map((x) => (was.includes(x.id) ? { ...x, runOnWorktreeCreate: true } : x));
+      next = same(restored, settings.defaultProjectScripts) ? null : restored;
+      delete paused[id];
     } else {
       continue;
     }
     if (!same(next, current)) patch[id] = next;
   }
-  if (Object.keys(patch).length) await call("server.updateSettings", { patch: { projectScriptOverrides: patch } });
+  if (!Object.keys(patch).length) return;
+  await call("server.updateSettings", { patch: { projectScriptOverrides: patch } });
+  // Remembered only once T3 took the change, so a failed write cannot lose what to give back.
+  pausedLocal.set(s, undefined, Object.values(paused).some((ids) => ids.length) ? paused : undefined);
 }

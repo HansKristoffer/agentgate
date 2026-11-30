@@ -4,6 +4,7 @@ import { CheckMenuItem, Menu, MenuItem, PredefinedMenuItem } from "@tauri-apps/a
 import { TrayIcon } from "@tauri-apps/api/tray";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { isPermissionGranted, requestPermission, sendNotification } from "@tauri-apps/plugin-notification";
+import { problems } from "@agentgate/protocol/attention";
 import { tightest } from "./views/ClaudeDesktop.tsx";
 
 const name = (l: { label?: string; email?: string; accountUuid: string }) =>
@@ -113,7 +114,9 @@ async function notify(key: string, title: string, body: string) {
   localStorage.setItem("desktopNotified", JSON.stringify([...seen, key].slice(-50)));
 }
 
-/** System notifications for things a Claude Desktop user should act on even with Agentgate closed to the menu bar. */
+/** System notifications for things to act on even with Agentgate closed to the menu bar: a shared login that stopped
+ * working, which breaks every machine at once (a revoked Infisical session), a service that needs a restart, and what a
+ * Claude Desktop user should know. */
 export function useDesktopNotifications(
   data: Status | undefined,
   desktop: DesktopStatus | undefined,
@@ -129,6 +132,14 @@ export function useDesktopNotifications(
         "Its Code tab shares your subscriptions through Agentgate, which isn't running. Start Agentgate, or switch Claude Desktop back to your own sign-in.",
       );
   }, [daemonDown]);
+  useEffect(() => {
+    if (!data) return;
+    // Notified again only once the reason changes, so a login that stays broken does not repeat.
+    for (const p of problems(data).filter((p) => p.key.startsWith("login:") || p.key.startsWith("restart:"))) {
+      const fix = p.signIn ? " Open Agentgate to sign in again." : "";
+      void notify(`${p.key}:${p.detail ?? ""}`, p.title, `${p.detail ?? ""}${fix}`.trim());
+    }
+  }, [data]);
   useEffect(() => {
     if (!data || !desktop?.available) return;
     const current = desktop.mode === "signed-in" ? desktop.current : undefined;

@@ -30,6 +30,9 @@ controlOp({
       } else if (setup.bashEnv === "taken") {
         lines.push("", "BASH_ENV is set to something else here, so commands agents run with bash -c miss them.");
       }
+      for (const service of setup.restart ?? []) {
+        lines.push("", `${service} started before BASH_ENV was set; restart it: systemctl --user restart ${service}`);
+      }
       return lines;
     },
   },

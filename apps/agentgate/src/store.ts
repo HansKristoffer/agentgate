@@ -6,8 +6,7 @@ import {
   skillSchema,
   quotaWindowSchema,
   tokenProviderSchema,
-  loginIdSchema,
-  projectIdSchema,
+  loginSchema,
   usageSourceSchema,
   MAX_RECORD,
   SHELL_VAR_NAME,
@@ -84,18 +83,6 @@ const OAuth = z.object({
   tokens: OAuthTokensSchema.passthrough().optional(),
 });
 
-/** An Infisical CLI keyring file name, which comes from another machine and becomes a file name there. */
-const keyringName = z
-  .string()
-  .min(1)
-  .max(320)
-  .regex(/^[^/\\\0]+$/)
-  .refine((a) => a !== "." && a !== "..");
-const keyringEntry = z
-  .string()
-  .min(1)
-  .max(64 * 1024);
-
 export const schemas = {
   account: accountSchema,
   credential: z.object({
@@ -116,7 +103,7 @@ export const schemas = {
     loginId: id.optional(),
   }),
   refreshRequest: z.object({
-    targetKind: z.enum(["credential", "mcpCredential"]),
+    targetKind: z.enum(["credential", "mcpCredential", "login"]),
     targetId: id,
     tokenHash: id,
     requestedAt: timestamp,
@@ -167,106 +154,8 @@ export const schemas = {
   project: projectSchema,
   node: nodeSchema,
   setting: settingsSchema,
-  /** A GitHub, Infisical, Antigravity or Vercel CLI login, gcloud's application-default credentials, an Infisical machine
-   * identity, or OpenCode's API keys, shared with every node (logins.ts). */
-  login: z.discriminatedUnion("id", [
-    z.object({
-      id: z.literal(loginIdSchema.enum.github),
-      from: id,
-      account: z.string().max(320),
-      token: z.string().min(1).max(4096),
-    }),
-    z.object({
-      id: z.literal(loginIdSchema.enum.infisical),
-      from: id,
-      // The default profile's email, which names its keyring file in a config from before profiles.
-      account: keyringName,
-      config: z
-        .string()
-        .max(64 * 1024)
-        .refine((c) => {
-          try {
-            return !!JSON.parse(c);
-          } catch {
-            return false;
-          }
-        }),
-      /** The default profile's session, all an older node reads. */
-      keyring: keyringEntry,
-      /** Every shared profile's session by profile name, the name of its keyring file. Written only once every node runs
-       * node protocol 13, since older daemons drop it (INFISICAL_PROFILES_PROTOCOL in logins.ts). */
-      sessions: z
-        .record(keyringName, keyringEntry)
-        .refine((r) => Object.keys(r).length <= 50, "more than 50 Infisical profiles")
-        .optional(),
-      /** The profile the sharing machine binds each repository to (`infisical profile bind`), which every machine binds
-       * its checkouts and worktrees of it to. Written with `sessions`. */
-      repos: z
-        .record(projectIdSchema, keyringName)
-        .refine((r) => Object.keys(r).length <= 1000, "more than 1000 Infisical repository bindings")
-        .optional(),
-    }),
-    /** An Infisical machine identity (Universal Auth) set in agentgate; `account` is its client id. */
-    z.object({
-      id: z.literal(loginIdSchema.enum["infisical-identity"]),
-      from: id,
-      account: z.string().max(512),
-      clientSecret: z.string().min(1).max(4096),
-      siteUrl: z.string().url().max(2048),
-    }),
-    /** OpenCode's API keys (`opencode auth export`); `account` names their providers. */
-    z.object({
-      id: z.literal(loginIdSchema.enum.opencode),
-      from: id,
-      account: z.string().max(320),
-      credentials: z
-        .array(
-          z.object({
-            // Both go on OpenCode's command line, so neither may read as a flag.
-            id: z.string().regex(/^[A-Za-z0-9_][\w.:@-]{0,255}$/),
-            integrationID: z.string().regex(/^[A-Za-z0-9_][\w.:@-]{0,255}$/),
-            label: z.string().max(256),
-            active: z.boolean(),
-            key: z.string().min(1).max(4096),
-          }),
-        )
-        .min(1)
-        .max(64),
-    }),
-    /** The Antigravity CLI's (agy) Google OAuth refresh token; `account` is its Google account when known. */
-    z.object({
-      id: z.literal(loginIdSchema.enum.antigravity),
-      from: id,
-      account: z.string().max(320),
-      refreshToken: z.string().min(1).max(4096),
-      authMethod: z.string().max(64),
-    }),
-    /** The Vercel CLI's access token, without its refresh token, which only the sharing node uses; `expiresAt` is in
-     * seconds, absent for a token that does not expire. */
-    z.object({
-      id: z.literal(loginIdSchema.enum.vercel),
-      from: id,
-      account: z.string().max(320),
-      token: z.string().min(1).max(4096),
-      expiresAt: z.number().int().positive().optional(),
-    }),
-    /** gcloud's application-default credentials file, as JSON text; `account` is its Google account when known. */
-    z.object({
-      id: z.literal(loginIdSchema.enum.gcloud),
-      from: id,
-      account: z.string().max(320),
-      credentials: z
-        .string()
-        .max(16 * 1024)
-        .refine((c) => {
-          try {
-            return JSON.parse(c)?.type === "authorized_user";
-          } catch {
-            return false;
-          }
-        }),
-    }),
-  ]),
+  /** A login shared with every node; LOGIN_KINDS in @agentgate/protocol lists them, logins.ts shares them. */
+  login: loginSchema,
   /** One node's hourly token totals for one UTC day, `<node>:<YYYY-MM-DD>`, written only by that node (llm/token-history.ts). */
   tokens: z.object({
     id,
@@ -275,7 +164,7 @@ export const schemas = {
       .array(
         z.object({
           hour: timestamp,
-          // `antigravity` rows only once every node knows them (ANTIGRAVITY_PROTOCOL in logins.ts).
+          // `antigravity` rows only once every node knows the Antigravity login (LOGIN_KINDS in @agentgate/protocol).
           provider: tokenProviderSchema,
           model: z.string().max(512),
           account: z.string().max(512).optional(),
@@ -706,7 +595,7 @@ export class Store {
             this.nextSeq(),
           ]);
           this.log(
-            r.kind === "credential" ? "oauth" : "mcp",
+            r.kind === "credential" ? "oauth" : r.kind === "login" ? r.id : "mcp",
             r.id,
             "",
             0,
@@ -775,7 +664,12 @@ export class Store {
 /** sha256 of a credential record's refresh token, if it has one. */
 export function refreshHash(kind: Kind, data: unknown): string | undefined {
   const d = data as { refreshToken?: unknown; tokens?: { refresh_token?: unknown } } | null;
-  const token = kind === "credential" ? d?.refreshToken : kind === "mcpCredential" ? d?.tokens?.refresh_token : "";
+  const token =
+    kind === "credential" || kind === "login"
+      ? d?.refreshToken
+      : kind === "mcpCredential"
+        ? d?.tokens?.refresh_token
+        : "";
   return typeof token === "string" && token ? new Bun.CryptoHasher("sha256").update(token).digest("hex") : undefined;
 }
 
@@ -793,7 +687,7 @@ export const rotatedAway = (s: Store, kind: Kind, id: string) => rotations.get(s
 /** Whether `incoming` carries a refresh token this node rotated away from while its own copy holds newer, working
  * tokens. A new login has a token this node never rotated, so it always wins. */
 function staleRotation(s: Store, incoming: Rec) {
-  if ((incoming.kind !== "credential" && incoming.kind !== "mcpCredential") || incoming.deleted) return false;
+  if (!["credential", "mcpCredential", "login"].includes(incoming.kind) || incoming.deleted) return false;
   const cur = s.record(incoming.kind, incoming.id);
   if (!cur || cur.deleted) return false;
   const ours = JSON.parse(cur.data);

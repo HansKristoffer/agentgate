@@ -214,10 +214,18 @@ test("a repository's setup command becomes its T3 projects' setup script, and re
     { id: "bun-install", name: "bun install", command: "bun install", icon: "build", runOnWorktreeCreate: true },
   ];
   const dev = { id: "dev", name: "Dev", command: "pnpm dev", icon: "play", runOnWorktreeCreate: false };
+  // A script of the project's own that also runs when a worktree is created, as T3-worker's Kanpla project had.
+  const install = {
+    id: "install-2",
+    name: "Install",
+    command: "pnpm install",
+    icon: "play",
+    runOnWorktreeCreate: true,
+  };
   a.t3.settings.defaultProjectScripts = defaults;
   const plain = a.t3.addProject(r.a);
   const other = a.t3.addProject(r.b);
-  a.t3.settings.projectScriptOverrides = { [other.id]: [dev], unrelated: [dev] };
+  a.t3.settings.projectScriptOverrides = { [other.id]: [dev, install], unrelated: [dev] };
   for (const s of ["a"]) a.s.put("node", s, { id: s, protocol: 15 });
   await syncT3Projects(a.h);
   expect(a.t3.reads.get("server.getSettings") ?? 0).toBe(0);
@@ -231,9 +239,11 @@ test("a repository's setup command becomes its T3 projects' setup script, and re
     icon: "configure",
     runOnWorktreeCreate: true,
   };
+  // The command's script is the only one that runs when T3 creates a worktree.
+  const off = <T extends object>(x: T) => ({ ...x, runOnWorktreeCreate: false });
   expect(a.t3.settings.projectScriptOverrides).toEqual({
-    [plain.id]: [setup, ...defaults],
-    [other.id]: [setup, dev],
+    [plain.id]: [setup, off(defaults[0]!)],
+    [other.id]: [setup, dev, off(install)],
     unrelated: [dev],
   });
   // Nothing changed: nothing is written.
@@ -244,7 +254,12 @@ test("a repository's setup command becomes its T3 projects' setup script, and re
 
   setSetupScript(a.s, repo, undefined);
   await syncT3Projects(a.h);
-  expect(a.t3.settings.projectScriptOverrides).toEqual({ [plain.id]: null, [other.id]: [dev], unrelated: [dev] });
+  expect(a.t3.settings.projectScriptOverrides).toEqual({
+    [plain.id]: null,
+    [other.id]: [dev, install],
+    unrelated: [dev],
+  });
+  expect(a.s.local("t3:setupPaused")).toBeUndefined();
   expect(a.s.local("t3:setupScripts")).toBeUndefined();
 });
 

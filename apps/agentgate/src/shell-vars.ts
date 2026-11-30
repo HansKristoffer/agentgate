@@ -2,7 +2,9 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync
 import { homedir, userInfo } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { SHELL_VAR_NAME, type ShellVars } from "@agentgate/protocol";
+import { z } from "zod";
 import { atomicWrite } from "./files.ts";
+import { defineLocal } from "./local-state.ts";
 import { UserError } from "./ops/registry.ts";
 import { liveOnly, requireNodeProtocol, type Store } from "./store.ts";
 
@@ -53,6 +55,14 @@ export const host = {
       return userInfo().shell ?? "";
     } catch {
       return process.env.SHELL ?? "";
+    }
+  },
+  /** A process's environment as `NAME=value` lines, or undefined when it cannot be read. */
+  environ(pid: string): string[] | undefined {
+    try {
+      return readFileSync(`/proc/${pid}/environ`, "utf8").split("\0");
+    } catch {
+      return undefined;
     }
   },
   /** `systemctl --user` output, or undefined where it fails or there is no user manager. */
@@ -197,6 +207,26 @@ function bashEnvState(file: string): "on" | "off" | "taken" | undefined {
 
 /** Node-local: set by `env setup --undo`, so the daemon stops hooking this machine's shells by itself. */
 const OFF = "shellVars:off";
+/** User services whose agent sessions run commands with bash -c, and so need BASH_ENV. */
+const AGENT_SERVICES = ["t3code"];
+const staleLocal = defineLocal("shellVars:restart", z.array(z.string()), { topic: "status" });
+
+/**
+ * Linux: notes which agent services started before BASH_ENV was set. environment.d and `systemctl set-environment`
+ * reach only services started afterwards, so a T3 Code service running since before keeps giving its agent sessions a
+ * bash -c without the variables until it restarts. Runs on a timer, so a restart clears the note.
+ */
+export function noteStaleServices(s: Store, file = shellEnvFile(s)) {
+  const stale =
+    host.platform === "linux" && bashEnvState(file) === "on"
+      ? AGENT_SERVICES.filter((service) => {
+          const pid = host.systemctl(["show", service, "-p", "MainPID", "--value"])?.trim();
+          if (!pid || pid === "0") return false;
+          return host.environ(pid)?.includes(bashEnvLine(file)) === false;
+        })
+      : [];
+  staleLocal.set(s, undefined, stale.length ? stale : undefined);
+}
 
 /** The daemon's, at start and on every change: once there is a variable, hooks this machine's shells, unless the user
  * took them out here. Setting a variable is the ask; until then no startup file is touched. */
@@ -211,7 +241,13 @@ export function shellVarsStatus(s: Store, file = shellEnvFile(s)): ShellVars {
   const bashEnv = bashEnvState(file);
   return {
     vars: listShellVars(s),
-    setup: { file, hooks, ...(bashEnv && { bashEnv }), ...(s.local(OFF) && { off: true }) },
+    setup: {
+      file,
+      hooks,
+      ...(bashEnv && { bashEnv }),
+      ...(staleLocal.get(s) && { restart: staleLocal.get(s) }),
+      ...(s.local(OFF) && { off: true }),
+    },
   };
 }
 

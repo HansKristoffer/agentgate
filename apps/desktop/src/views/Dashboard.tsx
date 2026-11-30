@@ -5,7 +5,7 @@ import { AccountQuota } from "../features/proxy/AccountQuota.tsx";
 import { TokenCalendar } from "../features/proxy/TokenCalendar.tsx";
 import { TokenUsage } from "../features/proxy/TokenUsage.tsx";
 import type { ViewProps } from "../types.ts";
-import { GCLOUD_SIGNIN_STARTED, INFISICAL_SIGNIN_STARTED, signInToGcloud, signInToInfisical } from "../api.ts";
+import { signInStarted, signInTo } from "../api.ts";
 import { accountProblem, problems, type Page } from "@agentgate/protocol/attention";
 import { providerName, toolName } from "./utils.ts";
 
@@ -74,7 +74,7 @@ export function Dashboard({
       </div>
       {issues.length > 0 && (
         <Panel title="Needs attention" detail="Items Agentgate can't resolve on its own">
-          {issues.map((p) => (
+          {issues.map(({ signIn, ...p }) => (
             <div className="item" key={p.key}>
               <div className="status-icon warning" aria-hidden="true">
                 <TriangleAlert size={16} />
@@ -83,15 +83,11 @@ export function Dashboard({
                 <strong>{p.title}</strong>
                 {p.detail && <small>{p.detail}</small>}
               </div>
-              {p.signIn && local ? (
+              {signIn && local ? (
                 // The CLI's browser login answers on the daemon's machine, which is this one.
                 <Button
                   size="sm"
-                  onPress={() =>
-                    void (p.signIn === "gcloud"
-                      ? perform(() => signInToGcloud(connection), GCLOUD_SIGNIN_STARTED)
-                      : perform(() => signInToInfisical(connection), INFISICAL_SIGNIN_STARTED))
-                  }
+                  onPress={() => void perform(() => signInTo(connection, signIn), signInStarted(signIn))}
                 >
                   Sign in
                 </Button>
