@@ -757,7 +757,8 @@ test("a daemon stopped during setup runs it again on restart before the agent go
   });
 
   const { handoffId } = await requestHandoff(a.h, { threadId: thread.id, to: "b" });
-  await until(() => b.h.load("destination", handoffId)?.step === "continue", "B waiting for setup");
+  // The script must have begun before the stop; on a busy machine the job reaches continue before its shell runs.
+  await until(() => b.h.load("destination", handoffId)?.step === "continue" && existsSync(log), "B running setup");
   await b.h.close(); // the daemon stops; its setup with it
   const restarted = new Handoffs(b.s, b.h.options);
   cleanup.push(() => restarted.close());
