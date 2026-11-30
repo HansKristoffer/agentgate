@@ -1,3 +1,4 @@
+import { isHeldLogin, type HeldLoginId, type LoginRecord } from "@agentgate/protocol";
 import { z } from "zod";
 import { encodeBase64Url, randomToken, sha256 } from "hanzio/crypto";
 import type { ProviderName } from "./llm/provider.ts";
@@ -14,12 +15,31 @@ export interface Tokens {
 export class InvalidGrant extends Error {}
 export class NeedsLogin extends Error {}
 
-type OwnedKind = "credential" | "mcpCredential";
-type Owned = Data<OwnedKind>;
+/** The record kinds whose tokens one holder refreshes for every machine: pool accounts, MCP logins, and shared logins
+ * with a rotating refresh token (a held login: Vercel's). */
+type OwnedKind = "credential" | "mcpCredential" | "login";
+/** A held login (LOGIN_KINDS) this machinery refreshes: one that carries its refresh token and holder. */
+export type HeldLogin = LoginRecord<HeldLoginId> & { refreshToken: string; holder: string };
+type OwnedOf<K extends OwnedKind> = K extends "login" ? HeldLogin : Data<K>;
+type Owned = OwnedOf<OwnedKind>;
+/** Whether a login record is held, as only those carry a refresh token. */
+export const isHeld = (l: Data<"login"> | Stored<Data<"login">>): l is Stored<HeldLogin> =>
+  isHeldLogin(l.id) && "refreshToken" in l && !!l.refreshToken && "holder" in l && !!l.holder;
+/** The owned record, or undefined; a login that is not held (yet) is none. */
+function owned<K extends OwnedKind>(s: Store, kind: K, id: string): Stored<OwnedOf<K>> | undefined {
+  const c = s.get(kind, id);
+  if (kind === "login" && c && !isHeld(c as Data<"login">)) return undefined;
+  return c as Stored<OwnedOf<K>> | undefined;
+}
+const save = <K extends OwnedKind>(s: Store, kind: K, id: string, c: OwnedOf<K> | Stored<OwnedOf<K>>) =>
+  s.put(kind, id, c as Data<K>) as OwnedOf<K>;
+const label = (s: Store, kind: OwnedKind, id: string) =>
+  kind === "credential" ? (s.get("account", id)?.provider ?? "oauth") : kind === "login" ? id : "mcp";
 const MIN = 60_000;
 const EXPIRED_PULL_WAIT = 3_000;
 const flights = new WeakMap<Store, Map<string, Promise<Owned>>>();
-const accessToken = (c: Owned) => ("accessToken" in c ? c.accessToken : (c.tokens?.access_token ?? ""));
+const accessToken = (c: Owned) =>
+  "accessToken" in c ? c.accessToken : "token" in c ? c.token : (c.tokens?.access_token ?? "");
 export const tokenHash = (c: Owned) => new Bun.CryptoHasher("sha256").update(accessToken(c)).digest("hex");
 
 // The tokens and login id: a change in either is a new login, whoever holds it.
@@ -42,7 +62,7 @@ const failures = defineLocal(
 /** This node's last failed refresh of a credential, while the credential still has the tokens it failed with. Once
  * newer tokens arrive (another machine refreshed, or a new login), the failure is no longer this credential's. */
 export function refreshFailure(s: Store, kind: OwnedKind, id: string) {
-  const c = s.get(kind, id);
+  const c = owned(s, kind, id);
   const failure = failures.get(s, `${kind}:${id}`);
   return c && failure?.tokenHash === tokenHash(c) ? failure : undefined;
 }
@@ -66,7 +86,7 @@ export function canRefresh(s: Store, c: { holder: string; expiresAt?: number }, 
  * the machine that is around when it expires. A token without an expiry is never near one, as in `canRefresh`. */
 export function reclaimHolder(s: Store, kind: OwnedKind, id: string, c: Owned) {
   if (!s.get("node", s.nodeId)?.alwaysOn || c.holder === s.nodeId || s.get("node", c.holder)?.alwaysOn) return;
-  if ((c.expiresAt ?? Infinity) - s.now() > 45 * MIN) s.put(kind, id, { ...c, holder: s.nodeId });
+  if ((c.expiresAt ?? Infinity) - s.now() > 45 * MIN) save(s, kind, id, { ...c, holder: s.nodeId } as Owned);
 }
 
 function requestRefresh(s: Store, kind: OwnedKind, id: string, c: Owned) {
@@ -81,24 +101,24 @@ export function refreshOwned<K extends OwnedKind>(
   s: Store,
   kind: K,
   id: string,
-  refresh: (c: Stored<Data<K>>) => Promise<Data<K>>,
+  refresh: (c: Stored<OwnedOf<K>>) => Promise<OwnedOf<K>>,
   pull: () => Promise<unknown>,
   force = true,
-): Promise<Data<K> | Stored<Data<K>>> {
+): Promise<OwnedOf<K> | Stored<OwnedOf<K>>> {
   const active = flights.get(s) ?? new Map<string, Promise<Owned>>();
   flights.set(s, active);
   const key = `${kind}:${id}`;
   const running = active.get(key);
-  if (running) return running as Promise<Data<K> | Stored<Data<K>>>;
-  const task = (async (): Promise<Data<K> | Stored<Data<K>>> => {
-    let c = s.get(kind, id);
+  if (running) return running as Promise<OwnedOf<K> | Stored<OwnedOf<K>>>;
+  const task = (async (): Promise<OwnedOf<K> | Stored<OwnedOf<K>>> => {
+    let c = owned(s, kind, id);
     if (!c || c.needsLogin) throw new NeedsLogin(id);
     // A holder back from sleep may have lost the role meanwhile, and the taker rotated the refresh token this one holds.
     // Using it gets the login revoked for every machine, so hear from the others first. Nobody answering right after a
     // wake says little (the network may not be back yet); after two minutes awake, they are offline and this node goes on.
     if (c.holder === s.nodeId && listeningFor(s) === 0) {
       const answered = await heard(pull);
-      c = s.get(kind, id);
+      c = owned(s, kind, id);
       if (!c || c.needsLogin) throw new NeedsLogin(id);
       if (c.holder === s.nodeId && !answered && awakeFor(s) < 2 * MIN) {
         if (!force && (c.expiresAt ?? Infinity) > s.now()) return c;
@@ -108,7 +128,7 @@ export function refreshOwned<K extends OwnedKind>(
     if (!canRefresh(s, c, force)) {
       const before = identity(c);
       await pull().catch(() => {});
-      c = s.get(kind, id);
+      c = owned(s, kind, id);
       if (!c || c.needsLogin) throw new NeedsLogin(id);
       const valid = !c.expiresAt || c.expiresAt > s.now();
       if (valid && identity(c) !== before) return c;
@@ -135,14 +155,14 @@ export function refreshOwned<K extends OwnedKind>(
       if (Date.now() > deadline) throw new Unavailable(`${id}: refresh is busy`);
       const previous = identity(c);
       await sleep(100);
-      const current = s.get(kind, id);
+      const current = owned(s, kind, id);
       if (!current || current.needsLogin) throw new NeedsLogin(id);
       if (identity(current) !== previous) return current;
     }
     const renew = setInterval(() => s.acquireLease(leaseKey, owner), 10_000);
     renew.unref();
     try {
-      c = s.get(kind, id);
+      c = owned(s, kind, id);
       if (!c || c.needsLogin) throw new NeedsLogin(id);
       if (identity(c) !== beforeLease) return c;
       if (!canRefresh(s, c, force)) throw new Unavailable(`${id}: credential holder changed`);
@@ -152,7 +172,7 @@ export function refreshOwned<K extends OwnedKind>(
         if (s.local(`refused:${key}`) === tokenHash(original)) throw new InvalidGrant("refresh token was refused");
         const next = await refresh(original);
         return s.transaction(() => {
-          const current = s.get(kind, id);
+          const current = owned(s, kind, id);
           if (!current) throw new NeedsLogin(id);
           // Only a new login wins here. A holder change, or another machine marking these same tokens dead, that synced
           // in meanwhile does not: the provider just rotated the refresh token, and these tokens are the only working ones.
@@ -160,7 +180,7 @@ export function refreshOwned<K extends OwnedKind>(
             if (current.needsLogin) throw new NeedsLogin(id);
             return current;
           }
-          const saved = s.put(kind, id, { ...next, holder: s.nodeId, needsLogin: false });
+          const saved = save(s, kind, id, { ...next, holder: s.nodeId, needsLogin: false });
           // Remembered so a copy that still carries the old refresh token cannot overwrite these (Store.merge).
           const away = refreshHash(kind, original);
           if (away && away !== refreshHash(kind, saved)) {
@@ -171,7 +191,7 @@ export function refreshOwned<K extends OwnedKind>(
           failures.set(s, key, undefined);
           s.setLocal(`refused:${key}`, undefined);
           s.log(
-            kind === "credential" ? (s.get("account", id)?.provider ?? "oauth") : "mcp",
+            label(s, kind, id),
             id,
             "",
             0,
@@ -183,7 +203,7 @@ export function refreshOwned<K extends OwnedKind>(
       } catch (e) {
         if (e instanceof NeedsLogin || e instanceof Unavailable) throw e;
         const synced = await heard(pull);
-        const current = s.get(kind, id);
+        const current = owned(s, kind, id);
         if (!current || current.needsLogin) throw new NeedsLogin(id);
         if (identity(current) !== identity(original)) return current;
         // Refused, and no machine has a newer copy. One that did not answer may: marking this login dead would then
@@ -192,8 +212,8 @@ export function refreshOwned<K extends OwnedKind>(
         const refused = e instanceof InvalidGrant;
         if (refused && (synced || awakeFor(s) >= 2 * MIN)) {
           s.setLocal(`refused:${key}`, undefined);
-          s.put(kind, id, { ...current, needsLogin: true });
-          s.log(kind === "credential" ? "oauth" : "mcp", id, "", 401, 0, "invalid_grant; needs login");
+          save(s, kind, id, { ...current, needsLogin: true });
+          s.log(label(s, kind, id), id, "", 401, 0, "invalid_grant; needs login");
           throw new NeedsLogin(id);
         }
         const first = !refused || s.local(`refused:${key}`) !== tokenHash(original);
@@ -207,7 +227,7 @@ export function refreshOwned<K extends OwnedKind>(
           const note = refused
             ? "refresh token refused; waiting to hear from the other machines"
             : "token refresh failed";
-          s.log(kind === "credential" ? "oauth" : "mcp", id, "", 0, 0, note);
+          s.log(label(s, kind, id), id, "", 0, 0, note);
         }
         // Forced or not, a token that is still valid serves better than an error.
         if (current.expiresAt && current.expiresAt > s.now()) return current;

@@ -1,4 +1,11 @@
-import { API_VERSION, statusSchema, type Connection, type DesktopStatus } from "@agentgate/protocol";
+import {
+  API_VERSION,
+  LOGIN_KINDS,
+  statusSchema,
+  type Connection,
+  type DesktopStatus,
+  type SignInLoginId,
+} from "@agentgate/protocol";
 import type { ControlOps } from "@agentgate/protocol/control";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
@@ -26,19 +33,14 @@ export async function status(connection: Connection) {
   return parsed.data;
 }
 export const openExternal = (url: string) => openUrl(url);
-export const INFISICAL_SIGNIN_STARTED =
-  "Finish signing in to Infisical in your browser. Every machine signs in with it once you're done.";
-/** Starts the Infisical CLI's browser login on the daemon's own machine, which then shares it with every machine: to
- * `profile` (by default the next one that expired), or with `add` to another account or organization as that new profile. */
-export async function signInToInfisical(connection: Connection, body?: { profile: string; add?: boolean }) {
-  const r = await request<{ url?: string; opened: boolean }>(connection, "/logins/infisical/signin", "POST", body);
-  if (r.url && !r.opened) await openExternal(r.url);
-}
-export const GCLOUD_SIGNIN_STARTED =
-  "Finish signing in to Google in your browser. Every machine gets gcloud's application-default login once you're done.";
-/** Starts `gcloud auth application-default login` on the daemon's own machine, which then shares it with every machine. */
-export async function signInToGcloud(connection: Connection) {
-  const r = await request<{ url?: string; opened: boolean }>(connection, "/logins/gcloud/signin", "POST");
+/** What to tell the user once a login's browser sign-in has started. */
+export const signInStarted = (id: SignInLoginId) =>
+  `Finish signing in to ${LOGIN_KINDS[id].name} in your browser. Every machine signs in with it once you're done.`;
+/** Starts a login's browser sign-in on the daemon's own machine, which then shares it with every machine. Infisical
+ * takes a `profile` (by default the next one that expired), or with `add` another account or organization as that new
+ * profile. */
+export async function signInTo(connection: Connection, id: SignInLoginId, body?: { profile: string; add?: boolean }) {
+  const r = await request<{ url?: string; opened: boolean }>(connection, `/logins/${id}/signin`, "POST", body);
   if (r.url && !r.opened) await openExternal(r.url);
 }
 /** The commands `local_action` in src-tauri/src/lib.rs runs with this machine's own CLI. */

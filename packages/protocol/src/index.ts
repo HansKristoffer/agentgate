@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { getUniqueValues, isTruthy } from "hanzio";
+import { loginIdSchema } from "./logins.ts";
 import { projectIdSchema, safePath, skillFileSchema, skillIdSchema, skillRepoSchema } from "./skills.ts";
 import {
   aliasesSchema,
@@ -14,6 +15,7 @@ import {
   type Provider,
 } from "./proxy.ts";
 export * from "./skills.ts";
+export * from "./logins.ts";
 export * from "./proxy.ts";
 export * from "./handoff.ts";
 export * from "./health.ts";
@@ -338,15 +340,6 @@ export interface Preset {
   args?: string[];
   note?: string;
 }
-export const loginIdSchema = z.enum([
-  "github",
-  "infisical",
-  "infisical-identity",
-  "opencode",
-  "antigravity",
-  "vercel",
-  "gcloud",
-]);
 const sharedLoginSchema = z.object({
   id: loginIdSchema,
   account: z.string(),
@@ -363,6 +356,8 @@ const sharedLoginSchema = z.object({
     .optional(),
   /** Infisical: the profile each repository's checkouts use on every machine, by project id. */
   repos: z.record(z.string(), z.string()).optional(),
+  /** A held login (LOGIN_KINDS `held`): the machine that refreshes it for every machine. */
+  holder: z.string().optional(),
   from: z.string(),
   signedIn: z.boolean(),
   error: z.string().optional(),

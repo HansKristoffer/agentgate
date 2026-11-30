@@ -41,7 +41,7 @@ import { HealthSampler, healthPeerRoutes } from "./health.ts";
 import { SkillImports } from "./skill-import.ts";
 import { relaySync, stopRelay, syncAll } from "./relay.ts";
 import { NODE_PROTOCOL, RemoteEndpoints } from "./remote.ts";
-import { bindCheckouts, syncLogins } from "./logins.ts";
+import { bindCheckouts, syncLogins, tickLogins } from "./logins.ts";
 import { autoSetupShell, noteStaleServices, writeShellEnv } from "./shell-vars.ts";
 import { appOwned, refreshPathCopy } from "./update.ts";
 import { keepMcp, PRIMARY_CLAUDE_DIR, publishRouting } from "./setup.ts";
@@ -467,6 +467,7 @@ export async function serve(
   schedule(async () => {
     await ctx.creds.tick(ctx.abort.signal);
     await tickMcp(s, ctx.abort.signal);
+    await tickLogins(s, ctx.abort.signal);
   }, 60_000);
   schedule(() => ctx.gateway.maintain(), 60_000);
   schedule(() => ctx.quotas.poll(ctx.abort.signal), 60_000);
