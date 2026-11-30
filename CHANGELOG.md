@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.43.0](https://github.com/HansKristoffer/agentgate/compare/v0.42.0...v0.43.0) (2026-11-30)
+
+
+### Features
+
+* **env:** create env files from name and value rows, and share shell variables with every machine ([#185](https://github.com/HansKristoffer/agentgate/issues/185)) ([44896ab](https://github.com/HansKristoffer/agentgate/commit/44896ab88261e78461d353f471b5bf47c7866bc0))
+* **logins:** Infisical Add sign-in works from the app, failed sign-ins say why, and profiles can be removed ([#186](https://github.com/HansKristoffer/agentgate/issues/186)) ([3c390e5](https://github.com/HansKristoffer/agentgate/commit/3c390e56e1a1c5fb40eb4fb2ce0c30478a0ea600))
+
 ## [0.42.0](https://github.com/HansKristoffer/agentgate/compare/v0.41.0...v0.42.0) (2026-11-30)
 
 
