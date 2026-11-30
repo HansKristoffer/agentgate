@@ -377,7 +377,7 @@ export function Factory({
                 <div className="grow">
                   <strong>Expected service address</strong>
                   <small>
-                    Listens on <code>http://127.0.0.1:4400</code> on {machine} (override with <code>FACTORY_PORT</code>
+                    Listens on <code>http://127.0.0.1:4440</code> on {machine} (override with <code>FACTORY_PORT</code>
                     ).
                     {!isLocalMachine &&
                       " Agentgate tunnels directly over Tailscale or through your encrypted relay when it is running."}

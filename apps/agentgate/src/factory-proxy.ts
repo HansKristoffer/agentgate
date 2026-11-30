@@ -11,12 +11,12 @@ import { fetchHeaders, killGroup, MAX_BODY, readBody } from "./runtime.ts";
 import { peers } from "./sync.ts";
 
 /**
- * Proxies the standalone skill-factory web app (http://127.0.0.1:4400 by default) so the desktop app can embed it
+ * Proxies the standalone skill-factory web app (http://127.0.0.1:4440 by default) so the desktop app can embed it
  * natively for any machine in the user's Tailscale or relay group. Only client-safe routes are forwarded; CLI-only
  * routes (/api/issue/*, /api/runs/*, /api/shutdown, /mcp) are refused.
  */
 
-const DEFAULT_FACTORY_PORT = 4400;
+const DEFAULT_FACTORY_PORT = 4440;
 const MAX_RESPONSE_BYTES = 16 * MiB;
 const DEFAULT_TIMEOUT_MS = 30_000;
 const CHANGES_TIMEOUT_MS = 40_000;

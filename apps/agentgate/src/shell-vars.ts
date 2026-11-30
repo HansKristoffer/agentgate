@@ -139,22 +139,27 @@ export function setShellVars(s: Store, vars: Record<string, string | null>) {
   return { names };
 }
 
-/** The file's text: one single-quoted `export` per variable, which every POSIX shell reads literally. */
-export function shellEnvText(s: Store) {
+/** The file's text: one single-quoted `export` per variable, which every POSIX shell reads literally, then this
+ * machine's own local-env.sh beside it, for what only it needs (a Node version manager, JAVA_HOME) in shells that read
+ * no startup file. agentgate never writes that one. */
+export function shellEnvText(s: Store, file = shellEnvFile(s)) {
   const lines = s
     .list("shellVar")
     .map((v) => `export ${v.id}=${quote(v.value)}`)
     .sort();
+  const local = quote(join(dirname(file), "local-env.sh"));
   return [
     "# Shell variables agentgate shares with every machine (agentgate env). This file is rewritten on every change.",
     ...lines,
+    "# This machine's own additions, which agentgate leaves alone.",
+    `[ -r ${local} ] && . ${local}`,
     "",
   ].join("\n");
 }
 
 /** Brings the file up to date. Returns whether it changed. */
 export function writeShellEnv(s: Store, file = shellEnvFile(s)) {
-  const text = shellEnvText(s);
+  const text = shellEnvText(s, file);
   if (read(file) === text) return false;
   atomicWrite(file, text);
   return true;
@@ -251,6 +256,41 @@ export function shellVarsStatus(s: Store, file = shellEnvFile(s)): ShellVars {
   };
 }
 
+/** Claude Code runs its Bash tool with a plain `bash -c` on Linux, which reads only BASH_ENV, and it gives its commands
+ * the `env` of its settings.json. Setting BASH_ENV there reaches every session at once, without restarting the service
+ * that started Claude Code. Covers the user's own Claude Code and the one agentgate configures beside this file. */
+function claudeBashEnv(undo: boolean, file: string, changes: string[], notes: string[]) {
+  for (const dir of [join(host.home, ".claude"), join(dirname(file), "claude")]) {
+    if (!existsSync(dir)) continue;
+    const path = join(dir, "settings.json");
+    let settings: Record<string, unknown>;
+    try {
+      settings = z.record(z.string(), z.unknown()).parse(JSON.parse(read(path) ?? "{}"));
+    } catch {
+      if (!undo) notes.push(`${path} is not a JSON object, so Claude Code there was left without BASH_ENV.`);
+      continue;
+    }
+    const env = z
+      .record(z.string(), z.unknown())
+      .catch({})
+      .parse(settings.env ?? {});
+    if (undo) {
+      if (env.BASH_ENV !== file) continue;
+      delete env.BASH_ENV;
+      if (Object.keys(env).length) settings.env = env;
+      else delete settings.env;
+      changes.push(`${path} no longer sets BASH_ENV`);
+    } else if (env.BASH_ENV === undefined) {
+      settings.env = { ...env, BASH_ENV: file };
+      changes.push(`${path} sets BASH_ENV for Claude Code's commands`);
+    } else {
+      if (env.BASH_ENV !== file) notes.push(`${path} already sets BASH_ENV, so agentgate left it alone.`);
+      continue;
+    }
+    atomicWrite(path, `${JSON.stringify(settings, null, 2)}\n`);
+  }
+}
+
 /** Hooks the file into this machine's shells, or with `undo` takes every hook out again and keeps the daemon from
  * putting them back. Says what it changed, and what still needs the user. Startup files are edited in place, so a symlinked dotfile stays a symlink. */
 export function setupShell(s: Store, undo = false, file = shellEnvFile(s)) {
@@ -276,6 +316,8 @@ export function setupShell(s: Store, undo = false, file = shellEnvFile(s)) {
       changes.push(`${path} loads the shell variables`);
     }
   }
+
+  claudeBashEnv(undo, file, changes, notes);
 
   if (host.platform === "linux") {
     const conf = envConf();

@@ -72,6 +72,9 @@ test("the file gives every POSIX shell each value exactly, and a removal leaves 
     }).stdout.toString();
   expect(run("sh")).toBe(`ghp_1|${tricky}`);
   expect(run("bash")).toBe(`ghp_1|${tricky}`);
+  // The machine's own local-env.sh beside it is read last, when there is one.
+  writeFileSync(join(file, "..", "local-env.sh"), "export TRICKY=local\n");
+  expect(run("sh")).toBe("ghp_1|local");
 
   setShellVars(s, { TRICKY: null });
   expect(shellEnvText(s)).toContain("export GITHUB_PACKAGES_AUTH_TOKEN='ghp_1'");
@@ -168,6 +171,31 @@ test("setup leaves a BASH_ENV the user set alone, and on a Mac hooks zsh's ~/.zs
   const mac = setupShell(s, false, file);
   expect(mac.changes).toEqual([`${join(host.home, ".zshenv")} loads the shell variables`]);
   expect(shellVarsStatus(s, file).setup.bashEnv).toBeUndefined();
+});
+
+test("setup gives Claude Code's commands BASH_ENV in its settings, keeps the user's own, and undo takes only its own out", () => {
+  const s = node("a");
+  const file = join(tmp(), "shell-env.sh");
+  const primary = join(host.home, ".claude", "settings.json");
+  const own = join(file, "..", "claude", "settings.json");
+  mkdirSync(join(host.home, ".claude"));
+  mkdirSync(join(file, "..", "claude"));
+  writeFileSync(primary, JSON.stringify({ model: "opus", env: { ANTHROPIC_BASE_URL: "http://x" } }));
+  const settings = (path: string) => JSON.parse(readFileSync(path, "utf8"));
+
+  setupShell(s, false, file);
+  expect(settings(primary)).toEqual({ model: "opus", env: { ANTHROPIC_BASE_URL: "http://x", BASH_ENV: file } });
+  expect(settings(own)).toEqual({ env: { BASH_ENV: file } });
+  expect(setupShell(s, false, file).changes).toEqual([]);
+
+  setupShell(s, true, file);
+  expect(settings(primary)).toEqual({ model: "opus", env: { ANTHROPIC_BASE_URL: "http://x" } });
+  expect(settings(own)).toEqual({});
+
+  writeFileSync(primary, JSON.stringify({ env: { BASH_ENV: "/home/me/.bashenv" } }));
+  expect(setupShell(s, false, file).notes.join(" ")).toContain(`${primary} already sets BASH_ENV`);
+  setupShell(s, true, file);
+  expect(settings(primary)).toEqual({ env: { BASH_ENV: "/home/me/.bashenv" } });
 });
 
 test("the daemon hooks a machine's shells once there is a variable, and an undo there keeps them out until set up again", () => {
