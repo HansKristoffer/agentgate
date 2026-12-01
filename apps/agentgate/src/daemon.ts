@@ -52,7 +52,8 @@ import { forgetView } from "./handoff/threads.ts";
 import { publishT3 } from "./handoff/t3.ts";
 import { NodeChannel } from "./channel.ts";
 import { CheckoutFiles, FILES_ROOT } from "./checkout-files.ts";
-import { factoryBaseUrl, factoryPeerRoutes, reloadFactoryService } from "./factory-proxy.ts";
+import { SKILLS_DIR } from "./skill-links.ts";
+import { factoryBaseUrl, factoryFreshener, factoryPeerRoutes, reloadFactoryService } from "./factory-proxy.ts";
 import { startLagProbe } from "./lag.ts";
 import { handoffDirs } from "./ops/nodes.ts";
 import { WorktreeWatcher } from "./worktree-watch.ts";
@@ -79,6 +80,8 @@ export interface Ctx {
   health: HealthSampler;
   /** Local skill-factory origin (`http://127.0.0.1:4440` by default). */
   factoryUrl: string;
+  /** The app probed this machine's factory: bring it up to date in the background. */
+  factoryOpened: () => void;
   /** What changed, for `/api/changes` and the daemon's reactions to record writes. */
   changes: Changes;
 }
@@ -124,26 +127,39 @@ export function makeCtx(
   const abort = new AbortController();
   const factoryUrl = options.factoryUrl ?? factoryBaseUrl();
   const pending = new Set<Promise<void>>();
-  let factorySkillDir: string | undefined;
+  const track = (task: Promise<void>) => {
+    pending.add(task);
+    void task.finally(() => pending.delete(task));
+  };
+  // The factory follows agentgate's copy of its skill only in the installed daemon: a checkout's dev daemon writes
+  // skills into its own state, which no running factory serves.
+  const followsFactory = !DEV && !memory;
+  let factorySkillDir = join(SKILLS_DIR, "factory");
+  let factoryWritten = false;
   const reloadFactory = serialTask(async () => {
-    const dir = factorySkillDir;
-    if (!dir || abort.signal.aborted) return;
-    const outcome = await reloadFactoryService(dir, factoryUrl, abort.signal);
-    if (outcome === "reloaded") console.log("factory: reloaded after skill sync");
+    const written = factoryWritten;
+    factoryWritten = false;
+    const outcome = await reloadFactoryService(factorySkillDir, factoryUrl, abort.signal);
+    if (outcome === "reloaded" && written) console.log("factory: reloaded after skill sync");
   });
+  const reloadLogged = (why: string) =>
+    reloadFactory().catch((e) =>
+      console.error(`factory: reload ${why} failed: ${e instanceof Error ? e.message : "error"}`),
+    );
   const onSkillWritten =
     options.onSkillWritten ??
-    (!DEV && !memory
+    (followsFactory
       ? (ids: string[], root: string) => {
           if (!ids.includes("factory")) return;
           factorySkillDir = join(root, "factory");
-          const task = reloadFactory().catch((e) =>
-            console.error(`factory: reload failed: ${e instanceof Error ? e.message : "error"}`),
-          );
-          pending.add(task);
-          void task.finally(() => pending.delete(task));
+          factoryWritten = true;
+          track(reloadLogged("after skill sync"));
         }
       : undefined);
+  const freshenFactory = factoryFreshener(s, () => reloadLogged("on open"), abort.signal);
+  const factoryOpened = () => {
+    if (followsFactory) track(freshenFactory());
+  };
   const files = options.files ?? new CheckoutFiles(s, memory ? null : undefined);
   const skills = options.skills ?? new SkillLinks(s, memory ? null : undefined, undefined, undefined, onSkillWritten);
   // A dev daemon connected to the real T3 Code must not link its skills into real repositories.
@@ -173,12 +189,13 @@ export function makeCtx(
     handoffs,
     health,
     factoryUrl,
+    factoryOpened,
     channel: new NodeChannel(
       s,
       relayedRoutes(
         handoffs,
         new Hono()
-          .route("/factory-proxy", factoryPeerRoutes(factoryUrl, abort.signal))
+          .route("/factory-proxy", factoryPeerRoutes(factoryUrl, abort.signal, factoryOpened))
           .route("/", healthPeerRoutes(health)),
       ),
     ),
@@ -306,7 +323,7 @@ export function app(ctx: Ctx) {
     "/peer",
     peerRoutes(s, undefined, ctx.changes)
       .route("/", handoffRoutes(ctx.handoffs))
-      .route("/factory-proxy", factoryPeerRoutes(ctx.factoryUrl, ctx.abort.signal))
+      .route("/factory-proxy", factoryPeerRoutes(ctx.factoryUrl, ctx.abort.signal, ctx.factoryOpened))
       .route("/", healthPeerRoutes(ctx.health)),
   );
 

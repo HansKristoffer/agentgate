@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.51.0](https://github.com/HansKristoffer/agentgate/compare/v0.50.1...v0.51.0) (2026-12-01)
+
+
+### Features
+
+* **factory:** opening the Factory updates it to the latest version ([#217](https://github.com/HansKristoffer/agentgate/issues/217)) ([d8eb25d](https://github.com/HansKristoffer/agentgate/commit/d8eb25d650c815ec87db9df4b9e8727346370199))
+* **mcp:** Google's MCP servers as presets, signed in with the shared gcloud login ([#213](https://github.com/HansKristoffer/agentgate/issues/213)) ([22c181e](https://github.com/HansKristoffer/agentgate/commit/22c181ec45c1f22f8403594ca58c210f7343b009))
+* **mcp:** tool previews show how big each tool's definition is ([#211](https://github.com/HansKristoffer/agentgate/issues/211)) ([445a862](https://github.com/HansKristoffer/agentgate/commit/445a8623433adde325ae2b4bb4bf873136874cc1))
+* **t3:** snoozed threads fold into a Snoozed section, as in T3 Code ([#215](https://github.com/HansKristoffer/agentgate/issues/215)) ([72ff871](https://github.com/HansKristoffer/agentgate/commit/72ff87138888b3ff1e77e5756904a8e153b5e140))
+* **t3:** warn when a machine's T3 Code isn't connected ([#214](https://github.com/HansKristoffer/agentgate/issues/214)) ([a388445](https://github.com/HansKristoffer/agentgate/commit/a3884457766320f352de38c15ebc9383aa0afe8f))
+
+
+### Bug Fixes
+
+* **handoff:** preserve binary files, avoid setup races, and speed up T3 thread handoffs ([#216](https://github.com/HansKristoffer/agentgate/issues/216)) ([eebf0c1](https://github.com/HansKristoffer/agentgate/commit/eebf0c10078adc3a0c403d3507247d251f5851a0))
+
 ## [0.50.1](https://github.com/HansKristoffer/agentgate/compare/v0.50.0...v0.50.1) (2026-11-30)
 
 

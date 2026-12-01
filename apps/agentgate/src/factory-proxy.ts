@@ -8,6 +8,8 @@ import { relayCall } from "./channel.ts";
 import type { Ctx, Env } from "./daemon.ts";
 import { transport } from "./handoff/jobs.ts";
 import { fetchHeaders, killGroup, MAX_BODY, readBody } from "./runtime.ts";
+import { updateSkill } from "./skills.ts";
+import type { Store } from "./store.ts";
 import { peers } from "./sync.ts";
 
 /**
@@ -116,6 +118,32 @@ export async function reloadFactoryService(
   }
 }
 
+const FRESHEN_EVERY_MS = 60_000;
+
+/**
+ * Brings this machine's factory up to date when the app opens it (each probe of its `/health` through the proxy):
+ * pulls the `factory` skill's source now rather than at the next background sync, and has a running service from
+ * agentgate's copy restart on the files on disk. A new commit already restarts the service through the skill-written
+ * hook, so `reload` runs only when the skill did not change, which also catches a service that a failed reload left on
+ * old code. A failed pull stays on the skill or repository, where the Skills view shows it. At most once a minute.
+ */
+export function factoryFreshener(
+  s: Store,
+  reload: () => Promise<void>,
+  signal: AbortSignal,
+  update: typeof updateSkill = updateSkill,
+) {
+  let last = -Infinity;
+  return async () => {
+    if (signal.aborted || s.now() - last < FRESHEN_EVERY_MS) return;
+    last = s.now();
+    const changed = s.get("skill", "factory")?.source
+      ? await update(s, "factory", undefined, signal).catch(() => false)
+      : false;
+    if (!changed && !signal.aborted) await reload();
+  };
+}
+
 /** Allowlist of browser/app routes on the factory service. Blocks CLI-only and shutdown routes. */
 export function allowedFactoryPath(method: string, pathname: string): boolean {
   if (!pathname.startsWith("/") || pathname.startsWith("//") || pathname.includes("\\")) return false;
@@ -208,18 +236,20 @@ function buildProxiedResponse(req: Request, status: number, payload: Uint8Array,
   return new Response(payload, { status, headers });
 }
 
-/** Forwards one validated request to this machine's local factory service. */
+/** Forwards one validated request to this machine's local factory service. `opened` hears the app's health probes. */
 export async function proxyLocalFactory(
   req: Request,
   pathAndQuery: string,
   baseUrl: string,
   daemonSignal: AbortSignal,
+  opened?: () => void,
 ): Promise<Response> {
   const normalized = pathAndQuery.startsWith("/") ? pathAndQuery : `/${pathAndQuery}`;
   const parsed = new URL(normalized, "http://127.0.0.1");
   if (!allowedFactoryPath(req.method, parsed.pathname)) {
     return jsonError(403, `Factory proxy refused ${req.method} ${parsed.pathname}`);
   }
+  if (req.method === "GET" && parsed.pathname === "/health") opened?.();
   const timeout = timeoutFor(parsed.pathname);
   const signal = AbortSignal.any([req.signal, daemonSignal, AbortSignal.timeout(timeout)]);
 
@@ -269,12 +299,12 @@ function subPathOf(reqUrl: string, mountPrefix: string): string {
 }
 
 /** Mounted on `/peer/factory-proxy` (both Tailscale peer routes and encrypted relay channel). */
-export function factoryPeerRoutes(baseUrl: string, daemonSignal: AbortSignal) {
+export function factoryPeerRoutes(baseUrl: string, daemonSignal: AbortSignal, opened?: () => void) {
   const app = new Hono();
   const handle = (req: Request) => {
     const url = new URL(req.url);
     const prefix = url.pathname.startsWith("/peer/factory-proxy") ? "/peer/factory-proxy" : "/factory-proxy";
-    return proxyLocalFactory(req, subPathOf(req.url, prefix), baseUrl, daemonSignal);
+    return proxyLocalFactory(req, subPathOf(req.url, prefix), baseUrl, daemonSignal, opened);
   };
   app.all("/", (c) => handle(c.req.raw));
   app.all("/*", (c) => handle(c.req.raw));
@@ -317,7 +347,7 @@ export function factoryProxyApi(ctx: Ctx) {
     }
 
     if (node === ctx.s.nodeId) {
-      return proxyLocalFactory(req, pathAndQuery, ctx.factoryUrl, ctx.abort.signal);
+      return proxyLocalFactory(req, pathAndQuery, ctx.factoryUrl, ctx.abort.signal, ctx.factoryOpened);
     }
 
     const timeout = timeoutFor(parsed.pathname);
