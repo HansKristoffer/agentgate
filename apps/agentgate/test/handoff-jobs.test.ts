@@ -822,6 +822,24 @@ test("the thread list matches T3's sidebar: settled and subagent threads are lef
   expect((await localView(a.h)).threads.some((t) => t.id === active.id)).toBe(true);
 });
 
+test("snoozed threads are marked with their wake time, settled ones included, until they wake or need the user", async () => {
+  const a = await node("a", tmp());
+  const later = new Date(a.s.now() + 3_600_000).toISOString();
+  const add = (title: string, extra = {}) =>
+    a.t3.addThread({ projectId: a.project.id, sessionId: title, title, ...extra });
+  add("Snoozed", { snoozedUntil: later });
+  add("Snoozed and settled", { snoozedUntil: later, settledOverride: "settled" });
+  add("Woke up", { snoozedUntil: new Date(a.s.now() - 1000).toISOString() });
+  add("Asks a question", { snoozedUntil: later, pendingRuntimeRequest: { kind: "approval" } });
+  const listed = Object.fromEntries((await localView(a.h)).threads.map((t) => [t.title, t.snoozedUntil]));
+  expect(listed).toEqual({
+    Snoozed: later,
+    "Snoozed and settled": later,
+    "Woke up": undefined,
+    "Asks a question": undefined,
+  });
+});
+
 test("a listed thread links to it on app.t3.codes under its T3 Code's environment, encoded as T3 encodes it", async () => {
   const a = await node("a", tmp());
   const thread = a.t3.addThread({ projectId: a.project.id, sessionId: SID, title: "Active" });
