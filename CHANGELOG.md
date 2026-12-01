@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.52.1](https://github.com/HansKristoffer/agentgate/compare/v0.52.0...v0.52.1) (2026-12-01)
+
+
+### Bug Fixes
+
+* **factory:** the embedded Factory's stack review and review requests load again ([#220](https://github.com/HansKristoffer/agentgate/issues/220)) ([f145cd2](https://github.com/HansKristoffer/agentgate/commit/f145cd204a717df405785fb47983c90fab1f9ee2))
+
 ## [0.52.0](https://github.com/HansKristoffer/agentgate/compare/v0.51.0...v0.52.0) (2026-12-01)
 
 
