@@ -24,9 +24,9 @@ import { T3Error, TERMINAL, claudeInstance, dispatch, projection, t3Client, t3St
 import { HistoryError, appendToThread, sessionMessages, t3Database } from "./history.ts";
 import { checkoutKey, fillCheckout, placeEdit, rememberCheckout } from "../checkout-files.ts";
 
-/** The steps on the receiving machine (B). `prepare` (find or clone the repository, make the worktree, start setup)
- * overlaps with A stopping and packing; after `start`: apply the code → place the session → import it into T3 →
- * report `imported` → wait for setup and continue the agent. */
+/** The steps on the receiving machine (B). `prepare` (find or clone the repository, make the worktree) overlaps with
+ * A stopping and packing; after `start`: apply the code (and start setup on the arrived code) → place the session →
+ * import it into T3 → report `imported` → wait for setup and continue the agent. */
 
 const sha = z.string().regex(/^[0-9a-f]{40,64}$/);
 /** Queued messages a manifest carries; it must fit one relay call. */
@@ -109,10 +109,13 @@ const begun = z.object({
   imported: z.boolean().optional(),
   /** The checkout got the repository's file store. */
   filled: z.boolean().optional(),
+  /** Setup needs to run (fresh checkout, or dependency manifests changed on apply); a restart runs it again until `setupDone`. */
+  needsSetup: z.boolean().optional(),
   /** The setup script finished (or there was none to wait for); a restart runs an unfinished one again. */
   setupDone: z.boolean().optional(),
-  /** Recorded before sending, so a restart never sends a message twice. */
+  /** Kept optional for in-flight rows written by older daemons. */
   readied: z.boolean().optional(),
+  /** Recorded before sending, so a restart never sends a message twice. */
   continued: z.boolean().optional(),
   /** How many queued messages were sent, counted before each. */
   requeued: z.number().optional(),
@@ -138,7 +141,6 @@ export const destinationSteps = {
   failed: settled,
 };
 
-export const READY = 'This thread just moved here from another machine. Reply with only "Ready".';
 export const CONTINUE = "Continue where you left off.";
 
 export const restartTasks = (tasks: string[]) =>
@@ -337,10 +339,7 @@ async function doPrepare(h: Handoffs, job: DestJob<"prepare">) {
         st.main = clone.main;
         st.setupCommand = clone.setupCommand;
         st.created = true;
-        if (!p.worktree) {
-          st.cwd = clone.main;
-          startSetup(h, job.id, st.setupCommand, clone.main, clone.main);
-        }
+        if (!p.worktree) st.cwd = clone.main;
       }
       h.save(job);
     }
@@ -438,7 +437,6 @@ async function workspace(h: Handoffs, job: DestJob<"prepare" | "apply">, main: s
   if (!existsSync(path)) await addWorktree(main, path, p.branch, startAt);
   st.created = true;
   use(path);
-  startSetup(h, job.id, st.setupCommand, main, path);
 }
 
 /** The project's setup script (`runOnWorktreeCreate`) in the background, as T3 runs it. Only for a checkout made here:
@@ -508,8 +506,10 @@ async function apply(h: Handoffs, job: DestJob<"apply">) {
     if (!cwd) throw new T3Error("could not create a worktree for the thread");
 
     const before = await git(cwd, ["rev-parse", "HEAD"]);
+    const sentHead = cwd !== main ? h.s.local(sessionNote.head(m.sessionId)) : undefined;
     const { kept, replaced } = await moveToSource(cwd, m.branch, m.headSha, m.snapshot, {
       resumed: st.restoring,
+      sentHead,
       restoring: () => {
         st.restoring = true;
         h.save(job);
@@ -528,12 +528,20 @@ async function apply(h: Handoffs, job: DestJob<"apply">) {
           `Replaced ${h.s.nodeId}'s own ${names} in ${cwd} with the versions from ${m.source}; ${h.s.nodeId}'s are in git stash`,
         );
       }
-      // New dependencies in the arriving code: install them again once the first setup is done.
-      if (await manifestsChanged(cwd, before, m.snapshot.sha)) startSetup(h, job.id, st.setupCommand, main, cwd);
 
       await placeEdits(h, job, cwd);
+      // Fill synced files before setup for repos without buncargo (buncargo repos pull after setup installs buncargo).
+      if (!existsSync(join(cwd, "dev.config.ts"))) await fillFiles(h, job, cwd);
 
-      // The thread came back: the changes this machine parked when it left are in the code that just arrived.
+      // Run setup once after the arriving code and env files are in place, overlapping with place and import.
+      if (st.created || (await manifestsChanged(cwd, before, m.snapshot.sha))) {
+        st.needsSetup = true;
+        h.save(job);
+        startSetup(h, job.id, st.setupCommand, main, cwd);
+      }
+
+      // The thread came back: the changes and head this machine recorded when it left are superseded by the arriving code.
+      if (sentHead) h.s.setLocal(sessionNote.head(m.sessionId), undefined);
       const parked = h.s.local(sessionNote.stash(m.sessionId));
       if (parked) {
         await dropStash(cwd, parked);
@@ -614,9 +622,13 @@ async function place(h: Handoffs, job: DestJob<"place">) {
 
     const from = join(h.dir(job.id), "files", "session");
     const files = m.files.filter((f) => f.path.startsWith("session/")).map((f) => f.path.slice(8));
-    // Claude resumes from the key of the checkout the thread runs in; T3 imports only from a main checkout's key.
-    const places = st.imported ? [st.main, st.cwd] : [st.cwd];
-    for (const cwd of new Set(places)) await provider.place(home, m.sessionId, from, files, cwd, m.oldPaths);
+    // Claude resumes from the key of the checkout the thread runs in; T3 imports only from the main checkout's
+    // top-level transcript, so subagent and tool-result files never need to be duplicated under `st.main`.
+    await provider.place(home, m.sessionId, from, files, st.cwd, m.oldPaths);
+    if (st.imported && st.cwd !== st.main) {
+      const transcript = files.filter((f) => f === `${m.sessionId}.jsonl`);
+      if (transcript.length) await provider.place(home, m.sessionId, from, transcript, st.main, m.oldPaths);
+    }
   });
   h.advance(job, "import");
 }
@@ -634,10 +646,15 @@ async function importThread(h: Handoffs, job: DestJob<"import">) {
         h.save(job);
       };
       if (st.imported) {
-        await call("agentSessions.scan", {});
         await call("agentSessions.import", { projectId: st.projectId });
         // Imported threads are named after the session.
         st.threadId = await knownThread(h, call, instanceId, m.sessionId);
+        // Older T3 Code builds may need a full scan before import sees a newly placed transcript.
+        if (!st.threadId) {
+          await call("agentSessions.scan", {});
+          await call("agentSessions.import", { projectId: st.projectId });
+          st.threadId = await knownThread(h, call, instanceId, m.sessionId);
+        }
       }
       const threadId = st.threadId;
       if (!threadId) throw new T3Error(`T3 Code on ${h.s.nodeId} did not import the Claude session`);
@@ -694,13 +711,12 @@ async function copyHistory(h: Handoffs, job: DestJob<"import">, threadId: string
   }
 }
 
-/** After reporting `imported`: wait for setup, then get the thread ready and let a working agent go on.
- * T3 opens the first turn of an imported thread as a new Claude session under the existing id, which fails (an upstream
- * bug); the next turn resumes. A short message takes that failure so the user's first message does not. */
+/** After reporting `imported`: wait for setup, fill buncargo checkout files, and let a working agent go on. */
 async function carryOn(h: Handoffs, job: DestJob<"continue">) {
   const st = job.state;
   // The daemon stopped during setup, which stopped it too: run it again before the agent goes on.
-  if (!h.setups.has(job.id) && st.created && !st.setupDone) startSetup(h, job.id, st.setupCommand, st.main, st.cwd);
+  if (!h.setups.has(job.id) && (st.needsSetup || st.created) && !st.setupDone)
+    startSetup(h, job.id, st.setupCommand, st.main, st.cwd);
   const setup = await Promise.race([h.setups.get(job.id), h.closing.then(() => "closed" as const)]);
   if (setup === "closed") return;
   h.setups.delete(job.id);
@@ -711,19 +727,8 @@ async function carryOn(h: Handoffs, job: DestJob<"continue">) {
   }
   h.save(job);
 
-  await fillFiles(h, job);
+  await fillFiles(h, job, st.cwd);
 
-  if (st.imported && !st.readied) {
-    await timed(h.s, st.timings, "ready", () =>
-      t3Client(h.s).rpc(async (call) => {
-        st.readied = true;
-        h.save(job);
-        await turnOrRetry(h, call, st.threadId, READY);
-      }),
-    );
-  }
-  // Shutting down mid-turn: the restart sends what follows, after READY ran.
-  if (h.closed) return;
   const m = st.manifest;
   const next = [m.wasWorking ? CONTINUE : "", m.background?.length ? restartTasks(m.background) : ""]
     .filter(Boolean)
@@ -733,7 +738,11 @@ async function carryOn(h: Handoffs, job: DestJob<"continue">) {
       t3Client(h.s).rpc(async (call) => {
         st.continued = true;
         h.save(job);
-        await turnOrRetry(h, call, st.threadId, next);
+        const status = await turnOrRetry(h, call, st.threadId, next);
+        if (status === "failed") {
+          st.warnings.push(`Could not continue the agent on ${h.s.nodeId}; open the thread in T3 Code there`);
+          h.save(job);
+        }
       }),
     );
   }
@@ -758,18 +767,18 @@ async function carryOn(h: Handoffs, job: DestJob<"continue">) {
   h.advance(job, "done");
 }
 
-/** After setup (buncargo is installed by then): the repository's checkout files into the checkout. A failure is a
- * warning. */
-async function fillFiles(h: Handoffs, job: DestJob<"continue">) {
+/** The repository's checkout files into the checkout: run before setup for non-buncargo repos, and after setup
+ * (once buncargo is installed) for buncargo repos. A failure is a warning. */
+async function fillFiles(h: Handoffs, job: DestJob<"apply" | "continue">, cwd: string) {
   const st = job.state;
   const root = h.options.filesRoot;
   if (!root || st.filled) return;
   try {
-    const key = await checkoutKey(st.cwd);
-    if (st.created) rememberCheckout(h.s, st.cwd, key);
-    await fillCheckout(root, st.cwd, key);
+    const key = await checkoutKey(cwd);
+    if (st.created) rememberCheckout(h.s, cwd, key);
+    await fillCheckout(root, cwd, key);
   } catch (e) {
-    st.warnings.push(`The repository's gitignored files are not in ${st.cwd}: ${getErrorMessage(e)}`);
+    st.warnings.push(`The repository's gitignored files are not in ${cwd}: ${getErrorMessage(e)}`);
   }
   st.filled = true;
   h.save(job);
@@ -795,10 +804,11 @@ export async function send(
   return messageId;
 }
 
-async function turnOrRetry(h: Handoffs, call: Call, threadId: string, text: string) {
-  if ((await turn(h, call, threadId, text)) !== "failed") return;
+async function turnOrRetry(h: Handoffs, call: Call, threadId: string, text: string): Promise<string> {
+  const first = await turn(h, call, threadId, text);
+  if (first !== "failed") return first;
   await sleep(h.options.retryPauseMs ?? RETRY_PAUSE);
-  await turn(h, call, threadId, text);
+  return turn(h, call, threadId, text);
 }
 
 async function turn(h: Handoffs, call: Call, threadId: string, text: string): Promise<string> {

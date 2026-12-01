@@ -100,6 +100,8 @@ type Resolved = z.output<typeof resolved>;
 
 /** Most one handoff may move through the relay; Tailscale has only the destination's 1 GiB cap. */
 const RELAY_MAX = 512 * 1024 * 1024;
+/** Distinct files uploaded in parallel; chunks of one file still go in offset order. */
+const UPLOAD_CONCURRENCY = 6;
 const LOST = 30 * 60_000;
 const FINISH_TRIES = 120;
 const BEFORE_IMPORT = new Set(["resolve", "stop", "package", "send", "await"]);
@@ -175,7 +177,7 @@ async function resolve(h: Handoffs, job: SourceJob<"resolve">) {
   Object.assign(st, found);
   h.advance(job, "stop");
 
-  // B creates its worktree and runs setup while A stops and packs; `start` runs it there if this is lost.
+  // B finds/clones the repository and creates its worktree while A stops and packs; `start` runs it there if this is lost.
   // A lost prepare costs only the head start: send prepares again.
   void peerCall(h.s, job.target, `/handoff/${job.id}/prepare`, ignored, { json: prepareInput(found) }).catch(() => {});
 }
@@ -428,12 +430,14 @@ async function send(h: Handoffs, job: SourceJob<"send">) {
     await peerCall(h.s, job.target, `/handoff/${job.id}/prepare`, ignored, { json: prepareInput(st) });
 
     // One chunk size for Tailscale and the relay, each gzipped on its own. A retry restarts a file at offset 0.
+    // Distinct files upload concurrently (chunks within each file stay in offset order).
     if (transport(h.s, job.target) === "relay" && sumBy(st.files, "size") > RELAY_MAX) {
       throw new T3Error(
         "the thread's code and session are larger than the relay takes (512 MiB); pair the machines over Tailscale",
       );
     }
-    for (const f of st.files) {
+    const queue = [...st.files];
+    const uploadFile = async (f: { path: string; size: number }) => {
       const file = Bun.file(join(out, f.path));
       for (let offset = 0; offset === 0 || offset < f.size; offset += CHANNEL_CHUNK) {
         const chunk = await gzip(await file.slice(offset, Math.min(f.size, offset + CHANNEL_CHUNK)).bytes());
@@ -445,7 +449,15 @@ async function send(h: Handoffs, job: SourceJob<"send">) {
         });
         if (f.size === 0) break;
       }
-    }
+    };
+    const workers = Array.from({ length: Math.min(UPLOAD_CONCURRENCY, queue.length) }, async () => {
+      for (;;) {
+        const next = queue.shift();
+        if (!next) return;
+        await uploadFile(next);
+      }
+    });
+    await Promise.all(workers);
 
     const manifest: Manifest = {
       source: h.s.nodeId,
@@ -607,14 +619,19 @@ async function finish(h: Handoffs, job: SourceJob<"finish">) {
       if (!archived) await dispatch(call, { type: "thread.archive", threadId: job.thread });
     });
 
-    // Park the sent changes so this worktree is clean for the return trip, but only once the destination took them,
-    // and never in the main checkout, which other threads share. The return trip drops the stash again.
-    if (st.worktreePath && st.snapshot?.uncommitted && st.codeTaken) {
-      const message = `agentgate: handed to ${job.target} (${job.id})`;
-      if (await stashIfUnchanged(st.worktreePath, st.snapshot, message))
-        h.s.setLocal(sessionNote.stash(st.sessionId), message);
-      else
-        st.warnings.push(`Left the uncommitted changes in ${st.worktreePath}: the worktree changed after it was sent`);
+    // Remember the worktree commit we handed away so a rebase or amend on the other machine still updates this worktree
+    // on the return trip, and park the sent uncommitted changes so it is clean. Never in the main checkout.
+    if (st.worktreePath && st.codeTaken) {
+      h.s.setLocal(sessionNote.head(st.sessionId), st.headSha);
+      if (st.snapshot?.uncommitted) {
+        const message = `agentgate: handed to ${job.target} (${job.id})`;
+        if (await stashIfUnchanged(st.worktreePath, st.snapshot, message))
+          h.s.setLocal(sessionNote.stash(st.sessionId), message);
+        else
+          st.warnings.push(
+            `Left the uncommitted changes in ${st.worktreePath}: the worktree changed after it was sent`,
+          );
+      }
     }
     h.advance(job, "done");
   } catch (e) {

@@ -84,16 +84,21 @@ export async function* splitLines(file: Blob): AsyncGenerator<string[]> {
   yield [partial.join("") + decoder.decode()];
 }
 
-/** Copy `from` to `target` with its recorded cwd rewritten (`rewriteCwd`, line by line, which a match never spans),
- * then rename it into place: the rename replaces a symlink at `target` rather than following it. */
+/** Copy `from` to `target`, rewriting recorded cwds in `.jsonl` transcripts (`rewriteCwd`, line by line, which a match
+ * never spans) and copying other files (such as binary tool-result images) byte-for-byte. Renames into place so a
+ * symlink at `target` is replaced rather than followed. */
 async function placeFile(from: string, target: string, oldPaths: string[], cwd: string) {
   const temp = `${target}.${crypto.randomUUID()}.tmp`;
   const out = await open(temp, "wx", 0o600);
   try {
-    let first = true;
-    for await (const lines of splitLines(Bun.file(from))) {
-      await out.write((first ? "" : "\n") + rewriteCwd(lines.join("\n"), oldPaths, cwd));
-      first = false;
+    if (target.endsWith(".jsonl")) {
+      let first = true;
+      for await (const lines of splitLines(Bun.file(from))) {
+        await out.write((first ? "" : "\n") + rewriteCwd(lines.join("\n"), oldPaths, cwd));
+        first = false;
+      }
+    } else {
+      for await (const chunk of Bun.file(from).stream()) await out.write(chunk);
     }
     await out.sync();
     await rename(temp, target);

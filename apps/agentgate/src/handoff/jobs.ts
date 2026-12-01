@@ -66,11 +66,13 @@ export interface HandoffOptions {
 const KEEP_FINISHED = 30 * 86_400_000;
 
 /** Node-local notes about a Claude session that outlive one handoff: the thread that held it when it left this node
- * (so a round trip brings that thread back), the stash of changes parked then (dropped when they come back), and how
+ * (so a round trip brings that thread back), the stash of changes parked then (dropped when they come back), the HEAD
+ * commit this worktree sent away (so a rebase or amend on another machine still moves the branch on return), and how
  * many records its session file had then (the ones after are the history that thread lacks when it comes back). */
 export const sessionNote = {
   thread: (sessionId: string) => `handoff:session:${sessionId}`,
   stash: (sessionId: string) => `handoff:stash:${sessionId}`,
+  head: (sessionId: string) => `handoff:head:${sessionId}`,
   lines: (sessionId: string) => `handoff:lines:${sessionId}`,
 };
 

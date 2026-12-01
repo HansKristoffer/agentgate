@@ -101,7 +101,7 @@ function withoutCredentials(url: string) {
   return u.toString();
 }
 
-// Ignored folders that setup or a build makes again, often large or built for one platform: they stay behind.
+// Ignored folders that setup, a build or local dev state makes again, often large or built for one platform: they stay behind.
 // ponytail: fixed list by folder name; make it configurable when a project needs one sent or another skipped.
 const REBUILT = new Set([
   "node_modules",
@@ -119,6 +119,25 @@ const REBUILT = new Set([
   ".gradle",
   "Pods",
   "DerivedData",
+  ".agentgate",
+  ".t3",
+  ".expo",
+  ".wrangler",
+  ".svelte-kit",
+  ".astro",
+  ".output",
+  ".vite",
+  ".parcel-cache",
+  ".pytest_cache",
+  ".mypy_cache",
+  ".ruff_cache",
+  ".tox",
+  ".angular",
+  ".nx",
+  ".pnpm-store",
+  "coverage",
+  "playwright-report",
+  "test-results",
 ]);
 const LITERAL = { GIT_LITERAL_PATHSPECS: "1" };
 
@@ -227,9 +246,10 @@ async function unsaved(cwd: string, sha: string): Promise<string[]> {
 }
 
 /** Move the destination's checkout onto the source's code, only when that loses nothing: clean, on the same branch,
- * at or behind `headSha`. Restores a snapshot's uncommitted and ignored files (deletions included) as uncommitted
- * changes. `kept` says why it kept the checkout as it was; `replaced` lists files of this machine's own it parked in a
- * stash because the snapshot brought other versions of them.
+ * at or behind `headSha` (or still at `sentHead`, the commit this worktree sent away before the other machine rebased
+ * or amended it). Restores a snapshot's uncommitted and ignored files (deletions included) as uncommitted changes.
+ * `kept` says why it kept the checkout as it was; `replaced` lists files of this machine's own it parked in a stash
+ * because the snapshot brought other versions of them.
  * `restoring` runs just before the restore. The caller records it, and after a crash passes `resumed`, so the changes
  * an interrupted restore left are not taken for this machine's own. */
 export async function moveToSource(
@@ -237,7 +257,11 @@ export async function moveToSource(
   branch: string | null,
   headSha: string,
   snap: Snapshot | undefined,
-  { resumed = false, restoring = () => {} }: { resumed?: boolean; restoring?: () => void } = {},
+  {
+    resumed = false,
+    sentHead,
+    restoring = () => {},
+  }: { resumed?: boolean; sentHead?: string; restoring?: () => void } = {},
 ): Promise<{ kept?: string; replaced: string[] }> {
   const keep = (kept: string) => ({ kept, replaced: [] });
   if (!resumed && (await git(cwd, ["status", "--porcelain"])) !== "") return keep("it has uncommitted changes");
@@ -246,9 +270,13 @@ export async function moveToSource(
     return keep(`it is on ${current === "HEAD" ? "a detached HEAD" : current}, not ${branch ?? "a detached HEAD"}`);
   const head = await git(cwd, ["rev-parse", "HEAD"]);
   if (head !== headSha) {
-    if (!(await run(cwd, ["merge-base", "--is-ancestor", head, headSha])).ok)
+    if ((await run(cwd, ["merge-base", "--is-ancestor", head, headSha])).ok) {
+      await git(cwd, branch ? ["merge", "--ff-only", headSha] : ["checkout", "--detach", headSha]);
+    } else if (sentHead && head === sentHead) {
+      await git(cwd, branch ? ["reset", "--hard", headSha] : ["checkout", "--detach", headSha]);
+    } else {
       return keep("it has commits the source does not");
-    await git(cwd, branch ? ["merge", "--ff-only", headSha] : ["checkout", "--detach", headSha]);
+    }
   }
   if (!snap?.uncommitted) return { replaced: [] };
   const replaced = await unsaved(cwd, snap.sha);
