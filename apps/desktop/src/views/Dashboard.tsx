@@ -21,6 +21,7 @@ const pageTitle: Record<Page, string> = {
   skills: "Skills",
   projects: "Projects",
   nodes: "Machines",
+  t3: "T3 Code",
 };
 
 export function Dashboard({
