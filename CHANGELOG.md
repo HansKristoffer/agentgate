@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.53.0](https://github.com/HansKristoffer/agentgate/compare/v0.52.1...v0.53.0) (2026-12-01)
+
+
+### Features
+
+* **factory:** connect the embedded Factory directly over localhost and Tailscale ([#222](https://github.com/HansKristoffer/agentgate/issues/222)) ([f469c9b](https://github.com/HansKristoffer/agentgate/commit/f469c9be20e0b32f2ef8761c90f30581dc5120a0))
+
 ## [0.52.1](https://github.com/HansKristoffer/agentgate/compare/v0.52.0...v0.52.1) (2026-12-01)
 
 
