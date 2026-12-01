@@ -11,9 +11,8 @@ import {
   Search,
   Sparkles,
 } from "lucide-react";
-import type { Connection } from "@agentgate/protocol";
 import type { ViewProps } from "../types.ts";
-import { factoryEmbedUrl, factoryHealth, openExternal, type FactoryHealth } from "../api.ts";
+import { factoryEmbedUrl, factoryHealth, factoryOrigin, openExternal, type FactoryHealth } from "../api.ts";
 import { Badge, HeaderActions, Panel } from "../components/ui.tsx";
 
 export type FactorySection = "board" | "dashboard" | "intake" | "done" | "settings";
@@ -46,39 +45,33 @@ export type FactoryHandle = {
 
 const STORAGE_MACHINE = "agentgate-factory-machine";
 
-const healthyMachines = new Map<string, FactoryHealth>();
+const healthyOrigins = new Map<string, FactoryHealth>();
 const healthInflight = new Map<string, Promise<FactoryHealth>>();
-const healthKey = (connection: Connection, machine: string) => `${connection.url}\n${machine}`;
 
-/** Probes Factory health once per `(connection, machine)` with in-flight deduplication and caches healthy results. */
-export function warmFactoryHealth(
-  connection: Connection,
-  machine: string,
-  { force = false }: { force?: boolean } = {},
-): Promise<FactoryHealth> {
-  const key = healthKey(connection, machine);
+/** Probes Factory health once per origin with in-flight deduplication and caches healthy results. */
+export function warmFactoryHealth(origin: string, { force = false }: { force?: boolean } = {}): Promise<FactoryHealth> {
   if (!force) {
-    const cached = healthyMachines.get(key);
+    const cached = healthyOrigins.get(origin);
     if (cached) return Promise.resolve(cached);
-    const inflight = healthInflight.get(key);
+    const inflight = healthInflight.get(origin);
     if (inflight) return inflight;
   }
-  const req = factoryHealth(connection, machine)
+  const req = factoryHealth(origin)
     .then((health) => {
-      healthyMachines.set(key, health);
+      healthyOrigins.set(origin, health);
       return health;
     })
     .catch((err) => {
-      healthyMachines.delete(key);
+      healthyOrigins.delete(origin);
       throw err;
     });
-  healthInflight.set(key, req);
+  healthInflight.set(origin, req);
   void req.then(
     () => {
-      if (healthInflight.get(key) === req) healthInflight.delete(key);
+      if (healthInflight.get(origin) === req) healthInflight.delete(origin);
     },
     () => {
-      if (healthInflight.get(key) === req) healthInflight.delete(key);
+      if (healthInflight.get(origin) === req) healthInflight.delete(origin);
     },
   );
   return req;
@@ -125,19 +118,20 @@ export function Factory({
   const loadedFrameRef = useRef<HTMLIFrameElement | null>(null);
   const pendingHashRef = useRef(initialHash);
   const frameConnectedRef = useRef(false);
-  // The service version the mounted page came from. Agentgate restarts the service when the factory skill updates, and
-  // the page reconnects by itself but keeps its old code, so a reconnect to a new version mounts the page again.
+  // The service version the mounted page came from. When the factory service restarts on a new version, the embedded
+  // page reconnects on its own but keeps its old HTML/JS, so a reconnect to a new version mounts the frame again.
   const frameVersionRef = useRef<string | undefined>(undefined);
   const frameDroppedRef = useRef(false);
   const [theme, setTheme] = useState<"light" | "dark">(systemTheme);
   const [probeSeq, setProbeSeq] = useState(0);
+  const origin = useMemo(() => factoryOrigin(connection, data, machine), [connection, data, machine]);
   const [probe, setProbe] = useState<{
     machine: string;
     status: "checking" | "ready" | "error";
     health?: FactoryHealth;
     error?: string;
   }>(() => {
-    const cached = machine ? healthyMachines.get(healthKey(connection, machine)) : undefined;
+    const cached = origin ? healthyOrigins.get(origin) : undefined;
     return cached ? { machine, status: "ready", health: cached } : { machine, status: "checking" };
   });
   const [live, setLive] = useState<FactoryLiveState>({
@@ -185,12 +179,20 @@ export function Factory({
   // Probe the selected machine's Factory, mounting immediately when already warmed/cached.
   useEffect(() => {
     if (!machine) return;
+    if (!origin) {
+      setProbe({
+        machine,
+        status: "error",
+        error: `${machine} has no Tailscale address. Connect both machines to Tailscale to open its Factory directly.`,
+      });
+      return;
+    }
     let cancelled = false;
     frameConnectedRef.current = false;
-    const cached = probeSeq === 0 ? healthyMachines.get(healthKey(connection, machine)) : undefined;
+    const cached = probeSeq === 0 ? healthyOrigins.get(origin) : undefined;
     if (cached) {
       setProbe({ machine, status: "ready", health: cached });
-      void warmFactoryHealth(connection, machine, { force: true })
+      void warmFactoryHealth(origin, { force: true })
         .then((health) => {
           if (!cancelled) setProbe({ machine, status: "ready", health });
         })
@@ -201,7 +203,7 @@ export function Factory({
         });
     } else {
       setProbe({ machine, status: "checking" });
-      void warmFactoryHealth(connection, machine, { force: probeSeq > 0 })
+      void warmFactoryHealth(origin, { force: probeSeq > 0 })
         .then((health) => {
           if (!cancelled) setProbe({ machine, status: "ready", health });
         })
@@ -212,7 +214,7 @@ export function Factory({
     return () => {
       cancelled = true;
     };
-  }, [connection, machine, probeSeq]);
+  }, [origin, machine, probeSeq]);
 
   const postToFrame = useCallback((msg: Record<string, unknown>) => {
     iframeRef.current?.contentWindow?.postMessage(msg, "*");
@@ -251,9 +253,9 @@ export function Factory({
         const connected = !!msg.connected;
         const loadedVersion = frameVersionRef.current;
         if (!connected && frameConnectedRef.current) frameDroppedRef.current = true;
-        if (connected && frameDroppedRef.current && loadedVersion) {
+        if (connected && frameDroppedRef.current && loadedVersion && origin) {
           frameDroppedRef.current = false;
-          void warmFactoryHealth(connection, machine, { force: true })
+          void warmFactoryHealth(origin, { force: true })
             .then((health) => {
               if (health.version && health.version !== loadedVersion && frameVersionRef.current === loadedVersion) {
                 setProbeSeq((n) => n + 1);
@@ -281,16 +283,16 @@ export function Factory({
     };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
-  }, [connection, machine, onStateChange]);
+  }, [origin, onStateChange]);
 
-  // Initial embed URL is keyed by machine + probeSeq; sub-navigation uses postMessage so the iframe never reloads.
+  // Initial embed URL is keyed by origin + probeSeq; sub-navigation uses postMessage so the iframe never reloads.
   const initialThemeRef = useRef(theme);
   const frameSrc = useMemo(() => {
     initialThemeRef.current = theme;
-    return factoryEmbedUrl(machine, pendingHashRef.current, initialThemeRef.current);
-    // Intentionally only rebuild src when machine or explicit retry changes.
+    return origin ? factoryEmbedUrl(origin, pendingHashRef.current, initialThemeRef.current) : "";
+    // Intentionally only rebuild src when origin or explicit retry changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [machine, probeSeq]);
+  }, [origin, probeSeq]);
 
   const ready = probe.status === "ready" && probe.machine === machine;
   const hasFactorySkill = data.skills.some((s) => s.id === "factory");
@@ -393,10 +395,17 @@ export function Factory({
                 <div className="grow">
                   <strong>Expected service address</strong>
                   <small>
-                    Listens on <code>http://127.0.0.1:4440</code> on {machine} (override with <code>FACTORY_PORT</code>
-                    ).
-                    {!isLocalMachine &&
-                      " Agentgate tunnels directly over Tailscale or through your encrypted relay when it is running."}
+                    {origin ? (
+                      <>
+                        Connects directly to <code>{origin}</code>
+                        {!isLocalMachine && " over Tailscale"}.
+                      </>
+                    ) : (
+                      <>
+                        No Tailscale address is synced for {machine}. Connect both machines to Tailscale so this app can
+                        open its Factory directly on port <code>4440</code>.
+                      </>
+                    )}
                   </small>
                 </div>
                 {otherMachines.length > 0 && (
@@ -483,7 +492,7 @@ export function Factory({
                   <strong>Decide & Ship from anywhere</strong>
                   <small>
                     Approve plans, answer questions, spin up a preview, and decide merges from this window, whether the
-                    factory runs on this Mac or a remote server behind the relay.
+                    factory runs on this Mac or a remote server on your tailnet.
                   </small>
                 </div>
               </div>
@@ -492,9 +501,9 @@ export function Factory({
         </div>
       )}
 
-      {ready && (
+      {ready && frameSrc && (
         <iframe
-          key={`${machine}:${probeSeq}`}
+          key={`${origin ?? machine}:${probeSeq}`}
           ref={iframeRef}
           className="factory-frame"
           src={frameSrc}
