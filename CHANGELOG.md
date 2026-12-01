@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.52.0](https://github.com/HansKristoffer/agentgate/compare/v0.51.0...v0.52.0) (2026-12-01)
+
+
+### Features
+
+* **handoff:** Codex threads move between machines ([#218](https://github.com/HansKristoffer/agentgate/issues/218)) ([ced2d93](https://github.com/HansKristoffer/agentgate/commit/ced2d93e081a32cf2ef2b7b6a5c75d69b476b3dc))
+
 ## [0.51.0](https://github.com/HansKristoffer/agentgate/compare/v0.50.1...v0.51.0) (2026-12-01)
 
 
