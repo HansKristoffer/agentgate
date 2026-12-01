@@ -16,7 +16,8 @@ export interface ServerTuning {
 export interface ServerOps {
   "mcp add": {
     input: { name: string; target?: string; command?: string; perSession?: boolean; headers?: string };
-    result: { id: string; needsLogin: boolean };
+    /** `gcloud`: it signs in with the shared gcloud login, not its own MCP login. */
+    result: { id: string; needsLogin: boolean; gcloud?: boolean };
   };
   "mcp rm": { input: { id: string }; result: { id: string } };
   "mcp label": { input: { id: string; label: string }; result: { id: string } };

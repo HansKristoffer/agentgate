@@ -9,7 +9,11 @@ export interface Preset {
   args?: string[];
   mode?: McpInstance["mode"];
   note?: string;
+  /** A heading the app lists the preset under, e.g. a vendor with several servers. */
+  group?: string;
 }
+
+const GCLOUD = "uses the gcloud login from Shared logins; its quota project pays for the calls";
 
 // Each hosted URL was checked to offer MCP OAuth with dynamic client registration (2026-09-30).
 export const presets: Preset[] = [
@@ -56,6 +60,33 @@ export const presets: Preset[] = [
     mode: "perSession",
     note: "runs in each session's worktree",
   },
+  // Firebase's server is local and uses the machine's `firebase login`; in the worktree it finds the repo's firebase.json.
+  {
+    id: "firebase",
+    label: "Firebase",
+    group: "Google",
+    command: "npx",
+    args: ["-y", "firebase-tools@latest", "mcp"],
+    mode: "perSession",
+    note: "runs in each session's worktree and signs in with firebase login on each machine",
+  },
+  // Google's hosted servers sign in with the shared gcloud login (google.ts), not MCP OAuth.
+  { id: "firestore", label: "Firestore", group: "Google", url: "https://firestore.googleapis.com/mcp", note: GCLOUD },
+  {
+    id: "cloud-logging",
+    label: "Cloud Logging",
+    group: "Google",
+    url: "https://logging.googleapis.com/mcp",
+    note: GCLOUD,
+  },
+  {
+    id: "developer-knowledge",
+    label: "Developer Knowledge",
+    group: "Google",
+    url: "https://developerknowledge.googleapis.com/mcp",
+    note: GCLOUD,
+  },
+  { id: "cloud-cli", label: "Cloud CLI", group: "Google", url: "https://cloudcli.googleapis.com/mcp", note: GCLOUD },
 ];
 
 export const preset = (id: string) => presets.find((p) => p.id === id);

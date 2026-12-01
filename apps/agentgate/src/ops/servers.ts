@@ -12,6 +12,7 @@ import { getUniqueValues } from "hanzio";
 import { z } from "zod";
 import type { Ctx } from "../daemon.ts";
 import { canonicalProject, definitionChars, listAllTools, needsLogin, serverTools } from "../mcp/gateway.ts";
+import { GCLOUD_SIGN_IN, loginCommand, usesGcloud } from "../mcp/google.ts";
 import { fromPreset, newInstance, parseHeaders, preset, validId } from "../mcp/templates.ts";
 import { saveProject } from "../operations.ts";
 import { sent, type Data, type McpInstance, type Project, type Store, type Stored } from "../store.ts";
@@ -262,7 +263,7 @@ controlOp({
     );
     // Connecting a hosted server right away shows it as available, or says it needs a login.
     const login = inst.url ? await serverTools(s, inst).then(() => false, needsLogin) : false;
-    return { id: inst.id, needsLogin: login };
+    return { id: inst.id, needsLogin: login, gcloud: usesGcloud(inst) || undefined };
   },
   terminal: {
     usage: 'mcp add <name> <url|preset> [--header "Name: value" ...] | --command "npx …" [--per-session]',
@@ -284,10 +285,10 @@ controlOp({
         },
       };
     },
-    print({ id, needsLogin }) {
+    print({ id, needsLogin, gcloud }) {
       return [
         `added ${id}`,
-        ...(needsLogin ? [`${id} needs a login: agentgate mcp login ${id}`] : []),
+        ...(needsLogin ? [`${id} needs a login: ${gcloud ? GCLOUD_SIGN_IN : `agentgate mcp login ${id}`}`] : []),
         `use it with: agentgate mcp projects ${id} <owner/repo|*>`,
       ];
     },
@@ -505,7 +506,7 @@ controlOp({
     const tools = await toolList(daemon!, inst).catch((e) => {
       throw new UserError(
         needsLogin(e)
-          ? `${inst.id} needs a login. Sign in from the app or with agentgate mcp login ${inst.id}.`
+          ? `${inst.id} needs a login. Sign in from the app or with ${loginCommand(inst)}.`
           : `Could not connect to ${inst.id}. Check its URL or command and the daemon's service logs.`,
       );
     });

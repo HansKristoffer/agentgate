@@ -27,7 +27,7 @@ import {
 } from "../components/ui.tsx";
 import { AssignProjects, ServerProjectChecks } from "../components/Assignments.tsx";
 import type { Perform, ViewProps } from "../types.ts";
-import { control, openExternal, request } from "../api.ts";
+import { control, openExternal, request, signInStarted, signInTo } from "../api.ts";
 import { useDaemon } from "../useDaemon.ts";
 import { ago, field, idPath, confirmDelete } from "./utils.ts";
 
@@ -59,7 +59,11 @@ export function Servers({ data, connection, perform }: ViewProps) {
     const result = await request<{ url?: string }>(connection, `/servers/${idPath(id)}/login`, "POST");
     if (result.url) await openExternal(result.url);
   };
-  const signIn = (id: string) => perform(() => startLogin(id), SIGN_IN, `login:${id}`);
+  // Google's servers sign in with the shared gcloud login, as under Shared logins on the Machines screen.
+  const signIn = (server: { id: string; gcloud?: boolean }) =>
+    server.gcloud
+      ? perform(() => signInTo(connection, "gcloud"), signInStarted("gcloud"), `login:${server.id}`)
+      : perform(() => startLogin(server.id), SIGN_IN, `login:${server.id}`);
   const projectNamesByServer = useMemo(() => {
     const map = new Map<string, string[]>();
     for (const p of data.projects) {
@@ -163,7 +167,7 @@ export function Servers({ data, connection, perform }: ViewProps) {
                 </small>
               </div>
               {server.needsLogin && server.transport === "http" && (
-                <Button size="sm" variant="tertiary" onPress={() => void signIn(server.id)}>
+                <Button size="sm" variant="tertiary" onPress={() => void signIn(server)}>
                   Sign in
                 </Button>
               )}
@@ -181,7 +185,7 @@ export function Servers({ data, connection, perform }: ViewProps) {
                       ),
                   },
                   server.transport === "http" &&
-                    !server.needsLogin && { label: "Sign in", onAction: () => void signIn(server.id) },
+                    !server.needsLogin && { label: "Sign in", onAction: () => void signIn(server) },
                   { label: "Rename", onAction: () => setRename(server) },
                   {
                     label: "Delete",
@@ -214,7 +218,10 @@ export function Servers({ data, connection, perform }: ViewProps) {
                 });
                 setAdd(false);
                 setAssign(added.id);
-                if (added.needsLogin) {
+                if (added.needsLogin && added.gcloud) {
+                  await signInTo(connection, "gcloud");
+                  toast(signInStarted("gcloud"));
+                } else if (added.needsLogin) {
                   await startLogin(added.id);
                   toast(SIGN_IN);
                 } else toast("Server added. Choose where to use it.");
@@ -231,7 +238,7 @@ export function Servers({ data, connection, perform }: ViewProps) {
                 if (!name.trim() || name === prevLabel) setName(nextPreset?.label ?? "");
                 setPreset(next);
               }}
-              options={[{ id: custom, label: "Custom server" }, ...presets.map((p) => ({ id: p.id, label: p.label }))]}
+              options={[{ id: custom, label: "Custom server" }, ...presets]}
             />
             <Field
               label="Name"

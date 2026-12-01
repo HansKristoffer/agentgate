@@ -276,6 +276,8 @@ const serverSummarySchema = z.object({
   endpoint: z.string(),
   loggedIn: z.boolean(),
   needsLogin: z.boolean(),
+  /** It signs in with the shared gcloud login (Google's servers), not its own MCP login. */
+  gcloud: z.boolean().optional(),
   /** Whether this node reached it when it last connected (Test or a session); absent until then. */
   available: z.boolean().optional(),
   checkedAt: z.number().optional(),
@@ -339,6 +341,8 @@ export interface Preset {
   command?: string;
   args?: string[];
   note?: string;
+  /** A heading the app lists the preset under. */
+  group?: string;
 }
 const sharedLoginSchema = z.object({
   id: loginIdSchema,

@@ -15,6 +15,7 @@ import { fetchHeaders, Unavailable } from "../runtime.ts";
 import type { McpCredential, Store } from "../store.ts";
 import { syncAll } from "../relay.ts";
 import { recordHealth } from "./gateway.ts";
+import { refuseOAuthLogin } from "./google.ts";
 import { resolve } from "./templates.ts";
 
 const SESSION_TTL = 10 * 60_000;
@@ -238,6 +239,7 @@ export function authenticatedFetch(s: Store, id: string) {
 export async function startLogin(s: Store, id: string, callbackUrl: string): Promise<URL | undefined> {
   const inst = s.get("mcp", id);
   if (!inst?.url) throw new Error(`${id} is not an HTTP server`);
+  refuseOAuthLogin(inst);
   expireLogins(s, id);
   // Every login registers a new client. A server may delete a registration (unused ones are swept, a revoked app's
   // goes with it), and its authorize page then shows invalid_client in the browser instead of telling us, so a kept

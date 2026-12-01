@@ -2,7 +2,7 @@ import { revision } from "../src/configuration.ts";
 import { afterAll, afterEach, expect, test } from "bun:test";
 import { API_VERSION, changesSchema, statusSchema, type Status } from "@agentgate/protocol";
 import { app, makeCtx, type Listener } from "../src/daemon.ts";
-import { newInstance } from "../src/mcp/templates.ts";
+import { fromPreset, newInstance, preset } from "../src/mcp/templates.ts";
 import { route } from "../src/llm/routing.ts";
 import { writeSkillMd } from "../src/skills.ts";
 import { exportBackup, Store } from "../src/store.ts";
@@ -779,4 +779,12 @@ test("large GET JSON control responses compress with gzip only when the client a
   expect(compressed.byteLength).toBeLessThan(plainBytes.byteLength);
   const decoded = new TextDecoder().decode(Bun.gunzipSync(compressed));
   expect(statusSchema.parse(JSON.parse(decoded)).projects.length).toBeGreaterThanOrEqual(40);
+});
+
+test("signing in to a Google server points to the gcloud login under Shared logins", async () => {
+  const { s, call } = fixture();
+  s.put("mcp", "logs", fromPreset(preset("cloud-logging")!, "logs"));
+  const res = await call("/api/servers/logs/login", "POST");
+  expect(res.status).toBe(400);
+  expect(((await res.json()) as { error: string }).error).toContain("agentgate logins signin gcloud");
 });
