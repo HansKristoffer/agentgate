@@ -156,7 +156,7 @@ export function handoffRoutes(h: Handoffs, maxTotal = MAX_TOTAL) {
 }
 
 /** The same routes for calls through the relay: the sender is the node the sealed call authenticates. `more`: the other
- * `/peer` routes the relay reaches, such as the factory proxy and health. */
+ * `/peer` routes the relay reaches, such as health. */
 export function relayedRoutes(h: Handoffs, more?: Hono) {
   const app = new Hono<{ Bindings: { from: string }; Variables: { peer: Peer } }>()
     .use("*", async (c, next) => {

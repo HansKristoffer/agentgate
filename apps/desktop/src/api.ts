@@ -57,6 +57,8 @@ export const restoreFile = (connection: Connection, path: string) =>
   invoke<{ restored: number }>("import_backup", { connection, path });
 export const desktopStatus = (connection: Connection) => request<DesktopStatus>(connection, "/desktop");
 
+const FACTORY_PORT = 4440;
+
 export type FactoryHealth = {
   ok: boolean;
   version?: string;
@@ -65,14 +67,38 @@ export type FactoryHealth = {
   tailnet?: { ip: string; name: string | null } | null;
 };
 
-/** Probes a machine's local skill-factory via the connected daemon (locally, over Tailscale, or through the relay). */
-export const factoryHealth = (connection: Connection, node: string) =>
-  request<FactoryHealth>(connection, `/factory-proxy/${encodeURIComponent(node)}/health`);
+/** Derives a machine's direct Factory HTTP origin from the connected daemon or its synced Tailscale URL. */
+export function factoryOrigin(
+  connection: Connection,
+  data: { node: string; nodes: readonly { id: string; url?: string }[] },
+  machine: string,
+): string | null {
+  const sourceUrl = machine === data.node ? connection.url : data.nodes.find((n) => n.id === machine)?.url;
+  if (!sourceUrl) return null;
+  try {
+    const parsed = new URL(sourceUrl);
+    if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.hostname) return null;
+    parsed.protocol = "http:";
+    parsed.port = String(FACTORY_PORT);
+    parsed.username = "";
+    parsed.password = "";
+    parsed.pathname = "/";
+    parsed.search = "";
+    parsed.hash = "";
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
 
-/** Encodes a node id into the RFC-safe lowercase `n-<hex>` host used by Tauri's `factory://` URI scheme handler. */
-export function factoryEmbedUrl(node: string, hash: string, theme: "light" | "dark"): string {
-  const bytes = new TextEncoder().encode(node);
-  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+/** Probes a machine's local skill-factory directly over HTTP (localhost or Tailscale) through Rust. */
+export function factoryHealth(origin: string): Promise<FactoryHealth> {
+  if (!native) return Promise.reject(new Error("Open the Agentgate native app to connect to your setup."));
+  return invoke<FactoryHealth>("factory_health", { origin });
+}
+
+/** Builds the direct embed URL for a machine's Factory page. */
+export function factoryEmbedUrl(origin: string, hash: string, theme: "light" | "dark"): string {
   const cleanHash = hash.startsWith("#") ? hash : `#${hash}`;
-  return `factory://n-${hex}/?embed=1&theme=${theme}${cleanHash}`;
+  return `${origin}/?embed=1&theme=${theme}${cleanHash}`;
 }

@@ -34,6 +34,7 @@ import {
 } from "@agentgate/protocol";
 import {
   desktopStatus,
+  factoryOrigin,
   loadConnection,
   localAction,
   localConnection,
@@ -332,19 +333,23 @@ function Main({
   useDesktopTray(local ? data : undefined, desktop, desktopAct.use, desktopAct.pool);
   useDesktopNotifications(local ? data : undefined, desktop, local && !!error);
   const selectedFactoryMachine = factoryMachine || data?.node || "";
+  const selectedFactoryOrigin = useMemo(
+    () => (data && selectedFactoryMachine ? factoryOrigin(connection, data, selectedFactoryMachine) : null),
+    [connection, data, selectedFactoryMachine],
+  );
   // Pre-warm the Factory health check in the background when the factory skill is installed,
   // so opening the Factory tab skips the serial /health spinner.
   useEffect(() => {
-    if (!data || !selectedFactoryMachine) return;
+    if (!data || !selectedFactoryOrigin) return;
     if (!data.skills.some((s) => s.id === "factory")) return;
-    void warmFactoryHealth(connection, selectedFactoryMachine).catch(() => {});
-  }, [connection, data, selectedFactoryMachine]);
+    void warmFactoryHealth(selectedFactoryOrigin).catch(() => {});
+  }, [data, selectedFactoryOrigin]);
 
   // Warm heavier views on sidebar hover / pointerDown so clicking them renders cached data immediately.
   const warmView = (id: View) => {
     if (!ready || !data) return;
-    if (id === "factory" && selectedFactoryMachine) {
-      void warmFactoryHealth(connection, selectedFactoryMachine).catch(() => {});
+    if (id === "factory" && selectedFactoryOrigin) {
+      void warmFactoryHealth(selectedFactoryOrigin).catch(() => {});
     } else if (id === "t3") {
       void prefetch(
         cache,

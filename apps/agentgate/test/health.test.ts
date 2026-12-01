@@ -21,7 +21,7 @@ function machine(name = "mac", options: { worktreesDir?: () => string } = {}) {
   s.setLocal("node", name);
   s.setLocal("adminToken", "admin-secret");
   s.put("node", name, { id: name, url: `http://${name}.tail123.ts.net:7878`, protocol: NODE_PROTOCOL });
-  const ctx = makeCtx(s, { factoryUrl: "http://127.0.0.1:1", worktreesDir: options.worktreesDir }),
+  const ctx = makeCtx(s, { worktreesDir: options.worktreesDir }),
     handler = app(ctx);
   cleanup.push(async () => {
     ctx.health.stop();

@@ -192,7 +192,6 @@ export class SkillLinks {
     private root: string | null = SKILLS_DIR,
     private globalDirs: () => [dir: string | undefined, on: boolean, instructions?: string][] = globalSkillDirs,
     private io: { rename?: typeof renameSync; watch?: typeof watch } = {},
-    private onWritten?: (ids: string[], root: string) => void,
   ) {}
 
   health(): SkillHealth {
@@ -377,7 +376,6 @@ export class SkillLinks {
     const rows = this.records();
     const keep = new Set(rows.map((r) => r.id));
     const rename = this.io.rename ?? renameSync;
-    const written: string[] = [];
     // Recover a previous copy before attempting publication or cleaning recognized leftovers.
     for (const name of readdirSync(root)) {
       if (keep.has(name)) continue;
@@ -457,7 +455,6 @@ export class SkillLinks {
           }
           rename(temp, dir);
           published = true;
-          written.push(row.id);
         } catch (error) {
           if (moved && !lstatSync(dir, { throwIfNoEntry: false })) rename(old, dir);
           throw error;
@@ -479,14 +476,6 @@ export class SkillLinks {
 
     for (const id of this.manifests.keys()) {
       if (!keep.has(id)) this.manifests.delete(id);
-    }
-
-    if (written.length && this.onWritten) {
-      try {
-        this.onWritten(written, root);
-      } catch (error) {
-        console.error(`skills: post-write hook failed: ${error instanceof Error ? error.name : "error"}`);
-      }
     }
   }
 
