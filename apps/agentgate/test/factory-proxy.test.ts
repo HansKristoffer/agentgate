@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Hono } from "hono";
 import { app, makeCtx } from "../src/daemon.ts";
-import { allowedFactoryPath, factoryPeerRoutes, reloadFactoryService } from "../src/factory-proxy.ts";
+import { allowedFactoryPath, factoryFreshener, factoryPeerRoutes, reloadFactoryService } from "../src/factory-proxy.ts";
 import { relayedRoutes } from "../src/handoff/routes.ts";
 import { Store } from "../src/store.ts";
 
@@ -309,5 +309,74 @@ writeFileSync(${JSON.stringify(marker)}, JSON.stringify({ argv: process.argv.sli
     // Hanging reload hits its deadline and fails cleanly.
     writeFileSync(join(appDir, "cli.ts"), "await Bun.sleep(60_000);\n");
     await expect(reloadFactoryService(dir, url, abort.signal, { timeoutMs: 150 })).rejects.toThrow("timed out");
+  });
+
+  test("an app health probe through the proxy marks the factory opened; other routes do not", async () => {
+    const mock = startMockFactory();
+    let opened = 0;
+    const routes = new Hono().route(
+      "/factory-proxy",
+      factoryPeerRoutes(mock.url, new AbortController().signal, () => opened++),
+    );
+    expect((await routes.request("/factory-proxy/health")).status).toBe(200);
+    expect(opened).toBe(1);
+    await routes.request("/factory-proxy/api/board");
+    await routes.request("/factory-proxy/health", { method: "POST" });
+    expect(opened).toBe(1);
+  });
+
+  test("opening the factory pulls its skill now, and restarts the service only when the skill did not change", async () => {
+    const s = new Store(":memory:");
+    cleanups.push(() => s.close());
+    let now = 1_000_000;
+    s.now = () => now;
+    let changed = false;
+    let failing = false;
+    const updates: string[] = [];
+    let reloads = 0;
+    const freshen = factoryFreshener(
+      s,
+      async () => {
+        reloads++;
+      },
+      new AbortController().signal,
+      async (_s, id) => {
+        updates.push(id);
+        if (failing) throw new Error("offline");
+        return changed;
+      },
+    );
+
+    // No factory skill in agentgate: nothing to pull, but a running service still gets its version checked.
+    await freshen();
+    expect([updates.length, reloads]).toEqual([0, 1]);
+
+    s.put("skill", "factory", {
+      id: "factory",
+      source: "https://github.com/acme/skills",
+      updatedAt: now,
+      files: [{ path: "SKILL.md", data: btoa("# factory") }],
+    });
+    // Within a minute of the last open: the app probing again does nothing.
+    now += 30_000;
+    await freshen();
+    expect([updates.length, reloads]).toEqual([0, 1]);
+
+    // Up to date: the pull changes nothing, so the service is checked against the files on disk.
+    now += 31_000;
+    await freshen();
+    expect([updates, reloads]).toEqual([["factory"], 2]);
+
+    // A new commit: the skill-written hook restarts the service, so no second restart here.
+    changed = true;
+    now += 61_000;
+    await freshen();
+    expect([updates.length, reloads]).toEqual([2, 2]);
+
+    // A failed pull still checks the running service.
+    failing = true;
+    now += 61_000;
+    await freshen();
+    expect([updates.length, reloads]).toEqual([3, 3]);
   });
 });

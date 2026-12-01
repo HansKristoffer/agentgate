@@ -125,6 +125,10 @@ export function Factory({
   const loadedFrameRef = useRef<HTMLIFrameElement | null>(null);
   const pendingHashRef = useRef(initialHash);
   const frameConnectedRef = useRef(false);
+  // The service version the mounted page came from. Agentgate restarts the service when the factory skill updates, and
+  // the page reconnects by itself but keeps its old code, so a reconnect to a new version mounts the page again.
+  const frameVersionRef = useRef<string | undefined>(undefined);
+  const frameDroppedRef = useRef(false);
   const [theme, setTheme] = useState<"light" | "dark">(systemTheme);
   const [probeSeq, setProbeSeq] = useState(0);
   const [probe, setProbe] = useState<{
@@ -245,6 +249,18 @@ export function Factory({
       }
       if (msg.type === "factory:state") {
         const connected = !!msg.connected;
+        const loadedVersion = frameVersionRef.current;
+        if (!connected && frameConnectedRef.current) frameDroppedRef.current = true;
+        if (connected && frameDroppedRef.current && loadedVersion) {
+          frameDroppedRef.current = false;
+          void warmFactoryHealth(connection, machine, { force: true })
+            .then((health) => {
+              if (health.version && health.version !== loadedVersion && frameVersionRef.current === loadedVersion) {
+                setProbeSeq((n) => n + 1);
+              }
+            })
+            .catch(() => {});
+        }
         frameConnectedRef.current = connected;
         const hash = typeof msg.hash === "string" ? msg.hash : "#/";
         pendingHashRef.current = hash;
@@ -265,7 +281,7 @@ export function Factory({
     };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
-  }, [onStateChange]);
+  }, [connection, machine, onStateChange]);
 
   // Initial embed URL is keyed by machine + probeSeq; sub-navigation uses postMessage so the iframe never reloads.
   const initialThemeRef = useRef(theme);
@@ -489,6 +505,8 @@ export function Factory({
             // each click inside Factory straight back to the sidebar's section. Only a new frame needs it.
             if (loadedFrameRef.current === e.currentTarget) return;
             loadedFrameRef.current = e.currentTarget;
+            frameVersionRef.current = probe.health?.version;
+            frameDroppedRef.current = false;
             postToFrame({ type: "factory:navigate", hash: pendingHashRef.current });
           }}
         />
