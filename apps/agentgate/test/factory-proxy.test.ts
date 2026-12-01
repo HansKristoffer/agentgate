@@ -81,9 +81,18 @@ describe("factory proxy", () => {
     expect(allowedFactoryPath("PUT", "/api/settings/repo:acme/api")).toBe(true);
     expect(allowedFactoryPath("GET", "/evidence/t1/a.png")).toBe(true);
     expect(allowedFactoryPath("GET", "/overview/t1")).toBe(true);
+    // The review pipeline's page: stack review, Check GitHub and the Intake review requests.
+    expect(allowedFactoryPath("GET", "/api/issues/mcp%3A7ba3236b/review")).toBe(true);
+    expect(allowedFactoryPath("POST", "/api/issues/t1/review/submit")).toBe(true);
+    expect(allowedFactoryPath("POST", "/api/issues/t1/review/check")).toBe(true);
+    expect(allowedFactoryPath("GET", "/api/intake/reviews")).toBe(true);
+    expect(allowedFactoryPath("POST", "/api/intake/reviews/start")).toBe(true);
+    expect(allowedFactoryPath("POST", "/api/intake/reviews/skip")).toBe(true);
 
     expect(allowedFactoryPath("POST", "/api/shutdown")).toBe(false);
     expect(allowedFactoryPath("POST", "/api/issue/start")).toBe(false);
+    expect(allowedFactoryPath("POST", "/api/issue/review/check")).toBe(false);
+    expect(allowedFactoryPath("POST", "/api/issues/t1/review")).toBe(false);
     expect(allowedFactoryPath("POST", "/api/runs/r1/report")).toBe(false);
     expect(allowedFactoryPath("POST", "/mcp")).toBe(false);
     expect(allowedFactoryPath("GET", "/evidence/../secret")).toBe(false);

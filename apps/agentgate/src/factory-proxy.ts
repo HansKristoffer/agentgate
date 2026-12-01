@@ -158,13 +158,14 @@ export function allowedFactoryPath(method: string, pathname: string): boolean {
       pathname === "/api/settings" ||
       pathname === "/api/history" ||
       pathname === "/api/intake" ||
+      pathname === "/api/intake/reviews" ||
       pathname === "/api/intake/linear/teams" ||
       pathname === "/api/mcp" ||
       pathname === "/api/webhook"
     ) {
       return true;
     }
-    if (/^\/api\/issues\/[^/]+(\/preview)?$/.test(pathname)) return true;
+    if (/^\/api\/issues\/[^/]+(\/preview|\/review)?$/.test(pathname)) return true;
     if (/^\/api\/intake\/sources\/[^/]+\/items$/.test(pathname)) return true;
     if (pathname.startsWith("/evidence/") || pathname.startsWith("/overview/")) return true;
     return false;
@@ -174,9 +175,16 @@ export function allowedFactoryPath(method: string, pathname: string): boolean {
     if (pathname === "/api/threads" || pathname === "/api/github/fetch" || pathname === "/api/webhook/test") {
       return true;
     }
-    if (pathname === "/api/intake/sources") return true;
+    if (
+      pathname === "/api/intake/sources" ||
+      pathname === "/api/intake/reviews/start" ||
+      pathname === "/api/intake/reviews/skip"
+    ) {
+      return true;
+    }
     if (/^\/api\/intake\/sources\/[^/]+\/start$/.test(pathname)) return true;
-    if (/^\/api\/issues\/[^/]+\/(answers|message|drop|preview|deliver)$/.test(pathname)) return true;
+    if (/^\/api\/issues\/[^/]+\/(answers|message|drop|preview|deliver|review\/submit|review\/check)$/.test(pathname))
+      return true;
     return false;
   }
 
