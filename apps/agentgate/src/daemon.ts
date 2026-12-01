@@ -15,7 +15,7 @@ import { LOG_DIRS, backfillTokens, collectAntigravity, publishTokens } from "./l
 import { Quotas } from "./llm/quota.ts";
 import { interruptPending } from "./llm/telemetry.ts";
 import { ProxyOperations } from "./llm/operations.ts";
-import { Gateway, aliasesFor } from "./mcp/gateway.ts";
+import { Gateway, aliasesFor, gcloudLoginChanged } from "./mcp/gateway.ts";
 import { expireLogins, tickMcp } from "./mcp/oauth.ts";
 import { BodyTooLarge, MAX_PROXY_BODY, serialTask } from "./runtime.ts";
 import { pollDesktopLogin, status as desktopStatus } from "./desktop.ts";
@@ -379,7 +379,12 @@ export async function serve(
     if (any("project", "node")) ctx.files.soon();
     // A project another machine's T3 Code has, or the sync switch, arrived: add it now rather than next round.
     if (any("project", "setting")) void ctx.handoffs.syncProjects().catch(() => {});
-    if (any("login")) void logins().catch(() => {});
+    if (any("login"))
+      void logins()
+        .catch(() => {})
+        .then(() => {
+          if (gcloudLoginChanged(s)) ctx.gateway.toolsChanged();
+        });
     if (any("shellVar")) shellEnv();
   });
   const listen = (hostname: string, listener: Listener, port: number) =>

@@ -1,3 +1,4 @@
+import { isTruthy } from "hanzio";
 import { serverHealth } from "../mcp/gateway.ts";
 import { startLogin } from "../mcp/oauth.ts";
 import { presets, readableEndpoint } from "../mcp/templates.ts";
@@ -9,10 +10,13 @@ import { die, initialized, showHelp, type Run } from "./common.ts";
 export const run: Run = async (_cmd, [sub, ...rest]) => {
   const s = initialized(store());
   if (sub === "presets") {
-    for (const preset of presets) {
-      const target = preset.url ?? [preset.command, ...(preset.args ?? [])].join(" ");
-      const note = preset.note ? `  (${preset.note})` : "";
-      console.log(`${preset.id.padEnd(12)} ${target}${note}`);
+    for (const group of [undefined, ...new Set(presets.map((p) => p.group).filter(isTruthy))]) {
+      if (group) console.log(`\n${group}`);
+      for (const preset of presets.filter((p) => p.group === group)) {
+        const target = preset.url ?? [preset.command, ...(preset.args ?? [])].join(" ");
+        const note = preset.note ? `  (${preset.note})` : "";
+        console.log(`${preset.id.padEnd(20)} ${target}${note}`);
+      }
     }
     return;
   }

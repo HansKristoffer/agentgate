@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
 import { atomicWrite } from "../files.ts";
+import type { Store } from "../store.ts";
 import { fileText, googleEmail, host, realHome } from "./host.ts";
 import { defineLogin } from "./kind.ts";
 
@@ -24,6 +25,8 @@ const adcSchema = z
     client_secret: z.string().min(1),
     refresh_token: z.string().min(1),
     account: z.string().optional(),
+    /** The project Google bills calls to (`gcloud auth application-default set-quota-project`). */
+    quota_project_id: z.string().optional().catch(undefined),
   })
   .passthrough();
 const adc = (text: string | undefined) => {
@@ -33,8 +36,21 @@ const adc = (text: string | undefined) => {
     return undefined;
   }
 };
+/** This machine's application-default login (its own, or the shared one `apply` wrote here), else the shared record.
+ * A checkout's dev daemon reads only the record, never the real home's login. */
+export function localAdc(s?: Store) {
+  let own: string | undefined;
+  try {
+    realHome("Reading gcloud's login");
+    own = fileText(adcFile());
+  } catch {
+    // a dev daemon on the real home
+  }
+  const shared = s?.get("login", "gcloud");
+  return adc(own) ?? adc(shared?.id === "gcloud" ? shared.credentials : undefined);
+}
 /** What Google's token endpoint answers to an application-default refresh token: an access token, or why not. */
-async function googleToken(c: z.infer<typeof adcSchema>) {
+export async function googleToken(c: z.infer<typeof adcSchema>) {
   const res = await fetch("https://oauth2.googleapis.com/token", {
     method: "POST",
     headers: { "content-type": "application/x-www-form-urlencoded" },
@@ -47,9 +63,14 @@ async function googleToken(c: z.infer<typeof adcSchema>) {
     signal: AbortSignal.timeout(15_000),
   }).catch(() => undefined);
   const body = z
-    .object({ access_token: z.string().optional(), error: z.string().optional() })
+    .object({ access_token: z.string().optional(), expires_in: z.number().optional(), error: z.string().optional() })
     .safeParse(await res?.json().catch(() => undefined)).data;
-  return { status: res?.status, token: res?.ok ? body?.access_token : undefined, error: body?.error };
+  return {
+    status: res?.status,
+    token: res?.ok ? body?.access_token : undefined,
+    expiresIn: body?.expires_in,
+    error: body?.error,
+  };
 }
 
 export const gcloud = defineLogin("gcloud", {

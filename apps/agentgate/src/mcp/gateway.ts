@@ -29,6 +29,7 @@ import { defineLocal } from "../local-state.ts";
 import { infisicalMcpEnv } from "../logins.ts";
 import { killGroup, sleep, Unavailable } from "../runtime.ts";
 import type { McpInstance, Store } from "../store.ts";
+import { gcloudFetch, signsInWithGcloud, usesGcloud } from "./google.ts";
 import { CALL_LIMIT, authenticatedFetch, mcpFetch } from "./oauth.ts";
 import { skillsSource } from "./skills.ts";
 import { resolve } from "./templates.ts";
@@ -84,6 +85,14 @@ export function recordHealth(s: Store, id: string, outcome: { ok: boolean; needs
   const before = health.get(s, id);
   health.set(s, id, outcome && { ...outcome, at: s.now() });
   if (before?.ok !== outcome?.ok || before?.needsLogin !== outcome?.needsLogin) s.bump("status");
+}
+
+/** A changed gcloud login may fix the Google servers it signs in to. Forgets that they needed a login, which
+ * `maintain` never retries, so sessions connect to them again; true when there was one. */
+export function gcloudLoginChanged(s: Store) {
+  const stale = s.list("mcp").filter((inst) => usesGcloud(inst) && serverHealth(s, inst.id)?.needsLogin);
+  for (const inst of stale) recordHealth(s, inst.id, undefined);
+  return stale.length > 0;
 }
 
 /**
@@ -264,7 +273,11 @@ async function open(inst: McpInstance, cwd?: string, s?: Store): Promise<Client>
     if (!r.url) throw new ConnectError("failed", `${inst.id}: no url`);
     transport = new StreamableHTTPClientTransport(new URL(r.url), {
       requestInit: { headers: r.headers },
-      fetch: s ? authenticatedFetch(s, inst.id) : (url, init) => mcpFetch(url, init, 10000),
+      fetch: signsInWithGcloud(r.url, r.headers)
+        ? gcloudFetch(s)
+        : s
+          ? authenticatedFetch(s, inst.id)
+          : (url, init) => mcpFetch(url, init, 10000),
     });
   } else {
     if (!r.command) throw new ConnectError("failed", `${inst.id}: no command`);

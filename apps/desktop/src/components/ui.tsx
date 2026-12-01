@@ -22,6 +22,7 @@ import {
   Description,
   EmptyState,
   FieldError,
+  Header,
   Input,
   Label,
   ListBox,
@@ -256,8 +257,16 @@ export function Choice({
 }: ComponentProps<typeof Select> & {
   label: ReactNode;
   description?: ReactNode;
-  options: { id: string; label: string }[];
+  /** Options with a `group` are listed under that heading, after the ungrouped ones. */
+  options: { id: string; label: string; group?: string }[];
 }) {
+  const item = (o: { id: string; label: string }) => (
+    <ListBox.Item key={o.id} id={o.id} textValue={o.label}>
+      {o.label}
+      <ListBox.ItemIndicator />
+    </ListBox.Item>
+  );
+  const groups = [...new Set(options.map((o) => o.group).filter(isTruthy))];
   return (
     <Select className={className} {...props}>
       <Labelled label={label} description={description} />
@@ -267,11 +276,12 @@ export function Choice({
       </Select.Trigger>
       <Select.Popover>
         <ListBox>
-          {options.map((o) => (
-            <ListBox.Item key={o.id} id={o.id} textValue={o.label}>
-              {o.label}
-              <ListBox.ItemIndicator />
-            </ListBox.Item>
+          {options.filter((o) => !o.group).map(item)}
+          {groups.map((group) => (
+            <ListBox.Section key={group}>
+              <Header>{group}</Header>
+              {options.filter((o) => o.group === group).map(item)}
+            </ListBox.Section>
           ))}
         </ListBox>
       </Select.Popover>
