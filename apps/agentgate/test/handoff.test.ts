@@ -1,5 +1,15 @@
 import { afterAll, afterEach, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, realpathSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname, join } from "node:path";
 import { repos, sh, tmp, removeTmp } from "./fixtures/git.ts";
 import { fakeT3 } from "./fixtures/t3.ts";
@@ -12,10 +22,10 @@ import {
   snapshot,
   stashIfUnchanged,
 } from "../src/handoff/code.ts";
-import { claudeProjectKey, claudeSessions, rewriteCwd, safeRelative } from "../src/handoff/session.ts";
+import { claudeProjectKey, claudeSessions, codexSessions, rewriteCwd, safeRelative } from "../src/handoff/session.ts";
 import {
   activeT3,
-  claudeInstance,
+  providerInstance,
   connectT3,
   connectWith,
   createPairingLink,
@@ -93,7 +103,7 @@ test("a Claude session is found with its subagent transcripts and placed under a
 
   const dest = tmp(),
     target = tmp();
-  await claudeSessions.place(dest, sid, found.root, found.files, target, ["/a/wt"]);
+  await claudeSessions.place(dest, sid, found.root, found.files, { cwd: target, oldPaths: ["/a/wt"] });
   const root = join(dest, "projects", claudeProjectKey(target));
   expect(readFileSync(join(root, `${sid}.jsonl`), "utf8")).toBe(`{"cwd":${JSON.stringify(target)}}\n`);
   expect(readFileSync(join(root, sid, "subagents", "agent-1.jsonl"), "utf8")).toBe(
@@ -107,9 +117,105 @@ test("a Claude session is found with its subagent transcripts and placed under a
   expect(safeRelative("/abs") || safeRelative("a//b") || safeRelative("a\\b")).toBe(false);
   const elsewhereTarget = tmp();
   symlinkSync(tmp(), join(dest, "projects", claudeProjectKey(elsewhereTarget)));
-  await expect(claudeSessions.place(dest, sid, found.root, found.files, elsewhereTarget, [])).rejects.toThrow(
+  await expect(
+    claudeSessions.place(dest, sid, found.root, found.files, { cwd: elsewhereTarget, oldPaths: [] }),
+  ).rejects.toThrow("not a directory");
+
+  // For T3's import, a copy of the transcript alone goes under the main checkout, and goes again after the import.
+  const main = tmp();
+  await claudeSessions.place(dest, sid, found.root, found.files, { cwd: target, oldPaths: ["/a/wt"], importCwd: main });
+  const imported = join(dest, "projects", claudeProjectKey(main));
+  expect(readdirSync(imported)).toEqual([`${sid}.jsonl`]);
+  expect(readFileSync(join(imported, `${sid}.jsonl`), "utf8")).toBe(`{"cwd":${JSON.stringify(main)}}\n`);
+  await claudeSessions.afterImport(dest, sid, target, main);
+  expect(existsSync(imported)).toBe(false);
+  expect(existsSync(join(root, `${sid}.jsonl`))).toBe(true);
+});
+
+/** A Codex rollout recorded in `cwd`, as Codex writes it: `session_meta` first, then turn records. */
+function rollout(sid: string, cwd: string, meta: Record<string, unknown> = {}) {
+  return (
+    [
+      { type: "session_meta", payload: { id: sid, cwd, base_instructions: { text: "x".repeat(300_000) }, ...meta } },
+      { type: "turn_context", payload: { cwd, model: "gpt" } },
+      { type: "response_item", payload: { type: "function_call", arguments: JSON.stringify({ cwd }) } },
+    ]
+      .map((r) => JSON.stringify(r))
+      .join("\n") + "\n"
+  );
+}
+
+test("a Codex rollout is found by its id, placed once with its cwd rewritten, and refused when it cannot move", async () => {
+  const home = tmp(),
+    sid = "01a229bc-61bd-7742-9a6e-893e2983516b";
+  const day = join(home, "sessions", "2026", "11", "30");
+  mkdirSync(join(home, "sessions", "2026", "12", "01"), { recursive: true });
+  mkdirSync(day, { recursive: true });
+  const name = `rollout-2026-11-30T00-55-41-${sid}.jsonl`;
+  writeFileSync(join(day, name), rollout(sid, "/a/wt"));
+  writeFileSync(join(day, "rollout-2026-11-30T00-55-41-01a229bc-0000-7742-9a6e-893e2983516b.jsonl"), "{}\n");
+  const found = codexSessions.locate(home, sid, "/a/wt")!;
+  expect(found).toEqual({ root: join(home, "sessions"), files: [`2026/11/30/${name}`] });
+  expect(codexSessions.locate(home, "01a229bc-ffff-7742-9a6e-893e2983516b", "/a/wt")).toBeUndefined();
+  expect(codexSessions.locate(home, "../escape", "/a/wt")).toBeUndefined();
+
+  // Placed at the same path under another home, with recorded cwds (not tool arguments) moved to the checkout T3
+  // imports from; the rest keeps its bytes.
+  const dest = tmp(),
+    main = tmp(),
+    wt = tmp();
+  await codexSessions.place(dest, sid, found.root, found.files, { cwd: wt, oldPaths: ["/a/wt"], importCwd: main });
+  const placed = join(dest, "sessions", found.files[0]!);
+  expect(readFileSync(placed, "utf8")).toBe(
+    rollout(sid, "/a/wt").replaceAll(`"cwd":"/a/wt"`, `"cwd":${JSON.stringify(main)}`),
+  );
+  // Once T3 imported it, the one rollout records the checkout it resumes in.
+  await codexSessions.afterImport(dest, sid, wt, main);
+  expect(readFileSync(placed, "utf8")).toBe(
+    rollout(sid, "/a/wt").replaceAll(`"cwd":"/a/wt"`, `"cwd":${JSON.stringify(wt)}`),
+  );
+
+  // An earlier copy of the session on the destination, even on another day, is replaced: Codex sees one rollout per id.
+  const other = join(dest, "sessions", "2026", "11", "29");
+  mkdirSync(other, { recursive: true });
+  rmSync(placed);
+  writeFileSync(join(other, name), "{}\n");
+  await codexSessions.place(dest, sid, found.root, found.files, { cwd: wt, oldPaths: ["/a/wt"] });
+  expect(existsSync(placed)).toBe(false);
+  expect(readFileSync(join(other, name), "utf8")).toContain(`"cwd":${JSON.stringify(wt)}`);
+  // An earlier compressed copy makes way for a plain rollout with its cwds rewritten.
+  rmSync(join(other, name));
+  writeFileSync(join(other, `${name}.zst`), "zstd");
+  await codexSessions.place(dest, sid, found.root, found.files, { cwd: wt, oldPaths: ["/a/wt"] });
+  expect(existsSync(join(other, `${name}.zst`))).toBe(false);
+  expect(readFileSync(placed, "utf8")).toContain(`"cwd":${JSON.stringify(wt)}`);
+
+  // Received paths are the session's own rollout, and placing never passes through a symlink.
+  expect(codexSessions.accepts(sid, `2026/11/30/${name}`)).toBe(true);
+  for (const path of [
+    name,
+    `2026/11/30/x-${sid}.jsonl`,
+    `2026/11/../30/${name}`,
+    `../2026/11/30/${name}`,
+    "config.toml",
+  ])
+    expect(codexSessions.accepts(sid, path)).toBe(false);
+  await expect(
+    codexSessions.place(dest, sid, found.root, [...found.files, found.files[0]!], { cwd: wt, oldPaths: [] }),
+  ).rejects.toThrow("unexpected session files");
+  const linked = tmp();
+  mkdirSync(join(linked, "sessions", "2026", "11"), { recursive: true });
+  symlinkSync(tmp(), join(linked, "sessions", "2026", "11", "30"));
+  await expect(codexSessions.place(linked, sid, found.root, found.files, { cwd: wt, oldPaths: [] })).rejects.toThrow(
     "not a directory",
   );
+
+  // A fork reads the start of another rollout, and a compressed rollout cannot be rewritten: both stay.
+  writeFileSync(join(day, name), rollout(sid, "/a/wt", { history_base: { thread_id: "x", end_byte_offset: 10 } }));
+  expect(() => codexSessions.locate(home, sid, "/a/wt")).toThrow("fork of another Codex session");
+  rmSync(join(day, name));
+  writeFileSync(join(day, `${name}.zst`), "zstd");
+  expect(() => codexSessions.locate(home, sid, "/a/wt")).toThrow("compressed");
 });
 
 /** Node b with a handoff from a waiting for its files, and b's peer routes as a reaches them. `restart` stands for a
@@ -118,7 +224,7 @@ function receiver(maxTotal?: number) {
   const s = new Store(":memory:");
   s.setLocal("node", "b");
   stops.push(() => s.close());
-  const options = { claudeDir: tmp(), worktreesDir: tmp(), cloneDir: tmp(), tempDir: tmp() };
+  const options = { claudeDir: tmp(), codexDir: tmp(), worktreesDir: tmp(), cloneDir: tmp(), tempDir: tmp() };
   const routes = (h: Handoffs) =>
     new Hono<{ Variables: { peer: Peer } }>()
       .use("*", async (c, next) => {
@@ -185,7 +291,10 @@ test("a 50 MB transcript is received, placed and read for its history without st
   try {
     for (let offset = 0; offset < transcript.length; offset += CHANNEL_CHUNK)
       statuses.add(await put(`session/${sid}.jsonl`, offset, transcript.subarray(offset, offset + CHANNEL_CHUNK)));
-    await claudeSessions.place(home, sid, join(files, "session"), [`${sid}.jsonl`], target, ["/a/wt"]);
+    await claudeSessions.place(home, sid, join(files, "session"), [`${sid}.jsonl`], {
+      cwd: target,
+      oldPaths: ["/a/wt"],
+    });
     n = await sessionLines(file);
     history = await sessionMessages(file, n - 3, "2026-10-15T08:00:00.000Z");
   } finally {
@@ -377,16 +486,46 @@ test("the T3 client pairs, reads over HTTP, calls RPC methods and decodes failur
   await client.rpc(async (call) => {
     expect((await projection(call, thread.id)).thread.title).toBe("Fix the bug");
     await expect(projection(call, "missing")).rejects.toThrow("thread not found");
-    expect(await claudeInstance(call, "claudeAgent", "/unused")).toEqual({
+    expect(await providerInstance(call, "claudeAgent", "claudeAgent", "/unused")).toEqual({
       instanceId: "claudeAgent",
       home: realpathSync(claudeDir),
+      importId: "claudeAgent",
     });
     // Another machine's instance id falls back to the default instance; without a home it uses Claude's default.
     t3.homePath = undefined;
-    expect(await claudeInstance(call, "claude-work", claudeDir)).toEqual({
+    expect(await providerInstance(call, "claudeAgent", "claude-work", claudeDir)).toEqual({
       instanceId: "claudeAgent",
       home: realpathSync(claudeDir),
+      importId: "claudeAgent",
     });
+
+    // Codex instances as T3's scanner reads them: homePath, else CODEX_HOME without a shadow home, else the default
+    // home. Disabled instances are skipped, and T3 imports a shared home's sessions under the default instance.
+    const [codex, work, shadow, off] = [tmp(), tmp(), tmp(), tmp()];
+    t3.settings.providerInstances = {
+      "codex-work": { driver: "codex", environment: [{ name: "CODEX_HOME", value: work }] },
+      "codex-shadow": {
+        driver: "codex",
+        config: { shadowHomePath: shadow },
+        environment: [{ name: "CODEX_HOME", value: work }],
+      },
+      "codex-off": { driver: "codex", enabled: false, config: { homePath: off } },
+      claudeAgent: { driver: "claudeAgent", config: { homePath: claudeDir } },
+    };
+    expect(await providerInstance(call, "codex", "codex-work", codex)).toEqual({
+      instanceId: "codex-work",
+      home: realpathSync(work),
+      importId: "codex-work",
+    });
+    expect(await providerInstance(call, "codex", "codex-shadow", codex)).toEqual({
+      instanceId: "codex-shadow",
+      home: realpathSync(codex),
+      importId: "codex",
+    });
+    expect(await providerInstance(call, "codex", "codex-off", codex)).toMatchObject({ instanceId: "codex" });
+    t3.settings.providerInstances = { codex: { driver: "codex", enabled: false } };
+    await expect(providerInstance(call, "codex", "codex", codex)).rejects.toThrow("no Codex provider turned on");
+    delete t3.settings.providerInstances;
   });
 
   // The token never shows in state, and an expired one asks for a new pairing.

@@ -1,11 +1,12 @@
-import { existsSync, readdirSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import type { ServerWebSocket } from "bun";
 import { claudeProjectKey } from "../../src/handoff/session.ts";
 
 /** A fake T3 Code server speaking the subset agentgate uses: token exchange, the shell snapshot, and Effect RPC frames
  * over a WebSocket, including the `orchestration.subscribeShell` stream that tests drive through `shell`. Session
- * import follows upstream: only sessions recorded in a project's main checkout, named `import:claudeAgent:<sid>`. An
+ * import follows upstream: only sessions recorded in a project's main checkout, Claude Code's under `claudeDir` and
+ * Codex's under `codexDir`, named `import:<default instance>:<sid>`. An
  * earlier import is left as it is (a native thread with the same session is not recognised), and a first turn that
  * fails once. */
 
@@ -25,6 +26,8 @@ export type FakeThread = {
   title: string;
   providerInstanceId: string;
   modelSelection: Record<string, unknown>;
+  /** The provider driver of its session; Claude Code unless set. */
+  driver?: string;
   runtimeMode: string;
   interactionMode: string;
   branch: string | null;
@@ -58,6 +61,7 @@ type Project = {
 
 export function fakeT3(options: {
   claudeDir: string;
+  codexDir?: string;
   protocol?: number;
   label?: string;
   /** Tried before the fake's own routes, on the same origin; `undefined` falls through to them. */
@@ -147,7 +151,7 @@ export function fakeT3(options: {
     providerThreads: [
       {
         id: `pt-${t.id}`,
-        driver: "claudeAgent",
+        driver: t.driver ?? "claudeAgent",
         nativeThreadRef: { nativeId: t.sessionId, strength: "strong" },
         pendingBackgroundTasks: t.background ?? [],
       },
@@ -172,7 +176,10 @@ export function fakeT3(options: {
     "server.getConfig": () => ({
       settings: {
         providerInstances: {},
-        providers: { claudeAgent: api.homePath ? { homePath: api.homePath } : {} },
+        providers: {
+          claudeAgent: api.homePath ? { homePath: api.homePath } : {},
+          codex: api.codexHomePath ? { homePath: api.codexHomePath } : {},
+        },
         ...api.settings,
       },
     }),
@@ -226,19 +233,33 @@ export function fakeT3(options: {
     "agentSessions.scan": () => ({ candidates: [] }),
     "agentSessions.import": (p) => {
       const project = projects.find((pr) => pr.id === p.projectId)!;
-      const dir = join(options.claudeDir, "projects", claudeProjectKey(realpathSync(project.workspaceRoot)));
+      const root = realpathSync(project.workspaceRoot);
+      const found: { driver: string; sessionId: string }[] = [];
+      const dir = join(options.claudeDir, "projects", claudeProjectKey(root));
+      for (const file of existsSync(dir) ? readdirSync(dir).filter((f) => f.endsWith(".jsonl")) : [])
+        found.push({ driver: "claudeAgent", sessionId: file.slice(0, -6) });
+      // Codex rollouts belong to the project their session_meta's cwd is in.
+      const sessions = options.codexDir && join(options.codexDir, "sessions");
+      for (const file of sessions && existsSync(sessions)
+        ? (readdirSync(sessions, { recursive: true }) as string[])
+        : []) {
+        if (!/rollout-.+\.jsonl$/.test(file)) continue;
+        const meta = JSON.parse(readFileSync(join(sessions!, file), "utf8").split("\n")[0]!);
+        if (meta.type === "session_meta" && existsSync(meta.payload.cwd) && realpathSync(meta.payload.cwd) === root)
+          found.push({ driver: "codex", sessionId: meta.payload.id });
+      }
       let importedCount = 0;
-      for (const file of existsSync(dir) ? readdirSync(dir).filter((f) => f.endsWith(".jsonl")) : []) {
-        const sessionId = file.slice(0, -6);
+      for (const { driver, sessionId } of found) {
         // Like upstream: only its own earlier imports count, not a native thread that holds the same session.
-        const id = `import:claudeAgent:${sessionId}`;
+        const id = `import:${driver}:${sessionId}`;
         if (threads.has(id)) continue;
         threads.set(id, {
           id,
           projectId: project.id,
           title: "Imported",
-          providerInstanceId: "claudeAgent",
-          modelSelection: { instanceId: "claudeAgent", model: "default" },
+          providerInstanceId: driver,
+          driver,
+          modelSelection: { instanceId: driver, model: "default" },
           runtimeMode: "approval-required",
           interactionMode: "default",
           branch: null,
@@ -426,6 +447,8 @@ export function fakeT3(options: {
     shell,
     /** The Claude provider's home in T3's settings; unset means Claude's default home. Imports read `claudeDir`. */
     homePath: options.claudeDir as string | undefined,
+    /** The Codex provider's home in T3's settings; unset means Codex's default home. Imports read `codexDir`. */
+    codexHomePath: options.codexDir,
     /** More of T3's settings, such as its worktree cleanup. */
     settings: {} as Record<string, unknown>,
     /** The version `/.well-known/t3/environment` names; older servers name none. */

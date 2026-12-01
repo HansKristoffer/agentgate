@@ -1,16 +1,16 @@
 import { afterAll, afterEach, expect, test } from "bun:test";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { Hono } from "hono";
 import { repos, sh, tmp, removeTmp } from "./fixtures/git.ts";
-import { fakeT3 } from "./fixtures/t3.ts";
+import { fakeT3, type FakeThread } from "./fixtures/t3.ts";
 import { t3StateDir, timeline } from "./fixtures/t3-state.ts";
 import { Handoffs } from "../src/handoff/jobs.ts";
 import { handoffRoutes } from "../src/handoff/routes.ts";
 import { CONTINUE, abort, cloneProject, restartTasks, type Manifest } from "../src/handoff/destination.ts";
 import { createBundle, snapshot } from "../src/handoff/code.ts";
 import { startHandoff } from "../src/handoff/source.ts";
-import { claudeProjectKey } from "../src/handoff/session.ts";
+import { CODEX_PROTOCOL, claudeProjectKey } from "../src/handoff/session.ts";
 import { connectT3 } from "../src/handoff/t3.ts";
 import {
   cancelHandoffOn,
@@ -73,11 +73,12 @@ async function node(
   } = {},
 ) {
   const root = tmp(),
-    claudeDir = join(root, "claude");
+    claudeDir = join(root, "claude"),
+    codexDir = join(root, "codex");
   mkdirSync(claudeDir);
   const s = new Store(":memory:");
   s.setLocal("node", name);
-  const t3 = fakeT3({ claudeDir });
+  const t3 = fakeT3({ claudeDir, codexDir });
   const project = t3.addProject(
     main,
     options.setup
@@ -90,6 +91,7 @@ async function node(
     s,
     {
       claudeDir,
+      codexDir,
       worktreesDir: join(root, "worktrees"),
       cloneDir: join(root, "clones"),
       tempDir: join(root, "handoffs"),
@@ -114,6 +116,7 @@ async function node(
     t3,
     project,
     claudeDir,
+    codexDir,
     h,
     registered,
     url: `http://127.0.0.1:${server.port}`,
@@ -311,6 +314,156 @@ test("a working thread moves to the server with its session and code, continues 
   expect(b.h.view(b.h.load("destination", again.handoffId)!).timings.some((t) => t.step === "setup")).toBe(false);
 });
 
+const CODEX_SID = "01a229bc-61bd-7742-9a6e-893e2983516b";
+
+/** A Codex rollout recorded in `cwd` under the node's Codex home, `session_meta` first as Codex writes it. */
+function codexSession(n: Node, cwd: string, records: object[], meta: object = {}) {
+  const dir = join(n.codexDir, "sessions", "2026", "11", "30");
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, `rollout-2026-11-30T00-55-41-${CODEX_SID}.jsonl`);
+  const all = [{ type: "session_meta", payload: { id: CODEX_SID, cwd, ...meta } }, ...records];
+  writeFileSync(file, all.map((r) => JSON.stringify(r)).join("\n") + "\n");
+  return file;
+}
+
+const codexThread = (n: Node, t: Partial<FakeThread> = {}) =>
+  n.t3.addThread({
+    projectId: n.project.id,
+    sessionId: CODEX_SID,
+    driver: "codex",
+    providerInstanceId: "codex",
+    modelSelection: { instanceId: "codex", model: "gpt-6" },
+    ...t,
+  });
+
+test("a Codex thread moves with its rollout, lands as T3's Codex import, and comes back with what was said there", async () => {
+  const r = repos("a", "b");
+  const a = await node("a", r.a),
+    b = await node("b", r.b, { server: true });
+  pair(a, b);
+  const wtA = join(r.root, "wt-a");
+  sh(r.a, "worktree", "add", wtA, "-b", "feature", "main");
+  const fileA = codexSession(a, wtA, [
+    { type: "turn_context", payload: { cwd: wtA, model: "gpt-6" } },
+    { type: "event_msg", payload: { type: "user_message", message: "code word: heron" } },
+  ]);
+  const thread = codexThread(a, { branch: "feature", worktreePath: wtA });
+  a.h.options.t3StateDir = t3StateDir(new URL(a.t3.url).port, [thread.id]);
+  // The source's view of its threads lists it as one that can move.
+  expect((await localView(a.h)).threads.find((t) => t.id === thread.id)?.claude).toBe(true);
+
+  const { handoffId } = await requestHandoff(a.h, { threadId: thread.id, to: "b" });
+  expect((await done(a, handoffId)).error).toBeUndefined();
+  expect((await done(b, handoffId, "destination")).error).toBeUndefined();
+
+  // B: T3 imported it as a Codex thread, moved into the new worktree with A's branch, title and model.
+  const imported = b.t3.threads.get(`import:codex:${CODEX_SID}`)!;
+  const wtB = imported.worktreePath!;
+  expect(wtB.startsWith(join(b.h.options.worktreesDir, "b"))).toBe(true);
+  expect(imported).toMatchObject({
+    archivedAt: null,
+    settledOverride: "active",
+    branch: "feature",
+    title: "Fix the bug",
+    modelSelection: { instanceId: "codex", model: "gpt-6" },
+  });
+  // One rollout, at A's path, imported from B's main checkout and then recorded in the worktree it resumes in.
+  const sessionsB = join(b.codexDir, "sessions");
+  const placed = (readdirSync(sessionsB, { recursive: true }) as string[]).filter((f) => f.endsWith(".jsonl"));
+  expect(placed).toEqual([relative(join(a.codexDir, "sessions"), fileA)]);
+  const fileB = join(sessionsB, placed[0]!);
+  const records = readFileSync(fileB, "utf8")
+    .trim()
+    .split("\n")
+    .map((l) => JSON.parse(l));
+  expect(records.slice(0, 2).map((rec) => rec.payload.cwd)).toEqual([wtB, wtB]);
+  expect(records[2].payload.message).toBe("code word: heron");
+  expect(a.t3.threads.get(thread.id)!.archivedAt).not.toBeNull();
+
+  // Back to A after a turn on B: A's own thread returns, its rollout recorded in its worktree, with B's turn in its history.
+  appendFileSync(
+    fileB,
+    [
+      { type: "turn_context", payload: { cwd: wtB, model: "gpt-6" } },
+      { type: "event_msg", payload: { type: "user_message", message: "what's next?" } },
+      {
+        type: "response_item",
+        payload: { type: "message", role: "user", content: [{ type: "input_text", text: "what's next?" }] },
+      },
+      {
+        type: "response_item",
+        payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "Tests." }] },
+      },
+    ]
+      .map((rec) => JSON.stringify(rec) + "\n")
+      .join(""),
+  );
+  const back = await requestHandoff(b.h, { threadId: imported.id, to: "a" });
+  expect((await done(b, back.handoffId)).error).toBeUndefined();
+  expect((await done(a, back.handoffId, "destination")).error).toBeUndefined();
+  expect(a.t3.threads.get(thread.id)).toMatchObject({ archivedAt: null, worktreePath: wtA });
+  expect(a.t3.threads.has(`import:codex:${CODEX_SID}`)).toBe(false);
+  expect(timeline(a.h.options.t3StateDir!, thread.id).map((i) => i.text)).toEqual([
+    "earlier",
+    "what's next?",
+    "Tests.",
+  ]);
+  expect(a.h.view(a.h.load("destination", back.handoffId)!).warnings).toEqual([]);
+  const returned = readFileSync(fileA, "utf8")
+    .trim()
+    .split("\n")
+    .map((l) => JSON.parse(l));
+  expect(returned.length).toBe(7);
+  expect(returned.filter((rec) => rec.payload.cwd).map((rec) => rec.payload.cwd)).toEqual([wtA, wtA, wtA]);
+});
+
+test("a Codex thread on an instance sharing the default home is found under the import T3 names after the default", async () => {
+  const r = repos("a", "b");
+  const a = await node("a", r.a),
+    b = await node("b", r.b, { server: true });
+  pair(a, b);
+  // Both machines run a second Codex instance that keeps sessions in Codex's default home (a shadow home holds only
+  // its login), so T3 imports them as `import:codex:<id>`.
+  for (const n of [a, b])
+    n.t3.settings.providerInstances = { "codex-work": { driver: "codex", config: { shadowHomePath: tmp() } } };
+  codexSession(a, r.a, [{ type: "event_msg", payload: { type: "user_message", message: "hello" } }]);
+  const thread = codexThread(a, { providerInstanceId: "codex-work", modelSelection: { instanceId: "codex-work" } });
+
+  const { handoffId } = await requestHandoff(a.h, { threadId: thread.id, to: "b" });
+  expect((await done(a, handoffId)).error).toBeUndefined();
+  expect((await done(b, handoffId, "destination")).error).toBeUndefined();
+  expect(b.t3.threads.get(`import:codex:${CODEX_SID}`)!.modelSelection).toEqual({ instanceId: "codex-work" });
+});
+
+test("Antigravity threads and forked Codex sessions stay put, and Codex threads wait for the destination's agentgate", async () => {
+  const r = repos("a", "b");
+  const a = await node("a", r.a),
+    b = await node("b", r.b, { server: true });
+  pair(a, b);
+  const agy = a.t3.addThread({
+    projectId: a.project.id,
+    sessionId: "agy-1",
+    driver: "antigravity",
+    providerInstanceId: "antigravity",
+  });
+  await expect(requestHandoff(a.h, { threadId: agy.id, to: "b" })).rejects.toThrow(
+    "Antigravity threads cannot be handed off yet: T3 Code cannot import Antigravity sessions",
+  );
+  expect((await localView(a.h)).threads.find((t) => t.id === agy.id)?.claude).toBe(false);
+
+  codexSession(a, r.a, [], { history_base: { thread_id: "01a229bc-0000-7742-9a6e-893e2983516b", end_byte_offset: 9 } });
+  const codex = codexThread(a);
+  await expect(requestHandoff(a.h, { threadId: codex.id, to: "b" })).rejects.toThrow("fork of another Codex session");
+
+  codexSession(a, r.a, []);
+  a.s.put("node", "b", { id: "b", alwaysOn: true, protocol: CODEX_PROTOCOL - 1 });
+  await expect(requestHandoff(a.h, { threadId: codex.id, to: "b" })).rejects.toThrow(
+    "update agentgate on b to hand off Codex threads",
+  );
+  // None was interrupted or archived.
+  expect(a.t3.commands.filter((c) => c.type === "run.interrupt" || c.type === "thread.archive")).toEqual([]);
+});
+
 test("when the destination keeps its own code, the source keeps its uncommitted changes in place", async () => {
   const r = repos("a", "b");
   const a = await node("a", r.a),
@@ -493,7 +646,7 @@ test("a failure on the destination before import aborts and leaves the source as
   const { handoffId } = await requestHandoff(a.h, { threadId: thread.id, to: "b" });
   const job = await done(a, handoffId);
   expect(job.step).toBe("failed");
-  expect(job.error).toContain("import on b: T3 Code on b did not import the Claude session");
+  expect(job.error).toContain("import on b: T3 Code on b did not import the session");
   expect(a.t3.threads.get(thread.id)!.archivedAt).toBeNull();
   expect(readFileSync(join(r.a, "notes.txt"), "utf8")).toBe("uncommitted\n");
   expect(existsSync(a.h.dir(handoffId))).toBe(false);
@@ -892,7 +1045,13 @@ test("target selection: the first available server by node id, here, or a node; 
   ]);
   const s = new Store(":memory:");
   s.setLocal("node", "laptop");
-  const h = new Handoffs(s, { claudeDir: tmp(), worktreesDir: tmp(), cloneDir: tmp(), tempDir: tmp() });
+  const h = new Handoffs(s, {
+    claudeDir: tmp(),
+    codexDir: tmp(),
+    worktreesDir: tmp(),
+    cloneDir: tmp(),
+    tempDir: tmp(),
+  });
   expect(await resolveTarget(h, "laptop", "server", views)).toBe("srv-c");
   // A server's own thread goes to another server.
   expect(await resolveTarget(h, "srv-c", "server", views)).toBe("srv-d");
@@ -909,7 +1068,13 @@ test("target selection: the first available server by node id, here, or a node; 
 
 test("each step a handoff takes marks threads changed; activity and writes after a failure do not", () => {
   const s = new Store(":memory:");
-  const h = new Handoffs(s, { claudeDir: tmp(), worktreesDir: tmp(), cloneDir: tmp(), tempDir: tmp() });
+  const h = new Handoffs(s, {
+    claudeDir: tmp(),
+    codexDir: tmp(),
+    worktreesDir: tmp(),
+    cloneDir: tmp(),
+    tempDir: tmp(),
+  });
   const bumps: string[] = [];
   s.onChange = (topic) => bumps.push(topic);
   const job = h.create({
@@ -1066,7 +1231,13 @@ test("apply run again after a restart mid-restore moves the code here instead of
   const snap = await snapshot(r.a, "h1", headSha);
   const s = new Store(":memory:");
   s.setLocal("node", "b");
-  const h = new Handoffs(s, { claudeDir: tmp(), worktreesDir: tmp(), cloneDir: tmp(), tempDir: tmp() });
+  const h = new Handoffs(s, {
+    claudeDir: tmp(),
+    codexDir: tmp(),
+    worktreesDir: tmp(),
+    cloneDir: tmp(),
+    tempDir: tmp(),
+  });
   cleanup.push(async () => {
     await h.close();
     s.close();
@@ -1114,7 +1285,13 @@ test("apply run again after a restart mid-restore moves the code here instead of
 test("the tick reads only unfinished handoffs, and finished ones are trimmed after 30 days", () => {
   const s = new Store(":memory:");
   s.setLocal("node", "b");
-  const h = new Handoffs(s, { claudeDir: tmp(), worktreesDir: tmp(), cloneDir: tmp(), tempDir: tmp() });
+  const h = new Handoffs(s, {
+    claudeDir: tmp(),
+    codexDir: tmp(),
+    worktreesDir: tmp(),
+    cloneDir: tmp(),
+    tempDir: tmp(),
+  });
   const start = Date.now();
   let now = start;
   s.now = () => now;
@@ -1156,7 +1333,13 @@ test("the tick reads only unfinished handoffs, and finished ones are trimmed aft
 test("a job another version wrote, at a step or with a state this one does not know, fails with the reason instead of waiting", () => {
   const s = new Store(":memory:");
   s.setLocal("node", "a");
-  const h = new Handoffs(s, { claudeDir: tmp(), worktreesDir: tmp(), cloneDir: tmp(), tempDir: tmp() });
+  const h = new Handoffs(s, {
+    claudeDir: tmp(),
+    codexDir: tmp(),
+    worktreesDir: tmp(),
+    cloneDir: tmp(),
+    tempDir: tmp(),
+  });
   const insert = (id: string, step: string, state: unknown) =>
     s.db.run("insert into handoffs values (?, 'source', 't', 'b', ?, ?, null, 0, 0)", [
       id,

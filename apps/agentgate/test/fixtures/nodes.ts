@@ -24,6 +24,7 @@ export async function startNodes(...names: string[]): Promise<TestNode[]> {
     const ctx = makeCtx(s, {
       handoffs: {
         claudeDir: join(root, "claude"),
+        codexDir: join(root, "codex"),
         worktreesDir: join(root, "worktrees"),
         cloneDir: join(root, "clones"),
         tempDir: join(root, "handoffs"),

@@ -51,7 +51,7 @@ const HELP = `agentgate — pooled Claude, Codex and Cursor subscriptions and pe
   t3 sync [on|off]                            add the GitHub projects one machine's T3 Code has to every other machine's
   t3 history [on|off]                         show a returning thread's messages from other machines in T3 Code (writes T3's database)
   threads [--node <node>]                     active T3 Code threads on every machine
-  handoff <thread> [--to server|here|<node>] [--no-wait]   move a thread with its Claude session and code
+  handoff <thread> [--to server|here|<node>] [--no-wait]   move a thread with its agent session and code
   handoffs                                    recent handoffs and their state
   handoffs cancel <id> [--node <node>]        give up a handoff stuck waiting for its destination
   logins                                      logins shared with every machine: ${sharedLoginIds.map((id) => LOGIN_KINDS[id].name).join(", ")}

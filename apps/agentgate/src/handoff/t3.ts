@@ -6,6 +6,7 @@ import { z } from "zod";
 import { defineLocal } from "../local-state.ts";
 import { fetchHeaders, readBody } from "../runtime.ts";
 import type { Store } from "../store.ts";
+import type { SessionDriver } from "./session.ts";
 
 /** A minimal client for the T3 Code server on this machine (loopback HTTP and its Effect RPC WebSocket).
  * Talks to unmodified upstream T3 Code; the shapes below are the fields of its contracts we use. */
@@ -580,14 +581,30 @@ function real(path: string) {
   }
 }
 
-/** Claude provider instances and their homes, from T3's settings: `providerInstances` entries plus the legacy
- * default instance `claudeAgent`. The home is `homePath`, a CLAUDE_CONFIG_DIR environment variable, or else Claude's
- * default home (`defaultHome`, normally ~/.claude). */
-export async function claudeHomes(call: Call, defaultHome: string): Promise<[string, string][]> {
+/** The environment variable that moves each driver's home. */
+const HOME_VARIABLE: Record<SessionDriver, string> = { claudeAgent: "CLAUDE_CONFIG_DIR", codex: "CODEX_HOME" };
+
+/** A driver's provider instances and the homes their sessions live in, from T3's settings, the way T3's session scanner
+ * finds them: enabled `providerInstances` entries plus the default instance named after the driver, which comes first.
+ * The home is `homePath`, else the home variable in the instance's environment (for Codex only without a shadow home),
+ * else `defaultHome` (the driver's default home, ~/.claude or ~/.codex). */
+export async function providerHomes(
+  call: Call,
+  driver: SessionDriver,
+  defaultHome: string,
+): Promise<[string, string][]> {
   const instance = z
     .object({
       driver: z.string(),
-      config: z.object({ homePath: z.string().optional() }).passthrough().optional(),
+      enabled: z.boolean().optional().catch(undefined),
+      config: z
+        .object({
+          homePath: z.string().optional(),
+          shadowHomePath: z.string().optional(),
+          enabled: z.boolean().optional().catch(undefined),
+        })
+        .passthrough()
+        .optional(),
       environment: z.array(z.object({ name: z.string(), value: z.string().optional() })).optional(),
     })
     .passthrough();
@@ -595,9 +612,9 @@ export async function claudeHomes(call: Call, defaultHome: string): Promise<[str
     .object({
       providerInstances: z.record(z.string(), instance).optional(),
       providers: z
-        .object({ claudeAgent: z.object({ homePath: z.string().optional() }).passthrough().optional() })
-        .passthrough()
-        .optional(),
+        .record(z.string(), z.object({ homePath: z.string().optional() }).passthrough())
+        .optional()
+        .catch(undefined),
     })
     .passthrough();
   const config = z
@@ -605,18 +622,31 @@ export async function claudeHomes(call: Call, defaultHome: string): Promise<[str
     .passthrough()
     .parse(await call("server.getConfig", {}));
 
-  const homes: [string, string | undefined][] = Object.entries(config.settings.providerInstances ?? {})
-    .filter(([, i]) => i.driver === "claudeAgent")
-    .map(([id, i]) => [id, i.config?.homePath || i.environment?.find((v) => v.name === "CLAUDE_CONFIG_DIR")?.value]);
-  if (!homes.some(([id]) => id === "claudeAgent"))
-    homes.push(["claudeAgent", config.settings.providers?.claudeAgent?.homePath]);
-  return homes.map(([id, home]) => [id, real(home || defaultHome)]);
+  const instances = config.settings.providerInstances ?? {};
+  const homes: [string, string | undefined][] = Object.entries(instances)
+    .filter(([, i]) => i.driver === driver && i.enabled !== false && i.config?.enabled !== false)
+    .map(([id, i]) => {
+      const fromEnvironment = !(driver === "codex" && i.config?.shadowHomePath?.trim());
+      const variable = i.environment?.findLast((v) => v.name === HOME_VARIABLE[driver])?.value?.trim();
+      return [id, i.config?.homePath?.trim() || (fromEnvironment ? variable : undefined)];
+    });
+  if (!Object.hasOwn(instances, driver)) homes.push([driver, config.settings.providers?.[driver]?.homePath?.trim()]);
+  return homes
+    .map(([id, home]): [string, string] => [id, real(home || defaultHome)])
+    .sort(([a], [b]) => Number(b === driver) - Number(a === driver));
 }
 
-/** The Claude provider instance a thread runs with here, and the home its sessions live in: `instanceId` when this
- * T3 Code has it, else the default instance. Imported threads are named after the instance. */
-export async function claudeInstance(call: Call, instanceId: string | undefined, defaultHome: string) {
-  const homes = await claudeHomes(call, defaultHome);
-  const [id, home] = homes.find(([i]) => i === instanceId) ?? homes.find(([i]) => i === "claudeAgent")!;
-  return { instanceId: id, home };
+/** The provider instance of `driver` a thread runs with here, and the home its sessions live in: `instanceId` when
+ * this T3 Code has it turned on, else the driver's first instance. T3 imports a home's sessions once, as threads named
+ * after the first instance using that home: `importId`. */
+export async function providerInstance(
+  call: Call,
+  driver: SessionDriver,
+  instanceId: string | undefined,
+  defaultHome: string,
+) {
+  const homes = await providerHomes(call, driver, defaultHome);
+  const [id, home] = homes.find(([i]) => i === instanceId) ?? homes[0] ?? [];
+  if (!id || !home) throw new T3Error(`T3 Code has no ${driver === "codex" ? "Codex" : "Claude"} provider turned on`);
+  return { instanceId: id, home, importId: homes.find(([, h]) => h === home)![0] };
 }

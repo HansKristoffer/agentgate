@@ -7,11 +7,20 @@ import { dirname, join } from "node:path";
 import { sleep } from "../runtime.ts";
 import { createBundle, describe, snapshot, stashIfUnchanged } from "./code.ts";
 import { z } from "zod";
-import { PeerError, peerCall, sessionNote, timed, transport, type Handoffs, type SourceJob } from "./jobs.ts";
+import {
+  PeerError,
+  defaultHome,
+  peerCall,
+  sessionNote,
+  timed,
+  transport,
+  type Handoffs,
+  type SourceJob,
+} from "./jobs.ts";
 import { CHANNEL_CHUNK } from "../channel.ts";
 import { sessionLines } from "./history.ts";
-import { realPath, sessionProviders } from "./session.ts";
-import { ACTIVE, T3Error, claudeInstance, dispatch, projection, t3Client } from "./t3.ts";
+import { CODEX_PROTOCOL, isSessionDriver, realPath, sessionProvider, unmovable } from "./session.ts";
+import { ACTIVE, T3Error, dispatch, projection, providerInstance, t3Client } from "./t3.ts";
 import { QUEUED_MAX, peerStatusSchema, send as sendMessage, type Manifest } from "./destination.ts";
 import { FILES_PROTOCOL, localEdits, managedFiles } from "../checkout-files.ts";
 import { canonicalProject, parseRemote } from "../mcp/gateway.ts";
@@ -29,6 +38,7 @@ const begun = z.object({
   title: z.string().optional(),
   sessionId: z.string().optional(),
   driver: z.string().optional(),
+  /** Where the session lives: the home of the thread's provider (Claude Code or Codex), named before Codex moved. */
   claudeHome: z.string().optional(),
   projectTitle: z.string().optional(),
   modelSelection: z.record(z.string(), z.unknown()).optional(),
@@ -144,23 +154,30 @@ async function resolve(h: Handoffs, job: SourceJob<"resolve">) {
   const found = await timed(h.s, st.timings, "resolve", async () => {
     const [p, shell] = await Promise.all([t3.rpc((call) => projection(call, job.thread)), t3.shell()]);
     const t = p.thread;
-    const { home } = await t3.rpc((call) => claudeInstance(call, t.providerInstanceId, h.options.claudeDir));
     if (t.archivedAt) throw new T3Error("the thread is archived");
 
     const native = p.providerThreads.find((pt) => pt.id === t.activeProviderThreadId);
-    if (!native || !sessionProviders[native.driver]) throw new T3Error("only Claude Code threads can be handed off");
-    const sessionId = native.nativeThreadRef?.strength === "strong" && native.nativeThreadRef.nativeId;
-    if (!sessionId) throw new T3Error("the thread has no Claude session to move yet");
+    const driver = native?.driver;
+    if (!isSessionDriver(driver)) throw new T3Error(unmovable(driver));
+    if (driver === "codex" && nodesBelow(h.s, CODEX_PROTOCOL).includes(job.target))
+      throw new T3Error(`update agentgate on ${job.target} to hand off Codex threads`);
+    const sessionId = native?.nativeThreadRef?.strength === "strong" && native.nativeThreadRef.nativeId;
+    if (!sessionId) throw new T3Error("the thread has no agent session to move yet");
+    const { home } = await t3.rpc((call) =>
+      providerInstance(call, driver, t.providerInstanceId, defaultHome(h.options, driver)),
+    );
 
     const project = shell.projects.find((pr) => pr.id === t.projectId);
     if (!project) throw new T3Error("the thread's project is gone");
     const cwd = t.worktreePath ?? project.workspaceRoot;
+    // Found now, so a session that cannot move fails before the agent is interrupted.
+    locate(driver, home, sessionId, cwd);
     const code = await describe(cwd);
 
     return {
       title: t.title,
       sessionId,
-      driver: native.driver,
+      driver,
       claudeHome: home,
       projectTitle: project.title,
       modelSelection: t.modelSelection,
@@ -352,11 +369,7 @@ async function pack(h: Handoffs, job: SourceJob<"package">) {
     mkdirSync(out, { recursive: true, mode: 0o700 });
     st.bundle = await createBundle(st.cwd, job.id, st.snapshot.sha, join(out, "bundle"), h.signal);
 
-    const located = sessionProviders[st.driver]?.locate(st.claudeHome, st.sessionId, st.cwd);
-    if (!located)
-      throw new T3Error(
-        `the Claude session is not in ${st.claudeHome}, the Claude home of the thread's provider in T3 Code`,
-      );
+    const located = locate(st.driver, st.claudeHome, st.sessionId, st.cwd);
     // Copied now, while the agent is stopped, so a retried send resends the same bytes.
     for (const file of located.files) {
       mkdirSync(dirname(join(out, "session", file)), { recursive: true });
@@ -385,6 +398,18 @@ async function pack(h: Handoffs, job: SourceJob<"package">) {
       );
   });
   h.advance(job, "send");
+}
+
+/** The thread's session files, or why they cannot move. */
+function locate(driver: string, home: string, sessionId: string, cwd: string) {
+  let located;
+  try {
+    located = sessionProvider(driver)?.locate(home, sessionId, cwd);
+  } catch (e) {
+    throw new T3Error(`the thread cannot be handed off: ${getErrorMessage(e)}`);
+  }
+  if (!located) throw new T3Error(`the thread's session is not in ${home}, the home of its provider in T3 Code`);
+  return located;
 }
 
 /** The files the file store manages for this checkout; they travel through it, never in the snapshot. */

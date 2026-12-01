@@ -29,6 +29,7 @@ async function node(name: string) {
     s,
     {
       claudeDir: join(root, "claude"),
+      codexDir: join(root, "codex"),
       worktreesDir: join(root, "worktrees"),
       cloneDir: join(root, "clones"),
       tempDir: join(root, "handoffs"),

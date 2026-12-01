@@ -18,9 +18,16 @@ import {
   run,
   worktrees,
 } from "./code.ts";
-import { sessionNote, timed, type DestJob, type DestStep, type Handoffs } from "./jobs.ts";
-import { SAFE_ID, safeRelative, sessionProviders } from "./session.ts";
-import { T3Error, TERMINAL, claudeInstance, dispatch, projection, t3Client, t3State, type Call } from "./t3.ts";
+import { defaultHome, sessionNote, timed, type DestJob, type DestStep, type Handoffs } from "./jobs.ts";
+import {
+  SAFE_ID,
+  isSessionDriver,
+  safeRelative,
+  sessionProvider,
+  sessionProviders,
+  type SessionDriver,
+} from "./session.ts";
+import { T3Error, TERMINAL, dispatch, projection, providerInstance, t3Client, t3State, type Call } from "./t3.ts";
 import { HistoryError, appendToThread, sessionMessages, t3Database } from "./history.ts";
 import { checkoutKey, fillCheckout, placeEdit, rememberCheckout } from "../checkout-files.ts";
 
@@ -102,9 +109,11 @@ const begun = z.object({
   /** T3 Code here has the thread (imported or brought back): from then on the thread lives here, a failure is only a
    * warning, and the source must not take it back. */
   live: z.boolean().optional(),
-  /** The Claude provider instance the thread runs with here, and its home. */
+  /** The provider instance the thread runs with here, and the home of its sessions. */
   instanceId: z.string().optional(),
   claudeHome: z.string().optional(),
+  /** The instance T3 names the threads it imports from that home after; absent in rows of older daemons. */
+  importId: z.string().optional(),
   /** No thread here held the session, so T3 imported it from a copy under the main checkout. */
   imported: z.boolean().optional(),
   /** The checkout got the repository's file store. */
@@ -249,7 +258,7 @@ export function start(h: Handoffs, id: string, source: string, manifest: Manifes
     for (const f of manifest.files) {
       const session = f.path.startsWith("session/");
       if (!session && f.path !== "bundle" && !checkoutFile(f.path)) throw new T3Error(`unexpected file ${f.path}`);
-      if (session && !sessionProviders[manifest.driver]?.accepts(manifest.sessionId, f.path.slice(8)))
+      if (session && !sessionProvider(manifest.driver)?.accepts(manifest.sessionId, f.path.slice(8)))
         throw new T3Error(`unexpected session file ${f.path}`);
       const path = join(h.dir(id), "files", f.path);
       if (!existsSync(path) || Bun.file(path).size !== f.size) throw new T3Error(`${f.path} has not fully arrived`);
@@ -579,9 +588,9 @@ async function placeEdits(h: Handoffs, job: DestJob<"apply">, cwd: string) {
 /** The thread on this node that already holds the session: the one it had before the thread left (a round trip), or
  * the one an earlier import created. T3's import only knows its own imports, so asking it again would duplicate a
  * thread this node created itself. */
-async function knownThread(h: Handoffs, call: Call, instanceId: string, sessionId: string) {
+async function knownThread(h: Handoffs, call: Call, importId: string, sessionId: string) {
   // A candidate counts only while T3 still has its thread; a failed read means it does not.
-  for (const id of [h.s.local(sessionNote.thread(sessionId)), `import:${instanceId}:${sessionId}`]) {
+  for (const id of [h.s.local(sessionNote.thread(sessionId)), `import:${importId}:${sessionId}`]) {
     if (
       id &&
       (await projection(call, id).then(
@@ -594,27 +603,34 @@ async function knownThread(h: Handoffs, call: Call, instanceId: string, sessionI
   return undefined;
 }
 
-/** The same provider instance as on the source when this T3 Code has one by that id, else its default instance. */
-async function instance(h: Handoffs, call: Call, st: DestJob<"place">["state"]) {
+/** The same provider instance as on the source when this T3 Code has one by that id, else the driver's default one. */
+async function instance(h: Handoffs, call: Call, st: DestJob<"place">["state"], driver: SessionDriver) {
   if (!st.instanceId || !st.claudeHome) {
     const id = st.manifest.modelSelection.instanceId;
-    const found = await claudeInstance(call, typeof id === "string" ? id : undefined, h.options.claudeDir);
+    const found = await providerInstance(
+      call,
+      driver,
+      typeof id === "string" ? id : undefined,
+      defaultHome(h.options, driver),
+    );
     st.instanceId = found.instanceId;
     st.claudeHome = found.home;
+    st.importId = found.importId;
   }
-  return { instanceId: st.instanceId, home: st.claudeHome };
+  return { instanceId: st.instanceId, home: st.claudeHome, importId: st.importId ?? st.instanceId };
 }
 
 async function place(h: Handoffs, job: DestJob<"place">) {
   const st = job.state;
   const m = st.manifest;
   await timed(h.s, st.timings, "place", async () => {
-    const provider = sessionProviders[m.driver];
-    if (!provider) throw new T3Error(`${m.driver} sessions cannot be placed here`);
+    const driver = m.driver;
+    if (!isSessionDriver(driver)) throw new T3Error(`${driver} sessions cannot be placed here`);
+    const provider = sessionProviders[driver];
 
     const { home } = await t3Client(h.s).rpc(async (call) => {
-      const found = await instance(h, call, st);
-      st.threadId ??= await knownThread(h, call, found.instanceId, m.sessionId);
+      const found = await instance(h, call, st, driver);
+      st.threadId ??= await knownThread(h, call, found.importId, m.sessionId);
       return found;
     });
     st.imported = !st.threadId;
@@ -622,13 +638,12 @@ async function place(h: Handoffs, job: DestJob<"place">) {
 
     const from = join(h.dir(job.id), "files", "session");
     const files = m.files.filter((f) => f.path.startsWith("session/")).map((f) => f.path.slice(8));
-    // Claude resumes from the key of the checkout the thread runs in; T3 imports only from the main checkout's
-    // top-level transcript, so subagent and tool-result files never need to be duplicated under `st.main`.
-    await provider.place(home, m.sessionId, from, files, st.cwd, m.oldPaths);
-    if (st.imported && st.cwd !== st.main) {
-      const transcript = files.filter((f) => f === `${m.sessionId}.jsonl`);
-      if (transcript.length) await provider.place(home, m.sessionId, from, transcript, st.main, m.oldPaths);
-    }
+    // T3 imports from the main checkout; the session resumes in the checkout the thread runs in.
+    await provider.place(home, m.sessionId, from, files, {
+      cwd: st.cwd,
+      oldPaths: m.oldPaths,
+      ...(st.imported && { importCwd: st.main }),
+    });
   });
   h.advance(job, "import");
 }
@@ -637,6 +652,7 @@ async function importThread(h: Handoffs, job: DestJob<"import">) {
   const st = job.state;
   const m = st.manifest;
   const instanceId = st.instanceId;
+  const importId = st.importId ?? instanceId;
   await timed(h.s, st.timings, "import", () =>
     t3Client(h.s).rpc(async (call) => {
       // T3 Code has the thread from the import, or before a thread brought back is unarchived: from then on a failure
@@ -648,16 +664,16 @@ async function importThread(h: Handoffs, job: DestJob<"import">) {
       if (st.imported) {
         await call("agentSessions.import", { projectId: st.projectId });
         // Imported threads are named after the session.
-        st.threadId = await knownThread(h, call, instanceId, m.sessionId);
+        st.threadId = await knownThread(h, call, importId, m.sessionId);
         // Older T3 Code builds may need a full scan before import sees a newly placed transcript.
         if (!st.threadId) {
           await call("agentSessions.scan", {});
           await call("agentSessions.import", { projectId: st.projectId });
-          st.threadId = await knownThread(h, call, instanceId, m.sessionId);
+          st.threadId = await knownThread(h, call, importId, m.sessionId);
         }
       }
       const threadId = st.threadId;
-      if (!threadId) throw new T3Error(`T3 Code on ${h.s.nodeId} did not import the Claude session`);
+      if (!threadId) throw new T3Error(`T3 Code on ${h.s.nodeId} did not import the session`);
       if (st.imported) live();
       else await copyHistory(h, job, threadId);
 
@@ -684,9 +700,7 @@ async function importThread(h: Handoffs, job: DestJob<"import">) {
     }),
   );
 
-  // The main checkout's copy was only for the import; Claude resumes from the worktree's. Left behind, a later import
-  // there could pick up the stale transcript.
-  if (st.imported && st.cwd !== st.main) sessionProviders[m.driver]?.remove(st.claudeHome, m.sessionId, st.main);
+  if (st.imported) await sessionProvider(m.driver)?.afterImport(st.claudeHome, m.sessionId, st.cwd, st.main);
   h.advance(job, "continue");
 }
 
@@ -700,8 +714,15 @@ async function copyHistory(h: Handoffs, job: DestJob<"import">, threadId: string
   if (!h.s.settings().t3HandoffHistory || !h.options.t3StateDir || !(from > 0)) return;
   try {
     const now = new Date(h.s.now()).toISOString();
-    const transcript = Bun.file(join(h.dir(job.id), "files", "session", `${m.sessionId}.jsonl`));
-    const messages = await sessionMessages(transcript, from, now);
+    // The session's transcript is its first file.
+    const transcript = m.files.find((f) => f.path.startsWith("session/"));
+    if (!transcript) throw new HistoryError("the session's transcript did not arrive");
+    const messages = await sessionMessages(
+      Bun.file(join(h.dir(job.id), "files", transcript.path)),
+      from,
+      now,
+      m.driver,
+    );
     if (!messages) throw new HistoryError("the session was rewritten there");
     await appendToThread(t3Database(h.options.t3StateDir, t3State(h.s).url), threadId, job.id, messages, now);
   } catch (e) {
