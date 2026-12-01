@@ -49,6 +49,7 @@ import { Handoffs, type HandoffOptions } from "./handoff/jobs.ts";
 import { handoffRoutes, relayedRoutes } from "./handoff/routes.ts";
 import { handoffSource } from "./handoff/tools.ts";
 import { forgetView } from "./handoff/threads.ts";
+import { publishT3 } from "./handoff/t3.ts";
 import { NodeChannel } from "./channel.ts";
 import { CheckoutFiles, FILES_ROOT } from "./checkout-files.ts";
 import { factoryBaseUrl, factoryPeerRoutes, reloadFactoryService } from "./factory-proxy.ts";
@@ -524,6 +525,8 @@ export async function serve(
     ctx.handoffs.tick();
   }, 5000);
   schedule(() => ctx.handoffs.syncProjects(), 30_000);
+  // Also catches a pairing that expired.
+  schedule(() => publishT3(s), 30_000);
   schedule(() => ctx.channel.reconcile(), 30_000);
   let stopping: Promise<void> | undefined;
   return {

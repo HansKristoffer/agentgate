@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
-import { Button, toast } from "@heroui/react";
+import { Alert, Button, toast } from "@heroui/react";
 import { isTruthy, typedSwitch, typedSwitchGroup } from "hanzio";
 import { ArrowLeft, ArrowRight, Copy, GitBranch, LoaderCircle, Monitor, SquareTerminal } from "lucide-react";
 import {
@@ -13,6 +13,7 @@ import {
   type T3PairingLink,
   type T3Thread,
 } from "@agentgate/protocol";
+import { problems } from "@agentgate/protocol/attention";
 import { Badge, Empty, Field, HeaderActions, Modal, Panel, RowMenu, Toggle, ActionButton } from "../components/ui.tsx";
 import type { ViewProps } from "../types.ts";
 import { openExternal, request } from "../api.ts";
@@ -144,7 +145,8 @@ function MachinesDialog({
               <Monitor size={16} />
             </div>
             <div className="grow">
-              <div className="row">
+              {/* Wrapping puts the badges under a long name instead of squeezing it a few letters per line. */}
+              <div className="row wrap">
                 <strong>{v.node}</strong>
                 {v.node === here && <Badge>This machine</Badge>}
                 {v.server && <Badge>Server</Badge>}
@@ -383,6 +385,9 @@ export function T3Code({ data, connection: conn, perform, local }: ViewProps) {
   const self = views.find((v) => v.node === here);
   const online = views.filter((v) => v.online).length;
   const canConnect = !!self && !cannotConnect(self, local) && needsT3(self);
+  // The same warning Overview shows, from each machine's own report rather than the threads listing, which leaves out
+  // machines that don't answer and flags machines without T3 Code.
+  const noT3 = problems(data).find((p) => p.key === "t3");
 
   // Precompute handoff targets once per node instead of once per thread.
   const targetsByNode = useMemo(() => new Map(views.map((v) => [v.node, handoffTargets(views, v.node)])), [views]);
@@ -462,6 +467,19 @@ export function T3Code({ data, connection: conn, perform, local }: ViewProps) {
           connected={reload}
           close={() => setMachinesOpen(false)}
         />
+      )}
+      {noT3 && (
+        <Alert status="warning" className="callout">
+          <Alert.Content>
+            <Alert.Title>{noT3.title}</Alert.Title>
+            <Alert.Description>
+              Projects there don't sync with your other machines, and threads there can't be handed off.
+            </Alert.Description>
+          </Alert.Content>
+          <Button size="sm" onPress={() => setMachinesOpen(true)}>
+            Connect
+          </Button>
+        </Alert>
       )}
       {recent.length > 0 && (
         <Panel title="Recent handoffs">

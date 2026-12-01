@@ -524,6 +524,7 @@ export async function connectT3(s: Store, input: { url: string; token: string },
 
   // Check the protocol now rather than at the first handoff.
   await new T3(url, token.access_token, s.nodeId).shell();
+  publishT3(s);
   return t3State(s);
 }
 
@@ -531,6 +532,17 @@ export function disconnectT3(s: Store) {
   s.transaction(() => {
     for (const key of ["url", "token", "expiresAt", "label"]) t3Local.set(s, key, undefined);
   });
+  publishT3(s);
+}
+
+/** Whether this node's T3 Code is connected, on its own node record, so every machine can warn about the one that is
+ * not. A node without T3 Code says nothing, so a headless server is never flagged. */
+export function publishT3(s: Store) {
+  const me = s.get("node", s.nodeId);
+  if (!me) return;
+  const state = t3State(s);
+  const t3 = state.connected ? true : state.url || host.t3() ? false : undefined;
+  if (me.t3 !== t3) s.put("node", s.nodeId, { ...me, t3 });
 }
 
 export function t3State(s: Store): T3NodeState {

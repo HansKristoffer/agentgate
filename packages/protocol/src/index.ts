@@ -153,6 +153,9 @@ export const nodeSchema = z.object({
   routing: z.object({ claude: z.boolean(), codex: z.boolean() }).optional(),
   /** Shared logins that do not work on this node, by login id, and why. Written only by that node. */
   loginProblems: z.record(z.string(), z.string().max(1000)).optional(),
+  /** Whether this node's agentgate is connected to its T3 Code. Absent when the node has no T3 Code, or on older
+   * daemons. Written only by that node (publishT3). */
+  t3: z.boolean().optional(),
 });
 /** Nodes running an older agentgate than the newest one among them. A node that reports no version predates
  * version reporting, so it is older too once any node reports one. */

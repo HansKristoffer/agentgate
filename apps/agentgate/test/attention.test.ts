@@ -104,6 +104,36 @@ test("the daemon's state decides, so a login this machine refreshes asks for no 
   ]);
 });
 
+test("machines whose T3 Code isn't connected are named once, and machines without T3 Code are left out", () => {
+  const found = problems({
+    node: "laptop",
+    accounts: [],
+    servers: [],
+    skillHealth: { errors: [] },
+    skillConflicts: [],
+    skillRepos: [],
+    fileErrors: {},
+    nodes: [
+      node("laptop", true, { t3: false }),
+      node("server", true, { t3: true }),
+      // Its pairing doesn't come back while it sleeps.
+      node("asleep", false, { t3: false }),
+      // No T3 Code there, or a daemon too old to say.
+      node("headless", true, {}),
+    ],
+    logins: [],
+  });
+  expect(found).toEqual([
+    {
+      key: "t3",
+      page: "t3",
+      title: "T3 Code isn't connected on laptop, asleep",
+      detail:
+        "Projects there don't sync with your other machines, and threads there can't be handed off. Connect it from T3 Code → Machines, or run agentgate t3 connect --node <node>.",
+    },
+  ]);
+});
+
 test("an Infisical login with profiles names the profiles that need a sign-in", () => {
   const why = "work: the Infisical session expired on 2026-10-27; acme: Infisical rejected the session; it was revoked";
   const [found] = problems({

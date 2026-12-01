@@ -1,7 +1,7 @@
 import { outdatedNodes, type AccountState, type AccountStatus, type Status } from "./index.ts";
 import { isSignInLogin, LOGIN_KINDS, type SignInLoginId } from "./logins.ts";
 
-export type Page = "accounts" | "servers" | "skills" | "projects" | "nodes";
+export type Page = "accounts" | "servers" | "skills" | "projects" | "nodes" | "t3";
 /** `signIn`: signing in to this login again, from the daemon's own machine, fixes it. */
 export type Problem = { key: string; page: Page; title: string; detail?: string; signIn?: SignInLoginId };
 
@@ -170,6 +170,17 @@ export function problems(
         ? `${expired.join(", ")} ${expired.length === 1 ? "needs" : "need"} a new sign-in`
         : `${l.account}: ${why}`,
       ...(isSignInLogin(l.id) && { signIn: l.id }),
+    });
+  }
+  // Without it a machine neither shares nor receives T3 projects, and its threads can't be handed off. Machines that
+  // have no T3 Code don't report (publishT3).
+  const noT3 = data.nodes.filter((n) => n.t3 === false).map((n) => n.id);
+  if (noT3.length) {
+    list.push({
+      key: "t3",
+      page: "t3",
+      title: `T3 Code isn't connected on ${noT3.join(", ")}`,
+      detail: `Projects there don't sync with your other machines, and threads there can't be handed off. Connect it from T3 Code → Machines, or run agentgate t3 connect --node ${noT3.length === 1 ? noT3[0] : "<node>"}.`,
     });
   }
   const relay = data.relay?.pushError ?? data.relay?.pullError;

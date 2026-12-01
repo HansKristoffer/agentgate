@@ -5,7 +5,7 @@ import { fakeT3 } from "./fixtures/t3.ts";
 import { realpathSync } from "node:fs";
 import { Handoffs } from "../src/handoff/jobs.ts";
 import { syncT3Projects } from "../src/handoff/projects.ts";
-import { connectT3, t3State } from "../src/handoff/t3.ts";
+import { connectT3, disconnectT3, host as t3Host, publishT3, t3State } from "../src/handoff/t3.ts";
 import { SkillLinks } from "../src/skill-links.ts";
 import { Store } from "../src/store.ts";
 import { setSetupScript } from "../src/t3-scripts.ts";
@@ -269,4 +269,21 @@ test("a setup command waits until every machine keeps it", () => {
   s.put("node", "old", { id: "old", protocol: 14 });
   expect(() => setSetupScript(s, "acme/app", "pnpm install")).toThrow("Update agentgate on old first");
   s.close();
+});
+
+test("a machine reports whether its T3 Code is connected, and says nothing when it has no T3 Code", async () => {
+  const a = await node("a");
+  a.s.put("node", "a", { id: "a" });
+  const t3 = () => a.s.get("node", "a")?.t3;
+  publishT3(a.s);
+  expect(t3()).toBe(true);
+
+  const installed = spyOn(t3Host, "t3").mockReturnValue("/opt/t3/bin/t3");
+  cleanup.push(() => installed.mockRestore());
+  disconnectT3(a.s);
+  expect(t3()).toBe(false);
+
+  installed.mockReturnValue(undefined);
+  publishT3(a.s);
+  expect(t3()).toBeUndefined();
 });
