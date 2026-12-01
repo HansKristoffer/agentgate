@@ -26,7 +26,17 @@ const PREFIX = "agentgate-handoff";
 const HANDOFF_CONTEXT = "Context handoff (";
 const USER_MESSAGE = "\n\nUser message:\n";
 
-const record = z
+const block = z.object({ type: z.string(), text: z.string().nullish() }).passthrough();
+const textOf = (content: string | z.infer<typeof block>[] | null | undefined) =>
+  typeof content === "string"
+    ? content.trim()
+    : (content ?? [])
+        .filter((b) => b.type === "text" || b.type === "input_text" || b.type === "output_text")
+        .map((b) => b.text?.trim() ?? "")
+        .filter(Boolean)
+        .join("\n");
+
+const claudeRecord = z
   .object({
     type: z.string(),
     isSidechain: z.boolean().nullish(),
@@ -34,17 +44,102 @@ const record = z
     isCompactSummary: z.boolean().nullish(),
     timestamp: z.string().nullish(),
     message: z
+      .object({ content: z.union([z.string(), z.array(block)]).nullish() })
+      .passthrough()
+      .nullish(),
+  })
+  .passthrough();
+
+const codexRecord = z
+  .object({
+    type: z.string(),
+    timestamp: z.string().nullish(),
+    payload: z
       .object({
-        content: z
-          .union([z.string(), z.array(z.object({ type: z.string(), text: z.string().nullish() }).passthrough())])
-          .nullish(),
+        type: z.string().nullish(),
+        role: z.string().nullish(),
+        message: z.string().nullish(),
+        content: z.array(block).nullish(),
+        internal_chat_message_metadata_passthrough: z
+          .object({ turn_id: z.string().nullish() })
+          .passthrough()
+          .nullish()
+          .catch(null),
       })
       .passthrough()
       .nullish(),
   })
   .passthrough();
 
-/** The complete records in a Claude session file. Claude only appends, so a count marks what a thread had. */
+type Visible = { role: SessionMessage["role"]; body: string; at?: string | null };
+/** Reads a provider's transcript record by record into what T3's session import shows; `end` gives what is left. */
+type Reader = { record(json: unknown): Visible[]; end(): Visible[] };
+
+const readers: Record<string, () => Reader> = {
+  claudeAgent: () => ({
+    record(json) {
+      const r = claudeRecord.safeParse(json).data;
+      // Sub-agent, meta and compaction records are not part of the conversation T3 shows.
+      if (!r || r.isSidechain || r.isMeta || r.isCompactSummary) return [];
+      if (r.type !== "user" && r.type !== "assistant") return [];
+      return [{ role: r.type, body: textOf(r.message?.content), at: r.timestamp }];
+    },
+    end: () => [],
+  }),
+  codex: codexReader,
+};
+
+/** Codex records a typed message twice, as a `user_message` event and a user `message` item, and adds items of its own
+ * (AGENTS.md, a delegated task's prompt). Like T3's import, a turn shows each event, and an item only when no event in
+ * its turn repeats an item of the same turn id, and no event before it in the turn says the same. A turn ends at the
+ * assistant's reply, so its messages wait until then. */
+function codexReader(): Reader {
+  type Entry = Visible & { item?: { turnId?: string | null } };
+  let turn: Entry[] = [];
+  const flush = () => {
+    const said = new Set(turn.filter((e) => !e.item).map((e) => e.body));
+    const repeated = new Set(turn.flatMap((e) => (e.item?.turnId && said.has(e.body) ? [e.item.turnId] : [])));
+    const shown: Entry[] = [];
+    for (const e of turn) {
+      if (e.item) {
+        if (e.item.turnId && repeated.has(e.item.turnId)) continue;
+        if (shown.some((o) => !o.item && o.body === e.body)) continue;
+      } else {
+        const copy = shown.findLastIndex((o) => o.item && o.body === e.body);
+        if (copy >= 0) shown.splice(copy, 1);
+      }
+      shown.push(e);
+    }
+    turn = [];
+    return shown.map(({ item: _item, ...m }) => m);
+  };
+  return {
+    record(json) {
+      const r = codexRecord.safeParse(json).data;
+      const p = r?.payload;
+      if (!r || !p) return [];
+      if (r.type === "event_msg" && p.type === "user_message") {
+        const body = p.message?.trim();
+        if (body) turn.push({ role: "user", body, at: r.timestamp });
+        return [];
+      }
+      if (r.type !== "response_item" || p.type !== "message") return [];
+      const body = textOf(p.content);
+      if (p.role === "user" && body)
+        turn.push({
+          role: "user",
+          body,
+          at: r.timestamp,
+          item: { turnId: p.internal_chat_message_metadata_passthrough?.turn_id },
+        });
+      if (p.role !== "assistant") return [];
+      return [...flush(), { role: "assistant", body, at: r.timestamp }];
+    },
+    end: flush,
+  };
+}
+
+/** The complete records in a session file. Claude Code and Codex only append, so a count marks what a thread had. */
 export async function sessionLines(file: Blob): Promise<number> {
   let count = 0;
   for await (const bytes of file.stream())
@@ -54,51 +149,50 @@ export async function sessionLines(file: Blob): Promise<number> {
 
 /** The messages T3's import would show for the records after the first `from`; undefined when the file has fewer
  * records, because then it was rewritten and what is new is unknown. */
-export async function sessionMessages(file: Blob, from: number, now: string): Promise<SessionMessage[] | undefined> {
+export async function sessionMessages(
+  file: Blob,
+  from: number,
+  now: string,
+  driver = "claudeAgent",
+): Promise<SessionMessage[] | undefined> {
+  const reader = readers[driver]?.();
+  if (!reader) throw new HistoryError(`${driver} sessions are not read here`);
   const messages: SessionMessage[] = [];
-  let pieces = 0;
-  for await (const lines of splitLines(file))
-    for (const line of lines) {
-      if (pieces++ < from) continue;
-      const message = sessionMessage(line, now);
+  const keep = (visible: Visible[]) => {
+    for (const v of visible) {
+      const message = sessionMessage(v, now);
       if (!message) continue;
       messages.push(message);
       // Only the newest MAX_MESSAGES are kept, as T3's own import keeps them.
       if (messages.length > MAX_MESSAGES) messages.shift();
     }
+  };
+  let pieces = 0;
+  for await (const lines of splitLines(file))
+    for (const line of lines) {
+      if (pieces++ < from) continue;
+      let json;
+      try {
+        json = JSON.parse(line);
+      } catch {
+        continue; // the empty piece after the last newline
+      }
+      keep(reader.record(json));
+    }
+  keep(reader.end());
   // One piece more than records: the one after the last newline.
   return pieces - 1 < from ? undefined : messages;
 }
 
-function sessionMessage(line: string, now: string): SessionMessage | undefined {
-  let parsed;
-  try {
-    parsed = record.safeParse(JSON.parse(line));
-  } catch {
-    return; // the empty piece after the last newline
-  }
-  const r = parsed.data;
-  if (!r) return;
-  // Sub-agent, meta and compaction records are not part of the conversation T3 shows.
-  if (r.isSidechain || r.isMeta || r.isCompactSummary) return;
-  if (r.type !== "user" && r.type !== "assistant") return;
-
-  const content = r.message?.content;
-  let body =
-    typeof content === "string"
-      ? content.trim()
-      : (content ?? [])
-          .filter((b) => b.type === "text")
-          .map((b) => b.text?.trim() ?? "")
-          .filter(Boolean)
-          .join("\n");
+function sessionMessage(m: Visible, now: string): SessionMessage | undefined {
+  let body = m.body;
   // T3 prefixes a moved thread's first message with its handoff context; the user's own text follows the last marker.
-  if (r.type === "user" && body.startsWith(HANDOFF_CONTEXT) && body.includes(USER_MESSAGE)) {
+  if (m.role === "user" && body.startsWith(HANDOFF_CONTEXT) && body.includes(USER_MESSAGE)) {
     body = body.slice(body.lastIndexOf(USER_MESSAGE) + USER_MESSAGE.length).trim();
   }
   if (!body) return; // tool results and thinking
-  const at = r.timestamp && !Number.isNaN(Date.parse(r.timestamp)) ? new Date(r.timestamp).toISOString() : now;
-  return { role: r.type, text: body, createdAt: at };
+  const at = m.at && !Number.isNaN(Date.parse(m.at)) ? new Date(m.at).toISOString() : now;
+  return { role: m.role, text: body, createdAt: at };
 }
 
 /** The database of the T3 Code agentgate is connected to: its state folder must belong to the server on that port. */

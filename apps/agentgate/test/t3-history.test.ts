@@ -47,6 +47,50 @@ test("the records added after a count become the messages T3 Code's import would
   expect(await sessionMessages(new Blob([before]), 2, NOW)).toBeUndefined();
 });
 
+test("a Codex rollout shows each typed message once, and the items Codex added without an event", async () => {
+  const meta = line({ type: "session_meta", payload: { id: "s", cwd: "/a" } });
+  const item = (role: string, text: string, turn?: string) =>
+    line({
+      type: "response_item",
+      timestamp: "2026-10-14T21:46:04.000Z",
+      payload: {
+        type: "message",
+        role,
+        content: [{ type: role === "user" ? "input_text" : "output_text", text }],
+        ...(turn && { internal_chat_message_metadata_passthrough: { turn_id: turn } }),
+      },
+    });
+  const event = (text: string) => line({ type: "event_msg", payload: { type: "user_message", message: text } });
+  const text = new Blob([
+    meta,
+    // Turn 1: Codex's own AGENTS.md item shares the turn id of a typed message, so neither of its items is shown.
+    item("user", "# AGENTS.md instructions for /a", "t1"),
+    item("user", "fix it", "t1"),
+    event("fix it"),
+    line({ type: "event_msg", payload: { type: "agent_message", message: "On it." } }),
+    item("assistant", "Done."),
+    // Turn 2: a delegated prompt is only an item; the event that follows an item says the same, so one shows.
+    item("user", "Act as the reviewer."),
+    item("assistant", "Reviewed."),
+    item("user", "and again"),
+    event("and again"),
+    item("assistant", "Again."),
+    // Turn 3: an item after an event that says the same is the same message.
+    event("once"),
+    item("user", "once"),
+  ]);
+  expect(await sessionMessages(text, 1, NOW, "codex")).toEqual([
+    { role: "user", text: "fix it", createdAt: NOW },
+    { role: "assistant", text: "Done.", createdAt: "2026-10-14T21:46:04.000Z" },
+    { role: "user", text: "Act as the reviewer.", createdAt: "2026-10-14T21:46:04.000Z" },
+    { role: "assistant", text: "Reviewed.", createdAt: "2026-10-14T21:46:04.000Z" },
+    { role: "user", text: "and again", createdAt: NOW },
+    { role: "assistant", text: "Again.", createdAt: "2026-10-14T21:46:04.000Z" },
+    { role: "user", text: "once", createdAt: NOW },
+  ]);
+  await expect(sessionMessages(text, 1, NOW, "antigravity")).rejects.toThrow(HistoryError);
+});
+
 test("messages are appended after the thread's last item, as T3 Code's import writes them, once per key", async () => {
   const dir = t3StateDir("3773", ["thread-1"]);
   const db = t3Database(dir, "http://127.0.0.1:3773");

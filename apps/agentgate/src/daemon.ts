@@ -44,7 +44,7 @@ import { NODE_PROTOCOL, RemoteEndpoints } from "./remote.ts";
 import { bindCheckouts, syncLogins, tickLogins } from "./logins.ts";
 import { autoSetupShell, noteStaleServices, writeShellEnv } from "./shell-vars.ts";
 import { appOwned, refreshPathCopyRetrying } from "./update.ts";
-import { keepMcp, PRIMARY_CLAUDE_DIR, publishRouting } from "./setup.ts";
+import { keepMcp, PRIMARY_CLAUDE_DIR, PRIMARY_CODEX_DIR, publishRouting } from "./setup.ts";
 import { Handoffs, type HandoffOptions } from "./handoff/jobs.ts";
 import { handoffRoutes, relayedRoutes } from "./handoff/routes.ts";
 import { handoffSource } from "./handoff/tools.ts";
@@ -91,6 +91,7 @@ export function handoffOptions(s: Store): HandoffOptions {
   const home = DEV ? CONFIG_DIR : homedir();
   return {
     claudeDir: PRIMARY_CLAUDE_DIR,
+    codexDir: PRIMARY_CODEX_DIR,
     get worktreesDir() {
       return handoffDirs.get(s, "worktreesDir") ?? join(home, DEV ? "worktrees" : ".t3/worktrees");
     },

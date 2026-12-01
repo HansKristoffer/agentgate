@@ -11,6 +11,7 @@ import { relayCall } from "../channel.ts";
 import { destinationSteps, destinationView, manifestFile, runDestination } from "./destination.ts";
 import { runSource, sourceSteps } from "./source.ts";
 import { syncT3Projects } from "./projects.ts";
+import type { SessionDriver } from "./session.ts";
 
 /** Handoff jobs: one row per job and role in the node-local `handoffs` table, resumed after a restart from the
  * step they reached. Steps are idempotent. The source drives; the destination answers peer requests. */
@@ -46,6 +47,8 @@ type NewJob = Job extends infer J ? (J extends Job ? Omit<J, "createdAt" | "upda
 export interface HandoffOptions {
   /** Claude's default home (~/.claude): sessions of a T3 Claude provider without a home of its own live here. */
   claudeDir: string;
+  /** Codex's default home (~/.codex, or CODEX_HOME), likewise for T3 Codex providers. */
+  codexDir: string;
   /** Where new worktrees go (T3's convention: `~/.t3/worktrees/<repo>/…`). */
   worktreesDir: string;
   /** Where a repository this node has no project for is cloned. */
@@ -62,10 +65,14 @@ export interface HandoffOptions {
   retryPauseMs?: number;
 }
 
+/** Where sessions of `driver`'s T3 provider instances live when T3 names no home for them. */
+export const defaultHome = (options: HandoffOptions, driver: SessionDriver) =>
+  driver === "codex" ? options.codexDir : options.claudeDir;
+
 /** Finished jobs stay this long, for the thread views and a look back at what happened. */
 const KEEP_FINISHED = 30 * 86_400_000;
 
-/** Node-local notes about a Claude session that outlive one handoff: the thread that held it when it left this node
+/** Node-local notes about an agent session that outlive one handoff: the thread that held it when it left this node
  * (so a round trip brings that thread back), the stash of changes parked then (dropped when they come back), the HEAD
  * commit this worktree sent away (so a rebase or amend on another machine still moves the branch on return), and how
  * many records its session file had then (the ones after are the history that thread lacks when it comes back). */
@@ -188,7 +195,7 @@ export class Handoffs {
   setups = new Map<string, Promise<{ warnings: string[]; timings: Timing[] }>>();
   /** Their processes, stopped on close: a restart runs an unfinished setup again. */
   setupProcesses = new Set<{ pid: number; kill(signal?: number | NodeJS.Signals): void }>();
-  /** Short-lived listing cache: T3's Claude provider instances. */
+  /** Short-lived listing cache: T3's provider instances and environment, and other nodes' views. */
   cache = createCache({ now: () => this.s.now() });
   private stop = new AbortController();
   /** Aborts on close and kills the git clones, fetches and bundles in flight; their steps run again on restart. */

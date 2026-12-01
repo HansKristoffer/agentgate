@@ -33,7 +33,7 @@ const t3ThreadSchema = z.object({
   branch: z.string().nullable(),
   worktree: z.boolean(),
   running: z.boolean(),
-  /** A Claude Code thread: the only kind a handoff can move today. */
+  /** A thread a handoff can move: a Claude Code or Codex thread. Named when only Claude Code threads could move. */
   claude: z.boolean(),
   updatedAt: z.string(),
   /** What T3's sidebar dates a thread by: the last message, else the last change. */

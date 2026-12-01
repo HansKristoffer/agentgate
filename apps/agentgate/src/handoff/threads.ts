@@ -20,7 +20,7 @@ import { z } from "zod";
 import {
   isWorkingStatus,
   T3Error,
-  claudeHomes,
+  providerHomes,
   connectWith,
   createPairingLink,
   disconnectT3,
@@ -34,7 +34,7 @@ import {
 /** Threads on every node, and which node "server", "here" or a node id means. One rule set for the API, CLI,
  * MCP tools and app, so "To server" picks the same machine everywhere. */
 
-// How long T3's Claude homes and environment id are reused between listings.
+// How long T3's provider instances and environment id are reused between listings.
 const CACHE = 5 * 60_000;
 const RECENT = 10 * 60_000;
 
@@ -44,14 +44,23 @@ type ViewThread = T3Thread & { needsYou?: boolean };
 
 async function localThreads(h: Handoffs): Promise<ViewThread[]> {
   const t3 = t3Client(h.s);
-  const claudeIds = () => t3.rpc(async (call) => (await claudeHomes(call, h.options.claudeDir)).map(([id]) => id));
+  // The provider instances whose threads a handoff can move: Claude Code's and Codex's.
+  const movableIds = () =>
+    t3.rpc(async (call) =>
+      (
+        await Promise.all([
+          providerHomes(call, "claudeAgent", h.options.claudeDir),
+          providerHomes(call, "codex", h.options.codexDir),
+        ])
+      ).flatMap((homes) => homes.map(([id]) => id)),
+    );
   // Without the environment id the threads are listed without links rather than not at all.
   const environment = h.cache
     .getOrSet(`environment:${t3.url}`, () => t3.environmentId(), { ttlMs: CACHE })
     .catch(() => undefined);
-  const [shell, claude, environmentId] = await Promise.all([
+  const [shell, movable, environmentId] = await Promise.all([
     t3.shell(),
-    h.cache.getOrSet("claude", claudeIds, { ttlMs: CACHE }),
+    h.cache.getOrSet("movable", movableIds, { ttlMs: CACHE }),
     environment,
   ]);
 
@@ -74,7 +83,7 @@ async function localThreads(h: Handoffs): Promise<ViewThread[]> {
       branch: t.branch,
       worktree: !!t.worktreePath,
       running,
-      claude: claude.includes(t.providerInstanceId),
+      claude: movable.includes(t.providerInstanceId),
       updatedAt: t.updatedAt,
       node: h.s.nodeId,
       lastActivity: t.latestUserMessageAt ?? t.updatedAt,

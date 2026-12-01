@@ -28,8 +28,9 @@ import { nodesBelow, requireNodeProtocol, sent, type Data, type Project, type St
  * `antigravity` login (logins.ts), 13 every Infisical CLI profile in the `infisical` login (logins.ts), 14 `shellVar`
  * records (shell-vars.ts), 15 the `vercel` and `gcloud` logins (logins.ts), `setupScript` on project records
  * (t3-scripts.ts), 16 held logins: the `vercel` login with its refresh token and holder, and `login` refresh requests
- * (credentials.ts). A feature waits until every node reports its protocol. */
-export const NODE_PROTOCOL = 16;
+ * (credentials.ts), 17 Codex sessions in thread handoffs (handoff/session.ts). A feature waits until every node reports
+ * its protocol. */
+export const NODE_PROTOCOL = 17;
 const REMOTE_PROTOCOL = 2;
 
 type Remote = NonNullable<Project["remote"]>;

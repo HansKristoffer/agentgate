@@ -425,7 +425,7 @@ export function T3Code({ data, connection: conn, perform, local }: ViewProps) {
     if (!toHere && !list.some((x) => x.server)) return null; // no other server: nothing to offer
     const job = runningFor(t);
     const reason = !t.claude
-      ? "Only Claude Code threads can be handed off"
+      ? "Only Claude Code and Codex threads can be handed off"
       : job
         ? "A handoff of this thread is already running"
         : !target
