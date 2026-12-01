@@ -33,6 +33,9 @@ export type FakeThread = {
   updatedAt: string;
   runs: Run[];
   settledOverride?: "settled" | "active" | null;
+  snoozedUntil?: string | null;
+  /** An approval or question T3 holds for the user. */
+  pendingRuntimeRequest?: { kind: string } | null;
   subagent?: boolean;
   /** A subagent's parent thread, as T3's lineage names it. */
   parentThreadId?: string;
@@ -120,6 +123,8 @@ export function fakeT3(options: {
     pinOrderKey: t.pinOrderKey ?? null,
     activeOrderKey: t.activeOrderKey ?? null,
     settledOverride: t.settledOverride ?? null,
+    snoozedUntil: t.snoozedUntil ?? null,
+    pendingRuntimeRequest: t.pendingRuntimeRequest ?? null,
     lineage: { parentThreadId: t.parentThreadId ?? null, relationshipToParent: t.subagent ? "subagent" : null },
   });
   const projection = (t: FakeThread) => ({

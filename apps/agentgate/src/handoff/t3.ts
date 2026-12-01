@@ -52,6 +52,8 @@ const threadShell = z
     updatedAt: z.string(),
     /** "settled" moves a thread to T3's Settled section; absent on older servers. */
     settledOverride: z.enum(["settled", "active"]).nullable().optional(),
+    /** When a snoozed thread wakes; absent on older servers. */
+    snoozedUntil: z.string().nullable().optional(),
     latestUserMessageAt: z.string().nullable().optional(),
     activityRunStartedAt: z.string().nullable().optional(),
     createdAt: z.string(),

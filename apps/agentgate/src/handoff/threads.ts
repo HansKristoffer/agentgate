@@ -55,15 +55,18 @@ async function localThreads(h: Handoffs): Promise<ViewThread[]> {
     environment,
   ]);
 
-  // What T3's sidebar lists outside Settled: top-level threads. Subagents move with their parent.
+  // What T3's sidebar lists outside Settled: top-level threads. Subagents move with their parent. Snoozed beats
+  // settled there, so a settled thread that is snoozed is listed, on the shelf.
+  const now = h.s.now();
   const listed = shell.threads.filter((t) => {
     const settled = t.settledOverride === "settled";
     const subagent = t.lineage?.relationshipToParent === "subagent";
-    return !settled && !subagent;
+    return !subagent && (!settled || !!snoozedUntil(t, now));
   });
   const projects = new Map(shell.projects.map((p) => [p.id, projectLabel(p, shell.projects)]));
   return sidebarOrder(listed).map((t) => {
     const running = isWorkingStatus(t.status);
+    const wakes = snoozedUntil(t, now);
     return {
       id: t.id,
       title: t.title,
@@ -76,10 +79,19 @@ async function localThreads(h: Handoffs): Promise<ViewThread[]> {
       node: h.s.nodeId,
       lastActivity: t.latestUserMessageAt ?? t.updatedAt,
       ...(running && t.activityRunStartedAt && { workingSince: t.activityRunStartedAt }),
+      ...(wakes && { snoozedUntil: wakes }),
       ...(environmentId && { link: hostedThreadLink(environmentId, t.id) }),
       needsYou: t.pendingRuntimeRequest != null,
     };
   });
+}
+
+/** When the thread wakes, while it sits on T3's Snoozed shelf (isSnoozed in T3's client): a wake time still ahead, and
+ * no request waiting on the user, which wakes it early.
+ * ponytail: T3 also wakes a snoozed thread whose run failed or that got new input since; those stay on the shelf here. */
+function snoozedUntil(t: { snoozedUntil?: string | null; pendingRuntimeRequest?: unknown }, now: number) {
+  const wakes = Date.parse(t.snoozedUntil ?? "");
+  return wakes > now && t.pendingRuntimeRequest == null ? t.snoozedUntil! : undefined;
 }
 
 type ProjectShell = {

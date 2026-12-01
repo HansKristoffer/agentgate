@@ -75,7 +75,7 @@ export const run: Run = async (cmd, [sub, ...rest], opts) => {
         console.log(`\n${n.node}${n.server ? " (server)" : ""}${problem}`);
 
         for (const thread of n.threads) {
-          const state = (thread.running ? "running" : "idle").padEnd(8);
+          const state = (thread.snoozedUntil ? "snoozed" : thread.running ? "running" : "idle").padEnd(8);
           const branch = thread.branch ? `@${thread.branch}` : "";
           const notClaude = thread.claude ? "" : "  (not Claude)";
           const link = thread.link ? `  ${thread.link}` : "";

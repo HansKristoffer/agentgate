@@ -14,7 +14,18 @@ import {
   type T3Thread,
 } from "@agentgate/protocol";
 import { problems } from "@agentgate/protocol/attention";
-import { Badge, Empty, Field, HeaderActions, Modal, Panel, RowMenu, Toggle, ActionButton } from "../components/ui.tsx";
+import {
+  Badge,
+  Disclosure,
+  Empty,
+  Field,
+  HeaderActions,
+  Modal,
+  Panel,
+  RowMenu,
+  Toggle,
+  ActionButton,
+} from "../components/ui.tsx";
 import type { ViewProps } from "../types.ts";
 import { openExternal, request } from "../api.ts";
 import { ago, elapsed, field, since } from "./utils.ts";
@@ -270,6 +281,15 @@ function MachinesDialog({
   );
 }
 
+/** When a snoozed thread wakes, as T3 says it: a time today, a weekday and time later on. "Indefinitely" is year 9999. */
+function wakeLabel(iso: string) {
+  const at = new Date(iso);
+  if (at.getFullYear() >= 9999) return "Snoozed";
+  const time = at.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  const today = at.toDateString() === new Date().toDateString();
+  return `Until ${today ? time : `${at.toLocaleDateString([], { weekday: "short" })} ${time}`}`;
+}
+
 /** A thread laid out cleanly with project + status, title, and branch · machine. */
 function ThreadRow({
   thread: t,
@@ -290,7 +310,9 @@ function ThreadRow({
           <span>
             <span>{t.project}</span>
           </span>
-          {t.running ? (
+          {t.snoozedUntil ? (
+            <span>{wakeLabel(t.snoozedUntil)}</span>
+          ) : t.running ? (
             <span className="working">
               <LoaderCircle size={12} className="spin" />
               Working{t.workingSince ? ` ${elapsed(t.workingSince)}` : ""}
@@ -381,6 +403,10 @@ export function T3Code({ data, connection: conn, perform, local }: ViewProps) {
   );
   const runningFor = (t: T3Thread) =>
     recent.find((j) => j.thread === t.id && j.from === t.node && j.status === "running");
+  const listed = views.flatMap((v) => v.threads.map((t) => ({ t, v })));
+  const snoozed = listed
+    .filter(({ t }) => t.snoozedUntil)
+    .sort((a, b) => Date.parse(a.t.snoozedUntil!) - Date.parse(b.t.snoozedUntil!));
   const servers = views.filter((v) => v.server);
   const self = views.find((v) => v.node === here);
   const online = views.filter((v) => v.online).length;
@@ -556,13 +582,21 @@ export function T3Code({ data, connection: conn, perform, local }: ViewProps) {
             )}
           </Empty>
         ) : (
-          views
-            .filter((v) => v.threads.length)
-            .map((v) =>
-              v.threads.map((t) => (
+          <>
+            {listed
+              .filter(({ t }) => !t.snoozedUntil)
+              .map(({ t, v }) => (
                 <ThreadRow key={`${v.node}:${t.id}`} thread={t} machine={v} here={here} action={action(t)} />
-              )),
-            )
+              ))}
+            {snoozed.length > 0 && (
+              // Folded away like T3's own Snoozed shelf, soonest to wake first.
+              <Disclosure summary={`Snoozed ${snoozed.length}`}>
+                {snoozed.map(({ t, v }) => (
+                  <ThreadRow key={`${v.node}:${t.id}`} thread={t} machine={v} here={here} action={action(t)} />
+                ))}
+              </Disclosure>
+            )}
+          </>
         )}
       </Panel>
       <Panel title="Options">
