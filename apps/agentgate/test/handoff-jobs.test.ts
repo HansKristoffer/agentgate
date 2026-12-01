@@ -7,7 +7,7 @@ import { fakeT3 } from "./fixtures/t3.ts";
 import { t3StateDir, timeline } from "./fixtures/t3-state.ts";
 import { Handoffs } from "../src/handoff/jobs.ts";
 import { handoffRoutes } from "../src/handoff/routes.ts";
-import { CONTINUE, READY, abort, cloneProject, restartTasks, type Manifest } from "../src/handoff/destination.ts";
+import { CONTINUE, abort, cloneProject, restartTasks, type Manifest } from "../src/handoff/destination.ts";
 import { createBundle, snapshot } from "../src/handoff/code.ts";
 import { startHandoff } from "../src/handoff/source.ts";
 import { claudeProjectKey } from "../src/handoff/session.ts";
@@ -16,6 +16,7 @@ import {
   cancelHandoffOn,
   connectNode,
   disconnectNode,
+  handoffJob,
   localView,
   requestHandoff,
   resolveTarget,
@@ -237,15 +238,13 @@ test("a working thread moves to the server with its session and code, continues 
   });
   expect(existsSync(join(resumed, SID, "subagents", "agent-1.jsonl"))).toBe(true);
   expect(existsSync(join(b.claudeDir, "projects", claudeProjectKey(r.b), `${SID}.jsonl`))).toBe(false);
-  // B took T3's first-turn failure with the ready message, then continued the working agent and named the background
-  // work that A stopped.
-  expect(imported.messages).toEqual([
-    READY,
-    READY,
-    `${CONTINUE}\n\n${restartTasks(["command: gh pr checks 72 --watch"])}`,
-  ]);
+  // B continued the working agent and named the background work that A stopped, retrying once on an older T3's first-turn failure.
+  const prompt = `${CONTINUE}\n\n${restartTasks(["command: gh pr checks 72 --watch"])}`;
+  expect(imported.messages).toEqual([prompt, prompt]);
   // The retry waited for the failed turn's Claude process to go down; one started right after it finds no login.
   expect(imported.runs[1]!.dispatchedAt! - imported.runs[0]!.settledAt!).toBeGreaterThanOrEqual(100);
+  // Import found the session directly without walking every project with agentSessions.scan.
+  expect(b.t3.reads.get("agentSessions.scan") ?? 0).toBe(0);
   expect(a.t3.threads.get(thread.id)!.background).toEqual([]);
   expect(readFileSync(setupLog, "utf8")).toBe("ran\n");
 
@@ -427,8 +426,7 @@ test("an idle thread's background work is stopped on the source and named on the
   expect((await done(b, handoffId, "destination")).step).toBe("done");
   expect(a.t3.threads.get(thread.id)!.background).toEqual([]);
   expect(b.t3.threads.get(`import:claudeAgent:${SID}`)!.messages).toEqual([
-    READY,
-    READY,
+    restartTasks(["monitor: CI checks on PR #72"]),
     restartTasks(["monitor: CI checks on PR #72"]),
   ]);
 });
@@ -468,8 +466,7 @@ test("queued messages move with the thread and queue again behind the continued 
       .map((run) => run.status),
   ).toEqual(["cancelled", "cancelled", "cancelled"]);
   expect(b.t3.threads.get(`import:claudeAgent:${SID}`)!.messages).toEqual([
-    READY,
-    READY,
+    CONTINUE,
     CONTINUE,
     "use the new API",
     "then add tests",
@@ -1180,4 +1177,105 @@ test("a job another version wrote, at a step or with a state this one does not k
   // Stored as failed, so the step loops leave them alone from then on.
   const steps = s.db.query("select distinct step from handoffs").all();
   expect(steps).toEqual([{ step: "failed" }]);
+});
+
+test("an idle handoff sends no synthetic turn, and setup sees the arrived code and synced env files once", async () => {
+  const r = repos("a", "b");
+  const seen = join(r.root, "setup-seen.txt");
+  const a = await node("a", r.a),
+    b = await node("b", r.b, {
+      server: true,
+      // Setup reads both the arriving uncommitted code and the synced .env file, and writes an untracked build artifact
+      // that would have raced with moveToSource if setup started before apply.
+      setup: `printf "%s|%s\\n" "$(cat feature.txt)" "$(cat .env.shared)" >> ${seen}; echo generated > build.out`,
+    });
+  pair(a, b);
+  for (const main of [r.a, r.b]) appendFileSync(join(main, ".git", "info", "exclude"), ".env*\n");
+  const key = keyForProject(parseRemote(r.url)!)!;
+  writeStore(
+    join(b.h.options.filesRoot!, key),
+    [{ path: ".env.shared", data: Buffer.from("ENV=ok"), updatedAt: "2026-10-01T00:00:00.000Z" }],
+    [],
+  );
+
+  const wtA = join(r.root, "wt-a");
+  sh(r.a, "worktree", "add", wtA, "-b", "feature", "main");
+  writeFileSync(join(wtA, "package.json"), '{"name":"demo"}\n');
+  writeFileSync(join(wtA, "feature.txt"), "arrived");
+  session(a, wtA, ["idle thread"]);
+  const thread = a.t3.addThread({ projectId: a.project.id, sessionId: SID, branch: "feature", worktreePath: wtA });
+
+  const { handoffId } = await requestHandoff(a.h, { threadId: thread.id, node: "a", to: "b" });
+  expect((await done(a, handoffId)).error).toBeUndefined();
+  const dest = await done(b, handoffId, "destination");
+  expect(dest.error).toBeUndefined();
+  expect(dest.state.warnings).toEqual([]);
+  // Idle thread: no synthetic turn sent, and setup ran once seeing both arrived code and synced env file.
+  expect(b.t3.threads.get(`import:claudeAgent:${SID}`)!.messages).toEqual([]);
+  expect(readFileSync(seen, "utf8")).toBe("arrived|ENV=ok\n");
+});
+
+test("a round trip after amending a commit on the other machine updates the returning worktree cleanly", async () => {
+  const r = repos("a", "b");
+  const a = await node("a", r.a),
+    b = await node("b", r.b, { server: true });
+  pair(a, b);
+  const wtA = join(r.root, "wt-a");
+  sh(r.a, "worktree", "add", wtA, "-b", "feature", "main");
+  writeFileSync(join(wtA, "work.txt"), "v1\n");
+  sh(wtA, "add", "-A");
+  sh(wtA, "commit", "-m", "v1");
+  session(a, wtA, ["start"]);
+  const thread = a.t3.addThread({ projectId: a.project.id, sessionId: SID, branch: "feature", worktreePath: wtA });
+
+  const first = await requestHandoff(a.h, { threadId: thread.id, node: "a", to: "b" });
+  expect((await done(a, first.handoffId)).error).toBeUndefined();
+  expect((await done(b, first.handoffId, "destination")).error).toBeUndefined();
+
+  // Amend the commit on B so A's old commit is no longer an ancestor of B's HEAD.
+  const imported = b.t3.threads.get(`import:claudeAgent:${SID}`)!;
+  const wtB = imported.worktreePath!;
+  writeFileSync(join(wtB, "work.txt"), "v2-amended\n");
+  sh(wtB, "add", "-A");
+  sh(wtB, "commit", "--amend", "-m", "v2 amended");
+  const amendedSha = sh(wtB, "rev-parse", "HEAD");
+
+  const back = await requestHandoff(b.h, { threadId: imported.id, node: "b", to: "a" });
+  expect((await done(b, back.handoffId)).error).toBeUndefined();
+  const destA = await done(a, back.handoffId, "destination");
+  expect(destA.error).toBeUndefined();
+  expect(destA.state.warnings).toEqual([]);
+  expect(sh(wtA, "rev-parse", "HEAD")).toBe(amendedSha);
+  expect(readFileSync(join(wtA, "work.txt"), "utf8")).toBe("v2-amended\n");
+});
+
+test("requestHandoff with an explicit node and target skips unrelated peers, and handoffJob falls back locally", async () => {
+  const r = repos("a", "b", "c");
+  let cHits = 0;
+  let aDown = false;
+  const a = await node("a", r.a, {
+    peer: async (req, next) => (aDown ? new Response("down", { status: 503 }) : next(req)),
+  });
+  const b = await node("b", r.b, { server: true });
+  const c = await node("c", r.c, {
+    peer: async (req, next) => {
+      cHits++;
+      return next(req);
+    },
+  });
+  pair(a, b, c);
+  session(a, r.a, ["hello"]);
+  const thread = a.t3.addThread({ projectId: a.project.id, sessionId: SID, branch: "main" });
+
+  // B asks for A's thread "To here": neither B nor A should query unrelated peer C.
+  const started = await requestHandoff(b.h, { threadId: thread.id, node: "a", to: "here" });
+  expect(started).toMatchObject({ node: "a", to: "b" });
+  expect(cHits).toBe(0);
+  expect((await done(a, started.handoffId)).step).toBe("done");
+  expect((await done(b, started.handoffId, "destination")).step).toBe("done");
+
+  // Once A goes offline, B still answers handoffJob for the job it received from A.
+  aDown = true;
+  const fallback = await handoffJob(b.h, started.handoffId, "a");
+  expect(fallback).toMatchObject({ id: started.handoffId, role: "destination", status: "done", from: "a", to: "b" });
 });

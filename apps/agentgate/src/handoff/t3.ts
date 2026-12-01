@@ -171,7 +171,8 @@ export class T3 {
   }
 
   async shell() {
-    return shellSchema.parse(await this.request("/api/orchestration/shell"));
+    // Omit idle subagents and older settled threads (ignored by older T3 servers): shrinks large histories by ~20x.
+    return shellSchema.parse(await this.request("/api/orchestration/shell?omitIdleSubagents=1&omitOlderSettled=1"));
   }
 
   /** The id T3's thread links name this T3 Code by. */

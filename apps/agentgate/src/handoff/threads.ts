@@ -174,17 +174,16 @@ export async function localView(
   }
 }
 
+/** One node's view, local or via its peer route. */
+async function nodeView(h: Handoffs, n: { id: string; alwaysOn: boolean }): Promise<NodeThreads> {
+  return n.id === h.s.nodeId
+    ? { node: n.id, server: n.alwaysOn, online: true, ...(await localView(h)) }
+    : peerView(h, n);
+}
+
 /** Every node's view. Unreachable nodes are listed with the reason instead of failing the whole answer. */
 export async function allNodes(h: Handoffs): Promise<NodeThreads[]> {
-  return Promise.all(
-    h.s
-      .list("node")
-      .map(async (n) =>
-        n.id === h.s.nodeId
-          ? { node: n.id, server: n.alwaysOn, online: true, ...(await localView(h)) }
-          : peerView(h, n),
-      ),
-  );
+  return Promise.all(h.s.list("node").map((n) => nodeView(h, n)));
 }
 
 /** A node's answer to `GET /peer/threads`. Unknown fields from newer nodes are dropped; a node whose answer does not
@@ -223,8 +222,16 @@ export async function resolveTarget(
   to: string,
   views?: NodeThreads[],
 ): Promise<string> {
-  const list = handoffTargets(views ?? (await allNodes(h)), threadNode);
   if (to === "server") {
+    const candidates =
+      views ??
+      (await Promise.all(
+        h.s
+          .list("node")
+          .filter((n) => n.alwaysOn && n.id !== threadNode)
+          .map((n) => nodeView(h, n)),
+      ));
+    const list = handoffTargets(candidates, threadNode);
     const pick = firstServer(list);
     if (pick) return pick.node;
     const servers = list.filter((t) => t.server);
@@ -236,7 +243,8 @@ export async function resolveTarget(
   }
   const node = to === "here" ? h.s.nodeId : to;
   if (node === threadNode) throw new T3Error(`the thread already runs on ${node}`);
-  const target = list.find((t) => t.node === node);
+  const candidates = views ?? (await Promise.all([h.s.get("node", node)].filter(isTruthy).map((n) => nodeView(h, n))));
+  const target = handoffTargets(candidates, threadNode).find((t) => t.node === node);
   if (!target) throw new T3Error(`no node ${node}`);
   if (!target.available) throw new T3Error(`${node}: ${target.reason}`);
   return node;
@@ -244,8 +252,8 @@ export async function resolveTarget(
 
 /** Hand a thread on any node to `to`. The thread's own daemon drives it; "here" keeps meaning the node asked. */
 export async function requestHandoff(h: Handoffs, input: { threadId: string; node?: string; to?: string }) {
-  const views = await allNodes(h);
-  const node = input.node ?? views.find((v) => v.threads.some((t) => t.id === input.threadId))?.node;
+  const views = input.node ? undefined : await allNodes(h);
+  const node = input.node ?? views!.find((v) => v.threads.some((t) => t.id === input.threadId))?.node;
   if (!node) throw new T3Error(`no active thread ${input.threadId} on any node`);
   const to = await resolveTarget(h, node, input.to ?? "server", views);
   const handoffId =
@@ -278,13 +286,19 @@ export async function disconnectNode(h: Handoffs, node: string | undefined) {
   await peerCall(h.s, node, "/t3/disconnect", z.unknown(), { method: "POST" });
 }
 
-/** A job by id, here or on the node that drives it. */
+/** A job by id, here or on the node that drives it. Falls back to this node's destination copy if the source went away. */
 export async function handoffJob(h: Handoffs, id: string, node?: string): Promise<HandoffJob | undefined> {
   if (!node || node === h.s.nodeId) {
     const job = h.load("source", id) ?? h.load("destination", id);
     return job && h.view(job);
   }
-  return peerCall(h.s, node, `/handoff/${encodeURIComponent(id)}/job`, handoffJobSchema);
+  try {
+    return await peerCall(h.s, node, `/handoff/${encodeURIComponent(id)}/job`, handoffJobSchema);
+  } catch (e) {
+    const local = h.load("destination", id);
+    if (local && local.state.source === node) return h.view(local);
+    throw e;
+  }
 }
 
 /** Cancel a handoff that waits for its destination, here or on the node that drives it (see cancelHandoff). */

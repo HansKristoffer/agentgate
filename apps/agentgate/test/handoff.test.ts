@@ -77,11 +77,18 @@ test("a Claude session is found with its subagent transcripts and placed under a
     sid = "44957c3e-2fd8-41d9-a055-4301c88e0d7e";
   const elsewhere = join(home, "projects", "-somewhere-else");
   mkdirSync(join(elsewhere, sid, "subagents"), { recursive: true });
+  mkdirSync(join(elsewhere, sid, "tool-results"), { recursive: true });
   writeFileSync(join(elsewhere, `${sid}.jsonl`), `{"cwd":"/a/wt"}\n`);
   writeFileSync(join(elsewhere, sid, "subagents", "agent-1.jsonl"), `{"cwd":"/a/wt"}\n`);
+  // Binary tool-result blobs (screenshots, images) must survive placement byte-for-byte without UTF-8 corruption.
+  const binary = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x80, 0xfe, 0xff, 0xd9]);
+  writeFileSync(join(elsewhere, sid, "tool-results", "shot.jpg"), binary);
   writeFileSync(join(elsewhere, "other.jsonl"), "{}\n");
   const found = claudeSessions.locate(home, sid, cwd)!;
-  expect(found).toEqual({ root: elsewhere, files: [`${sid}.jsonl`, `${sid}/subagents/agent-1.jsonl`] });
+  expect(found).toEqual({
+    root: elsewhere,
+    files: [`${sid}.jsonl`, `${sid}/subagents/agent-1.jsonl`, `${sid}/tool-results/shot.jpg`],
+  });
   expect(claudeSessions.locate(home, "../escape", cwd)).toBeUndefined();
 
   const dest = tmp(),
@@ -92,6 +99,7 @@ test("a Claude session is found with its subagent transcripts and placed under a
   expect(readFileSync(join(root, sid, "subagents", "agent-1.jsonl"), "utf8")).toBe(
     `{"cwd":${JSON.stringify(target)}}\n`,
   );
+  expect(readFileSync(join(root, sid, "tool-results", "shot.jpg")).equals(binary)).toBe(true);
 
   // Received paths never leave the session's own files, and placing never passes through a symlink.
   expect(claudeSessions.accepts(sid, "../settings.json")).toBe(false);
@@ -270,6 +278,9 @@ test("ignored files travel except rebuilt folders; the destination's own version
   write(r.a, ".plans/plan.md", "v1\n");
   write(r.a, ".env", "from a\n");
   write(r.a, "node_modules/dep.js", "a's dependency\n");
+  write(r.a, ".agentgate/state.db", "dev db\n");
+  write(r.a, "coverage/lcov.info", "cov\n");
+  writeFileSync(join(r.a, ".git", "info", "exclude"), ".agentgate/\ncoverage/\n");
   write(r.b, ".env", "b's own\n");
   write(r.b, "node_modules/own.js", "b's dependency\n");
   const head = sh(r.a, "rev-parse", "HEAD");
@@ -282,6 +293,8 @@ test("ignored files travel except rebuilt folders; the destination's own version
   expect(readFileSync(join(r.b, ".plans/plan.md"), "utf8")).toBe("v1\n");
   expect(readFileSync(join(r.b, ".env"), "utf8")).toBe("from a\n");
   expect(existsSync(join(r.b, "node_modules/dep.js"))).toBe(false);
+  expect(existsSync(join(r.b, ".agentgate/state.db"))).toBe(false);
+  expect(existsSync(join(r.b, "coverage/lcov.info"))).toBe(false);
   expect(existsSync(join(r.b, "node_modules/own.js"))).toBe(true);
   expect(sh(r.b, "show", "stash@{0}^3:.env")).toBe("b's own");
   expect(sh(r.b, "status", "--porcelain")).toBe("");
@@ -328,8 +341,12 @@ test("a destination with its own changes or commits keeps its code", async () =>
   writeFileSync(join(r.b, "README.md"), "local edit\n");
   expect((await moveToSource(r.b, "main", head, undefined)).kept).toBe("it has uncommitted changes");
   sh(r.b, "commit", "-am", "b's own work");
+  const bHead = sh(r.b, "rev-parse", "HEAD");
   expect((await moveToSource(r.b, "main", head, undefined)).kept).toBe("it has commits the source does not");
   expect(readFileSync(join(r.b, "README.md"), "utf8")).toBe("local edit\n");
+  // If b's HEAD is the exact commit it handed away before a rebased/amended it, returning moves the branch cleanly.
+  expect(await moveToSource(r.b, "main", head, undefined, { sentHead: bHead })).toEqual({ replaced: [] });
+  expect(sh(r.b, "rev-parse", "HEAD")).toBe(head);
   // Nothing unpushed and nothing dirty: no bundle at all, B fetches origin.
   expect(await createBundle(r.b, "y", sh(r.b, "rev-parse", "origin/main"), join(r.root, "none.bundle"))).toBe(false);
 });
