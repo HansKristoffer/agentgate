@@ -2,6 +2,7 @@ import {
   MAX_SKILL,
   MAX_SKILL_FILES,
   SKILL_MARKER,
+  SKILL_TOO_LARGE,
   SkillConflict,
   skillSchema,
   type SkillSearchResult,
@@ -78,7 +79,7 @@ export function readSkill(dir: string): Pick<FetchedSkill, "description" | "file
         const stat = lstatSync(disk);
         if (!stat.isFile()) throw new UserError(`skill file changed while reading: ${path}`);
         bytes += Math.ceil(stat.size / 3) * 4;
-        if (bytes > MAX_SKILL) throw new UserError("skill exceeds 3 MiB of encoded data (about 2.25 MiB of files)");
+        if (bytes > MAX_SKILL) throw new UserError(SKILL_TOO_LARGE);
         files.push({
           path,
           data: readFileSync(disk).toString("base64"),

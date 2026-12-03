@@ -324,6 +324,8 @@ const skillRepoSummarySchema = z.object({
   error: z.string().optional(),
   /** Skills in the repository that could not be installed, with the reason. */
   skipped: z.array(z.string()),
+  /** The skipped skills another source has the name of; `skills repo use` replaces that skill with this one. */
+  conflicts: z.array(z.string()).default([]),
 });
 export type SkillRepoSummary = z.infer<typeof skillRepoSummarySchema>;
 const skillHealthSchema = z.object({

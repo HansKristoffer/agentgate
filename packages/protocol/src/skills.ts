@@ -14,7 +14,10 @@ export const slugify = (name: string) =>
 /** `*`, a GitHub `owner/repo`, or a virtual project `@name` (GitHub owners can't start with `@`). */
 const PROJECT_ID = /^(\*|[^/\s@][^/\s]*\/[^/\s]+|@[a-z0-9][a-z0-9-]{0,63})$/;
 export const isVirtual = (project: string) => project.startsWith("@");
-export const MAX_SKILL = 3 * 1024 * 1024; // Encoded payload, about 2.25 MiB decoded.
+/** Encoded payload, about 2.8 MiB decoded, leaving room in one `MAX_RECORD` for paths and metadata. Older daemons took
+ * 3 MiB: relay pulls skip a record they refuse, but their peer pulls stop at it until they update. */
+export const MAX_SKILL = 3.75 * 1024 * 1024;
+export const SKILL_TOO_LARGE = "skill exceeds 3.75 MiB of encoded data (about 2.8 MiB of files)";
 export const MAX_SKILL_FILES = 5000;
 export const MAX_RECORD = 4 * 1024 * 1024;
 export const SKILL_MARKER = ".agentgate-rev";
@@ -85,7 +88,7 @@ export const skillSchema = z
       ctx.addIssue({
         code: "custom",
         path: ["files"],
-        message: "skill exceeds 3 MiB of encoded data (about 2.25 MiB of files)",
+        message: SKILL_TOO_LARGE,
       });
     }
 

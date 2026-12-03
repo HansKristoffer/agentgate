@@ -27,6 +27,7 @@ import {
   skillRepoSummaries,
   skillRevision,
   syncSkillRepo,
+  takeRepoSkill,
   updateSkill,
   updateSkills,
   writeSkillMd,
@@ -272,6 +273,7 @@ controlOp({
     print: (r) => [
       `connected ${r.url}: ${r.skills.join(", ") || "no skills installed"}`,
       ...r.skipped.map((reason) => `skipped: ${reason}`),
+      ...r.conflicts.map((id) => `to use its ${id}: agentgate skills repo use ${r.url} ${id}`),
     ],
   },
 });
@@ -337,6 +339,26 @@ controlOp({
       return { input: { url } };
     },
     print: (_, { input }) => [`disconnected ${repoUrl(input.url)}; its skills were removed`],
+  },
+});
+
+controlOp({
+  name: "skills repo use",
+  summary: "replace a skill another source installed under the same name with this repository's copy",
+  input: z.object({ url: repoSchema, id: skillIdSchema }).strict(),
+  needs: "store",
+  async run({ url, id }, { s, daemon }) {
+    const repo = await takeRepoSkill(s, url, id, undefined, daemon?.abort.signal);
+    return skillRepoSummaries(s).find((r) => r.url === repo)!;
+  },
+  terminal: {
+    usage: "skills repo use <url> <name>",
+    parse(args) {
+      const [url, id, ...extra] = args;
+      if (!url || !id || extra.length) throw new UserError();
+      return { input: { url, id } };
+    },
+    print: (r, { input }) => [`${input.id} now comes from ${r.url}`],
   },
 });
 

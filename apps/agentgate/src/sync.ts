@@ -209,7 +209,17 @@ async function doPull(s: Store, requested: Peer): Promise<number> {
         return 0;
       }
       let taken = 0;
-      for (const r of records) if (!("retired" in r) && s.merge(r)) taken++;
+      for (const r of records) {
+        if ("retired" in r) continue;
+        try {
+          if (s.merge(r)) taken++;
+        } catch {
+          // Data this version refuses, such as a newer version's larger skill. Stopping here would hold back every
+          // later record from this peer, credentials included; `merge` rolled back only its own savepoint. The reason
+          // stays out of the log, since a validation error can quote the record.
+          console.error(`pull ${p.node}: skipped ${r.kind} ${r.id}, which this version cannot read`);
+        }
+      }
       // A peer that rolled its db back (seq < cursor) is re-read from the start next time.
       const cursor = body.seq < p.cursor ? 0 : body.seq;
       s.db.run("update peers set cursor = ?, last_seen = ? where node = ?", [cursor, s.now(), p.node]);
