@@ -28,6 +28,19 @@ export const presets: Preset[] = [
   { id: "neon", label: "Neon", url: "https://mcp.neon.tech/mcp" },
   { id: "railway", label: "Railway", url: "https://mcp.railway.com" },
   { id: "context7", label: "Context7", url: "https://mcp.context7.com/mcp" },
+  // A workspace answers only on its own region's server (checked 2026-12-03); AU workspaces have none yet.
+  {
+    id: "intercom",
+    label: "Intercom (US)",
+    url: "https://mcp.intercom.com/mcp",
+    note: "workspaces on app.intercom.com",
+  },
+  {
+    id: "intercom-eu",
+    label: "Intercom (EU)",
+    url: "https://mcp.eu.intercom.com/mcp",
+    note: "workspaces on app.eu.intercom.com",
+  },
   // Figma's hosted server (mcp.figma.com) registers only clients on its allowlist, and refuses agentgate
   // (checked 2026-11-30). The desktop app's server needs no login: each node reaches the Figma app on itself.
   {
