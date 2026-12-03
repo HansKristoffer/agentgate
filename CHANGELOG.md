@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.54.0](https://github.com/HansKristoffer/agentgate/compare/v0.53.0...v0.54.0) (2026-12-03)
+
+
+### Features
+
+* **mcp:** Intercom presets for US and EU workspaces ([#224](https://github.com/HansKristoffer/agentgate/issues/224)) ([cf823e1](https://github.com/HansKristoffer/agentgate/commit/cf823e16d1bbc424813509cdb9ff9ad938abff88))
+
 ## [0.53.0](https://github.com/HansKristoffer/agentgate/compare/v0.52.1...v0.53.0) (2026-12-01)
 
 
