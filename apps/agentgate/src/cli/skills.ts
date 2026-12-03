@@ -111,8 +111,13 @@ export const run: Run = async (_cmd, [sub, ...rest], opts) => {
   if (sub === "repo" && (!rest[0] || rest[0] === "ls")) {
     for (const repo of sk.skillRepoSummaries(s)) {
       const error = repo.error ? `  error: ${repo.error}` : "";
-      const skipped = repo.skipped.length ? `\n  skipped: ${repo.skipped.join("\n  skipped: ")}` : "";
-      console.log(`${repo.url.padEnd(48)} ${repo.projects.join(" ")}  ${repo.skills.length} skills${error}${skipped}`);
+      const skipped = repo.skipped.map((reason) => `\n  skipped: ${reason}`).join("");
+      const use = repo.conflicts
+        .map((id) => `\n  to use its ${id}: agentgate skills repo use ${repo.url} ${id}`)
+        .join("");
+      console.log(
+        `${repo.url.padEnd(48)} ${repo.projects.join(" ")}  ${repo.skills.length} skills${error}${skipped}${use}`,
+      );
     }
     return;
   }

@@ -32,6 +32,7 @@ import {
   skillRepoSummaries,
   syncSkillRepo,
   syncSkillRepos,
+  takeRepoSkill,
   updateSkill,
   updateSkills,
   writeSkillMd,
@@ -335,6 +336,13 @@ test("all bundle ingestion paths reject malformed content before committing", ()
   expect(s.get("account", "a")).toBeUndefined();
   expect(() => installSkills(s, "owner/pack", [valid, valid])).toThrow(/duplicate/);
   expect(s.seq()).toBe(0);
+});
+
+test("a skill at the size limit still fits one store record", () => {
+  const { s } = setup();
+  const files = [fetched("big").files[0]!, { path: "app.html", data: "A".repeat(MAX_SKILL - 1024) }];
+  s.put("skill", "big", { id: "big", files, updatedAt: 1 });
+  expect(s.get("skill", "big")!.size).toBeGreaterThan(2.8 * 1024 * 1024);
 });
 
 test("reading a source reports symlinks and oversized files rather than incomplete copies", () => {
@@ -730,6 +738,42 @@ test("a connected repository installs, links, updates and removes its skills, an
   expect(skillSummaries(s).map((k) => k.id)).toEqual(["gamma"]);
   expect(s.get("project", "owner/repo")!.skills).toEqual([]);
   await expect(syncSkillRepo(s, url, fetch)).rejects.toThrow(/not connected/);
+});
+
+test("a repository skill skipped for a name clash can replace the other skill, and is picked up once the name is free", async () => {
+  const { s } = setup();
+  const url = "https://github.com/owner/pack";
+  let since: (string | undefined)[] = [];
+  const repo: RepoFetch = { commit: "c1", skills: [fetched("alpha"), fetched("retro"), fetched("notes")], skipped: [] };
+  const fetch: RepoFetcher = async (_, known) => {
+    since.push(known);
+    return known === "c1" ? null : repo;
+  };
+  installSkills(s, "other/pack", [fetched("retro"), fetched("notes")], undefined, ["owner/app"]);
+  await connectSkillRepo(s, url, ["*"], fetch);
+  expect(skillRepoSummaries(s)[0]).toMatchObject({
+    skills: ["alpha"],
+    conflicts: ["retro", "notes"],
+    skipped: ["retro: a skill with this name already exists from other/pack", expect.stringMatching(/^notes: /)],
+  });
+
+  // Taking retro moves it to the repository's projects and leaves the other clash alone.
+  await takeRepoSkill(s, "owner/pack", "retro", fetch);
+  expect(s.get("skill", "retro")!.source).toBe(url);
+  expect(s.get("project", "*")!.skills.toSorted()).toEqual(["alpha", "retro"]);
+  expect(s.get("project", "owner/app")!.skills).toEqual(["notes"]);
+  expect(skillRepoSummaries(s)[0]).toMatchObject({ skills: ["alpha", "retro"], conflicts: ["notes"] });
+  await expect(takeRepoSkill(s, url, "missing", fetch)).rejects.toThrow(/has no skill missing/);
+
+  // While the name is taken, the same commit is not fetched again; once it is free, it is.
+  since = [];
+  await syncSkillRepo(s, url, fetch);
+  expect(since).toEqual(["c1"]);
+  deleteSkill(s, "notes");
+  await syncSkillRepo(s, url, fetch);
+  expect(since).toEqual(["c1", undefined]);
+  expect(s.get("skill", "notes")!.source).toBe(url);
+  expect(skillRepoSummaries(s)[0]).toMatchObject({ conflicts: [], skipped: [] });
 });
 
 test("repository summaries read the project and skill records once however many repositories are connected", async () => {

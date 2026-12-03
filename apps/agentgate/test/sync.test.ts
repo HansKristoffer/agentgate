@@ -117,8 +117,18 @@ test("pairing, pull from since=0, and passing records on through a middle node",
   expect((await fetch(`${urlA}/peer/changes?since=0`)).status).toBe(401);
 });
 
-test("a malformed peer batch changes neither records nor cursor", async () => {
+test("a peer record this version cannot read is skipped, and the records after it still arrive", async () => {
   const s = node("local");
+  const record = (seq: number, kind: string, id: string, data: string) => ({
+    kind,
+    id,
+    rev: 1,
+    node: "peer",
+    updated_at: 1,
+    deleted: 0,
+    seq,
+    data,
+  });
   const server = Bun.serve({
     port: 0,
     fetch: () =>
@@ -126,36 +136,21 @@ test("a malformed peer batch changes neither records nor cursor", async () => {
         protocol: SYNC_PROTOCOL,
         seq: 2,
         records: [
-          {
-            kind: "account",
-            id: "a",
-            rev: 1,
-            node: "peer",
-            updated_at: 1,
-            deleted: 0,
-            seq: 1,
-            data: '{"id":"a","provider":"claude","label":"a"}',
-          },
-          {
-            kind: "setting",
-            id: "settings",
-            rev: 1,
-            node: "peer",
-            updated_at: 1,
-            deleted: 0,
-            seq: 2,
-            data: '{"threshold":1000}',
-          },
+          record(1, "setting", "settings", '{"threshold":1000}'),
+          record(2, "account", "a", '{"id":"a","provider":"claude","label":"a"}'),
         ],
       }),
   });
+  const log = spyOn(console, "error").mockImplementation(() => {});
   s.db.run("insert into peers values ('peer', ?, 'token', 0, null)", [`http://127.0.0.1:${server.port}`]);
   try {
-    await expect(pullPeer(s, peers(s)[0]!)).rejects.toThrow();
-    expect(s.get("account", "a")).toBeUndefined();
-    expect(peers(s)[0]!.cursor).toBe(0);
-    expect(s.seq()).toBe(0);
+    await pullPeer(s, peers(s)[0]!);
+    expect(s.get("account", "a")!.label).toBe("a");
+    expect(s.record("setting", "settings")).toBeUndefined();
+    expect(peers(s)[0]!.cursor).toBe(2);
+    expect(log).toHaveBeenCalledWith(expect.stringContaining("skipped setting settings"));
   } finally {
+    log.mockRestore();
     server.stop(true);
     s.close();
   }

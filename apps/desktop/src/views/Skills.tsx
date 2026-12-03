@@ -400,6 +400,22 @@ export function Skills({ data, connection, perform }: ViewProps) {
                         `sync:${repo.url}`,
                       ),
                   },
+                  ...repo.conflicts.map((id) => ({
+                    label: `Use this repo's ${id}`,
+                    onAction: async () => {
+                      const from = data.skills.find((k) => k.id === id)?.source;
+                      if (
+                        await confirmDialog(
+                          `Replace ${id}${from ? ` from ${repoName(from)}` : ""} with ${repoName(repo.url)}'s copy on every paired machine? It is then used where ${repoName(repo.url)} is.`,
+                          { okLabel: "Replace" },
+                        )
+                      )
+                        void perform(
+                          () => control(connection, "skills repo use", { url: repo.url, id }),
+                          `${id} now comes from ${repoName(repo.url)}`,
+                        );
+                    },
+                  })),
                   { label: "Choose projects", onAction: () => setRepoAssign(repo.url) },
                   {
                     label: "Disconnect",

@@ -69,6 +69,9 @@ Nodes upgrade independently, so a new field or kind must not break a node on the
 
 - An unknown record kind fails `recordSchema`, and a Tailscale pull parses a whole page before it
   commits its cursor. One such record stalls sync on old nodes. Prefer new fields on an existing kind.
+- A known kind whose data a node refuses, such as a skill over its older size limit, is skipped and not
+  read again until it changes. Relay pulls always did this; Tailscale pulls before skill limits grew to
+  3.75 MiB stall on it instead. Loosening a limit therefore stalls old nodes paired over Tailscale.
 - Old nodes drop fields they do not know when they edit a record, and when they merge one, so they also
   pass the stripped copy on to other nodes. If losing a field matters, gate
   the feature: each daemon writes `protocol: NODE_PROTOCOL` into its own `node` record

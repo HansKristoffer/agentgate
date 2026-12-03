@@ -21,6 +21,7 @@ import {
   repoUrl,
   validateFetched,
   type FetchedSkill,
+  type RepoFetch,
   type RepoFetcher,
   type SkillFetcher,
 } from "./skill-import.ts";
@@ -354,6 +355,8 @@ const repoStates = defineLocal(
     error: z.string().optional(),
     skills: z.array(z.string()).optional(),
     skipped: z.array(z.string()).optional(),
+    /** Skills skipped because another source has the name, which `takeRepoSkill` resolves. */
+    conflicts: z.array(z.string()).optional(),
   }),
   { topic: "status" },
 );
@@ -365,7 +368,7 @@ export function skillRepoSummaries(s: Store): SkillRepoSummary[] {
   if (!urls.length) return [];
   const skills = skillSummaries(s);
   return urls.map((url) => {
-    const { commit, syncedAt, error, skipped = [] } = repoState(s, url);
+    const { commit, syncedAt, error, skipped = [], conflicts = [] } = repoState(s, url);
     return {
       url,
       projects: projects.filter((p) => p.skillRepos.includes(url)).map((p) => p.id),
@@ -374,6 +377,7 @@ export function skillRepoSummaries(s: Store): SkillRepoSummary[] {
       syncedAt,
       error,
       skipped,
+      conflicts,
     };
   });
 }
@@ -437,22 +441,29 @@ export async function connectSkillRepo(
   return url;
 }
 
-/** New skills are linked where the repository is connected; skills it dropped are deleted. Names taken by another source are skipped. */
-function applyRepo(s: Store, url: string, fetched: { commit: string; skills: FetchedSkill[]; skipped: string[] }) {
+/** New skills are linked where the repository is connected; skills it dropped are deleted. Names taken by another
+ * source are skipped, except `take`, which replaces the other skill and moves to the repository's projects. */
+function applyRepo(s: Store, url: string, fetched: RepoFetch, take?: string) {
   return s.transaction(() => {
     const targets = repoProjects(s, url);
     if (!targets.length) return false; // disconnected while fetching
     const before = s.seq();
     const skipped = [...fetched.skipped];
+    const conflicts: string[] = [];
     const applied: string[] = [];
     for (const f of fetched.skills) {
       const prev = s.get("skill", f.id);
-      if (prev && prev.source !== url) {
+      const taken = !!prev && prev.source !== url;
+      if (taken && f.id !== take) {
         skipped.push(`${f.id}: a skill with this name already exists${prev.source ? ` from ${prev.source}` : ""}`);
+        conflicts.push(f.id);
         continue;
       }
       putSkill(s, { id: f.id, description: f.description, files: f.files, source: url });
-      if (!prev) {
+      if (taken) {
+        for (const p of s.list("project")) if (!targets.includes(p.id)) assign(s, p.id, f.id, false);
+      }
+      if (!prev || taken) {
         for (const p of targets) assign(s, p, f.id, true);
       }
       applied.push(f.id);
@@ -460,13 +471,31 @@ function applyRepo(s: Store, url: string, fetched: { commit: string; skills: Fet
     for (const id of repoSkills(s, url)) {
       if (!applied.includes(id)) removeSkill(s, id);
     }
-    repoStates.set(s, url, { commit: fetched.commit, syncedAt: s.now(), skills: applied, skipped });
+    repoStates.set(s, url, { commit: fetched.commit, syncedAt: s.now(), skills: applied, skipped, conflicts });
     return s.seq() !== before;
   });
 }
 
+/** Replaces the skill another source installed under `id` with the connected repository's copy, on every machine. */
+export async function takeRepoSkill(
+  s: Store,
+  input: string,
+  id: string,
+  fetch: RepoFetcher = fetchRepo,
+  signal?: AbortSignal,
+) {
+  const url = repoUrl(input);
+  if (!repoProjects(s, url).length) throw new UserError(`${url} is not connected`);
+  const fetched = (await fetch(url, undefined, signal))!;
+  signal?.throwIfAborted();
+  if (!fetched.skills.some((f) => f.id === id)) throw new UserError(`${url} has no skill ${id}`);
+  applyRepo(s, url, fetched, id);
+  return url;
+}
+
 const repoFlights = new WeakMap<Store, Map<string, Promise<boolean>>>();
-/** Refetches only when HEAD moved or a skill it installed went missing. Resolves whether anything changed. */
+/** Refetches only when HEAD moved, a skill it installed went missing or a skipped name is free. Resolves whether anything
+ * changed. */
 export function syncSkillRepo(
   s: Store,
   input: string,
@@ -482,7 +511,14 @@ export function syncSkillRepo(
     if (!repoProjects(s, url).length) throw new UserError(`${url} is not connected`);
     const state = repoState(s, url);
     const present = repoSkills(s, url);
-    const since = state.skills?.every((id) => present.includes(id)) ? state.commit : undefined;
+    // Fetch again, even at the same commit, when a skill went missing or a name it was skipped for is free again
+    // (removed, or taken for this repository on another machine).
+    const free = (id: string) => {
+      const skill = s.get("skill", id);
+      return !skill || skill.source === url;
+    };
+    const stale = !state.skills?.every((id) => present.includes(id)) || state.conflicts?.some(free);
+    const since = stale ? undefined : state.commit;
     try {
       const fetched = await fetch(url, since, signal);
       signal?.throwIfAborted();

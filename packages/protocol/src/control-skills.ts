@@ -19,6 +19,8 @@ export interface SkillOps {
   /** Never empties the set: disconnecting is `skills repo rm`. */
   "skills repo projects": { input: { url: string; change: ProjectChange }; result: { projects: string[] } };
   "skills repo rm": { input: { url: string }; result: null };
+  /** Replaces the skill another source installed under `id` with the repository's copy, on every machine. */
+  "skills repo use": { input: { url: string; id: string }; result: SkillRepoSummary };
   /** The global AGENTS.md (Global defaults' `agentsMd`) and where this node keeps it. */
   "agents-md": { input: Record<string, never>; result: { text: string; path: string } };
   /** Empty text removes it. `revision` is the Global defaults revision the editor opened; a newer one refuses the save. */
