@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.55.0](https://github.com/HansKristoffer/agentgate/compare/v0.54.0...v0.55.0) (2026-12-03)
+
+
+### Features
+
+* **skills:** repos can replace same-named skills, and larger skills sync ([#226](https://github.com/HansKristoffer/agentgate/issues/226)) ([560cb28](https://github.com/HansKristoffer/agentgate/commit/560cb28a34ac3aa3d25795f6be07e8258fe28177))
+
 ## [0.54.0](https://github.com/HansKristoffer/agentgate/compare/v0.53.0...v0.54.0) (2026-12-03)
 
 
