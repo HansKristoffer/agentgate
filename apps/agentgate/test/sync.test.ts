@@ -3,7 +3,7 @@ import { Hono } from "hono";
 import { join } from "node:path";
 import { Changes } from "../src/changes.ts";
 import { type Rec, Store } from "../src/store.ts";
-import { removeTmp, tmp } from "./fixtures/git.ts";
+import { removeTmp, tmp } from "./fixtures/tmp.ts";
 import { startNodes } from "./fixtures/nodes.ts";
 import {
   listeningFor,

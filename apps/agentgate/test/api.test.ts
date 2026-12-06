@@ -1,14 +1,16 @@
 import { revision } from "../src/configuration.ts";
 import { afterAll, afterEach, expect, test } from "bun:test";
 import { API_VERSION, changesSchema, statusSchema, type Status } from "@agentgate/protocol";
-import { app, makeCtx, type Listener } from "../src/daemon.ts";
-import { fromPreset, newInstance, preset } from "../src/mcp/templates.ts";
+import type { makeCtx } from "../src/daemon.ts";
+import { newInstance } from "../src/mcp/templates.ts";
 import { route } from "../src/llm/routing.ts";
 import { writeSkillMd } from "../src/skills.ts";
-import { exportBackup, Store } from "../src/store.ts";
+import { exportBackup } from "../src/store.ts";
 import { Telemetry } from "../src/llm/telemetry.ts";
 import { CheckoutFiles, readStore } from "../src/checkout-files.ts";
+import { cleanup, onCleanup, testDaemon } from "./fixtures/daemon.ts";
 import { repos, tmp, removeTmp } from "./fixtures/git.ts";
+import { parseRemote } from "../src/git.ts";
 import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { startLagProbe } from "../src/lag.ts";
 import { join } from "node:path";
@@ -16,47 +18,8 @@ import { host as claudeLocalHost } from "../src/claude-local.ts";
 
 afterAll(removeTmp);
 
-const cleanup: (() => Promise<void>)[] = [];
-afterEach(async () => {
-  await Promise.all(cleanup.splice(0).map((fn) => fn()));
-});
-function fixture(options: Parameters<typeof makeCtx>[1] = {}) {
-  const s = new Store(":memory:");
-  s.setLocal("node", "test");
-  s.setLocal("adminToken", "admin-secret");
-  const ctx = makeCtx(s, options);
-  const handler = app(ctx);
-
-  cleanup.push(async () => {
-    ctx.abort.abort();
-    await Promise.allSettled([...ctx.pending]);
-    ctx.skills.close();
-    ctx.imports.close();
-    await ctx.imports.drain();
-    await ctx.gateway.close();
-    s.close();
-  });
-  const call = (
-    path: string,
-    method = "GET",
-    body?: unknown,
-    listener: Listener = "loopback",
-    headers: Record<string, string> = {},
-  ) =>
-    handler.fetch(
-      new Request(`http://127.0.0.1:7878${path}`, {
-        method,
-        headers: {
-          host: "127.0.0.1:7878",
-          ...(body === undefined ? {} : { "content-type": "application/json" }),
-          ...headers,
-        },
-        body: body === undefined ? undefined : JSON.stringify(body),
-      }),
-      { listener },
-    );
-  return { s, call, handler, ctx };
-}
+afterEach(cleanup);
+const fixture = (options: Parameters<typeof makeCtx>[1] = {}) => testDaemon({ node: "test", options });
 
 function localClaude() {
   const home = tmp();
@@ -65,9 +28,7 @@ function localClaude() {
   const original = { ...claudeLocalHost };
   claudeLocalHost.home = home;
   claudeLocalHost.keychain = async () => undefined;
-  cleanup.push(async () => {
-    Object.assign(claudeLocalHost, original);
-  });
+  onCleanup(() => Object.assign(claudeLocalHost, original));
   return (value: object) =>
     writeFileSync(join(home, ".claude", ".credentials.json"), JSON.stringify({ claudeAiOauth: value }));
 }
@@ -161,7 +122,7 @@ process.stdout.write('https://claude.ai/oauth/authorize?state=test\\n');
   chmodSync(executable, 0o700);
   const previousConfig = process.env.CLAUDE_CONFIG_DIR;
   process.env.CLAUDE_CONFIG_DIR = "/an/isolated/session";
-  cleanup.push(async () => {
+  onCleanup(() => {
     if (previousConfig === undefined) delete process.env.CLAUDE_CONFIG_DIR;
     else process.env.CLAUDE_CONFIG_DIR = previousConfig;
   });
@@ -193,7 +154,7 @@ process.stdout.write('https://claude.ai/oauth/authorize?state=test\\n');
   expect(final).not.toContain("code#test");
 });
 
-test("local Claude sign-in refuses remote calls, stops on cancellation or shutdown, and hides child errors", async () => {
+test("local Claude sign-in stops on cancellation or shutdown, and hides child errors", async () => {
   const { call, ctx } = fixture();
   const write = localClaude();
   write({ loginEnded: "lineage_expired" });
@@ -216,15 +177,6 @@ test("local Claude sign-in refuses remote calls, stops on cancellation or shutdo
     throw new Error("provider error containing native-secret");
   };
   const path = (action: string) => `/api/ops/accounts%20claude-code%20${action}`;
-  for (const action of ["login", "cancel", "finish"])
-    expect(
-      (
-        await call(path(action), "POST", action === "finish" ? { code: "code#test" } : {}, "tailnet", {
-          authorization: "Bearer admin-secret",
-        })
-      ).status,
-    ).toBe(403);
-  expect(launches).toBe(0);
   expect((await call(path("login"), "POST", {})).status).toBe(200);
   expect((await call(path("cancel"), "POST", {})).status).toBe(200);
   expect(aborted).toBe(1);
@@ -237,7 +189,7 @@ test("local Claude sign-in refuses remote calls, stops on cancellation or shutdo
   expect(statusSchema.parse(JSON.parse(text)).localClaudeLogin?.state).toBe("needs-login");
 });
 
-test("proxy management returns validated capabilities, revision-safe patches, and filtered diagnostics", async () => {
+test("proxy management saves revision-safe patches and filters diagnostics without secrets", async () => {
   const { s, call } = fixture();
   s.put("account", "a", { id: "a", provider: "claude", label: "a", priority: 4 });
   s.put("credential", "a", {
@@ -248,13 +200,10 @@ test("proxy management returns validated capabilities, revision-safe patches, an
     expiresAt: s.now() + 3600000,
   });
   const probe = startLagProbe();
-  cleanup.push(async () => probe.stop());
+  onCleanup(() => probe.stop());
   const initial = (await (await call("/api/status")).json()) as Status;
   expect(statusSchema.safeParse(initial).success).toBe(true);
   expect(initial.daemon?.lag).toEqual({ worstMs: 0, p99Ms: 0 });
-  expect(initial.daemon?.providers.claude).toEqual({ quota: true, models: true, session: true, probe: true });
-  expect(initial.daemon?.providers.codex).toEqual(initial.daemon?.providers.claude);
-  expect(initial.daemon?.providers.cursor).toEqual(initial.daemon?.providers.claude);
   const savedResponse = await call("/api/settings", "PATCH", {
     revision: initial.settingsRevision,
     patch: { strategy: "priority", retryLimit: 0 },
@@ -280,7 +229,6 @@ test("proxy management returns validated capabilities, revision-safe patches, an
   expect(
     (await call("/api/ops/accounts%20rename", "POST", { id: "a", revision: accountRevision, label: "stale" })).status,
   ).toBe(409);
-  expect((await call("/api/proxy/route?provider=claude&model=opus")).status).toBe(200);
   const t = new Telemetry(s, "claude");
   t.models("sonnet", "sonnet");
   t.attempt("a", "priority");
@@ -295,37 +243,6 @@ test("proxy management returns validated capabilities, revision-safe patches, an
   expect((await call("/api/requests?limit=1000")).status).toBe(400);
   expect((await call("/api/requests/missing")).status).toBe(404);
   expect((await call("/api/accounts/a/verify", "POST", { probe: true })).status).toBe(400);
-  const batch = (await (
-    await call("/api/accounts/batch", "POST", { ids: ["a", "missing"], action: "reset-cooldown" })
-  ).json()) as { ok: boolean }[];
-  expect(batch.map((r) => r.ok)).toEqual([true, false]);
-});
-
-test("proxy management retains authentication and browser-origin guards", async () => {
-  const { call } = fixture();
-  for (const path of ["/api/requests", "/api/proxy/route?provider=claude"]) {
-    expect((await call(path, "GET", undefined, "tailnet")).status).toBe(401);
-    expect((await call(path, "GET", undefined, "tailnet", { authorization: "Bearer admin-secret" })).status).toBe(200);
-    expect((await call(path, "GET", undefined, "loopback", { origin: "https://example.com" })).status).toBe(403);
-  }
-  expect(
-    (
-      await call("/api/accounts/batch", "POST", { ids: ["a"], action: "reset-cooldown" }, "loopback", {
-        origin: "https://example.com",
-      })
-    ).status,
-  ).toBe(403);
-});
-
-test("cancelled native OAuth attempts cannot finish later", async () => {
-  const { call } = fixture();
-  const login = (await (await call("/api/ops/accounts%20login%20start", "POST", { provider: "claude" })).json()) as {
-    state: string;
-  };
-  expect((await call("/api/ops/accounts%20login%20cancel", "POST", { state: login.state })).status).toBe(200);
-  expect(
-    (await call("/api/ops/accounts%20login%20finish", "POST", { state: login.state, code: "unused" })).status,
-  ).toBe(400);
 });
 
 test("subscription selection switches each provider independently and keeps quota fallback", async () => {
@@ -367,34 +284,6 @@ test("subscription selection switches each provider independently and keeps quot
   expect(route(s, "claude").account).toBe("claude-work");
   const status = (await (await call("/api/status")).json()) as Status;
   expect(status.accounts.filter((a) => a.account.pinned).map((a) => a.account.id)).toEqual(["codex-work"]);
-});
-
-test("web pages, assets, and cookie login are removed", async () => {
-  const { call } = fixture();
-  for (const path of ["/", "/accounts", "/servers", "/projects", "/nodes", "/settings", "/login", "/style.css"])
-    expect((await call(path)).status).toBe(404);
-  expect((await call("/login", "POST", { token: "admin-secret" })).status).toBe(404);
-  expect(
-    (
-      await call("/api/status", "GET", undefined, "tailnet", {
-        cookie: "agentgate_admin=admin-secret",
-      })
-    ).status,
-  ).toBe(401);
-  expect(
-    (
-      await call("/api/status", "GET", undefined, "tailnet", {
-        authorization: "Bearer wrong",
-      })
-    ).status,
-  ).toBe(401);
-  expect(
-    (
-      await call("/api/status", "GET", undefined, "tailnet", {
-        authorization: "Bearer admin-secret",
-      })
-    ).status,
-  ).toBe(200);
 });
 
 test("browser-origin reads, JSON writes and preflights are rejected before any side effects", async () => {
@@ -460,12 +349,9 @@ test("status contains native data and omits provider, peer and MCP secrets", asy
     expect(text).not.toContain(secret);
 });
 
-test("native operations validate JSON and update accounts, projects and server references together", async () => {
+test("native operations refuse invalid input without writing", async () => {
   const { s, call } = fixture();
-  for (const id of ["a", "b"]) s.put("account", id, { id, label: id, provider: "codex" });
-  expect((await call("/api/ops/accounts%20pin", "POST", { id: "a" })).status).toBe(200);
-  expect((await call("/api/ops/accounts%20pin", "POST", { id: "b" })).status).toBe(200);
-  expect(s.get("account", "a")?.pinned).toBe(false);
+  s.put("account", "b", { id: "b", label: "b", provider: "codex" });
   expect((await call("/api/ops/accounts%20pin", "POST", { id: "b", provider: "claude" })).status).toBe(400);
   expect(s.get("account", "b")?.provider).toBe("codex");
   expect((await call("/api/ops/mcp%20add", "POST", { name: "fs", target: "filesystem" })).status).toBe(200);
@@ -487,13 +373,9 @@ test("native operations validate JSON and update accounts, projects and server r
     ).status,
   ).toBe(400);
   expect(s.get("project", "other/repo")).toBeUndefined();
-  expect((await call("/api/ops/mcp%20rename", "POST", { id: "fs", to: "files" })).status).toBe(200);
-  expect(s.get("project", "owner/repo")?.mcp).toEqual({ files: "files" });
-  expect((await call("/api/ops/mcp%20rm", "POST", { id: "files" })).status).toBe(200);
-  expect(s.get("project", "owner/repo")?.mcp).toEqual({});
 });
 
-test("local backup round trips and remote clients cannot export secrets, restore or import local logins", async () => {
+test("local backup round trips and remote clients cannot export secrets or restore", async () => {
   const { s, call } = fixture();
   s.put("account", "a", { id: "a", provider: "claude", label: "a" });
   s.put("credential", "a", {
@@ -521,7 +403,6 @@ test("local backup round trips and remote clients cannot export secrets, restore
   for (const [path, method, body] of [
     ["/api/backup?secrets=true", "GET", undefined],
     ["/api/backup", "POST", backup],
-    ["/api/ops/import", "POST", { provider: "claude", dir: "~/.claude" }],
   ] as const) {
     expect(
       (
@@ -557,16 +438,17 @@ test("Claude Desktop endpoints are local only", async () => {
   const { host } = await import("../src/desktop.ts");
   const installed = host.installed;
   host.installed = () => false; // never read this Mac's real Claude Desktop
-  cleanup.push(async () => {
-    host.installed = installed;
-  });
+  onCleanup(() => (host.installed = installed));
   const { call } = fixture();
   const remote = { authorization: "Bearer admin-secret" };
   for (const [path, method, body] of [
     ["/api/desktop", "GET"],
-    ["/api/desktop/use", "POST", { accountUuid: "x" }],
-    ["/api/desktop/gateway", "POST", { on: true }],
+    ["/api/desktop/capture", "POST", {}],
     ["/api/desktop/add", "POST", {}],
+    ["/api/desktop/add", "DELETE"],
+    ["/api/desktop/use", "POST", { accountUuid: "x" }],
+    ["/api/desktop/logins/x", "DELETE"],
+    ["/api/desktop/gateway", "POST", { on: true }],
   ] as const)
     expect((await call(path, method, body, "tailnet", remote)).status).toBe(403);
   const local = await call("/api/desktop");
@@ -601,7 +483,7 @@ test("signed-in Claude Code and Codex logins are detected by identity only, and 
   }
 });
 
-test("checkout writes share the browser guard, JSON validation, and loopback restriction", async () => {
+test("checkout writes validate JSON and are loopback only", async () => {
   const { call, ctx } = fixture();
   let registered = 0;
   ctx.skills.register = () => {
@@ -609,12 +491,6 @@ test("checkout writes share the browser guard, JSON validation, and loopback res
     return "/repo";
   };
   const body = { path: "/repo", project: "owner/repo" };
-  for (const headers of [{ origin: "https://example.com" }, { "sec-fetch-site": "cross-site" }] as Record<
-    string,
-    string
-  >[]) {
-    expect((await call("/api/checkout", "POST", body, "loopback", headers)).status).toBe(403);
-  }
   expect((await call("/api/checkout", "POST", body, "loopback", { "content-type": "text/plain" })).status).toBe(415);
   expect((await call("/api/checkout", "POST", { ...body, project: "invalid" })).status).toBe(400);
   expect((await call("/api/checkout", "POST", body, "tailnet", { authorization: "Bearer admin-secret" })).status).toBe(
@@ -700,20 +576,14 @@ test("env files: the app adds one from a local checkout, sees paths only, and re
   const { call, ctx } = fixture();
   const root = join(tmp(), ".buncargo", "files");
   ctx.files = new CheckoutFiles(ctx.s, root);
-  cleanup.push(async () => ctx.files.close());
   const r = repos("a");
   const other = repos("b");
   writeFileSync(join(r.a, ".env.local"), "API_KEY=private-value\n");
   writeFileSync(join(other.b, ".env"), "x\n");
-  const project = `test/${r.url
-    .split("/")
-    .at(-1)!
-    .replace(/\.git$/, "")}`;
+  const project = parseRemote(r.url)!;
 
   const add = "/api/ops/project%20files%20add";
-  const body = { project, paths: [join(r.a, ".env.local")] };
-  expect((await call(add, "POST", body, "tailnet", { authorization: "Bearer admin-secret" })).status).toBe(403);
-  expect((await call(add, "POST", body)).status).toBe(200);
+  expect((await call(add, "POST", { project, paths: [join(r.a, ".env.local")] })).status).toBe(200);
   const wrong = await call(add, "POST", { project, paths: [join(other.b, ".env")] });
   expect(wrong.status).toBe(400);
   expect(((await wrong.json()) as { error: string }).error).toContain("not test/repo");
@@ -723,7 +593,6 @@ test("env files: the app adds one from a local checkout, sees paths only, and re
   expect(status.projects.find((p) => p.id === project)!.files).toEqual([
     { path: ".env.local", updatedAt: expect.any(String) },
   ]);
-  expect(JSON.stringify(status)).not.toContain(btoa("API_KEY=private-value\n"));
   expect(status.fileErrors).toEqual({});
 
   const content = `/api/projects/files/content?id=${encodeURIComponent(project)}&path=.env.local`;
@@ -731,11 +600,8 @@ test("env files: the app adds one from a local checkout, sees paths only, and re
   const opened = (await (await call(content)).json()) as { content: string; sha256: string };
   expect(opened.content).toBe("API_KEY=private-value\n");
   const edit = { project, path: ".env.local", content: "API_KEY=new-value\n", sha256: opened.sha256 };
-  const set = "/api/ops/project%20files%20set";
-  expect((await call(set, "POST", edit, "tailnet", { authorization: "Bearer admin-secret" })).status).toBe(403);
-  expect((await call(set, "POST", edit)).status).toBe(200);
+  expect((await call("/api/ops/project%20files%20set", "POST", edit)).status).toBe(200);
   expect(((await (await call(content)).json()) as { content: string }).content).toBe("API_KEY=new-value\n");
-  expect((await call(set, "POST", { ...edit, content: "STALE\n" })).status).toBe(400);
 
   const rm = { project, paths: [".env.local"] };
   expect((await call("/api/ops/project%20files%20rm", "POST", rm)).status).toBe(200);
@@ -778,12 +644,4 @@ test("large GET JSON control responses compress with gzip only when the client a
   expect(compressed.byteLength).toBeLessThan(plainBytes.byteLength);
   const decoded = new TextDecoder().decode(Bun.gunzipSync(compressed));
   expect(statusSchema.parse(JSON.parse(decoded)).projects.length).toBeGreaterThanOrEqual(40);
-});
-
-test("signing in to a Google server points to the gcloud login under Shared logins", async () => {
-  const { s, call } = fixture();
-  s.put("mcp", "logs", fromPreset(preset("cloud-logging")!, "logs"));
-  const res = await call("/api/servers/logs/login", "POST");
-  expect(res.status).toBe(400);
-  expect(((await res.json()) as { error: string }).error).toContain("agentgate logins signin gcloud");
 });

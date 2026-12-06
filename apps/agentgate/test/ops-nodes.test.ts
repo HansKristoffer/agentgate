@@ -1,63 +1,30 @@
 import { afterAll, afterEach, expect, test } from "bun:test";
 import { join } from "node:path";
-import { app, makeCtx } from "../src/daemon.ts";
 import { handoffOptions } from "../src/handoff/jobs.ts";
-import { Store } from "../src/store.ts";
 import { peers } from "../src/sync.ts";
-import { removeTmp, tmp } from "./fixtures/git.ts";
+import { cleanup, cli, testDaemon } from "./fixtures/daemon.ts";
+import { removeTmp, tmp } from "./fixtures/tmp.ts";
 
 afterAll(removeTmp);
-const cleanup: (() => unknown)[] = [];
-afterEach(async () => {
-  for (const fn of cleanup.splice(0)) await fn();
-});
+afterEach(cleanup);
 
-/** A daemon named `name` with an in-memory store, served on loopback, its node record carrying the URL a joiner uses
- * (so neither side asks Tailscale). */
+/** A daemon named `name` served on loopback, its node record carrying the URL a joiner uses (so neither side asks
+ * Tailscale). `control` is the app's typed call and `cli` this checkout's CLI talking to it. */
 function daemon(name: string) {
-  const s = new Store(":memory:");
-  s.setLocal("node", name);
-  const ctx = makeCtx(s);
-  const handler = app(ctx);
-  const served = Bun.serve({
-    hostname: "127.0.0.1",
-    port: 0,
-    fetch: (req) => handler.fetch(req, { listener: "loopback" }),
-  });
-  const url = `http://127.0.0.1:${served.port}`;
-  s.put("node", name, { id: name, url });
-  cleanup.push(async () => {
-    served.stop(true);
-    ctx.abort.abort();
-    ctx.skills.close();
-    ctx.imports.close();
-    await ctx.gateway.close();
-    s.close();
-  });
-  /** The app's typed call, `control(conn, name, input)`. */
+  const d = testDaemon({ node: name });
+  const { port, url } = d.serve();
+  d.s.put("node", name, { id: name, url });
   const control = async (op: string, input: unknown) => {
-    const res = await fetch(`${url}/api/ops/${encodeURIComponent(op)}`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(input),
-    });
+    const res = await d.op(op, input);
     expect(res.status).toBe(200);
-    return res.json();
+    return res.body;
   };
-  /** The CLI from this checkout, with its own home, talking to this daemon. */
-  const cli = async (...words: string[]) => {
-    const child = Bun.spawn([process.execPath, join(import.meta.dir, "../src/cli.ts"), ...words], {
-      env: { ...process.env, AGENTGATE_HOME: tmp(), AGENTGATE_PORT: String(served.port), AGENTGATE_DEV: "1" },
-      stdin: "ignore",
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    cleanup.push(() => child.kill());
-    const out = await new Response(child.stdout).text();
-    expect(await child.exited).toBe(0);
+  const run = async (...words: string[]) => {
+    const { code, out } = await cli(tmp(), port, ...words);
+    expect(code).toBe(0);
     return out;
   };
-  return { s, control, cli };
+  return { s: d.s, control, cli: run };
 }
 
 /** Both machines list each other as peers, and b has a's records after its first pull. */

@@ -1,10 +1,10 @@
-import { afterAll, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, expect, test } from "bun:test";
 import { Credentials, InvalidGrant } from "../src/credentials.ts";
 import { CURSOR, cursor, finish, parseModels, parseQuota, pollTokens } from "../src/llm/cursor.ts";
 import { proxy } from "../src/llm/pool.ts";
 import { tokenUsage } from "../src/llm/telemetry.ts";
-import { app, makeCtx } from "../src/daemon.ts";
 import { Store } from "../src/store.ts";
+import { cleanup, testDaemon } from "./fixtures/daemon.ts";
 
 const jwt = (claims: Record<string, unknown>) => `e30.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.sig`;
 const access = jwt({ sub: "auth0|user_1", exp: 4_000_000_000 });
@@ -14,7 +14,8 @@ let cookies: string[] = [];
 let includedDaily: { day: string; category: string; totalTokens: string }[] = [];
 let dailyCalls: unknown[] = [];
 let polls = 0;
-let refresh: unknown = { access_token: jwt({ sub: "auth0|user_1", exp: 4_100_000_000 }) };
+const REFRESHED = { access_token: jwt({ sub: "auth0|user_1", exp: 4_100_000_000 }) };
+let refresh: unknown = REFRESHED;
 let calls: { path: string; authorization: string; body: unknown; connect: string | null }[] = [];
 const server = Bun.serve({
   port: 0,
@@ -59,13 +60,32 @@ const server = Bun.serve({
     return new Response("", { status: 500 });
   },
 });
-Object.assign(CURSOR, {
+const original = { ...CURSOR };
+const fake = {
   api: `http://127.0.0.1:${server.port}`,
   pollMs: 1,
   usageEvents: `http://127.0.0.1:${server.port}/usage`,
   usagePage: 2,
+};
+// Every test starts from the same fake Cursor, whatever the test before it changed.
+beforeEach(() => {
+  Object.assign(CURSOR, original, fake);
+  [events, short, cookies, includedDaily, dailyCalls, polls, refresh, calls] = [
+    [],
+    false,
+    [],
+    [],
+    [],
+    0,
+    REFRESHED,
+    [],
+  ];
 });
-afterAll(() => server.stop(true));
+afterAll(() => {
+  Object.assign(CURSOR, original);
+  server.stop(true);
+});
+afterEach(cleanup);
 
 test("Cursor plan usage becomes one account window that resets with the billing cycle", () => {
   expect(
@@ -82,7 +102,6 @@ test("Cursor sign-in waits for the browser, then saves one account per Cursor us
   const s = new Store(":memory:");
   s.setLocal("node", "n");
   try {
-    polls = 0;
     const id = await finish(s, "uuid", "verifier", undefined, new AbortController().signal, 5000);
     expect(polls).toBe(2);
     expect(s.get("account", id!)).toMatchObject({
@@ -111,41 +130,13 @@ test("Cursor refresh keeps the new access token as the refresh token and stops w
 });
 
 test("the control API signs in to Cursor without a pasted code", async () => {
-  const s = new Store(":memory:");
-  s.setLocal("node", "n");
-  s.setLocal("adminToken", "admin-secret");
-  const ctx = makeCtx(s);
-  const handler = app(ctx);
-  const call = (path: string, body: unknown) =>
-    handler.fetch(
-      new Request(`http://127.0.0.1:7878/api${path}`, {
-        method: "POST",
-        headers: { host: "127.0.0.1:7878", "content-type": "application/json" },
-        body: JSON.stringify(body),
-      }),
-      { listener: "loopback" },
-    );
-  try {
-    polls = 0;
-    const start = (await (await call("/ops/accounts%20login%20start", { provider: "cursor" })).json()) as {
-      state: string;
-      url: string;
-    };
-    expect(new URL(start.url).searchParams.get("uuid")).toBe(start.state);
-    expect(start.state).toMatch(/^[0-9a-f-]{36}$/);
-    const done = (await (await call("/ops/accounts%20login%20finish", { state: start.state })).json()) as {
-      id?: string;
-    };
-    expect(s.get("account", done.id!)?.provider).toBe("cursor");
-    expect((await call("/ops/accounts%20login%20finish", { state: start.state })).status).toBe(400);
-  } finally {
-    ctx.abort.abort();
-    ctx.skills.close();
-    ctx.imports.close();
-    await ctx.imports.drain();
-    await ctx.gateway.close();
-    s.close();
-  }
+  const { s, op } = testDaemon();
+  const start = (await op<{ state: string; url: string }>("accounts login start", { provider: "cursor" })).body;
+  expect(new URL(start.url).searchParams.get("uuid")).toBe(start.state);
+  expect(start.state).toMatch(/^[0-9a-f-]{36}$/);
+  const done = (await op<{ id?: string }>("accounts login finish", { state: start.state })).body;
+  expect(s.get("account", done.id!)?.provider).toBe("cursor");
+  expect((await op("accounts login finish", { state: start.state })).status).toBe(400);
 });
 
 test("Cursor token usage is read per hour and model, and a later read replaces its window instead of adding to it", async () => {
@@ -171,7 +162,6 @@ test("Cursor token usage is read per hour and model, and a later read replaces i
   }
   const creds = { token: async (id: string) => s.get("credential", id)! };
   const signal = new AbortController().signal;
-  const span = CURSOR.historySpan;
   CURSOR.historySpan = 6 * 3600_000;
   try {
     events = [
@@ -238,9 +228,6 @@ test("Cursor token usage is read per hour and model, and a later read replaces i
       { provider: "cursor", model: "auto", input: 3, output: 1, cacheRead: 10, cacheWrite: 2 },
     ]);
   } finally {
-    short = false;
-    includedDaily = [];
-    CURSOR.historySpan = span;
     s.close();
   }
 });
@@ -258,14 +245,8 @@ test("Cursor history walks back a week at a time", async () => {
     expiresAt: now + 86400_000,
     holder: "n",
   });
-  const span = CURSOR.historySpan;
-  const chunk = CURSOR.historyChunk;
   CURSOR.historySpan = 10 * 86400_000;
   CURSOR.historyChunk = 7 * 86400_000;
-  cookies = [];
-  dailyCalls = [];
-  includedDaily = [];
-  short = false;
   events = [
     {
       timestamp: String(now - 3600_000),
@@ -286,9 +267,6 @@ test("Cursor history walks back a week at a time", async () => {
     ]);
     expect(dailyCalls.length).toBe(2);
   } finally {
-    CURSOR.historySpan = span;
-    CURSOR.historyChunk = chunk;
-    includedDaily = [];
     s.close();
   }
 });
@@ -333,7 +311,6 @@ test("Cursor model discovery and a pooled probe use the account login", async ()
     },
     async () => {},
   );
-  calls = [];
   try {
     expect(
       await cursor.discoverModels!(

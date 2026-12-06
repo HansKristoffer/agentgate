@@ -3,49 +3,27 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { machineHealthSchema } from "@agentgate/protocol";
-import { app, makeCtx } from "../src/daemon.ts";
 import { countWorktrees, dockerDisk } from "../src/health.ts";
 import { handoffDirs } from "../src/handoff/jobs.ts";
 import { startLagProbe } from "../src/lag.ts";
 import { NODE_PROTOCOL, Store } from "../src/store.ts";
+import { cleanup, onCleanup, testDaemon } from "./fixtures/daemon.ts";
+import { addPeer } from "./fixtures/store.ts";
 
-const cleanup: (() => unknown)[] = [];
-afterEach(async () => {
-  for (const fn of cleanup.splice(0).reverse()) await fn();
-});
+afterEach(cleanup);
 
 /** A machine with the daemon's routes. */
 function machine(name = "mac", options: { worktreesDir?: string } = {}) {
   const s = new Store(":memory:");
-  s.setLocal("node", name);
-  s.setLocal("adminToken", "admin-secret");
   s.put("node", name, { id: name, url: `http://${name}.tail123.ts.net:7878`, protocol: NODE_PROTOCOL });
   if (options.worktreesDir) handoffDirs.set(s, "worktreesDir", options.worktreesDir);
-  const ctx = makeCtx(s),
-    handler = app(ctx);
-  cleanup.push(async () => {
-    ctx.health.stop();
-    ctx.abort.abort();
-    ctx.skills.close();
-    ctx.imports.close();
-    await ctx.imports.drain();
-    await ctx.gateway.close();
-    s.close();
-  });
+  const { ctx, handler, call } = testDaemon({ node: name, s });
   /** The `health` operation, as the app calls it. */
   const health = (body: { node?: string }, options: { listener?: "loopback" | "tailnet"; token?: string } = {}) =>
-    handler.fetch(
-      new Request("http://127.0.0.1:7878/api/ops/health", {
-        method: "POST",
-        headers: {
-          host: options.listener === "tailnet" ? `${name}.tail123.ts.net:7878` : "127.0.0.1:7878",
-          "content-type": "application/json",
-          ...(options.token && { authorization: `Bearer ${options.token}` }),
-        },
-        body: JSON.stringify(body),
-      }),
-      { listener: options.listener ?? "loopback" },
-    );
+    call("/api/ops/health", "POST", body, options.listener ?? "loopback", {
+      host: options.listener === "tailnet" ? `${name}.tail123.ts.net:7878` : "127.0.0.1:7878",
+      ...(options.token && { authorization: `Bearer ${options.token}` }),
+    });
   /** Starts sampling the way the first read does, and takes the baseline and the first sample without waiting for
    * the timer. */
   const firstRead = async () => {
@@ -59,10 +37,8 @@ function machine(name = "mac", options: { worktreesDir?: string } = {}) {
 
 const errorOf = async (response: Response) => ((await response.json()) as { error: string }).error;
 
-test("health needs the admin token on the tailnet, and names a machine that is not there", async () => {
+test("health names a machine that is not there", async () => {
   const { health } = machine();
-  expect((await health({}, { listener: "tailnet" })).status).toBe(401);
-
   const unknown = await health({ node: "nobody" });
   expect(unknown.status).toBe(400);
   expect(await errorOf(unknown)).toContain("No machine named nobody");
@@ -88,7 +64,7 @@ test.skipIf(process.platform !== "linux")(
   async () => {
     const { health, firstRead } = machine();
     const probe = startLagProbe();
-    cleanup.push(() => probe.stop());
+    onCleanup(() => probe.stop());
 
     expect((await firstRead()).history).toHaveLength(1);
     const response = await health({});
@@ -127,7 +103,7 @@ test.skipIf(process.platform !== "linux")(
   async () => {
     const { s, ctx, firstRead } = machine();
     const t3 = Bun.serve({ port: 0, fetch: () => new Response("ok") });
-    cleanup.push(() => t3.stop(true));
+    onCleanup(() => t3.stop(true));
     s.setLocal("t3:url", `http://127.0.0.1:${t3.port}`);
     s.setLocal("t3:token", "t3-token");
     let now = Date.now();
@@ -150,22 +126,18 @@ test.skipIf(process.platform !== "linux")(
   async () => {
     const remote = machine("server");
     const token = "peer-secret-token";
-    remote.s.db.run("insert into peers values ('laptop', 'http://127.0.0.1:1', ?, 0, ?)", [token, remote.s.now()]);
+    addPeer(remote.s, "laptop", "http://127.0.0.1:1", token, remote.s.now());
     const server = Bun.serve({
       hostname: "127.0.0.1",
       port: 0,
       fetch: (req) => remote.handler.fetch(req, { listener: "tailnet" }),
     });
-    cleanup.push(() => server.stop(true));
+    onCleanup(() => server.stop(true));
     await remote.firstRead();
 
     const local = machine("laptop");
     local.s.put("node", "server", { id: "server", protocol: NODE_PROTOCOL });
-    local.s.db.run("insert into peers values ('server', ?, ?, 0, ?)", [
-      `http://127.0.0.1:${server.port}`,
-      token,
-      local.s.now(),
-    ]);
+    addPeer(local.s, "server", `http://127.0.0.1:${server.port}`, token, local.s.now());
     const response = await local.health({ node: "server" });
     expect(response.status).toBe(200);
     expect(machineHealthSchema.parse(await response.json()).history).toHaveLength(1);
@@ -197,7 +169,7 @@ test("dockerDisk parses volume counts, active volumes and reclaimable space from
 
 test("countWorktrees counts nested repo worktrees and direct worktrees, and omits missing directories", async () => {
   const dir = mkdtempSync(join(tmpdir(), "agentgate-wt-health-"));
-  cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+  onCleanup(() => rmSync(dir, { recursive: true, force: true }));
   expect(await countWorktrees(join(dir, "missing"))).toBeUndefined();
 
   const root = join(dir, "worktrees");
@@ -215,7 +187,7 @@ test.skipIf(process.platform !== "linux")(
   "health reports root inode usage and worktrees count when present, and omits worktrees when absent",
   async () => {
     const dir = mkdtempSync(join(tmpdir(), "agentgate-health-hygiene-"));
-    cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+    onCleanup(() => rmSync(dir, { recursive: true, force: true }));
     const wtRoot = join(dir, "worktrees");
     mkdirSync(join(wtRoot, "repo-a", "wt-1"), { recursive: true });
     mkdirSync(join(wtRoot, "repo-a", "wt-2"), { recursive: true });

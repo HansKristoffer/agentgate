@@ -694,6 +694,10 @@ test("a connected repository installs, links, updates and removes its skills, an
   expect(since).toEqual([undefined]);
   expect(s.get("skill", "delta")).toBeDefined();
 
+  // While its repository is connected, a skill from it is neither edited nor deleted: the next sync would undo either.
+  expect(() => writeSkillMd(s, "alpha", md("alpha", "edit"))).toThrow(/can't be edited/);
+  expect(() => deleteSkill(s, "alpha")).toThrow(/comes from/);
+
   setSkillRepoProjects(s, url, []);
   expect(skillRepoSummaries(s)).toEqual([]);
   expect(skillSummaries(s).map((k) => k.id)).toEqual(["gamma"]);

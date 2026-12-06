@@ -1,7 +1,7 @@
 import { afterAll, afterEach, beforeEach, expect, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync, lstatSync } from "node:fs";
 import { join } from "node:path";
-import { tmp, removeTmp } from "./fixtures/git.ts";
+import { tmp, removeTmp } from "./fixtures/tmp.ts";
 import {
   autoSetupShell,
   host,

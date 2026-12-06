@@ -1,10 +1,7 @@
-import { Client, InMemoryTransport, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
+import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { ProtocolError, Server, WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/server";
-import { afterAll, expect, jest, spyOn, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { afterAll, afterEach, expect, jest, spyOn, test } from "bun:test";
 import { join } from "node:path";
-import { app, makeCtx } from "../src/daemon.ts";
 import {
   MAX_RESULT_CHARS,
   aliasesFor,
@@ -15,12 +12,16 @@ import {
   toolName,
   type Source,
 } from "../src/mcp/gateway.ts";
-import { buildShim } from "../src/mcp/shim.ts";
 import { fromPreset, newInstance, preset } from "../src/mcp/templates.ts";
 import { Store, type McpInstance } from "../src/store.ts";
+import { cleanup, closedPort, onCleanup, shimClient, testDaemon } from "./fixtures/daemon.ts";
+import { removeTmp, tmp } from "./fixtures/tmp.ts";
+import { until } from "./fixtures/until.ts";
 
 const servers: ReturnType<typeof Bun.serve>[] = [];
 afterAll(() => servers.forEach((x) => x.stop(true)));
+afterAll(removeTmp);
+afterEach(cleanup);
 
 const source = (alias: string, instructions: string, instance?: Partial<McpInstance>): Source => ({
   alias,
@@ -139,42 +140,26 @@ function upstream(methods: string[] = []) {
   return `http://127.0.0.1:${server.port}/mcp`;
 }
 
+/** A served daemon whose project o/r maps the upstream as `up`, and MCP sessions through shims for it. */
 async function setup(instance: Partial<McpInstance> = {}, methods: string[] = []) {
-  const s = new Store(":memory:");
-  s.setLocal("node", "n");
+  const { s, ctx, serve, requests } = testDaemon({ node: "n" });
   s.put("mcp", "up", { ...newInstance({ id: "up", url: upstream(methods) }), ...instance });
   s.put("project", "o/r", { id: "o/r", mcp: { up: "up" } });
-  const ctx = makeCtx(s),
-    handler = app(ctx);
-  const requests: string[] = [];
-  const daemon = Bun.serve({
-    port: 0,
-    idleTimeout: 0,
-    fetch: (req) => {
-      requests.push(`${req.method} ${new URL(req.url).pathname}`);
-      return handler.fetch(req, { listener: "loopback" });
-    },
-  });
-  servers.push(daemon);
-  const url = `http://127.0.0.1:${daemon.port}`;
-  const cwd = mkdtempSync(join(tmpdir(), "agentgate-gateway-"));
-  const open: { close(): Promise<void> }[] = [];
+  const { url } = serve();
+  const cwd = tmp();
   const session = async (options: { handshakeMs?: number; env?: Record<string, string> } = {}) => {
     const { env, ...rest } = options;
-    const shim = await buildShim(cwd, url, { AGENTGATE_PROJECT: "o/r", ...env }, { reconnectMs: 60_000, ...rest });
-    const [a, b] = InMemoryTransport.createLinkedPair();
-    const client = new Client({ name: "agent", version: "0" });
-    await Promise.all([shim.server.connect(a), client.connect(b)]);
-    open.push(client, shim);
-    return client;
+    const agent = new Client({ name: "agent", version: "0" });
+    const opened = await shimClient(
+      url,
+      { AGENTGATE_PROJECT: "o/r", ...env },
+      { reconnectMs: 60_000, ...rest },
+      cwd,
+      agent,
+    );
+    return opened.client;
   };
-  const done = async () => {
-    for (const x of open.reverse()) await x.close();
-    await ctx.gateway.close();
-    s.close();
-    rmSync(cwd, { recursive: true, force: true });
-  };
-  return { s, ctx, url, cwd, requests, session, done };
+  return { s, ctx, url, cwd, requests, session };
 }
 
 /** agentgate's own tools, which every session gets. */
@@ -185,45 +170,37 @@ const text = (r: Awaited<ReturnType<Client["callTool"]>>) =>
 test("results are cut at the server's or tool's limit, and each call is logged without its arguments", async () => {
   const g = await setup({ toolOptions: { echo: { maxResultChars: 10 } } });
   const logged = spyOn(console, "error").mockImplementation(() => {});
-  try {
-    const client = await g.session();
-    const big = text(await client.callTool({ name: "up__big", arguments: {} }));
-    expect(big.length).toBeLessThan(MAX_RESULT_CHARS + 200);
-    expect(big).toContain(`cut this result at ${MAX_RESULT_CHARS} of 100000 characters`);
-    const echo = text(await client.callTool({ name: "up__echo", arguments: { secret: "do-not-log-me" } }));
-    expect(echo).toStartWith('{"secret":');
-    expect(echo).toContain("cut this result at 10 of");
+  onCleanup(() => logged.mockRestore());
+  const client = await g.session();
+  const big = text(await client.callTool({ name: "up__big", arguments: {} }));
+  expect(big.length).toBeLessThan(MAX_RESULT_CHARS + 200);
+  expect(big).toContain(`cut this result at ${MAX_RESULT_CHARS} of 100000 characters`);
+  const echo = text(await client.callTool({ name: "up__echo", arguments: { secret: "do-not-log-me" } }));
+  expect(echo).toStartWith('{"secret":');
+  expect(echo).toContain("cut this result at 10 of");
 
-    const calls = logged.mock.calls.map(([line]) => String(line)).filter((line) => line.startsWith("mcp up: "));
-    expect(calls).toHaveLength(2);
-    expect(calls[0]).toMatch(/^mcp up: big \d+ ms, 100000 chars, cut to 20000$/);
-    expect(calls[1]).toMatch(/^mcp up: echo \d+ ms, \d+ chars, cut to 10$/);
-    expect(JSON.stringify(logged.mock.calls)).not.toContain("do-not-log-me");
+  const calls = logged.mock.calls.map(([line]) => String(line)).filter((line) => line.startsWith("mcp up: "));
+  expect(calls).toHaveLength(2);
+  expect(calls[0]).toMatch(/^mcp up: big \d+ ms, 100000 chars, cut to 20000$/);
+  expect(calls[1]).toMatch(/^mcp up: echo \d+ ms, \d+ chars, cut to 10$/);
+  expect(JSON.stringify(logged.mock.calls)).not.toContain("do-not-log-me");
 
-    // 0 turns the limit off for a server.
-    g.s.put("mcp", "up", { ...g.s.get("mcp", "up")!, maxResultChars: 0 });
-    expect(text(await client.callTool({ name: "up__big", arguments: {} }))).toHaveLength(100_000);
-  } finally {
-    logged.mockRestore();
-    await g.done();
-  }
+  // 0 turns the limit off for a server.
+  g.s.put("mcp", "up", { ...g.s.get("mcp", "up")!, maxResultChars: 0 });
+  expect(text(await client.callTool({ name: "up__big", arguments: {} }))).toHaveLength(100_000);
 });
 
 test("results pass through without output-schema checks, and upstream errors keep their own message", async () => {
   const g = await setup();
-  try {
-    const client = await g.session();
-    const listed = (await client.listTools()).tools.find((t) => t.name === "up__strict");
-    expect(listed?.outputSchema).toBeUndefined();
-    const result = await client.callTool({ name: "up__strict", arguments: {} });
-    expect(result.isError).not.toBe(true);
-    expect(result.structuredContent).toEqual({ fix: { title: "Raise memory", extra: "not in the schema" } });
-    const failure = await client.callTool({ name: "up__fail", arguments: {} }).catch((e: Error) => e);
-    expect(failure).toBeInstanceOf(Error);
-    expect((failure as Error).message).toBe("limit must be at most 500");
-  } finally {
-    await g.done();
-  }
+  const client = await g.session();
+  const listed = (await client.listTools()).tools.find((t) => t.name === "up__strict");
+  expect(listed?.outputSchema).toBeUndefined();
+  const result = await client.callTool({ name: "up__strict", arguments: {} });
+  expect(result.isError).not.toBe(true);
+  expect(result.structuredContent).toEqual({ fix: { title: "Raise memory", extra: "not in the schema" } });
+  const failure = await client.callTool({ name: "up__fail", arguments: {} }).catch((e: Error) => e);
+  expect(failure).toBeInstanceOf(Error);
+  expect((failure as Error).message).toBe("limit must be at most 500");
 });
 
 test("an allowlist, an instructions override and default arguments shape what agents see", async () => {
@@ -232,36 +209,28 @@ test("an allowlist, an instructions override and default arguments shape what ag
     instructions: "Pass a filter to get-logs.",
     toolOptions: { echo: { defaults: { limit: 30 } } },
   });
-  try {
-    const client = await g.session();
-    expect((await client.listTools()).tools.map((t) => t.name)).toEqual([...BUILTIN, "up__echo"]);
-    expect(client.getInstructions()).toBe("## up\nPass a filter to get-logs.");
-    expect(JSON.parse(text(await client.callTool({ name: "up__echo", arguments: {} })))).toEqual({ limit: 30 });
-    expect(JSON.parse(text(await client.callTool({ name: "up__echo", arguments: { limit: 5 } })))).toEqual({
-      limit: 5,
-    });
-    expect((await client.callTool({ name: "up__big", arguments: {} })).isError).toBe(true);
-  } finally {
-    await g.done();
-  }
+  const client = await g.session();
+  expect((await client.listTools()).tools.map((t) => t.name)).toEqual([...BUILTIN, "up__echo"]);
+  expect(client.getInstructions()).toBe("## up\nPass a filter to get-logs.");
+  expect(JSON.parse(text(await client.callTool({ name: "up__echo", arguments: {} })))).toEqual({ limit: 30 });
+  expect(JSON.parse(text(await client.callTool({ name: "up__echo", arguments: { limit: 5 } })))).toEqual({
+    limit: 5,
+  });
+  expect((await client.callTool({ name: "up__big", arguments: {} })).isError).toBe(true);
 });
 
 test("a call that outlasts the handshake deadline returns through the shim, without rereading the session", async () => {
   const g = await setup();
-  try {
-    const client = await g.session({ handshakeMs: 200 });
-    await client.listTools();
-    const reads = g.requests.filter((r) => r === "GET /api/shim").length;
-    expect(text(await client.callTool({ name: "up__wait", arguments: { ms: 600 } }))).toBe("waited");
-    await client.callTool({ name: "up__echo", arguments: {} });
-    expect(g.requests.filter((r) => r === "GET /api/shim").length).toBe(reads);
-  } finally {
-    await g.done();
-  }
+  const client = await g.session({ handshakeMs: 200 });
+  await client.listTools();
+  const reads = g.requests.filter((r) => r === "GET /api/shim").length;
+  expect(text(await client.callTool({ name: "up__wait", arguments: { ms: 600 } }))).toBe("waited");
+  await client.callTool({ name: "up__echo", arguments: {} });
+  expect(g.requests.filter((r) => r === "GET /api/shim").length).toBe(reads);
 });
 
 test("a client whose connection drops mid-call cancels the call upstream", async () => {
-  const cancelled = join(mkdtempSync(join(tmpdir(), "agentgate-drop-")), "cancelled");
+  const cancelled = join(tmp(), "cancelled");
   const g = await setup({
     transport: "stdio",
     url: undefined,
@@ -271,106 +240,87 @@ test("a client whose connection drops mid-call cancels the call upstream", async
   });
   const drop = new AbortController();
   const client = new Client({ name: "agent", version: "0" });
-  try {
-    await client.connect(
-      new StreamableHTTPClientTransport(new URL(`${g.url}/mcp?project=o/r`), {
-        fetch: (url, init) =>
-          fetch(url, { ...init, signal: AbortSignal.any([drop.signal, ...(init?.signal ? [init.signal] : [])]) }),
-      }),
-    );
-    await client.listTools();
-    const call = client.callTool({ name: "up__slow", arguments: {} }).catch(() => "dropped");
-    for (let i = 0; i < 100 && !g.ctx.gateway.upstreams.get("up")?.calls; i++) await Bun.sleep(10);
-    drop.abort(); // the connection goes away without a cancel notice, as when the agent's process dies
-    for (let i = 0; i < 100 && !(await Bun.file(cancelled).exists()); i++) await Bun.sleep(10);
-    expect(await Bun.file(cancelled).text()).toBe("yes");
-    expect(await call).toBe("dropped");
-  } finally {
-    await client.close().catch(() => {});
-    await g.done();
-  }
+  onCleanup(() => client.close().catch(() => {}));
+  await client.connect(
+    new StreamableHTTPClientTransport(new URL(`${g.url}/mcp?project=o/r`), {
+      fetch: (url, init) =>
+        fetch(url, { ...init, signal: AbortSignal.any([drop.signal, ...(init?.signal ? [init.signal] : [])]) }),
+    }),
+  );
+  await client.listTools();
+  const call = client.callTool({ name: "up__slow", arguments: {} }).catch(() => "dropped");
+  await until(() => g.ctx.gateway.upstreams.get("up")?.calls, "the call to reach the server");
+  drop.abort(); // the connection goes away without a cancel notice, as when the agent's process dies
+  await until(() => Bun.file(cancelled).exists(), "the server to see the cancellation", 1_000);
+  expect(await Bun.file(cancelled).text()).toBe("yes");
+  expect(await call).toBe("dropped");
 });
 
 test("sessions hear of tool changes only when their tools may differ", async () => {
   const g = await setup();
-  try {
-    const client = await g.session();
-    let notices = 0;
-    client.setNotificationHandler("notifications/tools/list_changed", () => void notices++);
-    await client.listTools();
-    await g.session(); // another session starts
-    g.s.put("mcpCredential", "up", {
-      instanceId: "up",
-      holder: "n",
-      tokens: { access_token: "a", token_type: "Bearer" },
-    });
-    g.ctx.gateway.toolsChanged(); // signing in can change the tools
-    g.s.put("mcpCredential", "up", {
-      instanceId: "up",
-      holder: "n",
-      tokens: { access_token: "b", token_type: "Bearer" },
-    });
-    g.ctx.gateway.toolsChanged(); // a token refresh does not
-    g.s.put("project", "o/r", { ...g.s.get("project", "o/r")!, seenAt: g.s.now() + 1 });
-    g.ctx.gateway.toolsChanged(); // nor does a project change that keeps its mapping
-    for (let i = 0; i < 50 && notices < 1; i++) await Bun.sleep(10);
-    await Bun.sleep(50);
-    expect(notices).toBe(1);
-  } finally {
-    await g.done();
-  }
+  const client = await g.session();
+  let notices = 0;
+  client.setNotificationHandler("notifications/tools/list_changed", () => void notices++);
+  await client.listTools();
+  await g.session(); // another session starts
+  g.s.put("mcpCredential", "up", {
+    instanceId: "up",
+    holder: "n",
+    tokens: { access_token: "a", token_type: "Bearer" },
+  });
+  g.ctx.gateway.toolsChanged(); // signing in can change the tools
+  g.s.put("mcpCredential", "up", {
+    instanceId: "up",
+    holder: "n",
+    tokens: { access_token: "b", token_type: "Bearer" },
+  });
+  g.ctx.gateway.toolsChanged(); // a token refresh does not
+  g.s.put("project", "o/r", { ...g.s.get("project", "o/r")!, seenAt: g.s.now() + 1 });
+  g.ctx.gateway.toolsChanged(); // nor does a project change that keeps its mapping
+  await until(() => notices, "a tool change notice");
+  await Bun.sleep(50); // and no second one
+  expect(notices).toBe(1);
 });
 
 test("a repo's first session creates its project, and later sessions never raise its revision", async () => {
   const g = await setup();
-  try {
-    await g.session({ env: { AGENTGATE_PROJECT: "o/new" } });
-    expect(g.s.record("project", "o/new")?.rev).toBe(1);
+  await g.session({ env: { AGENTGATE_PROJECT: "o/new" } });
+  expect(g.s.record("project", "o/new")?.rev).toBe(1);
 
-    // A peer on the previous version still sends the fields it stamps on session start.
-    const old = g.s.record("project", "o/new")!;
-    const data = JSON.stringify({ id: "o/new", seenAt: g.s.now(), seenOn: "old" });
-    expect(g.s.merge({ ...old, rev: 2, node: "old", data })).toBe(true);
-    expect(g.s.get("project", "o/new")?.seenOn).toBe("old");
+  // A peer on the previous version still sends the fields it stamps on session start.
+  const old = g.s.record("project", "o/new")!;
+  const data = JSON.stringify({ id: "o/new", seenAt: g.s.now(), seenOn: "old" });
+  expect(g.s.merge({ ...old, rev: 2, node: "old", data })).toBe(true);
+  expect(g.s.get("project", "o/new")?.seenOn).toBe("old");
 
-    // Hours later, another session here must not outrank an edit another machine makes offline.
-    const start = g.s.now();
-    g.s.now = () => start + 3 * 3_600_000;
-    await g.session({ env: { AGENTGATE_PROJECT: "o/new" } });
-    expect(g.s.record("project", "o/new")?.rev).toBe(2);
-  } finally {
-    await g.done();
-  }
+  // Hours later, another session here must not outrank an edit another machine makes offline.
+  const start = g.s.now();
+  g.s.now = () => start + 3 * 3_600_000;
+  await g.session({ env: { AGENTGATE_PROJECT: "o/new" } });
+  expect(g.s.record("project", "o/new")?.rev).toBe(2);
 });
 
 test("a server that cannot be reached is retried with backoff, not on every listing", async () => {
-  const closed = Bun.serve({ port: 0, fetch: () => new Response() });
-  const port = closed.port;
-  closed.stop(true);
-  const g = await setup({ url: `http://127.0.0.1:${port}/mcp` });
+  const g = await setup({ url: `http://127.0.0.1:${closedPort()}/mcp` });
   let time = Date.now();
   g.s.now = () => time;
   const logged = spyOn(console, "error").mockImplementation(() => {});
   const failures = () =>
     logged.mock.calls.filter(([line]) => String(line).startsWith("mcp up: o/r: connect failed")).length;
-  try {
-    const client = await g.session();
-    await client.listTools();
-    await client.listTools();
-    expect(failures()).toBe(1);
-    time += 31_000;
-    await client.listTools();
-    expect(failures()).toBe(2);
-    await client.listTools();
-    expect(failures()).toBe(2);
-    // A manual test that reached the server ends the wait.
-    g.s.setLocal("mcpHealth:up", JSON.stringify({ ok: true, at: time }));
-    await client.listTools();
-    expect(failures()).toBe(3);
-  } finally {
-    logged.mockRestore();
-    await g.done();
-  }
+  onCleanup(() => logged.mockRestore());
+  const client = await g.session();
+  await client.listTools();
+  await client.listTools();
+  expect(failures()).toBe(1);
+  time += 31_000;
+  await client.listTools();
+  expect(failures()).toBe(2);
+  await client.listTools();
+  expect(failures()).toBe(2);
+  // A manual test that reached the server ends the wait.
+  g.s.setLocal("mcpHealth:up", JSON.stringify({ ok: true, at: time }));
+  await client.listTools();
+  expect(failures()).toBe(3);
 });
 
 test("background maintenance recovers a failed server without a client listing or manual test", async () => {
@@ -389,60 +339,51 @@ test("background maintenance recovers a failed server without a client listing o
   const g = await setup({ url: `http://127.0.0.1:${endpoint.port}/mcp` });
   let time = Date.now();
   g.s.now = () => time;
-  try {
-    const client = await g.session();
-    expect((await client.listTools()).tools.map((t) => t.name)).toEqual(BUILTIN);
-    const recovered = Promise.withResolvers<void>();
-    client.setNotificationHandler("notifications/tools/list_changed", () => recovered.resolve());
-    let failedAttempts = attempts;
-    await g.ctx.gateway.maintain();
-    expect(attempts).toBe(failedAttempts);
-    time += 31_000;
-    await g.ctx.gateway.maintain();
-    expect(attempts).toBeGreaterThan(failedAttempts);
-    failedAttempts = attempts;
-    time += 31_000;
-    await g.ctx.gateway.maintain();
-    expect(attempts).toBe(failedAttempts);
-    // Recovery after a network outage, including a wake from sleep: no client activity triggers this.
-    offline = false;
-    time += 6 * 60_000;
-    await g.ctx.gateway.maintain();
-    expect(serverHealth(g.s, "up")).toMatchObject({ ok: true, at: time });
-    await recovered.promise;
-    expect((await client.listTools()).tools.some((tool) => tool.name === "up__echo")).toBe(true);
-    expect(methods).not.toContain("tools/call");
-  } finally {
-    await g.done();
-  }
+  const client = await g.session();
+  expect((await client.listTools()).tools.map((t) => t.name)).toEqual(BUILTIN);
+  const recovered = Promise.withResolvers<void>();
+  client.setNotificationHandler("notifications/tools/list_changed", () => recovered.resolve());
+  let failedAttempts = attempts;
+  await g.ctx.gateway.maintain();
+  expect(attempts).toBe(failedAttempts);
+  time += 31_000;
+  await g.ctx.gateway.maintain();
+  expect(attempts).toBeGreaterThan(failedAttempts);
+  failedAttempts = attempts;
+  time += 31_000;
+  await g.ctx.gateway.maintain();
+  expect(attempts).toBe(failedAttempts);
+  // Recovery after a network outage, including a wake from sleep: no client activity triggers this.
+  offline = false;
+  time += 6 * 60_000;
+  await g.ctx.gateway.maintain();
+  expect(serverHealth(g.s, "up")).toMatchObject({ ok: true, at: time });
+  await recovered.promise;
+  expect((await client.listTools()).tools.some((tool) => tool.name === "up__echo")).toBe(true);
+  expect(methods).not.toContain("tools/call");
 });
 
 test("background recovery survives a restart and leaves login-required, per-session and unmapped servers alone", async () => {
   const g = await setup();
   let time = Date.now();
   g.s.now = () => time;
-  try {
-    for (const id of ["up", "login", "session", "unused"]) {
-      g.s.put(
-        "mcp",
-        id,
-        newInstance(id === "session" ? { id, command: "not-started", mode: "perSession" } : { id, url: upstream() }),
-      );
-      g.s.setLocal(`mcpHealth:${id}`, JSON.stringify({ ok: false, needsLogin: id === "login", at: time }));
-    }
-    g.s.put("project", "o/r", { id: "o/r", mcp: { up: "up", login: "login", session: "session" } });
-    time += 6 * 60_000;
-    await g.ctx.gateway.maintain();
-    expect(serverHealth(g.s, "up")).toMatchObject({ ok: true, at: time });
-    for (const id of ["login", "session", "unused"]) expect(serverHealth(g.s, id)?.ok).toBe(false);
-  } finally {
-    await g.done();
+  for (const id of ["up", "login", "session", "unused"]) {
+    g.s.put(
+      "mcp",
+      id,
+      newInstance(id === "session" ? { id, command: "not-started", mode: "perSession" } : { id, url: upstream() }),
+    );
+    g.s.setLocal(`mcpHealth:${id}`, JSON.stringify({ ok: false, needsLogin: id === "login", at: time }));
   }
+  g.s.put("project", "o/r", { id: "o/r", mcp: { up: "up", login: "login", session: "session" } });
+  time += 6 * 60_000;
+  await g.ctx.gateway.maintain();
+  expect(serverHealth(g.s, "up")).toMatchObject({ ok: true, at: time });
+  for (const id of ["login", "session", "unused"]) expect(serverHealth(g.s, id)?.ok).toBe(false);
 });
 
 test("a health check tells the app only when the server's state flips, and still records when it ran", async () => {
-  const closed = Bun.serve({ port: 0, fetch: () => new Response() });
-  closed.stop(true);
+  const port = closedPort();
   const s = new Store(":memory:");
   s.setLocal("node", "n");
   s.put("mcp", "up", newInstance({ id: "up", url: upstream() }));
@@ -451,23 +392,20 @@ test("a health check tells the app only when the server's state flips, and still
   let bumps = 0;
   s.onChange = (topic) => topic === "status" && bumps++;
   const check = () => connect(s.get("mcp", "up")!, undefined, s).then((client) => client.close());
-  try {
-    await check();
-    bumps = 0;
-    time += 1000;
-    await check();
-    expect(bumps).toBe(0);
-    expect(serverHealth(s, "up")).toEqual({ ok: true, at: time });
+  onCleanup(() => s.close());
+  await check();
+  bumps = 0;
+  time += 1000;
+  await check();
+  expect(bumps).toBe(0);
+  expect(serverHealth(s, "up")).toEqual({ ok: true, at: time });
 
-    s.put("mcp", "up", newInstance({ id: "up", url: `http://127.0.0.1:${closed.port}/mcp` }));
-    bumps = 0;
-    await expect(check()).rejects.toThrow();
-    expect(bumps).toBe(1);
-    await expect(check()).rejects.toThrow();
-    expect(bumps).toBe(1);
-  } finally {
-    s.close();
-  }
+  s.put("mcp", "up", newInstance({ id: "up", url: `http://127.0.0.1:${port}/mcp` }));
+  bumps = 0;
+  await expect(check()).rejects.toThrow();
+  expect(bumps).toBe(1);
+  await expect(check()).rejects.toThrow();
+  expect(bumps).toBe(1);
 });
 
 test("only a 401 from an HTTP server asks for a login, never a stdio server's own text", async () => {
@@ -480,15 +418,12 @@ test("only a 401 from an HTTP server asks for a login, never a stdio server's ow
     ...newInstance({ id: "stdio", command: process.execPath }),
     args: ["-e", "console.error('401 Unauthorized'); process.exit(1)"],
   });
-  try {
-    await expect(connect(s.get("mcp", "stdio")!, undefined, s)).rejects.toThrow();
-    expect(serverHealth(s, "stdio")).toMatchObject({ ok: false, needsLogin: false });
-    const http = await connect(s.get("mcp", "http")!, undefined, s).catch((e: Error) => e);
-    expect(serverHealth(s, "http")?.needsLogin).toBe(true);
-    expect(String(http)).not.toContain("body-secret");
-  } finally {
-    s.close();
-  }
+  onCleanup(() => s.close());
+  await expect(connect(s.get("mcp", "stdio")!, undefined, s)).rejects.toThrow();
+  expect(serverHealth(s, "stdio")).toMatchObject({ ok: false, needsLogin: false });
+  const http = await connect(s.get("mcp", "http")!, undefined, s).catch((e: Error) => e);
+  expect(serverHealth(s, "http")?.needsLogin).toBe(true);
+  expect(String(http)).not.toContain("body-secret");
 });
 
 test("a failed stdio server's stderr tail never shows its env or arguments", async () => {
@@ -499,55 +434,42 @@ test("a failed stdio server's stderr tail never shows its env or arguments", asy
     env: { API_KEY: "env-secret-value" },
     args: ["-e", "console.error(process.env.API_KEY, process.argv.at(-1)); process.exit(1)", "arg-secret-value"],
   });
-  try {
-    const e = await connect(s.get("mcp", "leaky")!, undefined, s).catch((e: Error) => e);
-    expect(String(e)).toContain("stderr: [redacted] [redacted]");
-    for (const secret of ["env-secret-value", "arg-secret-value"]) expect(String(e)).not.toContain(secret);
-  } finally {
-    s.close();
-  }
+  onCleanup(() => s.close());
+  const e = await connect(s.get("mcp", "leaky")!, undefined, s).catch((e: Error) => e);
+  expect(String(e)).toContain("stderr: [redacted] [redacted]");
+  for (const secret of ["env-secret-value", "arg-secret-value"]) expect(String(e)).not.toContain(secret);
 });
 
 test("a remote endpoint lists only the server a call names, and answers a failure with the server's alias only", async () => {
-  const closed = Bun.serve({ port: 0, fetch: () => new Response() });
-  closed.stop(true);
   const otherMethods: string[] = [];
   const g = await setup();
   g.s.put("mcp", "other", newInstance({ id: "other", url: upstream(otherMethods) }));
-  g.s.put("mcp", "down", newInstance({ id: "down", url: `http://127.0.0.1:${closed.port}/mcp` }));
+  g.s.put("mcp", "down", newInstance({ id: "down", url: `http://127.0.0.1:${closedPort()}/mcp` }));
   g.s.put("project", "@grok", { id: "@grok", mcp: { up: "up", other: "other", down: "down" } });
   const call = async (name: string) => {
     const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: {} } });
     return (await g.ctx.gateway.handleRemote("@grok", body, {}, AbortSignal.timeout(5000))).body;
   };
-  try {
-    expect(JSON.parse(await call("up__echo")).result.content[0].text).toBe("{}");
-    expect(otherMethods).toEqual([]);
+  expect(JSON.parse(await call("up__echo")).result.content[0].text).toBe("{}");
+  expect(otherMethods).toEqual([]);
 
-    for (const alias of ["up", "down"]) {
-      const answer = await call(alias === "up" ? "up__fail" : "down__anything");
-      expect(JSON.parse(answer).error.message).toContain(`${alias} failed`);
-      expect(answer).not.toContain("limit must be at most 500");
-      expect(answer).not.toContain("127.0.0.1");
-    }
-    expect(otherMethods).toEqual([]);
-  } finally {
-    await g.done();
+  for (const alias of ["up", "down"]) {
+    const answer = await call(alias === "up" ? "up__fail" : "down__anything");
+    expect(JSON.parse(answer).error.message).toContain(`${alias} failed`);
+    expect(answer).not.toContain("limit must be at most 500");
+    expect(answer).not.toContain("127.0.0.1");
   }
+  expect(otherMethods).toEqual([]);
 });
 
 test("a new label or tool filter keeps the server's connection", async () => {
   const methods: string[] = [];
   const g = await setup({}, methods);
-  try {
-    const client = await g.session();
-    await client.callTool({ name: "up__echo", arguments: {} });
-    g.s.put("mcp", "up", { ...g.s.get("mcp", "up")!, label: "Upstream", tools: ["echo"] });
-    await client.callTool({ name: "up__echo", arguments: {} });
-    expect(methods.filter((m) => m === "initialize")).toHaveLength(1);
-  } finally {
-    await g.done();
-  }
+  const client = await g.session();
+  await client.callTool({ name: "up__echo", arguments: {} });
+  g.s.put("mcp", "up", { ...g.s.get("mcp", "up")!, label: "Upstream", tools: ["echo"] });
+  await client.callTool({ name: "up__echo", arguments: {} });
+  expect(methods.filter((m) => m === "initialize")).toHaveLength(1);
 });
 
 test("a server without a login keeps its notification stream while no event comes for longer than 10 s", async () => {
@@ -589,8 +511,7 @@ test("a server without a login keeps its notification stream while no event come
 });
 
 test("closing a stdio server also stops the processes it started", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "agentgate-group-")),
-    pidFile = join(dir, "pid");
+  const pidFile = join(tmp(), "pid");
   // The fixture server, after starting a child of its own that outlives it, as npx's node does. The server still exits
   // when its stdin closes.
   const script = `const child = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 1 << 30)"], { stdio: ["ignore", "ignore", "ignore"] });
@@ -607,38 +528,22 @@ await import(${JSON.stringify(join(import.meta.dir, "fixtures", "mcp.ts"))});`;
       return false;
     }
   };
-  try {
-    expect(alive()).toBe(true);
-    await client.close();
-    // A killed process is gone a moment later, once init has reaped the orphan.
-    for (let i = 0; i < 100 && alive(); i++) await Bun.sleep(10);
-    expect(alive()).toBe(false);
-  } finally {
-    if (alive()) process.kill(pid, "SIGKILL");
-    rmSync(dir, { recursive: true, force: true });
-  }
+  onCleanup(() => alive() && process.kill(pid, "SIGKILL"));
+  expect(alive()).toBe(true);
+  await client.close();
+  // A killed process is gone a moment later, once init has reaped the orphan.
+  await until(() => !alive(), "the server's child to exit", 1_000);
 });
 
 test("a web page cannot reach the MCP endpoint, and a project is recorded only for a real session", async () => {
-  const s = new Store(":memory:");
-  s.setLocal("node", "n");
-  const ctx = makeCtx(s),
-    handler = app(ctx);
+  const { s, call } = testDaemon();
   const get = (headers: Record<string, string>, project = "evil/spam") =>
-    handler.fetch(
-      new Request(`http://127.0.0.1:7878/mcp?project=${project}`, { headers: { host: "127.0.0.1:7878", ...headers } }),
-      { listener: "loopback" },
-    );
-  try {
-    expect((await get({ "sec-fetch-site": "cross-site" })).status).toBe(403);
-    expect((await get({ origin: "https://evil.example" })).status).toBe(403);
-    expect((await get({}, "not a project")).status).toBe(400);
-    await get({}); // a GET without a session starts none
-    expect(s.get("project", "evil/spam")).toBeUndefined();
-  } finally {
-    await ctx.gateway.close();
-    s.close();
-  }
+    call(`/mcp?project=${project}`, "GET", undefined, "loopback", headers);
+  expect((await get({ "sec-fetch-site": "cross-site" })).status).toBe(403);
+  expect((await get({ origin: "https://evil.example" })).status).toBe(403);
+  expect((await get({}, "not a project")).status).toBe(400);
+  await get({}); // a GET without a session starts none
+  expect(s.get("project", "evil/spam")).toBeUndefined();
 });
 
 test("the Infisical preset signs in with the shared machine identity", async () => {
