@@ -39,9 +39,9 @@ import {
 } from "./t3.ts";
 import { QUEUED_MAX, peerStatusSchema, type Manifest } from "./destination.ts";
 import { localEdits, managedFiles } from "../checkout-files.ts";
-import { canonicalProject, parseRemote } from "../mcp/gateway.ts";
+import { parseRemote } from "../git.ts";
 import { handoffTimingSchema, type HandoffCancel } from "@agentgate/protocol";
-import { nodesBelow } from "../store.ts";
+import { canonicalProject, nodesBelow } from "../store.ts";
 
 /** The steps on the thread's own machine (A): resolve → stop → package → send → await → finish.
  * B prepares its checkout while A stops the agent and packs. Until B reports `imported`, A may abort: the user's

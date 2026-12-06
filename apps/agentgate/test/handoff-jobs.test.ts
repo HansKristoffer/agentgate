@@ -36,7 +36,7 @@ import { NodeChannel } from "../src/channel.ts";
 import { relayedRoutes } from "../src/handoff/routes.ts";
 import { NODE_PROTOCOL } from "../src/remote.ts";
 import { handoffFile } from "../src/handoff/destination.ts";
-import { parseRemote } from "../src/mcp/gateway.ts";
+import { parseRemote } from "../src/git.ts";
 import { keyForProject, writeStore } from "../src/checkout-files.ts";
 
 afterAll(removeTmp);

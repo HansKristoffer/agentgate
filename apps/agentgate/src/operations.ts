@@ -1,9 +1,9 @@
 import { validId } from "./mcp/templates.ts";
 import { getUniqueValues } from "hanzio";
-import type { Account, Credential, Project, Store } from "./store.ts";
+import { canonicalProject, type Account, type Credential, type Project, type Store } from "./store.ts";
 import { isVirtual, projectIdSchema } from "@agentgate/protocol";
 import { checkRevision } from "./configuration.ts";
-import { BUILTIN_ALIAS, canonicalProject } from "./mcp/gateway.ts";
+import { BUILTIN_ALIAS } from "./mcp/gateway.ts";
 import { forgetCredential } from "./credentials.ts";
 import { resetCooldown } from "./llm/policy.ts";
 import { quotaHealthState } from "./llm/quota.ts";

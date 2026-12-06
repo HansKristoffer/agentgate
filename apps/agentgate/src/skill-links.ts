@@ -21,7 +21,7 @@ import {
   type FSWatcher,
 } from "node:fs";
 import { basename, dirname, join, resolve, sep } from "node:path";
-import { canonicalProject, parseRemote } from "./mcp/gateway.ts";
+import { parseRemote } from "./git.ts";
 import {
   ANTIGRAVITY_DIR,
   antigravityRouted,
@@ -33,7 +33,7 @@ import {
   T3_ANTIGRAVITY_DIR,
   t3AntigravityDirs,
 } from "./setup.ts";
-import { CONFIG_DIR, liveOnly, SKILL_ID, syncSoon, type Rec, type Store } from "./store.ts";
+import { CONFIG_DIR, canonicalProject, liveOnly, SKILL_ID, syncSoon, type Rec, type Store } from "./store.ts";
 import { z } from "zod";
 import { defineLocal } from "./local-state.ts";
 import { UserError } from "./ops/registry.ts";

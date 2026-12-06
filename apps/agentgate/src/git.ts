@@ -1,7 +1,15 @@
 import { readdir, readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
-import { parseRemote } from "./mcp/gateway.ts";
 import { runProcess } from "./runtime.ts";
+
+/** Parse `git remote get-url origin` output into `owner/repo`. */
+export function parseRemote(url: string): string | undefined {
+  // Matches `scheme://user@host:port/path` and scp-style `user@host:path`; the repository is the path's last two segments.
+  const m = url.trim().match(/^(?:[a-z+]+:\/\/)?(?:[^@/]+@)?[^:/]+(?::\d+)?[:/](.+?)(?:\.git)?\/?$/i);
+  const path = m?.[1]?.replace(/^\/+/, "");
+  const parts = path?.split("/");
+  return parts && parts.length >= 2 ? parts.slice(-2).join("/") : undefined;
+}
 
 /**
  * A checkout's origin URL as configured (no `insteadOf` rewriting), or "". A main checkout's `.git/config` is read

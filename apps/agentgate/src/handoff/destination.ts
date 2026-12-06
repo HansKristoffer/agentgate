@@ -4,8 +4,7 @@ import { atomicWrite } from "../files.ts";
 import { basename, join } from "node:path";
 import { handoffTimingSchema, safePath, type HandoffJob } from "@agentgate/protocol";
 import { z } from "zod";
-import { originOf } from "../git.ts";
-import { parseRemote } from "../mcp/gateway.ts";
+import { originOf, parseRemote } from "../git.ts";
 import { killGroup, sleep, outputLine } from "../runtime.ts";
 import {
   addWorktree,

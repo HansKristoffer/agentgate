@@ -20,14 +20,14 @@ import {
 } from "../checkout-files.ts";
 import { revision } from "../configuration.ts";
 import type { Ctx } from "../daemon.ts";
-import { aliasesFor, canonicalProject, definitionChars, toolName } from "../mcp/gateway.ts";
+import { aliasesFor, definitionChars, toolName } from "../mcp/gateway.ts";
 import { bindInfisicalRepo } from "../logins.ts";
 import { saveProject } from "../operations.ts";
 import { setSetupScript } from "../t3-scripts.ts";
 import { scanRepos } from "../git.ts";
 import { deleteProject, disableRemote, enableRemote, regenerate, rotateSecret } from "../remote.ts";
 import { runProcess } from "../runtime.ts";
-import type { Store } from "../store.ts";
+import { canonicalProject, type Store } from "../store.ts";
 import { asUserError, controlOp, onOff, UserError } from "./registry.ts";
 import { toolList } from "./servers.ts";
 import { expandHome } from "../files.ts";

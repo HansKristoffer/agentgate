@@ -4,9 +4,9 @@ import { relative as relativePath, resolve } from "node:path";
 import { FILES_ROOT, checkoutProject, fileContent, listFiles } from "../checkout-files.ts";
 import { revision } from "../configuration.ts";
 import { isVirtual } from "@agentgate/protocol";
-import { aliasesFor, canonicalProject } from "../mcp/gateway.ts";
+import { aliasesFor } from "../mcp/gateway.ts";
 import { endpointUrl, showRemote } from "../remote.ts";
-import { store, type Store } from "../store.ts";
+import { canonicalProject, store, type Store } from "../store.ts";
 import { cliCommand, die, initialized } from "./common.ts";
 
 /** The reads of `project` and `remote`; their changes are control operations (ops/projects.ts). */

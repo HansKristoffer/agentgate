@@ -1,6 +1,7 @@
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
 import { z } from "zod";
+import { parseRemote } from "../git.ts";
 import { fetchHeaders, runProcess, readJson } from "../runtime.ts";
 import { LOCAL_URL, schemas, type McpInstance } from "../store.ts";
 import {
@@ -12,7 +13,6 @@ import {
   connectionKey,
   mergeInstructions,
   mergedServer,
-  parseRemote,
   retryDelay,
   type Source,
 } from "./gateway.ts";

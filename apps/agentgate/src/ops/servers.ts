@@ -13,18 +13,19 @@ import { getUniqueValues } from "hanzio";
 import { z } from "zod";
 import type { Ctx } from "../daemon.ts";
 import { forgetCredential, refreshFailure } from "../credentials.ts";
-import {
-  canonicalProject,
-  definitionChars,
-  needsLogin,
-  recordHealth,
-  serverHealth,
-  serverTools,
-} from "../mcp/gateway.ts";
+import { definitionChars, needsLogin, recordHealth, serverHealth, serverTools } from "../mcp/gateway.ts";
 import { GCLOUD_SIGN_IN, loginCommand, usesGcloud } from "../mcp/google.ts";
 import { fromPreset, newInstance, parseHeaders, preset, readableEndpoint, validId } from "../mcp/templates.ts";
 import { saveProject } from "../operations.ts";
-import { sent, type Data, type McpInstance, type Project, type Store, type Stored } from "../store.ts";
+import {
+  canonicalProject,
+  sent,
+  type Data,
+  type McpInstance,
+  type Project,
+  type Store,
+  type Stored,
+} from "../store.ts";
 import { asUserError, controlOp, parseWords, plainMessage, UserError } from "./registry.ts";
 
 /** The MCP servers family's control operations. None is loopback-only: a remote node's servers are managed from the

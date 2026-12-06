@@ -26,7 +26,7 @@ import { NeedsLogin } from "../credentials.ts";
 import { defineLocal } from "../local-state.ts";
 import { infisicalMcpEnv } from "../logins.ts";
 import { killGroup, sleep, Unavailable } from "../runtime.ts";
-import type { McpInstance, Store } from "../store.ts";
+import { canonicalProject, type McpInstance, type Store } from "../store.ts";
 import { gcloudFetch, signsInWithGcloud, usesGcloud } from "./google.ts";
 import { CALL_LIMIT, authenticatedFetch, mcpFetch } from "./oauth.ts";
 import { skillsSource } from "./skills.ts";
@@ -47,28 +47,12 @@ export function toolName(alias: string, tool: string): string {
   return `${full.slice(0, MAX_TOOL_NAME - 5)}_${hash}`;
 }
 
-/** GitHub owner/repo names are case-insensitive: a clone of `geysier/Gey-Mono` is the stored `Geysier/gey-mono`. */
-export function canonicalProject(s: Store, project: string): string {
-  if (project === "*" || s.get("project", project)) return project;
-  const lower = project.toLowerCase();
-  return s.list("project").find((p) => p.id.toLowerCase() === lower)?.id ?? project;
-}
-
 /** alias → instance id for a repo: the `*` defaults (unless turned off), overridden by the repo's own. */
 export function aliasesFor(s: Store, project: string): Record<string, string> {
   const p = project !== "*" ? s.get("project", canonicalProject(s, project)) : undefined;
   if (isVirtual(project)) return { ...(p?.mcp ?? {}) };
   const defaults = !p || p.inheritDefaults ? (s.get("project", "*")?.mcp ?? {}) : {};
   return { ...defaults, ...(p?.mcp ?? {}) };
-}
-
-/** Parse `git remote get-url origin` output into `owner/repo`. */
-export function parseRemote(url: string): string | undefined {
-  // Matches `scheme://user@host:port/path` and scp-style `user@host:path`; the repository is the path's last two segments.
-  const m = url.trim().match(/^(?:[a-z+]+:\/\/)?(?:[^@/]+@)?[^:/]+(?::\d+)?[:/](.+?)(?:\.git)?\/?$/i);
-  const path = m?.[1]?.replace(/^\/+/, "");
-  const parts = path?.split("/");
-  return parts && parts.length >= 2 ? parts.slice(-2).join("/") : undefined;
 }
 
 /** Whether this node last reached the server, from Test or a gateway connection. Node-local: a local command or a

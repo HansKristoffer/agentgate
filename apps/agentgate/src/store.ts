@@ -267,6 +267,13 @@ export function nodesBelow(s: Store, protocol: number) {
     .map((n) => n.id);
 }
 
+/** GitHub owner/repo names are case-insensitive: a clone of `geysier/Gey-Mono` is the stored `Geysier/gey-mono`. */
+export function canonicalProject(s: Store, project: string): string {
+  if (project === "*" || s.get("project", project)) return project;
+  const lower = project.toLowerCase();
+  return s.list("project").find((p) => p.id.toLowerCase() === lower)?.id ?? project;
+}
+
 /** Throws "Update agentgate on <nodes> first: older versions <what>" while any node is below `protocol`. */
 export function requireNodeProtocol(s: Store, protocol: number, what: string) {
   const old = nodesBelow(s, protocol);

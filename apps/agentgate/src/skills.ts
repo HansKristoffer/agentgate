@@ -13,7 +13,6 @@ import { z } from "zod";
 import { sha256Hex } from "./runtime.ts";
 import { defineLocal } from "./local-state.ts";
 import { UserError } from "./ops/registry.ts";
-import { canonicalProject } from "./mcp/gateway.ts";
 import {
   description,
   fetchRepo,
@@ -25,7 +24,7 @@ import {
   type RepoFetcher,
   type SkillFetcher,
 } from "./skill-import.ts";
-import type { Skill, Store, Stored } from "./store.ts";
+import { canonicalProject, type Skill, type Store, type Stored } from "./store.ts";
 
 export { SkillLinks } from "./skill-links.ts";
 export { description, readSkill, fetchSkills, searchSkills, repoUrl, type FetchedSkill } from "./skill-import.ts";
