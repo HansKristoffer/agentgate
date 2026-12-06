@@ -6,6 +6,7 @@ import {
   type ProxyAttempt,
   type ProxyRequest,
   type RequestDetail,
+  type RequestFilter,
   type RequestPage,
 } from "@agentgate/protocol";
 import { clamp, isRecord, safeJsonParse, startTimer } from "hanzio";
@@ -177,19 +178,6 @@ function bumpActivity(s: Store) {
     activityWindows.delete(s);
     if (opened.again && !s.closed) bumpActivity(s);
   }, 1000).unref();
-}
-
-interface RequestFilter {
-  provider?: string;
-  account?: string;
-  model?: string;
-  outcome?: string;
-  failure?: string;
-  search?: string;
-  since?: number;
-  until?: number;
-  cursor?: string;
-  limit?: number;
 }
 
 export function requests(s: Store, filter: RequestFilter = {}): RequestPage {

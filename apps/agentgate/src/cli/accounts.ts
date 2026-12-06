@@ -1,4 +1,5 @@
 import {
+  batchActionSchema,
   isSignInLogin,
   LOGIN_KINDS,
   loginIdSchema,
@@ -60,7 +61,7 @@ export const commands = [
       ["accounts verify <id> --probe --model <model>", "quota-consuming inference check"],
     ],
     options: { probe: { type: "boolean" }, model: { type: "string" } },
-    subs: ["quota", "verify", "models", "refresh", "reset-cooldown"],
+    subs: batchActionSchema.options,
     async run([sub, ...rest], values) {
       const s = initialized(store());
       if (!sub) {

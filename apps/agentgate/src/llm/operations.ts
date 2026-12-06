@@ -1,10 +1,15 @@
-import { modelSnapshotSchema, type BatchResult, type Check, type Verification } from "@agentgate/protocol";
+import {
+  modelSnapshotSchema,
+  type BatchAction,
+  type BatchResult,
+  type Check,
+  type Verification,
+} from "@agentgate/protocol";
 import { getUniqueValues, pMap, raceAbort, typedKeys, typedSwitch } from "hanzio";
 import type { Credentials } from "../credentials.ts";
 import type { Store } from "../store.ts";
 import { revision } from "../configuration.ts";
 import { readBody } from "../runtime.ts";
-import { setAccount } from "../operations.ts";
 import { resetCooldown } from "./policy.ts";
 import { proxy } from "./pool.ts";
 import { modelErrors, modelSnapshots } from "./routing.ts";
@@ -116,21 +121,13 @@ export class ProxyOperations {
     return { accountId: id, at: this.s.now(), node: this.s.nodeId, checks };
   }
 
-  async batch(
-    ids: string[],
-    action: "quota" | "verify" | "enable" | "disable" | "refresh" | "models" | "reset-cooldown",
-    signal: AbortSignal,
-  ): Promise<BatchResult[]> {
+  async batch(ids: string[], action: BatchAction, signal: AbortSignal): Promise<BatchResult[]> {
     return pMap(
       getUniqueValues(ids),
       async (id) => {
         try {
           signal.throwIfAborted();
           if (!this.s.get("account", id)) throw new Error("Account does not exist");
-          const toggle = (enabled: boolean) => {
-            setAccount(this.s, id, { enabled });
-            return { enabled };
-          };
           const result: unknown = await typedSwitch(action, {
             quota: () => this.quotas.refresh(id, signal, true),
             verify: () => this.verify(id, signal),
@@ -143,8 +140,6 @@ export class ProxyOperations {
               resetCooldown(this.s, id);
               return { reset: true };
             },
-            enable: () => toggle(true),
-            disable: () => toggle(false),
           });
           const verification = action === "verify" ? (result as Verification) : undefined;
           return {

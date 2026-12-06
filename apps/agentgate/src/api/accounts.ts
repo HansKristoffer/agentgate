@@ -1,4 +1,11 @@
-import { failureSchema, isSignInLogin, loginIdSchema, modelIdSchema, providerSchema } from "@agentgate/protocol";
+import {
+  batchActionSchema,
+  isSignInLogin,
+  loginIdSchema,
+  modelIdSchema,
+  providerSchema,
+  requestFilterSchema,
+} from "@agentgate/protocol";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
@@ -24,24 +31,7 @@ export function accounts(ctx: Ctx) {
   const { s } = ctx;
   const app = new Hono<Env>();
   app.get("/requests", (c) => {
-    const f = z
-      .object({
-        provider: providerSchema.optional(),
-        account: z.string().max(512).optional(),
-        model: modelIdSchema.optional(),
-        outcome: z.enum(["pending", "success", "failed", "interrupted", "cancelled"]).optional(),
-        failure: failureSchema.optional(),
-        search: z.string().max(128).optional(),
-        since: z.coerce.number().int().nonnegative().optional(),
-        until: z.coerce.number().int().nonnegative().optional(),
-        cursor: z
-          .string()
-          .regex(/^\d{1,16}$/)
-          .optional(),
-        limit: z.coerce.number().int().min(1).max(100).optional(),
-      })
-      .strict()
-      .parse(c.req.query());
+    const f = requestFilterSchema.parse(c.req.query());
     return c.json(input(() => requests(s, f)));
   });
   app.get("/requests/:id", (c) => {
@@ -60,7 +50,7 @@ export function accounts(ctx: Ctx) {
     const f = z
       .object({
         ids: z.array(z.string().min(1).max(512)).min(1).max(100),
-        action: z.enum(["quota", "verify", "enable", "disable", "refresh", "models", "reset-cooldown"]),
+        action: batchActionSchema,
       })
       .strict()
       .parse(await json(c.req.raw));

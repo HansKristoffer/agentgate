@@ -296,7 +296,7 @@ test("proxy management returns validated capabilities, revision-safe patches, an
   expect((await call("/api/requests/missing")).status).toBe(404);
   expect((await call("/api/accounts/a/verify", "POST", { probe: true })).status).toBe(400);
   const batch = (await (
-    await call("/api/accounts/batch", "POST", { ids: ["a", "missing"], action: "disable" })
+    await call("/api/accounts/batch", "POST", { ids: ["a", "missing"], action: "reset-cooldown" })
   ).json()) as { ok: boolean }[];
   expect(batch.map((r) => r.ok)).toEqual([true, false]);
 });
@@ -310,7 +310,7 @@ test("proxy management retains authentication and browser-origin guards", async 
   }
   expect(
     (
-      await call("/api/accounts/batch", "POST", { ids: ["a"], action: "disable" }, "loopback", {
+      await call("/api/accounts/batch", "POST", { ids: ["a"], action: "reset-cooldown" }, "loopback", {
         origin: "https://example.com",
       })
     ).status,
