@@ -13,6 +13,7 @@ import { forgetAccount, setAccount } from "../operations.ts";
 import type { Account, Store } from "../store.ts";
 import { asUserError, controlOp, parseWords, UserError } from "./registry.ts";
 import { expandHome } from "../files.ts";
+import { perStore } from "../local-state.ts";
 
 /** The accounts family's control operations. */
 
@@ -259,13 +260,8 @@ controlOp({
 
 /** Browser sign-ins the app started and has not finished, by OAuth state (Cursor: the UUID it polls on). */
 type Attempt = { provider: z.infer<typeof providerSchema>; verifier: string; label?: string; at: number };
-const pending = new WeakMap<Store, Map<string, Attempt>>();
+const attempts = perStore(() => new Map<string, Attempt>());
 const LOGIN_TTL = 30 * 60_000;
-function attempts(s: Store) {
-  const map = pending.get(s) ?? new Map<string, Attempt>();
-  pending.set(s, map);
-  return map;
-}
 
 controlOp({
   name: "accounts login start",

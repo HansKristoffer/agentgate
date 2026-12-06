@@ -9,6 +9,7 @@ import {
   type RequestPage,
 } from "@agentgate/protocol";
 import { clamp, isRecord, safeJsonParse, startTimer } from "hanzio";
+import { perStore } from "../local-state.ts";
 import type { Data, Rec, Store } from "../store.ts";
 import type { ProviderName } from "./provider.ts";
 import { addTokenUsage } from "./token-history.ts";
@@ -309,7 +310,7 @@ function refreshTokenRecords(s: Store) {
 /** A read sums every hour of history, about 7 ms for a year from three machines, and the app reads on every activity
  * change, up to once a second while the proxy is busy. An answer is reused for a minute unless a `tokens` record
  * changed since; this node's own counts may lag that minute. */
-const tokenCache = new WeakMap<Store, Map<string, { at: number; seq: number; value: unknown }>>();
+const tokenCache = perStore(() => new Map<string, { at: number; seq: number; value: unknown }>());
 function cachedTokens<T>(s: Store, name: string, since: number, read: (after: number) => T): T {
   // An hour bucket counts if any of it is after `since`, so every `since` within one hour selects the same buckets and
   // the app's "now minus 7 days" shares one entry an hour.
@@ -319,8 +320,7 @@ function cachedTokens<T>(s: Store, name: string, since: number, read: (after: nu
   const seq = s.db
     .query<{ seq: number }, []>("select coalesce(max(seq), 0) as seq from records where kind = 'tokens'")
     .get()!.seq;
-  let cache = tokenCache.get(s);
-  if (!cache) tokenCache.set(s, (cache = new Map()));
+  const cache = tokenCache(s);
   const hit = cache.get(key);
   if (hit && hit.seq === seq && now - hit.at < 60000) return hit.value as T;
   refreshTokenRecords(s);

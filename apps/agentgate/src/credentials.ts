@@ -4,7 +4,7 @@ import { z } from "zod";
 import { encodeBase64Url, randomToken, sha256 } from "hanzio/crypto";
 import type { ProviderName } from "./llm/provider.ts";
 import { sleep, Unavailable, readText, sha256Hex } from "./runtime.ts";
-import { defineLocal } from "./local-state.ts";
+import { defineLocal, perStore } from "./local-state.ts";
 import { refreshHash, rotatedAway, rotations, type Credential, type Data, type Store, type Stored } from "./store.ts";
 import { awakeFor, lastSeen, listeningFor } from "./sync.ts";
 
@@ -38,7 +38,7 @@ const label = (s: Store, kind: OwnedKind, id: string) =>
   kind === "credential" ? (s.get("account", id)?.provider ?? "oauth") : kind === "login" ? id : "mcp";
 const MIN = 60_000;
 const EXPIRED_PULL_WAIT = 3_000;
-const flights = new WeakMap<Store, Map<string, Promise<Owned>>>();
+const flights = perStore(() => new Map<string, Promise<Owned>>());
 const accessToken = (c: Owned) =>
   "accessToken" in c ? c.accessToken : "token" in c ? c.token : (c.tokens?.access_token ?? "");
 export const tokenHash = (c: Owned) => sha256Hex(accessToken(c));
@@ -118,8 +118,7 @@ export function refreshOwned<K extends OwnedKind>(
   pull: () => Promise<unknown>,
   force = true,
 ): Promise<OwnedOf<K> | Stored<OwnedOf<K>>> {
-  const active = flights.get(s) ?? new Map<string, Promise<Owned>>();
-  flights.set(s, active);
+  const active = flights(s);
   const key = `${kind}:${id}`;
   const running = active.get(key);
   if (running) return running as Promise<OwnedOf<K> | Stored<OwnedOf<K>>>;
@@ -253,7 +252,7 @@ export function refreshOwned<K extends OwnedKind>(
 }
 
 export async function drainRefresh(s: Store) {
-  await Promise.allSettled(flights.get(s)?.values() ?? []);
+  await Promise.allSettled(flights(s).values());
 }
 
 type Refresh = (provider: ProviderName, refreshToken: string) => Promise<Tokens>;

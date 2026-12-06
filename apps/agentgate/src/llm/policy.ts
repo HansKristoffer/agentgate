@@ -1,13 +1,9 @@
 import { cooldownSchema, type Cooldown, type Failure } from "@agentgate/protocol";
 import { parseRetryAfter } from "hanzio";
+import { perStore } from "../local-state.ts";
 import type { Store } from "../store.ts";
 
-const state = new WeakMap<Store, Map<string, Cooldown>>();
-function timers(s: Store) {
-  let m = state.get(s);
-  if (!m) state.set(s, (m = new Map()));
-  return m;
-}
+const timers = perStore(() => new Map<string, Cooldown>());
 
 export function cooldowns(s: Store, accountId: string, model?: string): Cooldown[] {
   const map = timers(s);
