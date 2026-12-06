@@ -1,14 +1,15 @@
 import { CHANNEL_LIMITS, MiB, channelRelayFrame } from "@agentgate/protocol/relay";
-import { encodeBase64Url } from "hanzio/crypto";
 import { z } from "zod";
 import {
-  deriveKeys,
+  conn,
   onOwnPush,
-  parseInvite,
+  openBytes,
+  relayHeaders,
   relayInvite,
   relayNodes,
   relaySync,
-  serviceKey,
+  sealBytes,
+  type Conn,
   type Keys,
 } from "./relay.ts";
 import { RelaySocket } from "./relay-socket.ts";
@@ -30,16 +31,9 @@ const SKEW = 5 * 60_000;
 // nonce and tag.
 const MAX_PLAIN = Math.floor((CHANNEL_LIMITS.bodyBytes * 3) / 4) - 4096;
 
-interface Group {
-  url: string;
-  keys: Keys;
-  serviceKey?: string;
-}
-async function group(s: Store): Promise<Group | undefined> {
+async function group(s: Store): Promise<Conn | undefined> {
   const invite = relayInvite(s);
-  if (!invite) return undefined;
-  const parsed = parseInvite(invite);
-  return { url: parsed.url, keys: await deriveKeys(parsed.secret), serviceKey: serviceKey(s) };
+  return invite ? conn(s, invite) : undefined;
 }
 
 class ChannelError extends Error {
@@ -79,14 +73,7 @@ async function seal(keys: Keys, data: Uint8Array<ArrayBuffer>, meta: object, bod
   plain.set(head);
   plain.set(body, head.length);
   if (plain.length > MAX_PLAIN) throw new ChannelError("too large for the relay", 413);
-  const nonce = crypto.getRandomValues(new Uint8Array(12));
-  const ct = new Uint8Array(
-    await crypto.subtle.encrypt({ name: "AES-GCM", iv: nonce, additionalData: data }, keys.enc, plain),
-  );
-  const out = new Uint8Array(12 + ct.length);
-  out.set(nonce);
-  out.set(ct, 12);
-  return encodeBase64Url(out);
+  return sealBytes(keys, data, plain);
 }
 
 async function open(
@@ -94,15 +81,7 @@ async function open(
   data: Uint8Array<ArrayBuffer>,
   box: string,
 ): Promise<{ meta: z.infer<typeof metaSchema>; body: Uint8Array }> {
-  const bytes = new Uint8Array(Buffer.from(box, "base64url"));
-  if (bytes.length < 28) throw new ChannelError("sealed message too short");
-  const plain = new Uint8Array(
-    await crypto.subtle.decrypt(
-      { name: "AES-GCM", iv: bytes.subarray(0, 12), additionalData: data },
-      keys.enc,
-      bytes.subarray(12),
-    ),
-  );
+  const plain = await openBytes(keys, data, box);
   const nl = plain.indexOf(10);
   if (nl < 0) throw new ChannelError("sealed message has no header");
   return {
@@ -133,16 +112,12 @@ export async function relayCall(
   let res: Response;
   try {
     res = await fetchHeaders(
-      `${g.url}/g/${g.keys.groupId}/n/${encodeURIComponent(node)}/call`,
+      `${g.invite.url}/g/${g.keys.groupId}/n/${encodeURIComponent(node)}/call`,
       {
         method: "POST",
         redirect: "manual",
         signal: AbortSignal.timeout(init.timeout),
-        headers: {
-          authorization: `Bearer ${g.keys.authToken}`,
-          "content-type": "text/plain",
-          ...(g.serviceKey && { "x-relay-key": g.serviceKey }),
-        },
+        headers: { ...relayHeaders(g.keys.authToken, g.serviceKey), "content-type": "text/plain" },
         body: JSON.stringify({ v: 1, from: s.nodeId, id, ts, box }),
       },
       init.timeout,
@@ -226,7 +201,7 @@ export class NodeChannel {
   async reconcile() {
     if (this.closed) return;
     const g = await group(this.s).catch(() => undefined);
-    const target = g && `${g.url}/g/${g.keys.groupId}/n/${encodeURIComponent(this.s.nodeId)}/connect`;
+    const target = g && `${g.invite.url}/g/${g.keys.groupId}/n/${encodeURIComponent(this.s.nodeId)}/connect`;
     const opened = g && `${target}|${g.serviceKey ?? ""}`;
     // A reconcile that awaited the group while close() ran must not open a socket nothing will stop.
     if (opened === this.opened || this.closed) return;
@@ -241,16 +216,13 @@ export class NodeChannel {
     this.connected = false;
   }
 
-  private connect(g: Group, target: string) {
+  private connect(g: Conn, target: string) {
     const socket: RelaySocket = new RelaySocket({
       // The relay authenticates the upgrade with the group token. Bun reads headers from the options object, which its
       // typings declare as a protocols list, hence the cast.
       dial: () =>
         new WebSocket(target.replace(/^http/, "ws"), {
-          headers: {
-            authorization: `Bearer ${g.keys.authToken}`,
-            ...(g.serviceKey && { "x-relay-key": g.serviceKey }),
-          },
+          headers: relayHeaders(g.keys.authToken, g.serviceKey),
         } as unknown as string[]),
       onOpen: () => {
         this.connected = true;
@@ -272,7 +244,7 @@ export class NodeChannel {
     return socket;
   }
 
-  private async answer(g: Group, ws: WebSocket, inflight: Map<string, AbortController>, frameId: string, body: string) {
+  private async answer(g: Conn, ws: WebSocket, inflight: Map<string, AbortController>, frameId: string, body: string) {
     const send = (box: string) => {
       try {
         ws.send(JSON.stringify({ t: "res", id: frameId, body: box }));
