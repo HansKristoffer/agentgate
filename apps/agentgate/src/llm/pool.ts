@@ -157,7 +157,7 @@ export async function proxy(
   const bearer = req.headers.get("authorization")?.match(/^Bearer\s+(.+)$/i)?.[1];
   const own = bearer && bearer !== PLACEHOLDER_TOKEN ? bearer : undefined;
   // Affinity keys on the hash of the client's session id.
-  const clientSession = provider.session?.(req.headers, json);
+  const clientSession = provider.session(req.headers, json);
   const session = clientSession && sha256Hex(clientSession);
   const previousResponse = provider.stateful?.(json) ? String(json?.previous_response_id ?? "") : undefined;
   const requiredAccount =

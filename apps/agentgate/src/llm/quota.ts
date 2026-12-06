@@ -101,7 +101,7 @@ export class Quotas {
     if (!account || !credential || credential.needsLogin || !account.enabled)
       throw new Error("Account has no usable login or is disabled");
     const provider = this.providers[account.provider];
-    if (!provider?.fetchQuota) throw new Error("Usage refresh is unsupported");
+    if (!provider) throw new Error("Usage refresh is unsupported");
     if (!force && account.provider === "codex" && !s.settings().codexQuotaPolling) return false;
     const prior = quotaHealth(s, id);
     const usageRev = revision(s, "usage", id);

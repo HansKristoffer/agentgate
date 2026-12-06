@@ -1,4 +1,4 @@
-import type { Failure, Provider as ProviderName, ProviderCapabilities, QuotaWindow } from "@agentgate/protocol";
+import type { Failure, Provider as ProviderName, QuotaWindow } from "@agentgate/protocol";
 import { isRecord, safeJsonParse } from "hanzio";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -26,28 +26,19 @@ export interface Provider {
   classifyFailure?(status: number, headers: Headers, body: string): Failure;
   refresh(refreshToken: string): Promise<Tokens>;
   pooled(path: string): boolean;
-  fetchQuota?(credential: Credential, signal: AbortSignal): Promise<Observation | undefined>;
-  discoverModels?(credential: Credential, signal: AbortSignal): Promise<string[]>;
+  fetchQuota(credential: Credential, signal: AbortSignal): Promise<Observation | undefined>;
+  discoverModels(credential: Credential, signal: AbortSignal): Promise<string[]>;
   modelList?(path: string): { collection: "data" | "models"; id: "id" | "slug" } | undefined;
   /** Model id in a request body. The pool uses the top-level `model` field when this is absent. */
   requestedModel?(body: Record<string, unknown> | undefined): string | undefined;
   /** Write a resolved alias back into the field `requestedModel` read. */
   rewriteModel?(body: Record<string, unknown>, model: string): Record<string, unknown>;
   /** The client's own session id, unhashed. The pool keys account affinity on its hash and counts session usage under it. */
-  session?(headers: Headers, body: Record<string, unknown> | undefined): string | undefined;
+  session(headers: Headers, body: Record<string, unknown> | undefined): string | undefined;
   stateful?(body: Record<string, unknown> | undefined): boolean;
-  probe?: { path: string; body: (model: string) => Record<string, unknown> };
+  probe: { path: string; body: (model: string) => Record<string, unknown> };
   /** When false, a pooled success without quota headers is normal: quota is read another way. */
   headerQuota?: boolean;
-}
-
-export function capabilities(provider: Provider): ProviderCapabilities {
-  return {
-    quota: !!provider.fetchQuota,
-    models: !!provider.discoverModels,
-    session: !!provider.session,
-    probe: !!provider.probe,
-  };
 }
 
 export function classify(provider: Provider, status: number, headers: Headers, body: string): Failure {

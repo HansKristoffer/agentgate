@@ -29,7 +29,6 @@ export class ProxyOperations {
       const a = this.s.get("account", id);
       if (!a) throw new Error("Account does not exist");
       const adapter = this.providers[a.provider];
-      if (!adapter.discoverModels) throw new Error("Model discovery is unsupported");
       const combined = AbortSignal.any([signal, AbortSignal.timeout(15000)]);
       const token = await raceAbort(this.creds.token(id), combined);
       const before = revision(this.s, "credential", id);
@@ -86,23 +85,14 @@ export class ProxyOperations {
     checks.credential = await checked(() => raceAbort(this.creds.token(id), signal), "Coordinated login is usable");
     const credentialRevision = revision(this.s, "credential", id);
     if (checks.credential.status === "ok") {
-      await Promise.all([
-        adapter.fetchQuota
-          ? checked(() => this.quotas.refresh(id, signal, true), "Read-only usage check passed").then((c) => {
-              checks.quota = c;
-            })
-          : undefined,
-        adapter.discoverModels
-          ? checked(() => this.discover(id, signal), "Model discovery passed").then((c) => {
-              checks.models = c;
-            })
-          : undefined,
+      [checks.quota, checks.models] = await Promise.all([
+        checked(() => this.quotas.refresh(id, signal, true), "Read-only usage check passed"),
+        checked(() => this.discover(id, signal), "Model discovery passed"),
       ]);
       if (options.probe) {
         const { probe } = adapter;
         const model = options.model;
-        if (!probe || !model)
-          checks.probe = { status: "unsupported", message: "Choose a model for the inference probe" };
+        if (!model) checks.probe = { status: "unsupported", message: "Choose a model for the inference probe" };
         else
           checks.probe = await checked(async () => {
             const probeSignal = AbortSignal.any([signal, AbortSignal.timeout(30000)]);

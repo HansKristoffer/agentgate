@@ -20,7 +20,7 @@ import { Telemetry, requestDetail, requests, streamObserver, tokenUsage } from "
 import { accountStatus, proxy } from "../src/llm/pool.ts";
 import { ProxyOperations } from "../src/llm/operations.ts";
 import { parseQuota } from "../src/llm/codex.ts";
-import { capabilities, type Observation, type Provider } from "../src/llm/provider.ts";
+import type { Observation, Provider } from "../src/llm/provider.ts";
 
 const cleanup: (() => void)[] = [];
 afterEach(() => {
@@ -71,6 +71,10 @@ const adapter: Provider = {
   refresh: async () => {
     throw new Error("unsupported");
   },
+  fetchQuota: async () => undefined,
+  discoverModels: async () => [],
+  session: () => undefined,
+  probe: { path: "/v1/messages", body: (model) => ({ model }) },
 };
 function upstream(run: (req: Request) => Response | Promise<Response>) {
   const server = Bun.serve({ port: 0, fetch: run });
@@ -763,13 +767,12 @@ test("stateful continuations remain with their owner and fail explicitly when ow
   ).toBe(409);
 });
 
-test("verification reports capabilities, partial failures, and errors inside an HTTP 200 probe", async () => {
+test("verification reports partial failures and errors inside an HTTP 200 probe", async () => {
   const { s, creds } = fixture();
   const url = upstream(
     () => new Response('data: {"type":"error"}\n\n', { headers: { "content-type": "text/event-stream" } }),
   );
   const provider = { ...adapter, probe: { path: url, body: (model: string) => ({ model }) } };
-  expect(capabilities(provider)).toEqual({ quota: false, models: false, session: false, probe: true });
   const ops = new ProxyOperations(s, creds, new Quotas(s, creds, { claude: provider }), {
     claude: provider,
     codex: provider,
@@ -780,12 +783,12 @@ test("verification reports capabilities, partial failures, and errors inside an 
     node: "n",
     checks: {
       credential: { status: "ok" },
-      quota: { status: "unsupported" },
-      models: { status: "unsupported" },
+      quota: { status: "failed" },
+      models: { status: "ok" },
       probe: { status: "failed" },
     },
   });
-  const batch = await ops.batch(["a", "missing", "a"], "enable", new AbortController().signal);
+  const batch = await ops.batch(["a", "missing", "a"], "reset-cooldown", new AbortController().signal);
   expect(batch.map((r) => r.ok)).toEqual([true, false]);
 });
 
