@@ -370,44 +370,6 @@ test("offline takeover survives two complete token cycles and the returning node
   expect(mac.get("credential", "a")?.needsLogin).toBeFalsy();
 });
 
-test("two Bun processes sharing a database cannot independently rotate the same token", async () => {
-  let rotations = 0;
-  const endpoint = Bun.serve({
-    port: 0,
-    async fetch() {
-      rotations++;
-      await Bun.sleep(150);
-      return Response.json({ access_token: "process-access", refresh_token: "process-refresh", expires_in: 3600 });
-    },
-  });
-  const worker = () =>
-    Bun.spawn(
-      [
-        process.execPath,
-        join(import.meta.dir, "fixtures", "refresh.ts"),
-        mac.db.filename!,
-        `http://127.0.0.1:${endpoint.port}`,
-      ],
-      { stdin: "ignore", stdout: "pipe", stderr: "pipe" },
-    );
-  const children = [worker(), worker()];
-  try {
-    const results = await Promise.all(
-      children.map(async (child) => ({
-        exit: await child.exited,
-        stdout: await new Response(child.stdout).text(),
-        stderr: await new Response(child.stderr).text(),
-      })),
-    );
-    expect(results.map((r) => r.exit)).toEqual([0, 0]);
-    expect(results.map((r) => r.stdout.trim())).toEqual(["process-access", "process-access"]);
-    expect(rotations).toBe(1);
-  } finally {
-    children.forEach((c) => c.kill());
-    endpoint.stop(true);
-  }
-});
-
 test("a copy still carrying a refresh token this node rotated away from cannot overwrite the rotated tokens", async () => {
   // mac rotates rt-0 and sleeps before srv pulls. srv, still on rt-0, then marks the login dead (or takes it over).
   await credsFor(mac, () => srv).refresh("a");

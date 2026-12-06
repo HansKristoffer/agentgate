@@ -1,4 +1,5 @@
 import { isHeldLogin, type HeldLoginId, type LoginRecord } from "@agentgate/protocol";
+import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import { encodeBase64Url, randomToken, sha256 } from "hanzio/crypto";
 import type { ProviderName } from "./llm/provider.ts";
@@ -273,8 +274,8 @@ export class Credentials {
     return c;
   }
   /** Waits for other machines' copies only briefly, so a request another account could serve is not held up by a slow
-   * peer; the pull itself goes on. */
-  private pullBriefly = () => Promise.race([this.pull(), sleep(EXPIRED_PULL_WAIT).then(() => ["no answer yet"])]);
+   * peer; the pull itself goes on. The wait never keeps the process alive on its own. */
+  private pullBriefly = () => Promise.race([this.pull(), delay(EXPIRED_PULL_WAIT, ["no answer yet"], { ref: false })]);
 
   refresh(accountId: string, force = true, pull = this.pullBriefly): Promise<Credential> {
     return refreshOwned(
