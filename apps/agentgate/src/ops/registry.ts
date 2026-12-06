@@ -58,16 +58,23 @@ export interface TerminalResult {
   code: number;
 }
 
-/** The operation the CLI words name: the one with the longest name they start with, so `remote enable X` is
- * `remote enable` and not `remote`. */
-export function terminalOpFor(words: readonly string[]) {
-  let found: TerminalOp | undefined;
-  for (const op of [...controlOps.values()].filter((op): op is TerminalOp => !!op.terminal)) {
-    const name = op.name.split(" ");
-    if (name.every((word, i) => words[i] === word) && name.length > (found?.name.split(" ").length ?? 0)) found = op;
+/** The entry the CLI words name: the one with the longest name they start with, so `remote enable X` is
+ * `remote enable` and not `remote`. The CLI's own commands (cli/) match the same way. */
+export function longestNamed<T extends { name: string }>(entries: Iterable<T>, words: readonly string[]) {
+  let found: T | undefined;
+  for (const entry of entries) {
+    const name = entry.name.split(" ");
+    if (name.every((word, i) => words[i] === word) && name.length > (found?.name.split(" ").length ?? 0)) found = entry;
   }
   return found;
 }
+
+/** The operation the CLI words name. */
+export const terminalOpFor = (words: readonly string[]) =>
+  longestNamed(
+    [...controlOps.values()].filter((op): op is TerminalOp => !!op.terminal),
+    words,
+  );
 
 /** Runs the operation the words name and returns what to print: in the daemon for `/api/ops-terminal`, or in the
  * CLI's own process when no daemon answers. */

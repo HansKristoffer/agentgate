@@ -44,21 +44,23 @@ export async function runOp(op: TerminalOp, words: string[]): Promise<never> {
  * the install that takes its token happen in the same place. */
 let local = false;
 
-/** A control operation with its typed result: through the running daemon, or in this process when none answers. */
-export async function callOp<N extends keyof ControlOps>(
-  name: N,
-  input: ControlOps[N]["input"],
-): Promise<ControlOps[N]["result"]> {
+type Call<N extends string> = N extends keyof ControlOps ? ControlOps[N] : { input: unknown; result: unknown };
+
+/** A control operation by name, typed by the protocol when the app calls it too: through the running daemon, or in this
+ * process when none answers and it needs only the store. One that needs the daemon throws the connection error then,
+ * which `noDaemon` recognizes. */
+export async function callOp<N extends string>(name: N, input: Call<N>["input"]): Promise<Call<N>["result"]> {
+  const op: ControlOp | undefined = controlOps.get(name);
+  if (!op) throw new Error(`No operation ${name}`);
   if (!local) {
     try {
-      return await management<ControlOps[N]["result"]>(`/ops/${encodeURIComponent(name)}`, "POST", input);
+      return await management<Call<N>["result"]>(`/ops/${encodeURIComponent(name)}`, "POST", input);
     } catch (e) {
-      if (!noDaemon(e)) throw e;
+      if (!noDaemon(e) || op.needs === "daemon") throw e;
       local = true;
     }
   }
-  const op = controlOps.get(name)!;
-  return inProcess(op, async (s) => (await op.run(op.input.parse(input), { s })) as ControlOps[N]["result"]);
+  return inProcess(op, async (s) => (await op.run(op.input.parse(input), { s })) as Call<N>["result"]);
 }
 
 async function inProcess<T>(op: ControlOp, run: (s: Store) => Promise<T>): Promise<T> {

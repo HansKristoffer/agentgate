@@ -1,25 +1,49 @@
 import type { HandoffCancel, HandoffJob, NodeThreads, T3NodeState, T3PairingLink } from "@agentgate/protocol";
 import { patchSettings } from "../configuration.ts";
 import { store } from "../store.ts";
-import { die, initialized, management, showHelp, stringOption, type Run } from "./common.ts";
+import { cliCommand, die, initialized, management } from "./common.ts";
 
 /** t3, threads, handoff and handoffs. */
-export const run: Run = async (cmd, [sub, ...rest], opts) => {
-  const s = initialized(store());
-  const str = stringOption(opts);
-  switch (cmd) {
-    case "t3": {
+export const commands = [
+  cliCommand({
+    name: "t3",
+    help: [
+      [
+        "t3 connect [<pairing link> | --url <url> --token <token>] [--node <node>]",
+        "connect a machine's agentgate to its T3 Code; with no link, its T3 Code creates one",
+      ],
+      [
+        "t3 pair [--tailscale] [--node <node>]",
+        "create a pairing link to connect a T3 Code client to a machine's T3 Code",
+      ],
+      ["t3 [status] | disconnect [--node <node>]"],
+      ["t3 sync [on|off]", "add the GitHub projects one machine's T3 Code has to every other machine's"],
+      [
+        "t3 history [on|off]",
+        "show a returning thread's messages from other machines in T3 Code (writes T3's database)",
+      ],
+    ],
+    // Every t3 command takes these, though only connect, pair and disconnect read them.
+    options: {
+      node: { type: "string" },
+      url: { type: "string" },
+      token: { type: "string" },
+      tailscale: { type: "boolean" },
+    },
+    subs: ["status", "connect", "pair", "disconnect", "sync", "history"],
+    async run([sub, ...rest], values) {
+      const s = initialized(store());
       const t3 = await import("../handoff/t3.ts");
       // Another machine (--node) is set up through this machine's daemon, which forwards the link to it.
-      const node = str("node") && str("node") !== s.nodeId ? str("node") : undefined;
+      const node = values.node && values.node !== s.nodeId ? values.node : undefined;
       const query = node ? `?node=${encodeURIComponent(node)}` : "";
       if (sub === "connect") {
         // No link: that machine's T3 Code creates one with `t3 pair`.
-        const url = str("url");
+        const url = values.url;
         const input = rest[0]
           ? { pairingUrl: rest[0] }
           : url
-            ? { url, token: str("token") ?? die("--token is required") }
+            ? { url, token: values.token ?? die("--token is required") }
             : { create: true as const };
         const state = node
           ? await management<T3NodeState>(`/t3/connect${query}`, "POST", input)
@@ -29,7 +53,7 @@ export const run: Run = async (cmd, [sub, ...rest], opts) => {
         return console.log(`connected ${node ?? "this machine"} to T3 Code${label}; the token expires ${expires}`);
       }
       if (sub === "pair") {
-        const input = { ...(opts.tailscale && { tailscale: true }) };
+        const input = { ...(values.tailscale && { tailscale: true }) };
         const link = node
           ? await management<T3PairingLink>(`/t3/pairing-link${query}`, "POST", input)
           : await t3.createPairingLink(s, input);
@@ -58,7 +82,6 @@ export const run: Run = async (cmd, [sub, ...rest], opts) => {
           `Copying a returning thread's messages into T3 Code is ${s.settings().t3HandoffHistory ? "on" : "off"} on every machine. It writes T3 Code's own database, which T3 Code does not support; turn it off if T3 Code misbehaves after a handoff.`,
         );
       }
-      if (sub && sub !== "status") showHelp();
       const st = t3.t3State(s);
       if (!st.url) return console.log("T3 Code is not connected. With T3 Code running, run: agentgate t3 connect");
 
@@ -67,10 +90,16 @@ export const run: Run = async (cmd, [sub, ...rest], opts) => {
         : "token expired";
       const repair = st.repair ? "; pair again soon: agentgate t3 connect" : "";
       return console.log(`T3 Code${st.label ? ` ${st.label}` : ""} at ${st.url}: ${token}${repair}`);
-    }
-    case "threads": {
+    },
+  }),
+  cliCommand({
+    name: "threads",
+    help: [["threads [--node <node>]", "active T3 Code threads on every machine"]],
+    options: { node: { type: "string" } },
+    async run(_args, values) {
+      initialized(store());
       const nodes = await management<NodeThreads[]>("/threads");
-      for (const n of nodes.filter((n) => !str("node") || n.node === str("node"))) {
+      for (const n of nodes.filter((n) => !values.node || n.node === values.node)) {
         const problem = n.error ? `  ${n.error}` : !n.t3?.connected ? "  T3 Code not connected" : "";
         console.log(`\n${n.node}${n.server ? " (server)" : ""}${problem}`);
 
@@ -85,14 +114,20 @@ export const run: Run = async (cmd, [sub, ...rest], opts) => {
         }
       }
       return;
-    }
-    case "handoff": {
+    },
+  }),
+  cliCommand({
+    name: "handoff",
+    help: [["handoff <thread> [--to server|here|<node>] [--no-wait]", "move a thread with its agent session and code"]],
+    options: { to: { type: "string" }, "no-wait": { type: "boolean" } },
+    async run([sub], values) {
+      initialized(store());
       const threadId = sub ?? die("handoff <thread> [--to server|here|<node>] [--no-wait]");
       const started = await management<{ handoffId: string; node: string; to: string }>("/handoffs", "POST", {
         threadId,
-        to: str("to") ?? "server",
+        to: values.to ?? "server",
       });
-      if (opts["no-wait"]) return console.log(started.handoffId);
+      if (values["no-wait"]) return console.log(started.handoffId);
       console.log(`handing ${threadId} from ${started.node} to ${started.to} (${started.handoffId})`);
       let last = "";
       for (;;) {
@@ -115,11 +150,20 @@ export const run: Run = async (cmd, [sub, ...rest], opts) => {
         }
         await Bun.sleep(1000);
       }
-    }
-    case "handoffs": {
+    },
+  }),
+  cliCommand({
+    name: "handoffs",
+    help: [
+      ["handoffs", "recent handoffs and their state"],
+      ["handoffs cancel <id> [--node <node>]", "give up a handoff stuck waiting for its destination"],
+    ],
+    options: { node: { type: "string" } },
+    async run([sub, ...rest], values) {
+      initialized(store());
       if (sub === "cancel") {
         const id = rest[0] ?? die("handoffs cancel <id> [--node <node>]");
-        const node = str("node");
+        const node = values.node;
         const r = await management<HandoffCancel>(
           `/handoffs/${encodeURIComponent(id)}/cancel${node ? `?node=${encodeURIComponent(node)}` : ""}`,
           "POST",
@@ -135,6 +179,6 @@ export const run: Run = async (cmd, [sub, ...rest], opts) => {
         );
       }
       return;
-    }
-  }
-};
+    },
+  }),
+];

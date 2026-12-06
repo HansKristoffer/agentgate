@@ -8,7 +8,8 @@ import { relayStatus, usesRelay } from "../relay.ts";
 import { NODE_PROTOCOL } from "../remote.ts";
 import { exportBackup, importBackup, LOCAL_URL, store } from "../store.ts";
 import { lastSeen, peers, tailscale } from "../sync.ts";
-import { die, initialized, management, stringOption, type Run } from "./common.ts";
+import { cliCommand, die, initialized } from "./common.ts";
+import { callOp } from "./ops.ts";
 
 /** `agentgate status`'s "needs attention" block: what the user must fix by hand, the list the app's overview shows. */
 export function attentionLines(st: Parameters<typeof problems>[0]) {
@@ -45,12 +46,14 @@ function stateFlag(state: AccountState) {
 }
 
 /** init, serve, status, settings, setup, service, update, export, import-backup and admin-token. */
-export const run: Run = async (cmd, [sub], opts) => {
-  const s = store();
-  const str = stringOption(opts);
-  switch (cmd) {
-    case "init": {
-      const name = str("name") ?? s.local("node") ?? hostname().split(".")[0]!.toLowerCase();
+export const commands = [
+  cliCommand({
+    name: "init",
+    help: [["init [--always-on] [--name srv]", "create the store, name this node"]],
+    options: { name: { type: "string" }, "always-on": { type: "boolean" } },
+    async run(_args, values) {
+      const s = store();
+      const name = values.name ?? s.local("node") ?? hostname().split(".")[0]!.toLowerCase();
       const old = s.local("node");
       if (old && old !== name) {
         const isTied = peers(s).length || usesRelay(s) || s.list("credential").length || s.list("mcpCredential").length;
@@ -69,18 +72,23 @@ export const run: Run = async (cmd, [sub], opts) => {
       s.put("node", name, {
         id: name,
         url: ts?.url ?? prev?.url,
-        alwaysOn: !!opts["always-on"] || !!prev?.alwaysOn,
+        alwaysOn: !!values["always-on"] || !!prev?.alwaysOn,
         protocol: NODE_PROTOCOL,
       });
-      console.log(`node ${name}${opts["always-on"] ? " (always on)" : ""}, store ${s.db.filename}`);
+      console.log(`node ${name}${values["always-on"] ? " (always on)" : ""}, store ${s.db.filename}`);
       console.log(
         ts
           ? `tailnet: ${ts.url}`
           : "Tailscale not found; the daemon will keep looking for it. Without Tailscale, connect machines with `agentgate pair --relay`.",
       );
       return;
-    }
-    case "serve": {
+    },
+  }),
+  cliCommand({
+    name: "serve",
+    help: [["serve", "run the daemon in the foreground"]],
+    async run() {
+      const s = store();
       initialized(s);
       (await import("../service.ts")).stampLogs();
       // Bun reports these on stderr without the timestamp; the daemon still exits so the service restarts it.
@@ -103,10 +111,13 @@ export const run: Run = async (cmd, [sub], opts) => {
       };
       process.once("SIGTERM", shutdown);
       process.once("SIGINT", shutdown);
-      return;
-    }
-
-    case "status": {
+    },
+  }),
+  cliCommand({
+    name: "status",
+    help: [["status", "quota bars, active accounts, nodes"]],
+    async run() {
+      const s = store();
       initialized(s);
       for (const p of ["claude", "codex", "cursor"] as const) {
         console.log(`\n${p}`);
@@ -187,48 +198,76 @@ export const run: Run = async (cmd, [sub], opts) => {
       console.log(`\ndaemon: ${up ? `running at ${LOCAL_URL}` : "not running (agentgate service start)"}`);
       const lag = daemonStatus?.daemon.lag;
       if (lag) console.log(`Event loop: worst ${lag.worstMs} ms, p99 ${lag.p99Ms} ms in the last minute`);
-      return;
-    }
-
-    case "settings": {
+    },
+  }),
+  cliCommand({
+    name: "settings",
+    help: [["settings show | set --file patch.json", "revision-safe partial settings edit"]],
+    options: { file: { type: "string" } },
+    async run([sub], values) {
+      const s = store();
       initialized(s);
       if (!sub || sub === "show") return console.log(JSON.stringify(s.settings(), null, 2));
       if (sub !== "set") die("settings show | settings set --file patch.json");
       const expected = revision(s, "setting", "settings");
-      const patch = await Bun.file(str("file") ?? die("--file patch.json is required")).json();
+      const patch = await Bun.file(values.file ?? die("--file patch.json is required")).json();
       return console.log(JSON.stringify(patchSettings(s, patch, expected), null, 2));
-    }
-
-    case "setup": {
+    },
+  }),
+  cliCommand({
+    name: "setup",
+    help: [
+      [
+        "setup --primary [off] [--node <node>]",
+        "route your normal ~/.claude and ~/.codex (and Cursor's and Antigravity's MCP) through agentgate, here or on a paired node; the first service install does this for you",
+      ],
+      [
+        "setup --mcp [off]",
+        "only agentgate's MCP servers, in Claude Code, Claude Desktop's Code tab, Cursor and Antigravity",
+      ],
+      ["setup", "separate Claude/Codex folders for T3 Code instead, and print their T3 settings"],
+    ],
+    options: { primary: { type: "boolean" }, mcp: { type: "boolean" }, node: { type: "string" } },
+    async run([sub], values) {
+      const s = store();
       const setupMod = await import("../setup.ts");
-      if (opts.primary && opts.node) {
+      if (values.primary && values.node) {
         initialized(s);
-        const routed = await management<{ message: string }>(`/ops/${encodeURIComponent("nodes route")}`, "POST", {
-          node: str("node"),
-          on: sub !== "off",
-        });
+        const routed = await callOp("nodes route", { node: values.node, on: sub !== "off" });
         return console.log(routed.message);
       }
-      if (opts.primary) return console.log((await setupMod.routeHere(s, sub !== "off")).message);
-      if (opts.mcp) return console.log(await setupMod.mcpHere(s, sub !== "off"));
+      if (values.primary) return console.log((await setupMod.routeHere(s, sub !== "off")).message);
+      if (values.mcp) return console.log(await setupMod.mcpHere(s, sub !== "off"));
       return console.log(await setupMod.setup());
-    }
-    case "service": {
+    },
+  }),
+  cliCommand({
+    name: "service",
+    help: [
+      [
+        "service install [--no-routing] | start | restart | stop | logs",
+        "the first install also routes your own tools",
+      ],
+    ],
+    options: { "no-routing": { type: "boolean" } },
+    async run([sub], values) {
+      const s = store();
       const code = await (await import("../service.ts")).service(sub ?? "");
       if (sub === "install" && code === 0) {
-        const routed = await (await import("../setup.ts")).routeByDefault(s, !opts["no-routing"]);
+        const routed = await (await import("../setup.ts")).routeByDefault(s, !values["no-routing"]);
         if (routed) console.log(routed);
       }
       return process.exit(code);
-    }
-    case "update": {
+    },
+  }),
+  cliCommand({
+    name: "update",
+    help: [["update [node]", "install the latest release and restart the service, here or on a paired node"]],
+    async run([sub]) {
+      const s = store();
       if (sub) {
         initialized(s);
-        const r = await management<{ version?: string; restarting: boolean }>(
-          `/ops/${encodeURIComponent("nodes update")}`,
-          "POST",
-          { node: sub },
-        );
+        const r = await callOp("nodes update", { node: sub });
         if (!r.version) return console.log(`${sub} is up to date`);
         if (!r.restarting)
           return console.log(`${sub} installed agentgate ${r.version}; restart agentgate there to use it`);
@@ -268,15 +307,33 @@ export const run: Run = async (cmd, [sub], opts) => {
         return process.exit(code);
       }
       return console.log("restart agentgate to use it");
-    }
-
-    case "export":
-      return console.log(JSON.stringify(exportBackup(s, !opts["no-secrets"]), null, 2));
-    case "import-backup":
+    },
+  }),
+  cliCommand({
+    name: "export",
+    help: [["export [--no-secrets] > backup.json", "a backup of this store, with secrets unless --no-secrets"]],
+    options: { "no-secrets": { type: "boolean" } },
+    async run(_args, values) {
+      const s = store();
+      return console.log(JSON.stringify(exportBackup(s, !values["no-secrets"]), null, 2));
+    },
+  }),
+  cliCommand({
+    name: "import-backup",
+    help: [["import-backup backup.json", "restore a backup into this store"]],
+    async run([sub]) {
+      const s = store();
       return console.log(
         `restored ${importBackup(s, await Bun.file(sub ?? die("import-backup <file>")).json())} records`,
       );
-    case "admin-token":
+    },
+  }),
+  cliCommand({
+    name: "admin-token",
+    help: [["admin-token", "print the token for native app control over the tailnet"]],
+    async run() {
+      const s = store();
       return console.log(initialized(s).local("adminToken"));
-  }
-};
+    },
+  }),
+];

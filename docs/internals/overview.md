@@ -6,7 +6,8 @@ registered once ([`ops/registry.ts`](../../apps/agentgate/src/ops/registry.ts)),
 call and the CLI's call through the daemon all come from that entry. The CLI sends a registered operation through the
 running daemon, so the daemon's memory and the app see the change at once. With no daemon running, an operation that
 needs only the store runs in the CLI's own process. Other CLI commands open the store directly, so anything that must
-be exclusive across processes takes a lease. Terms are defined in the [glossary](glossary.md).
+be exclusive across processes takes a lease; each `cli/` file lists them in its `commands` table. Terms are defined in
+the [glossary](glossary.md).
 
 ## Change feed
 
