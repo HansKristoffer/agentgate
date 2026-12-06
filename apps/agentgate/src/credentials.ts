@@ -190,12 +190,9 @@ export function refreshOwned<K extends OwnedKind>(
           if (requested?.tokenHash === tokenHash(original)) s.del("refreshRequest", key);
           failures.set(s, key, undefined);
           s.setLocal(`refused:${key}`, undefined);
-          s.log(
+          s.event(
             label(s, kind, id),
             id,
-            "",
-            0,
-            0,
             original.holder === s.nodeId ? "refresh" : `refresh (took over from ${original.holder})`,
           );
           return saved;
@@ -213,7 +210,7 @@ export function refreshOwned<K extends OwnedKind>(
         if (refused && (synced || awakeFor(s) >= 2 * MIN)) {
           s.setLocal(`refused:${key}`, undefined);
           save(s, kind, id, { ...current, needsLogin: true });
-          s.log(label(s, kind, id), id, "", 401, 0, "invalid_grant; needs login");
+          s.event(label(s, kind, id), id, "invalid_grant; needs login");
           throw new NeedsLogin(id);
         }
         const first = !refused || s.local(`refused:${key}`) !== tokenHash(original);
@@ -227,7 +224,7 @@ export function refreshOwned<K extends OwnedKind>(
           const note = refused
             ? "refresh token refused; waiting to hear from the other machines"
             : "token refresh failed";
-          s.log(label(s, kind, id), id, "", 0, 0, note);
+          s.event(label(s, kind, id), id, note);
         }
         // Forced or not, a token that is still valid serves better than an error.
         if (current.expiresAt && current.expiresAt > s.now()) return current;

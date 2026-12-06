@@ -252,7 +252,7 @@ export async function startLogin(s: Store, id: string, callbackUrl: string): Pro
     serverUrl: resolve(inst).url!,
     fetchFn: (url, init) => fetchHeaders(url, { ...init, signal }),
   }).catch((e) => {
-    s.log("mcp", id, "", 0, 0, `sign-in failed: ${errorName(e)}`);
+    s.event("mcp", id, `sign-in failed: ${errorName(e)}`);
     throw new Error(signInFailure(id, e));
   });
   return result === "REDIRECT" ? provider.authUrl : undefined;

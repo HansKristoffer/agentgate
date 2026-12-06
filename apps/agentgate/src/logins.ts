@@ -159,7 +159,7 @@ export async function syncLogins(s: Store) {
     if (loginState(s, l.id).hash !== hash(l) || own.stale?.(l, s)) {
       try {
         await own.apply(l, s);
-        s.log(l.id, l.account, "", 0, 0, `signed in with the login shared from ${l.from}`);
+        s.event(l.id, l.account, `signed in with the login shared from ${l.from}`);
       } catch (e) {
         setLoginState(s, l.id, { error: getErrorMessage(e) });
         continue;
@@ -239,11 +239,11 @@ export function startSignIn(s: Store, id: SignInLoginId, o: Omit<SignInOptions, 
     signInLogin(s, id, { ...o, url: resolve })
       .then(
         (signedIn) => {
-          s.log(id, signedIn, "", 0, 0, `signed in to ${name} again and shared it with every machine`);
+          s.event(id, signedIn, `signed in to ${name} again and shared it with every machine`);
           resolve(undefined);
         },
         (e) => {
-          s.log(id, s.get("login", id)?.account ?? "", "", 0, 0, `${name} sign-in failed: ${getErrorMessage(e)}`);
+          s.event(id, s.get("login", id)?.account ?? "", `${name} sign-in failed: ${getErrorMessage(e)}`);
           reject(e);
         },
       )

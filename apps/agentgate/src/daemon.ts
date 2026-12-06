@@ -479,7 +479,6 @@ export async function serve(
     desktopSeen = seen;
   }, 2000);
   schedule(async () => {
-    s.trimLog();
     expireLogins(s);
     rotateLogs();
   }, 3_600_000);

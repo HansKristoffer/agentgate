@@ -61,7 +61,7 @@ function exhaustedResponse(provider: ProviderName, resetAt: number | undefined, 
   return Response.json(body, { status: 429, headers: { "retry-after": String(secs) } });
 }
 
-/** Bookkeeping on the proxy path (telemetry, the request log, local state, observed quota) is best-effort, as in
+/** Bookkeeping on the proxy path (telemetry, local state, observed quota) is best-effort, as in
  * sessions.ts: a full disk or a busy store must not fail a request the upstream can serve, least of all one it already
  * accepted. Each kind of failure is logged once, by error name and SQLite code only. */
 const bookkeepingFailed = new Set<string>();
@@ -112,8 +112,7 @@ export async function proxy(
   const attemptOn = (account: string, selection: string) =>
     bestEffort("telemetry", () => telemetry.attempt(account, selection)) ??
     silentTelemetry(s, provider.name).attempt(account, selection);
-  const log = (account: string, status: number, ms: number, note: string) =>
-    bestEffort("request log", () => s.log(provider.name, account, telemetry.request.routedModel, status, ms, note));
+  const log = (account: string, note: string) => s.event(provider.name, account, note);
   const observe = (id: string, observation: Parameters<typeof recordUsage>[2], until?: number) =>
     bestEffort("quota", () => recordUsage(s, id, observation, until));
   let body: Uint8Array | undefined;
@@ -322,7 +321,7 @@ export async function proxy(
       credential = await raceAbort(creds.token(account.id), budget.signal);
     } catch (e) {
       if (budget.signal.aborted) continue;
-      if (!(e instanceof NeedsLogin)) log(account.id, 0, 0, "credential unavailable");
+      if (!(e instanceof NeedsLogin)) log(account.id, "credential unavailable");
       tried.add(account.id);
       loginFailed.add(account.id);
       continue;
@@ -405,7 +404,7 @@ export async function proxy(
               ? s.now() + Math.max(1000, retryAfterMs(res.headers))
               : undefined;
           observe(account.id, { windows: observed?.windows ?? [], status: "exhausted" }, until);
-          log(account.id, 429, Math.round(elapsed()), "quota exhausted; switching");
+          log(account.id, "quota exhausted; switching");
           tried.add(account.id);
           break;
         }
@@ -448,7 +447,7 @@ export async function proxy(
       if (observed) observe(account.id, observed);
       if (res.ok && activeAccount.get(s, provider.name) !== account.id) {
         bestEffort("local state", () => activeAccount.set(s, provider.name, account.id));
-        log(account.id, 0, 0, "active subscription changed");
+        log(account.id, "active subscription changed");
       }
       const listing = req.method === "GET" && res.ok ? provider.modelList?.(path) : undefined;
       if (listing) {

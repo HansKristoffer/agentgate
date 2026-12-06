@@ -319,11 +319,6 @@ test("the serving node pushes the secret hash, answers requests over its socket 
   const res = await relay.next();
   expect(res).toMatchObject({ t: "res", id: "1", status: 200, headers: { "content-type": "application/json" } });
   expect(JSON.parse(res.body).result.content[0].text).toBe("linear");
-  expect(s.db.query("select provider, account, model from request_log where provider = 'remote'").get()).toEqual({
-    provider: "remote",
-    account: "@grok",
-    model: "tools/call linear__whoami",
-  });
 
   const rotated = rotateSecret(s, "@grok");
   endpoints.reconcile();

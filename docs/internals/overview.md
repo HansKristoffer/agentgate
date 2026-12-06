@@ -57,7 +57,7 @@ consensus: every node accepts writes and records converge by last-writer-wins.
 ## Replicated and node-local state
 
 Records sync, including secrets, to every paired node. The `local` table and the `peers`,
-`request_log`, `proxy_*` and `relay_*` tables never sync and are not in backups. Keep a value local
+`proxy_*` and `relay_*` tables never sync and are not in backups. Keep a value local
 when it describes this machine or this daemon's runtime: the node name, admin token, peer tokens,
 registered checkouts, Claude Desktop logins, cooldowns, session affinity, Codex continuation owners,
 model snapshots and telemetry. Account policies and quota observations are replicated, and so are token

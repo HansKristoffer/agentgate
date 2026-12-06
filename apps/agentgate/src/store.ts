@@ -303,9 +303,6 @@ export class Store {
     this.db.run(
       "create table if not exists peers (node text primary key, url text, token text, cursor integer default 0, last_seen integer)",
     );
-    this.db.run(
-      "create table if not exists request_log (at integer, provider text, account text, model text, status integer, ms integer, note text)",
-    );
     // Hourly token totals per model, node-local and never trimmed: a year is a few thousand rows.
     this.db.run(
       "create table if not exists token_usage (hour integer not null, provider text not null, model text not null, input integer not null, output integer not null, cache_read integer not null, cache_write integer not null, primary key (hour, provider, model))",
@@ -595,12 +592,9 @@ export class Store {
             this.record(r.kind, r.id)!.data,
             this.nextSeq(),
           ]);
-          this.log(
+          this.event(
             r.kind === "credential" ? "oauth" : r.kind === "login" ? r.id : "mcp",
             r.id,
-            "",
-            0,
-            0,
             `kept newer tokens over ${r.node}'s copy`,
           );
           return false;
@@ -640,25 +634,10 @@ export class Store {
     });
   }
 
-  /** A request, or with a note an event (a token refresh, a refused login, an MCP connect failure), which also goes to
-   * the daemon's log, since no client shows request_log. Notes never carry secrets. */
-  log(provider: string, account: string, model: string, status: number, ms: number, note = "") {
-    this.db.run("insert into request_log values (?, ?, ?, ?, ?, ?, ?)", [
-      this.now(),
-      provider,
-      account,
-      model,
-      status,
-      ms,
-      note,
-    ]);
-    if (note) console.error(`${provider}${account ? ` ${account}` : ""}: ${note}`);
-  }
-
-  trimLog() {
-    this.db.run("delete from request_log where rowid <= (select max(rowid) from request_log) - ?", [
-      this.settings().logRetention,
-    ]);
+  /** An event for the daemon's log (a token refresh, a refused login, an MCP connect failure), as
+   * `<source> <subject>: <note>`. Notes never carry secrets. */
+  event(source: string, subject: string, note: string) {
+    console.error(`${source}${subject ? ` ${subject}` : ""}: ${note}`);
   }
 }
 

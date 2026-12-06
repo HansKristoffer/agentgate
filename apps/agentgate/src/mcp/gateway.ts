@@ -793,7 +793,7 @@ export class Gateway {
     const out = await Promise.all(
       Object.keys(aliasesFor(this.s, project)).map((alias) => {
         const source = this.source(project, alias).catch((e) => {
-          if (!(e instanceof Backoff)) this.s.log("mcp", alias, "", 0, 0, `connect failed: ${e}`);
+          if (!(e instanceof Backoff)) this.s.event("mcp", alias, `connect failed: ${e}`);
           return undefined;
         });
         return wait === undefined ? source : Promise.race([source, sleep(wait).then(() => undefined)]);
@@ -848,12 +848,12 @@ export class Gateway {
       const key = `${project} ${aliases.join(" ")}`;
       if (this.trimmed.has(key)) return;
       this.trimmed.add(key);
-      this.s.log("mcp", "", "", 0, 0, `${project}: instructions of ${aliases.join(", ")} cut to fit`);
+      this.s.event("mcp", "", `${project}: instructions of ${aliases.join(", ")} cut to fit`);
     });
     const tools = this.toolsKey(project);
     const usage = { lastUsed: this.s.now(), calls: 0 };
     const server = mergedServer(instructions, () => this.localSources(project), {
-      onError: (alias, e) => this.s.log("mcp", alias, "", 0, 0, this.failure(project, alias, e)),
+      onError: (alias, e) => this.s.event("mcp", alias, this.failure(project, alias, e)),
       resolveSource: async (alias) => {
         if (alias === BUILTIN_ALIAS && this.builtin) return this.builtinTools();
         return this.source(project, alias);
@@ -863,12 +863,9 @@ export class Gateway {
         usage.lastUsed = this.s.now();
       },
       onCall: (c) =>
-        this.s.log(
+        this.s.event(
           "mcp",
           c.alias,
-          c.tool,
-          c.failed ? 502 : 200,
-          c.ms,
           `${c.tool} ${c.ms} ms, ${c.chars} chars${c.cut ? `, cut to ${c.cut}` : ""}${c.failed ? ", failed" : ""}`,
         ),
     });
@@ -945,7 +942,7 @@ export class Gateway {
               return await this.source(project, alias);
             } catch (e) {
               failed.add(alias);
-              if (!(e instanceof Backoff)) this.s.log("mcp", alias, "", 0, 0, `${project}: connect failed: ${e}`);
+              if (!(e instanceof Backoff)) this.s.event("mcp", alias, `${project}: connect failed: ${e}`);
               return undefined;
             }
           }),
@@ -958,7 +955,7 @@ export class Gateway {
     const server = mergedServer(instructions, sources, {
       onError: (alias, e) => {
         failed.add(alias);
-        this.s.log("mcp", alias, "", 0, 0, this.failure(project, alias, e));
+        this.s.event("mcp", alias, this.failure(project, alias, e));
       },
       resolveSource: async (alias) => builtin(alias) ?? this.source(project, alias),
       // The endpoint is public: a connect error carries the server's stderr and local details, and a server's own
@@ -967,12 +964,9 @@ export class Gateway {
         const connecting = e instanceof ConnectError || e instanceof Backoff;
         if (connecting) failed.add(alias);
         if (!(e instanceof Backoff))
-          this.s.log(
+          this.s.event(
             "mcp",
             alias,
-            "",
-            0,
-            0,
             connecting ? `${project}: connect failed: ${e.message}` : this.failure(project, alias, e),
           );
         return new Error(`${alias} failed`);
@@ -1089,7 +1083,7 @@ export class Gateway {
           await this.shared(inst);
           this.toolsChanged(inst.id);
         } catch (e) {
-          if (!(e instanceof Backoff) && !this.closed) this.s.log("mcp", inst.id, "", 0, 0, `connect failed: ${e}`);
+          if (!(e instanceof Backoff) && !this.closed) this.s.event("mcp", inst.id, `connect failed: ${e}`);
         }
       }),
     );

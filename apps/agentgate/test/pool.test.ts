@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeEach, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { Credentials } from "../src/credentials.ts";
 import { CLAUDE, claude, parseUsage } from "../src/llm/claude.ts";
 import { cool, cooldowns } from "../src/llm/policy.ts";
@@ -162,18 +162,21 @@ test("a Claude session's affinity follows its X-Claude-Code-Session-Id", async (
 });
 
 test("a quota 429 is retried on the next account; the client never sees it", async () => {
+  const logged = spyOn(console, "error").mockImplementation(() => {});
   await send();
   modes["tok-a"] = "quota";
   const res = await send();
+  const events = logged.mock.calls.map(([line]) => line);
+  logged.mockRestore();
   expect(res.status).toBe(200);
   expect(seen).toEqual(["tok-a", "tok-a", "tok-b"]);
   expect(s.get("usage", "a")!.status).toBe("exhausted");
   expect(s.local("active:claude")).toBe("b");
-  // Only events reach the request log, not each successful request.
-  expect(s.db.query("select account, note from request_log").all()).toEqual([
-    { account: "a", note: "active subscription changed" },
-    { account: "a", note: "quota exhausted; switching" },
-    { account: "b", note: "active subscription changed" },
+  // Only events reach the daemon log, not each successful request.
+  expect(events).toEqual([
+    "claude a: active subscription changed",
+    "claude a: quota exhausted; switching",
+    "claude b: active subscription changed",
   ]);
   // Sticky: the next turn stays on b even though a has higher priority.
   await send();

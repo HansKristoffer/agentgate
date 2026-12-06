@@ -1,6 +1,6 @@
 import { Client, InMemoryTransport, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { ProtocolError, Server, WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/server";
-import { afterAll, expect, jest, test } from "bun:test";
+import { afterAll, expect, jest, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -163,6 +163,7 @@ const text = (r: Awaited<ReturnType<Client["callTool"]>>) =>
 
 test("results are cut at the server's or tool's limit, and each call is logged without its arguments", async () => {
   const g = await setup({ toolOptions: { echo: { maxResultChars: 10 } } });
+  const logged = spyOn(console, "error").mockImplementation(() => {});
   try {
     const client = await g.session();
     const big = text(await client.callTool({ name: "up__big", arguments: {} }));
@@ -172,20 +173,17 @@ test("results are cut at the server's or tool's limit, and each call is logged w
     expect(echo).toStartWith('{"secret":');
     expect(echo).toContain("cut this result at 10 of");
 
-    const rows = g.s.db
-      .query("select account, model, status, ms, note from request_log where provider = 'mcp' and model != ''")
-      .all() as { account: string; model: string; status: number; ms: number; note: string }[];
-    expect(rows.map((r) => [r.account, r.model, r.status])).toEqual([
-      ["up", "big", 200],
-      ["up", "echo", 200],
-    ]);
-    expect(rows[0]!.note).toMatch(/^big \d+ ms, 100000 chars, cut to 20000$/);
-    expect(JSON.stringify(rows)).not.toContain("do-not-log-me");
+    const calls = logged.mock.calls.map(([line]) => String(line)).filter((line) => line.startsWith("mcp up: "));
+    expect(calls).toHaveLength(2);
+    expect(calls[0]).toMatch(/^mcp up: big \d+ ms, 100000 chars, cut to 20000$/);
+    expect(calls[1]).toMatch(/^mcp up: echo \d+ ms, \d+ chars, cut to 10$/);
+    expect(JSON.stringify(logged.mock.calls)).not.toContain("do-not-log-me");
 
     // 0 turns the limit off for a server.
     g.s.put("mcp", "up", { ...g.s.get("mcp", "up")!, maxResultChars: 0 });
     expect(text(await client.callTool({ name: "up__big", arguments: {} }))).toHaveLength(100_000);
   } finally {
+    logged.mockRestore();
     await g.done();
   }
 });
@@ -331,8 +329,8 @@ test("a server that cannot be reached is retried with backoff, not on every list
   const g = await setup({ url: `http://127.0.0.1:${port}/mcp` });
   let time = Date.now();
   g.s.now = () => time;
-  const failures = () =>
-    (g.s.db.query("select count(*) as n from request_log where note like 'connect failed%'").get() as { n: number }).n;
+  const logged = spyOn(console, "error").mockImplementation(() => {});
+  const failures = () => logged.mock.calls.filter(([line]) => String(line).startsWith("mcp up: connect failed")).length;
   try {
     const client = await g.session();
     await client.listTools();
@@ -348,6 +346,7 @@ test("a server that cannot be reached is retried with backoff, not on every list
     await client.listTools();
     expect(failures()).toBe(3);
   } finally {
+    logged.mockRestore();
     await g.done();
   }
 });

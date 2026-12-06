@@ -457,14 +457,7 @@ export async function pollTokens(s: Store, creds: Pick<Credentials, "token">, si
       }
     } catch (e) {
       if (!signal.aborted)
-        s.log(
-          "cursor",
-          account.id,
-          "",
-          0,
-          0,
-          (e instanceof Error ? e.message : "usage history read failed").slice(0, 200),
-        );
+        s.event("cursor", account.id, (e instanceof Error ? e.message : "usage history read failed").slice(0, 200));
     }
   }
 }

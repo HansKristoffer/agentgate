@@ -372,7 +372,6 @@ export class RemoteEndpoints {
 
     const abort = new AbortController();
     inflight.set(id, abort);
-    const started = Date.now();
     const failure = (status: number, code: number, message: string): RemoteResponseFrame => ({
       t: "res",
       id,
@@ -380,30 +379,17 @@ export class RemoteEndpoints {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ jsonrpc: "2.0", error: { code, message }, id: null }),
     });
-    let status = 500;
-    let label = "request";
-    try {
-      const message = JSON.parse(frame.body) as { method?: string; params?: { name?: string } };
-      label =
-        message.method === "tools/call"
-          ? `tools/call ${message.params?.name ?? ""}`
-          : String(message.method ?? "request");
-    } catch {
-      /* the gateway answers with a parse error */
-    }
     try {
       const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(REMOTE_LIMITS.timeoutMs)]);
       const answered = await this.gateway.handleRemote(c.id, frame.body, frame.headers, signal);
       const response = answered.response;
       c.failed = answered.failed;
       const text = await response.text();
-      status = response.status;
       if (text.length > REMOTE_LIMITS.responseBytes) {
-        status = 413;
-        return send(failure(status, -32000, "response too large for the relay (4 MiB)"));
+        return send(failure(413, -32000, "response too large for the relay (4 MiB)"));
       }
       const type = response.headers.get("content-type");
-      send({ t: "res", id, status, headers: type ? { "content-type": type } : {}, body: text });
+      send({ t: "res", id, status: response.status, headers: type ? { "content-type": type } : {}, body: text });
     } catch (e) {
       if (abort.signal.aborted) return; // the relay already answered the client
       send(failure(500, -32603, "agentgate failed to handle the request"));
@@ -411,7 +397,6 @@ export class RemoteEndpoints {
     } finally {
       inflight.delete(id);
       c.lastCall = Date.now();
-      this.s.log("remote", c.id, label.slice(0, 200), status, Date.now() - started);
     }
   }
 

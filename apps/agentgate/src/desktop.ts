@@ -300,7 +300,7 @@ function save(s: Store, login: Login) {
 }
 
 function log(s: Store, uuid: string | undefined, note: string) {
-  s.log("claude-desktop", (uuid && poolAccount(s, uuid)?.id) ?? "", "", 0, 0, note);
+  s.event("claude-desktop", (uuid && poolAccount(s, uuid)?.id) ?? "", note);
 }
 const nameOf = (s: Store, uuid: string) => {
   const account = poolAccount(s, uuid);
