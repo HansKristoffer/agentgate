@@ -1,5 +1,5 @@
 import { statusSchema, type AccountState } from "@agentgate/protocol";
-import { problems } from "@agentgate/protocol/attention";
+import { accountState, problems } from "@agentgate/protocol/attention";
 import { hostname } from "node:os";
 import packageInfo from "../../../../package.json";
 import { patchSettings, revision } from "../configuration.ts";
@@ -119,13 +119,19 @@ export const commands = [
     async run() {
       const s = store();
       initialized(s);
+      // Some state (cooldowns, skill links, file sync) only the running daemon knows; without it, accounts read here.
+      const res = await fetch(`${LOCAL_URL}/api/status`, { signal: AbortSignal.timeout(5000) }).catch(() => undefined);
+      const up = !!res?.ok;
+      const daemonStatus = res?.ok ? statusSchema.safeParse(await res.json().catch(() => undefined)).data : undefined;
+      const statuses = daemonStatus?.accounts ?? s.list("account").map((a) => accountStatus(s, a));
       for (const p of ["claude", "codex", "cursor"] as const) {
         console.log(`\n${p}`);
-        const accounts = s.list("account").filter((a) => a.provider === p);
+        const accounts = statuses.filter((st) => st.account.provider === p);
         if (!accounts.length) console.log("  (no accounts)");
-        for (const a of accounts) {
-          const st = accountStatus(s, a);
-          const flags = [st.active && "active", a.pinned && "pinned", !a.enabled && "disabled", stateFlag(st.state)]
+        for (const st of accounts) {
+          const a = st.account;
+          const state = accountState(st);
+          const flags = [st.active && "active", a.pinned && "pinned", !a.enabled && "disabled", stateFlag(state)]
             .filter(Boolean)
             .join(", ");
           console.log(
@@ -134,15 +140,11 @@ export const commands = [
           for (const w of st.windows) {
             console.log(`    ${w.name.padEnd(10)} ${bar(w.usedPct)}  resets in ${mins(w.resetsAt)}`);
           }
-          if (!st.windows.length && st.state.kind !== "needs-login") {
+          if (!st.windows.length && state.kind !== "needs-login") {
             console.log("    no quota data yet (or unrecognised quota headers)");
           }
         }
       }
-      // Some problems (skill links, file sync) only the running daemon knows, so the list needs it.
-      const res = await fetch(`${LOCAL_URL}/api/status`, { signal: AbortSignal.timeout(5000) }).catch(() => undefined);
-      const up = !!res?.ok;
-      const daemonStatus = res?.ok ? statusSchema.safeParse(await res.json().catch(() => undefined)).data : undefined;
       if (daemonStatus) for (const line of attentionLines(daemonStatus)) console.log(line);
       console.log("\nnodes");
       for (const n of s.list("node")) {
