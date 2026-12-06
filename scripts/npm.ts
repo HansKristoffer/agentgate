@@ -3,6 +3,7 @@
 // Usage: bun scripts/npm.ts <version> [--publish]
 import { chmodSync, copyFileSync, mkdirSync, rmSync } from "node:fs";
 import { resolve } from "node:path";
+import { TARGETS } from "./targets.ts";
 const version = Bun.argv[2]?.replace(/^v/, "");
 if (!version || !/^\d+\.\d+\.\d+(-[\w.]+)?$/.test(version)) {
   throw new Error("usage: bun scripts/npm.ts <version> [--publish]");
@@ -12,12 +13,7 @@ if (version !== (await Bun.file("package.json").json()).version) throw new Error
 const repository = { type: "git", url: "git+https://github.com/HansKristoffer/agentgate.git" };
 const homepage = "https://github.com/HansKristoffer/agentgate#readme";
 const bugs = { url: "https://github.com/HansKristoffer/agentgate/issues" };
-const targets = [
-  ["darwin", "arm64"],
-  ["darwin", "x64"],
-  ["linux", "x64"],
-  ["linux", "arm64"],
-];
+const targets = Object.values(TARGETS).map((t) => t.split("-") as [string, string]);
 rmSync("dist/npm", { recursive: true, force: true });
 const artifacts = resolve("dist/npm/artifacts");
 mkdirSync(artifacts, { recursive: true });
