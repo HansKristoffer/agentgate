@@ -165,9 +165,10 @@ await import(${JSON.stringify(join(import.meta.dir, "fixtures", "mcp.ts"))});`;
   expect(() => process.kill(pid!, 0)).toThrow();
 });
 
-/** An upstream that counts its tools/list requests, answers them after `delayMs`, and echoes who called. */
+/** An upstream that counts its tools/list requests, answers them after `delayMs`, and echoes who called. Its `hold`
+ * tool counts its calls and answers only once cancelled. */
 function countingUpstream(delayMs: number) {
-  const seen = { lists: 0 };
+  const seen = { lists: 0, holds: 0 };
   const server = Bun.serve({
     port: 0,
     fetch: async (req) => {
@@ -180,6 +181,12 @@ function countingUpstream(delayMs: number) {
       mcp.registerTool("caller", { description: "who called" }, async (ctx) => ({
         content: [{ type: "text", text: JSON.stringify(ctx.mcpReq._meta?.["dev.agentgate/client"] ?? null) }],
       }));
+      mcp.registerTool("hold", { description: "answers once cancelled" }, async (ctx) => {
+        seen.holds++;
+        const { signal } = ctx.mcpReq;
+        await new Promise((resolve) => (signal.aborted ? resolve(0) : signal.addEventListener("abort", resolve)));
+        return { content: [{ type: "text", text: "cancelled" }] };
+      });
       const t = new WebStandardStreamableHTTPServerTransport({ enableJsonResponse: true });
       await mcp.connect(t);
       return t.handleRequest(req);
@@ -198,12 +205,62 @@ test("sessions list each upstream's tools once, and parallel first calls share t
     Array.from({ length: 10 }, () => first.callTool({ name: "brain__caller", arguments: {} })),
   );
   expect(calls.every((call) => !call.isError)).toBe(true);
-  expect((await first.listTools()).tools.map((tool) => tool.name)).toEqual([...BUILTIN, "brain__caller"]);
+  expect((await first.listTools()).tools.map((tool) => tool.name)).toEqual([
+    ...BUILTIN,
+    "brain__caller",
+    "brain__hold",
+  ]);
 
   const second = (await shimClient(url, { AGENTGATE_PROJECT: "*" })).client;
-  expect((await second.listTools()).tools.map((tool) => tool.name)).toEqual([...BUILTIN, "brain__caller"]);
+  expect((await second.listTools()).tools.map((tool) => tool.name)).toEqual([
+    ...BUILTIN,
+    "brain__caller",
+    "brain__hold",
+  ]);
 
   expect(upstream.seen.lists).toBe(1);
+});
+
+test("a call whose connection to the daemon is lost mid-flight reaches the upstream exactly once", async () => {
+  const upstream = countingUpstream(0);
+  const { url } = daemonWith({ brain: newInstance({ id: "brain", url: upstream.url }) });
+  // Stands between the shim and the daemon, and breaks the call's answer off once the call reached the upstream. The
+  // daemon is still there, but the shim cannot know whether the tool ran, so it must not send it again.
+  let sent = 0;
+  const proxy = Bun.serve({
+    port: 0,
+    idleTimeout: 0,
+    fetch: async (req) => {
+      const body = req.method === "POST" ? await req.text() : undefined;
+      const { pathname, search } = new URL(req.url);
+      const forwarded = fetch(`${url}${pathname}${search}`, {
+        method: req.method,
+        headers: req.headers,
+        body,
+        signal: req.signal,
+      });
+      if (!body?.includes('"tools/call"')) return forwarded;
+      sent++;
+      forwarded.catch(() => {}); // aborted with the connection
+      await until(() => upstream.seen.holds, "the call to reach the upstream");
+      const broken = new ReadableStream({ start: (c) => c.error(new Error("connection lost")) });
+      return new Response(broken, { headers: { "content-type": "application/json" } });
+    },
+  });
+  onCleanup(() => proxy.stop(true));
+  const { client } = await shimClient(
+    `http://127.0.0.1:${proxy.port}`,
+    { AGENTGATE_PROJECT: "*" },
+    { reconnectMs: 60_000 },
+  );
+  await client.listTools();
+
+  const call = client.callTool({ name: "brain__hold", arguments: {} }).then(
+    (r) => (r.isError ? "failed" : "answered"),
+    () => "failed",
+  );
+  expect(await call).toBe("failed");
+  expect([sent, upstream.seen.holds]).toEqual([1, 1]);
 });
 
 test("active MCP calls survive idle sweeps and cached tools acquire a new connection after idle close", async () => {

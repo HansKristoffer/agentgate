@@ -631,6 +631,26 @@ test("a request that is not streamed waits for its answer past the streaming hea
   expect(await response.text()).toBe("done");
 });
 
+test("an exhausted pool set to wait tries again at the soonest reset; one set to fail, or a reset too far, answers 429", async () => {
+  for (const [whenExhausted, resetIn, expected] of [
+    ["wait", 100, [200, 1]],
+    ["fail", 100, [429, 0]],
+    ["wait", 11 * 60_000, [429, 0]], // past the ten-minute cap
+  ] as const) {
+    const { s, creds } = fixture();
+    s.put("setting", "settings", { whenExhausted });
+    for (const id of ["a", "b"])
+      recordUsage(s, id, { windows: [{ name: "5h", usedPct: 100, resetsAt: s.now() + resetIn }], status: "exhausted" });
+    let served = 0;
+    const url = upstream(() => {
+      served++;
+      return new Response("ok");
+    });
+    const response = await proxy(s, creds, adapter, client(), url);
+    expect([response.status, served]).toEqual([...expected]);
+  }
+});
+
 test("transient cooldown is separate from provider quota and reset preserves quota", async () => {
   const { s, creds } = fixture();
   cool(s, "a", "transient", s.now() + 15000);
