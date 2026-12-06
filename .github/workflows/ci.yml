@@ -20,9 +20,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.4.4
+      - uses: oven-sh/setup-bun@v2 # the version is packageManager in package.json
       - run: bun install --frozen-lockfile
       # Formatting, types, the relay's Workers tests and the frontend build come out the same on every OS, so Linux
       # alone runs them and macOS spends its time on what can differ there.
@@ -72,9 +70,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.4.4
+      - uses: oven-sh/setup-bun@v2 # the version is packageManager in package.json
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
