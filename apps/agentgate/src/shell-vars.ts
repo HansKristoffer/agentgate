@@ -22,7 +22,7 @@ import { liveOnly, requireNodeProtocol, type Store } from "./store.ts";
  * service and the agent sessions it starts inherit.
  */
 
-/** The node protocol that understands `shellVar` records (see NODE_PROTOCOL in remote.ts). */
+/** The node protocol that understands `shellVar` records (see NODE_PROTOCOL in store.ts). */
 export const SHELL_VARS_PROTOCOL = 14;
 
 /** Names the system, the shells or agentgate set: sharing one would break the machines that read it. */

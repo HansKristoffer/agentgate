@@ -258,6 +258,13 @@ const RETIRED = [
   "delete from local where key in ('factoryFolder', 't3:knownRepos', 'tokens:antigravityPublished') or key like 'factory:%'",
 ];
 
+/** Sync features this daemon understands. Every supported node runs 12 or later, so only the later ones are gated:
+ * 13 every Infisical CLI profile in the `infisical` login (logins.ts), 14 `shellVar` records (shell-vars.ts), 15 the
+ * `vercel` and `gcloud` logins (logins.ts), `setupScript` on project records (t3-scripts.ts), 16 held logins: the
+ * `vercel` login with its refresh token and holder, and `login` refresh requests (credentials.ts), 17 Codex sessions in
+ * thread handoffs (handoff/session.ts). A feature waits until every node reports its protocol. Never reuse a number. */
+export const NODE_PROTOCOL = 17;
+
 /** The nodes whose daemon does not advertise `protocol` yet, the gate before writing a field or record kind they would
  * drop or stall on. A node record without one comes from a daemon older than protocols. */
 export function nodesBelow(s: Store, protocol: number) {

@@ -19,7 +19,7 @@ import { BodyTooLarge, MAX_PROXY_BODY, serialTask } from "./runtime.ts";
 import { desktopState, pollDesktopLogin } from "./desktop.ts";
 import { Changes } from "./changes.ts";
 import { rotateLogs } from "./service.ts";
-import { DEV, nodesBelow, PORT, sqliteDetail, type Kind, type Store } from "./store.ts";
+import { DEV, NODE_PROTOCOL, nodesBelow, PORT, sqliteDetail, type Kind, type Store } from "./store.ts";
 import {
   PULL_INTERVAL,
   drainPulls,
@@ -38,7 +38,7 @@ import { jsonInput } from "./http.ts";
 import { HealthSampler, healthPeerRoutes } from "./health.ts";
 import { SkillImports } from "./skill-import.ts";
 import { relaySync, stopRelay, syncAll } from "./relay.ts";
-import { NODE_PROTOCOL, RemoteEndpoints } from "./remote.ts";
+import { RemoteEndpoints } from "./remote.ts";
 import { bindCheckouts, syncLogins, tickLogins } from "./logins.ts";
 import { autoSetupShell, noteStaleServices, writeShellEnv } from "./shell-vars.ts";
 import { appOwned, refreshPathCopyRetrying } from "./update.ts";

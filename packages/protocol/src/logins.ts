@@ -11,7 +11,7 @@ interface LoginKind<Id extends string> {
   /** Read from this machine's own tool by `logins share`; otherwise entered, as the Infisical machine identity is. */
   shared: boolean;
   /** The node protocol every node must run before the record syncs, since older nodes reject it (NODE_PROTOCOL in
-   * apps/agentgate/src/remote.ts). Absent for logins every supported node knows. */
+   * apps/agentgate/src/store.ts). Absent for logins every supported node knows. */
   since?: number;
   /** Signing in again in a browser on the daemon's own machine fixes it once it stops working. */
   signIn?: true;

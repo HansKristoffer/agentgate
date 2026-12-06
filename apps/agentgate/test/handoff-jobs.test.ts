@@ -23,7 +23,7 @@ import {
   sidebarOrder,
 } from "../src/handoff/threads.ts";
 import { handoffSource } from "../src/handoff/tools.ts";
-import { Store } from "../src/store.ts";
+import { NODE_PROTOCOL, Store } from "../src/store.ts";
 import { peerRoutes } from "../src/sync.ts";
 import { handoffTargets, type NodeThreads } from "@agentgate/protocol";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
@@ -34,7 +34,6 @@ import { memoryRelay, serveRelay } from "../../relay/test/memory.ts";
 import { createRelay, deriveKeys, joinRelay, parseInvite, syncAll } from "../src/relay.ts";
 import { NodeChannel } from "../src/channel.ts";
 import { relayedRoutes } from "../src/handoff/routes.ts";
-import { NODE_PROTOCOL } from "../src/remote.ts";
 import { handoffFile } from "../src/handoff/destination.ts";
 import { parseRemote } from "../src/git.ts";
 import { keyForProject, writeStore } from "../src/checkout-files.ts";

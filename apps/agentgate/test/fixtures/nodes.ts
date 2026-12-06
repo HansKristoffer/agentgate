@@ -1,8 +1,7 @@
 import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { app, makeCtx, type Ctx } from "../../src/daemon.ts";
-import { NODE_PROTOCOL } from "../../src/remote.ts";
-import { Store } from "../../src/store.ts";
+import { NODE_PROTOCOL, Store } from "../../src/store.ts";
 import { tmp } from "./git.ts";
 
 export interface TestNode {

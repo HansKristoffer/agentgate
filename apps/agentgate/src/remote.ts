@@ -21,13 +21,6 @@ import { sent, type Data, type Project, type Store } from "./store.ts";
  * Grok. The serving node keeps a WebSocket open to the relay and answers each request from its gateway.
  */
 
-/** Sync features this daemon understands. Every supported node runs 12 or later, so only the later ones are gated:
- * 13 every Infisical CLI profile in the `infisical` login (logins.ts), 14 `shellVar` records (shell-vars.ts), 15 the
- * `vercel` and `gcloud` logins (logins.ts), `setupScript` on project records (t3-scripts.ts), 16 held logins: the
- * `vercel` login with its refresh token and holder, and `login` refresh requests (credentials.ts), 17 Codex sessions in
- * thread handoffs (handoff/session.ts). A feature waits until every node reports its protocol. Never reuse a number. */
-export const NODE_PROTOCOL = 17;
-
 type Remote = NonNullable<Project["remote"]>;
 const fresh = (relay: string, servedBy: string, enabled: boolean): Remote => ({
   key: randomToken(16),

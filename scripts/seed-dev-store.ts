@@ -7,8 +7,15 @@ import { Database } from "bun:sqlite";
 import { existsSync, mkdirSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { NODE_PROTOCOL } from "../apps/agentgate/src/remote.ts";
-import { CONFIG_DIR, DEV, type Kind, LOCAL_URL, SECRET_KINDS, Store } from "../apps/agentgate/src/store.ts";
+import {
+  CONFIG_DIR,
+  DEV,
+  type Kind,
+  LOCAL_URL,
+  NODE_PROTOCOL,
+  SECRET_KINDS,
+  Store,
+} from "../apps/agentgate/src/store.ts";
 
 /** Drops everything a dev daemon must not act on: secrets, peers, relay membership, node-local state and MCP secrets. */
 export function scrubDevStore(s: Store) {

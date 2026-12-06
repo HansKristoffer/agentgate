@@ -312,7 +312,7 @@ export const codexSessions: SessionProvider = {
   },
 };
 
-/** The node protocol that takes Codex sessions in a handoff (see NODE_PROTOCOL in remote.ts). */
+/** The node protocol that takes Codex sessions in a handoff (see NODE_PROTOCOL in store.ts). */
 export const CODEX_PROTOCOL = 17;
 
 /** T3 Code's provider drivers whose sessions a handoff moves. */

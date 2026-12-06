@@ -8,7 +8,7 @@ import { canonicalProject, requireNodeProtocol, type Store } from "./store.ts";
  * synced project record, and each node writes it into its own T3 Code's settings for the T3 projects of that
  * repository. */
 
-/** The node protocol that keeps `setupScript` on project records (see NODE_PROTOCOL in remote.ts). */
+/** The node protocol that keeps `setupScript` on project records (see NODE_PROTOCOL in store.ts). */
 export const SETUP_SCRIPT_PROTOCOL = 15;
 
 /** Set, or with no command remove, the setup command of `project` on every machine. */

@@ -7,8 +7,7 @@ import { app, makeCtx } from "../src/daemon.ts";
 import { countWorktrees, dockerDisk } from "../src/health.ts";
 import { handoffDirs } from "../src/handoff/jobs.ts";
 import { startLagProbe } from "../src/lag.ts";
-import { NODE_PROTOCOL } from "../src/remote.ts";
-import { Store } from "../src/store.ts";
+import { NODE_PROTOCOL, Store } from "../src/store.ts";
 
 const cleanup: (() => unknown)[] = [];
 afterEach(async () => {
