@@ -8,7 +8,6 @@ import {
 } from "@agentgate/protocol";
 import { truncate } from "hanzio";
 import { readFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { z } from "zod";
 import { agentsMd, setAgentsMd } from "../agents-md.ts";
@@ -35,6 +34,7 @@ import {
 import type { Store } from "../store.ts";
 import { agentsMdPath } from "../skill-links.ts";
 import { asUserError, controlOp, parseWords, plainMessage, shownError, UserError } from "./registry.ts";
+import { expandHome } from "../files.ts";
 
 /** The skills family's control operations. None is loopback-only: the app manages a paired server's skills too. */
 
@@ -43,7 +43,7 @@ const repoSchema = z.string().trim().min(1).max(512);
 const skillMdSchema = z.string().max(1024 * 1024);
 
 /** A path the CLI was given, from the folder it ran in. */
-const absolute = (path: string, cwd = process.cwd()) => resolve(cwd, path.replace(/^~(?=\/|$)/, homedir()));
+const absolute = (path: string, cwd = process.cwd()) => resolve(cwd, expandHome(path));
 /** A source that looks like a folder is read on this machine, so it is made absolute where the CLI ran. */
 export const sourceFrom = (source: string, cwd?: string) =>
   /^(\.{1,2}(\/|$)|~(\/|$)|\/)/.test(source) ? absolute(source, cwd) : source;

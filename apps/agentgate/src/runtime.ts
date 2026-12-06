@@ -308,6 +308,23 @@ export async function keychainPassword(service: string, o: { account?: string; t
   return r?.ok ? r.out.trim() : undefined;
 }
 
+/** The last lines of a command's output, fit for an error message: ANSI escapes removed, lines trimmed and blank ones
+ * dropped, joined with "; ", anything shaped like a GitHub token or a URL's credentials taken out, then capped. */
+export function outputLine(text: string, { cap = 300, lines = 1 } = {}) {
+  return text
+    .replace(/\x1b\[[0-9;]*[A-Za-z]/g, "")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .slice(-lines)
+    .join("; ")
+    .replace(/\b(?:gh[a-z]_|github_pat_)\w+/g, "[redacted]")
+    .replace(/:\/\/[^/\s@]*@/g, "://")
+    .slice(0, cap);
+}
+
+export const sha256Hex = (data: string | Uint8Array) => new Bun.CryptoHasher("sha256").update(data).digest("hex");
+
 export function serialTask(task: () => Promise<unknown>): () => Promise<void> {
   let running: Promise<void> | undefined;
   let again = false;

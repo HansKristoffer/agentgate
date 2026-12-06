@@ -2,7 +2,7 @@ import { copyFileSync, existsSync, lstatSync, mkdtempSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { originOf } from "../git.ts";
-import { runProcess } from "../runtime.ts";
+import { runProcess, outputLine } from "../runtime.ts";
 
 /** The code that travels with a thread: local commits plus a snapshot commit of uncommitted, untracked and ignored
  * files, as a git bundle sent between daemons. Nothing is pushed to `origin`; the source's branch, index and files stay
@@ -47,7 +47,7 @@ export async function git(
 ): Promise<string> {
   const r = await run(cwd, args, env, opts);
   if (r.timedOut) throw new Error(`git ${args[0]} did not finish in time`);
-  if (!r.ok) throw new Error(`git ${args[0]} failed: ${r.err.trim().split("\n").at(-1) || "unknown error"}`);
+  if (!r.ok) throw new Error(`git ${args[0]} failed: ${outputLine(r.err) || "unknown error"}`);
   return r.out.trim();
 }
 

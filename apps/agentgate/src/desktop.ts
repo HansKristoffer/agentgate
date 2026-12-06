@@ -5,7 +5,7 @@ import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, statSyn
 import { homedir, userInfo } from "node:os";
 import { join } from "node:path";
 import { claudeJsonIn } from "./claude-local.ts";
-import { atomicWrite } from "./files.ts";
+import { atomicWrite, readJsonFile } from "./files.ts";
 import { antigravityMcpEnabled, claudeStatus, CURSOR_MCP_FILE, mcpFileEnabled, PRIMARY_CLAUDE_DIR } from "./setup.ts";
 import { CONFIG_DIR, liveOnly, LOCAL_URL, type Store } from "./store.ts";
 
@@ -106,8 +106,7 @@ const libraryDir = () => join(DESKTOP.data3p, "configLibrary");
 const gatewayUrl = () => `${LOCAL_URL}/anthropic`;
 
 function readJson(file: string): Record<string, unknown> {
-  if (!existsSync(file)) return {};
-  const value = JSON.parse(readFileSync(file, "utf8"));
+  const value = readJsonFile(file);
   if (!isRecord(value)) throw new Error(`${file}: expected an object`);
   return value;
 }

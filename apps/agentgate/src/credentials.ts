@@ -2,7 +2,7 @@ import { isHeldLogin, type HeldLoginId, type LoginRecord } from "@agentgate/prot
 import { z } from "zod";
 import { encodeBase64Url, randomToken, sha256 } from "hanzio/crypto";
 import type { ProviderName } from "./llm/provider.ts";
-import { sleep, Unavailable, readText } from "./runtime.ts";
+import { sleep, Unavailable, readText, sha256Hex } from "./runtime.ts";
 import { defineLocal } from "./local-state.ts";
 import { refreshHash, rotatedAway, rotations, type Credential, type Data, type Store, type Stored } from "./store.ts";
 import { awakeFor, lastSeen, listeningFor } from "./sync.ts";
@@ -40,7 +40,7 @@ const EXPIRED_PULL_WAIT = 3_000;
 const flights = new WeakMap<Store, Map<string, Promise<Owned>>>();
 const accessToken = (c: Owned) =>
   "accessToken" in c ? c.accessToken : "token" in c ? c.token : (c.tokens?.access_token ?? "");
-export const tokenHash = (c: Owned) => new Bun.CryptoHasher("sha256").update(accessToken(c)).digest("hex");
+export const tokenHash = (c: Owned) => sha256Hex(accessToken(c));
 
 // The tokens and login id: a change in either is a new login, whoever holds it.
 const login = (c: Owned) =>

@@ -8,6 +8,7 @@ import { nodesBelow, type Store } from "../store.ts";
 import { fileText, host, realHome } from "./host.ts";
 import { defineLogin, type Login, type SignInOptions } from "./kind.ts";
 import { loginState, type LoginState } from "./state.ts";
+import { outputLine } from "../runtime.ts";
 
 /**
  * The Infisical CLI's login. The CLI keeps one profile per account, instance or organization, and every profile signed
@@ -287,7 +288,7 @@ function loginFailure(profile: string, printed: string) {
   if (other) {
     return `the browser is signed in to Infisical as ${other}, not the account of profile ${profile}; sign out of Infisical in the browser and try again, or use Add sign-in to keep ${other} as a new profile`;
   }
-  const last = text.trim().split("\n").at(-1)?.trim().slice(0, 200);
+  const last = outputLine(text, { cap: 200 });
   return last ? `the Infisical login did not finish: ${last}` : "the Infisical login did not finish";
 }
 

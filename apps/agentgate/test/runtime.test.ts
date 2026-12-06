@@ -4,6 +4,7 @@ import {
   BodyTooLarge,
   OutputTooLarge,
   fetchHeaders,
+  outputLine,
   readBody,
   runProcess,
   serialTask,
@@ -132,4 +133,13 @@ test("child processes meet their output cap, deadline and abort, even when a gra
   const good = await runProcess(bun("console.log(await Bun.stdin.text())"), { timeoutMs: 5000, input: "[]" });
   expect(good).toMatchObject({ ok: true, code: 0, timedOut: false });
   expect(JSON.parse(good.out)).toEqual([]);
+  // Two waits of a second each for pipes a grandchild holds, on a busy CI machine.
+}, 15_000);
+
+test("a command's output line loses colors, tokens and URL credentials, and is capped", () => {
+  const printed = "progress\n\x1b[31mfatal: unable to access 'https://me:ghp_abc123@github.com/o/r/'\x1b[0m\n\n";
+  expect(outputLine(printed)).toBe("fatal: unable to access 'https://github.com/o/r/'");
+  expect(outputLine("token github_pat_XYZ leaked")).toBe("token [redacted] leaked");
+  expect(outputLine("a\nb\nc", { lines: 2 })).toBe("b; c");
+  expect(outputLine("x".repeat(500))).toHaveLength(300);
 });

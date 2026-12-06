@@ -10,7 +10,7 @@ import {
 } from "@agentgate/protocol";
 import { getErrorMessage, getUniqueValues, sumBy } from "hanzio";
 import { z } from "zod";
-import { Backoff } from "./runtime.ts";
+import { Backoff, sha256Hex } from "./runtime.ts";
 import { defineLocal } from "./local-state.ts";
 import { UserError } from "./ops/registry.ts";
 import { canonicalProject } from "./mcp/gateway.ts";
@@ -72,8 +72,7 @@ export function skillPreview(
   };
 }
 
-const contentHash = (files: Skill["files"]) =>
-  new Bun.CryptoHasher("sha256").update(JSON.stringify(files)).digest("hex");
+const contentHash = (files: Skill["files"]) => sha256Hex(JSON.stringify(files));
 
 const summaryCache = new WeakMap<Store, { key: string; list: SkillSummary[] }>();
 

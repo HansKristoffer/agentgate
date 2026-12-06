@@ -6,7 +6,7 @@ import { handoffTimingSchema, safePath, type HandoffJob } from "@agentgate/proto
 import { z } from "zod";
 import { originOf } from "../git.ts";
 import { parseRemote } from "../mcp/gateway.ts";
-import { killGroup, sleep } from "../runtime.ts";
+import { killGroup, sleep, outputLine } from "../runtime.ts";
 import {
   addWorktree,
   dropRef,
@@ -481,7 +481,7 @@ function startSetup(h: Handoffs, id: string, command: string | undefined, main: 
         // Done when the script exits: something it left running in the background may hold stderr open for good.
         const err = await Promise.race([stderr, sleep(1000).then(() => "")]);
         if (code !== 0) {
-          const last = err.trim().split("\n").at(-1)?.slice(0, 300);
+          const last = outputLine(err);
           notes.warnings.push(`Setup in ${cwd} failed (exit ${code})${last ? `: ${last}` : ""}`);
         }
       } catch (e) {

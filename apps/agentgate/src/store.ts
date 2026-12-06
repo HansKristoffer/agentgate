@@ -21,6 +21,7 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { z } from "zod";
 import { defineLocal } from "./local-state.ts";
+import { sha256Hex } from "./runtime.ts";
 
 /** Running from a git checkout keeps state in its gitignored `.agentgate` on a port derived from its path,
  * so dev daemons, tests and agents never touch the live install. Compiled binaries have no checkout.
@@ -670,7 +671,7 @@ export function refreshHash(kind: Kind, data: unknown): string | undefined {
       : kind === "mcpCredential"
         ? d?.tokens?.refresh_token
         : "";
-  return typeof token === "string" && token ? new Bun.CryptoHasher("sha256").update(token).digest("hex") : undefined;
+  return typeof token === "string" && token ? sha256Hex(token) : undefined;
 }
 
 /** The topics whose views show records of `kind`. */

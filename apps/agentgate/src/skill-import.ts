@@ -18,12 +18,13 @@ import {
   rmSync,
   type Dirent,
 } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { basename, join, sep } from "node:path";
 import { z } from "zod";
 import { UserError } from "./ops/registry.ts";
-import { OutputTooLarge, runProcess, fetchJson } from "./runtime.ts";
+import { OutputTooLarge, runProcess, fetchJson, outputLine } from "./runtime.ts";
 import type { Data } from "./store.ts";
+import { expandHome } from "./files.ts";
 
 export const SKILLS_CLI_VERSION = "1.7.0";
 export const MAX_PACK = 24 * 1024 * 1024;
@@ -109,14 +110,7 @@ export function validateFetched(fetched: FetchedSkill[]): FetchedSkill[] {
   });
 }
 
-const plain = (text: string) =>
-  text
-    .replace(/\x1b\[[0-9;]*[A-Za-z]/g, "")
-    .split("\n")
-    .map((l) => l.trim())
-    .filter(Boolean)
-    .slice(-4)
-    .join("; ");
+const plain = (text: string) => outputLine(text, { lines: 4, cap: 1000 });
 const cliResultSchema = z
   .array(
     z.object({
@@ -177,7 +171,7 @@ export async function fetchSkills(source: string, selector = "*", signal?: Abort
         ...runner,
         `skills@${SKILLS_CLI_VERSION}`,
         "add",
-        source.replace(/^~(?=\/|$)/, homedir()),
+        expandHome(source),
         "--skill",
         selector,
         "--agent",

@@ -4,9 +4,10 @@ import { join, resolve } from "node:path";
 import type { T3NodeState, T3PairingLink } from "@agentgate/protocol";
 import { z } from "zod";
 import { defineLocal } from "../local-state.ts";
-import { fetchHeaders, runProcess, readText } from "../runtime.ts";
+import { fetchHeaders, runProcess, readText, outputLine } from "../runtime.ts";
 import type { Store } from "../store.ts";
 import type { SessionDriver } from "./session.ts";
+import { expandHome } from "../files.ts";
 
 /** A minimal client for the T3 Code server on this machine (loopback HTTP and its Effect RPC WebSocket).
  * Talks to unmodified upstream T3 Code; the shapes below are the fields of its contracts we use. */
@@ -433,7 +434,7 @@ async function pair(s: Store, options: PairOptions) {
   // running server's shows: an older one prints its usage for a flag it does not know.
   if (!r.ok || !url) {
     const why =
-      err.trim().split("\n").at(-1)?.slice(0, 300) ||
+      outputLine(err) ||
       (r.timedOut ? "it did not finish in time" : code ? `exit ${code}` : "it printed no pairing link");
     throw new T3Error(`t3 pair failed on ${s.nodeId} (${bin}): ${why}`);
   }
@@ -569,7 +570,7 @@ export function t3Client(s: Store): T3 {
 }
 
 function real(path: string) {
-  const absolute = resolve(path.replace(/^~(?=\/|$)/, homedir()));
+  const absolute = resolve(expandHome(path));
   try {
     return realpathSync(absolute);
   } catch {

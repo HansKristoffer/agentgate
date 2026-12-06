@@ -24,6 +24,7 @@ import type { Login, LoginAdapter, SignInOptions } from "./logins/kind.ts";
 import { loginState, setLoginState } from "./logins/state.ts";
 import { opencode } from "./logins/opencode.ts";
 import { vercel } from "./logins/vercel.ts";
+import { sha256Hex } from "./runtime.ts";
 
 /**
  * Logins of one machine, shared with every paired machine so a new server clones, reads secrets and reaches the same
@@ -53,7 +54,7 @@ const ADAPTERS = {
 /** A login's adapter, typed for any login: the record it gets is always that login's (`l.id`). */
 const adapter = (id: LoginId) => ADAPTERS[id] as LoginAdapter<LoginId>;
 
-const hash = (l: Login) => new Bun.CryptoHasher("sha256").update(JSON.stringify(l)).digest("hex");
+const hash = (l: Login) => sha256Hex(JSON.stringify(l));
 
 /** This machine's login, or why it has none to share. */
 async function read(s: Store, id: SharedLoginId): Promise<LoginRecord | string> {

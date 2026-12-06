@@ -1,4 +1,4 @@
-import { chmodSync, readFileSync, realpathSync, renameSync, rmSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { nodeUpdateSchema, type NodeUpdate } from "@agentgate/protocol";
@@ -6,7 +6,8 @@ import { z } from "zod";
 import packageInfo from "../../../package.json";
 import { PeerError, peerCall } from "./handoff/jobs.ts";
 import { defineLocal } from "./local-state.ts";
-import { runProcess } from "./runtime.ts";
+import { atomicWrite } from "./files.ts";
+import { runProcess, sha256Hex } from "./runtime.ts";
 import { isServiceProcess, serviceRuns } from "./service.ts";
 import { routeHere, selfCommand } from "./setup.ts";
 import { CONFIG_DIR, liveOnly, type Store } from "./store.ts";
@@ -45,19 +46,12 @@ export async function installLatest(target: string, current = packageInfo.versio
     .map((line) => line.split(/\s+/))
     .find(([, name]) => name === asset)?.[0];
   if (expected?.length !== 64) throw new UpdateError(`${tag} has no checksum for ${asset}`);
-  if (new Bun.CryptoHasher("sha256").update(binary).digest("hex") !== expected) {
+  if (sha256Hex(binary) !== expected) {
     throw new UpdateError("checksum verification failed; nothing was changed");
   }
 
   // Rename over the old file: the running daemon keeps its copy until it restarts.
-  const temp = join(dirname(target), `.agentgate-update.${crypto.randomUUID()}`);
-  try {
-    await Bun.write(temp, binary);
-    chmodSync(temp, 0o755);
-    renameSync(temp, target);
-  } finally {
-    rmSync(temp, { force: true });
-  }
+  atomicWrite(target, binary, 0o755);
   return tag.replace(/^v/, "");
 }
 

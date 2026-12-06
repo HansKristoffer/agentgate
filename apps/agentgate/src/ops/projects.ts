@@ -7,7 +7,6 @@ import {
   type ToolPreview,
 } from "@agentgate/protocol";
 import { realpath } from "node:fs/promises";
-import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, relative, resolve } from "node:path";
 import { z } from "zod";
 import {
@@ -31,6 +30,7 @@ import { runProcess } from "../runtime.ts";
 import type { Store } from "../store.ts";
 import { asUserError, controlOp, onOff, UserError } from "./registry.ts";
 import { toolList } from "./servers.ts";
+import { expandHome } from "../files.ts";
 
 /** The projects family's control operations: projects, their env files and virtual projects' endpoints. */
 
@@ -281,7 +281,7 @@ controlOp({
   loopbackOnly: true,
   async run({ dir }, { s, daemon }) {
     const { skills } = needsDaemon(daemon);
-    const folder = dir.replace(/^~(?=$|\/)/, homedir());
+    const folder = expandHome(dir);
     const found = await scanRepos(folder).catch(() => {
       throw new UserError(`Cannot read the folder ${folder}`);
     });

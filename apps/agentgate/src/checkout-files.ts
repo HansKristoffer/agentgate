@@ -1,14 +1,10 @@
 import {
-  closeSync,
   existsSync,
-  fsyncSync,
   lstatSync,
   mkdirSync,
-  openSync,
   readdirSync,
   readFileSync,
   realpathSync,
-  renameSync,
   rmSync,
   watch,
   writeFileSync,
@@ -24,7 +20,8 @@ import { worktrees } from "./handoff/code.ts";
 import { defineLocal } from "./local-state.ts";
 import { canonicalProject } from "./mcp/gateway.ts";
 import { CONFIG_DIR, DEV, nodesBelow, sqliteDetail, timerSync, type Store, type Stored } from "./store.ts";
-import { runProcess } from "./runtime.ts";
+import { atomicWrite } from "./files.ts";
+import { runProcess, sha256Hex } from "./runtime.ts";
 import { checkoutTrees, registeredCheckouts } from "./skill-links.ts";
 
 /** Checkout files (docs/internals/checkout-files.md): buncargo's per-machine file store of a repository's gitignored
@@ -40,7 +37,6 @@ const LOCK_STALE = 30_000;
 /** The most one env file may hold, as `files add` and `files set` refuse more. */
 const MAX_FILE_BYTES = 1024 * 1024;
 
-const sha256 = (data: Uint8Array | string) => new Bun.CryptoHasher("sha256").update(data).digest("hex");
 const iso = (ms: number) => new Date(ms).toISOString();
 
 async function git(cwd: string, ...args: string[]) {
@@ -68,7 +64,7 @@ export async function checkoutKey(cwd: string): Promise<string> {
   const origin = repoKey((await git(cwd, "remote", "get-url", "origin")) ?? "");
   if (origin) return origin;
   const common = (await git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir")) ?? "";
-  return `local/${sha256(realpathSync(common)).slice(0, 16)}`;
+  return `local/${sha256Hex(realpathSync(common)).slice(0, 16)}`;
 }
 
 /** Projects are GitHub `owner/repo`; only github.com stores sync. */
@@ -119,7 +115,7 @@ export function readStore(dir: string) {
       continue;
     }
     const data = regularFile(join(dir, "data", path));
-    if (!data || sha256(data) !== hash) {
+    if (!data || sha256Hex(data) !== hash) {
       pending = true;
       continue;
     }
@@ -167,25 +163,6 @@ function stale(lock: string, now: number) {
   }
 }
 
-/** Temp file and rename in the same directory, as the contract writes. */
-function replace(file: string, data: Uint8Array | string) {
-  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-  const temp = `${file}.${crypto.randomUUID()}.tmp`;
-  const fd = openSync(temp, "wx", 0o600);
-  try {
-    writeFileSync(fd, data);
-    fsyncSync(fd);
-  } finally {
-    closeSync(fd);
-  }
-  try {
-    renameSync(temp, file);
-  } catch (e) {
-    rmSync(temp, { force: true });
-    throw e;
-  }
-}
-
 /** Write and remove files under the lock: data first, then the manifest, then removed data files. Other entries, machine
  * ones included, stay as they are. */
 export function writeStore(
@@ -206,11 +183,11 @@ export function writeStore(
 
     for (const f of put) {
       if (!safePath(f.path)) throw new Error(`unsafe checkout file path ${f.path}`);
-      replace(join(dir, "data", f.path), f.data);
-      manifest.files[f.path] = { sha256: sha256(f.data), updatedAt: f.updatedAt, machine: false };
+      atomicWrite(join(dir, "data", f.path), f.data);
+      manifest.files[f.path] = { sha256: sha256Hex(f.data), updatedAt: f.updatedAt, machine: false };
     }
     for (const path of remove) delete manifest.files[path];
-    replace(join(dir, "manifest.json"), JSON.stringify(manifest, null, 2) + "\n");
+    atomicWrite(join(dir, "manifest.json"), JSON.stringify(manifest, null, 2) + "\n");
     for (const path of remove) {
       if (safePath(path)) rmSync(join(dir, "data", path), { force: true });
     }
@@ -220,7 +197,7 @@ export function writeStore(
 }
 
 const time = (f: CheckoutFile) => Date.parse(f.updatedAt);
-const digest = (f: CheckoutFile) => (f.deleted ? "" : sha256(Buffer.from(f.data ?? "", "base64")));
+const digest = (f: CheckoutFile) => (f.deleted ? "" : sha256Hex(Buffer.from(f.data ?? "", "base64")));
 const same = (a: readonly CheckoutFile[], b: readonly CheckoutFile[]) => {
   const plain = (fs: readonly CheckoutFile[]) =>
     JSON.stringify(
@@ -598,7 +575,7 @@ export async function localEdits(root: string, cwd: string, listed: readonly str
   return listed.filter((path) => {
     const data = safePath(path) ? regularFile(join(cwd, path)) : undefined;
     const entry = store.files.get(path);
-    return data && !entry?.machine && entry?.sha256 !== sha256(data);
+    return data && !entry?.machine && entry?.sha256 !== sha256Hex(data);
   });
 }
 
@@ -617,7 +594,7 @@ export function placeEdit(root: string | undefined, key: string, cwd: string, pa
   if (st) {
     const current = readFileSync(target);
     if (current.equals(data)) return true;
-    const editedHere = !root || readStore(join(root, key)).files.get(path)?.sha256 !== sha256(current);
+    const editedHere = !root || readStore(join(root, key)).files.get(path)?.sha256 !== sha256Hex(current);
     if (editedHere) return false;
   }
   mkdirSync(dirname(target), { recursive: true });
@@ -704,7 +681,7 @@ export function fileContent(s: Store, root: string, project: string, path: strin
   try {
     return {
       content: new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(f?.data ?? new Uint8Array()),
-      sha256: f?.sha256 ?? sha256(""),
+      sha256: f?.sha256 ?? sha256Hex(""),
     };
   } catch {
     throw new Error(`${path} is not text, so it cannot be edited here`);
@@ -749,7 +726,7 @@ export async function setFileContent(
   expected?: string,
 ) {
   const { project: id, key, f } = storeFile(s, root, project, path);
-  if (expected !== undefined && expected !== (f?.sha256 ?? sha256(""))) {
+  if (expected !== undefined && expected !== (f?.sha256 ?? sha256Hex(""))) {
     throw new Error(`${path} changed since you opened it; open it again to see the new version`);
   }
   const old = oldNodesError(s);

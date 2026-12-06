@@ -13,7 +13,7 @@ import { getErrorMessage } from "hanzio";
 import { homedir } from "node:os";
 import { dirname, join, sep } from "node:path";
 import { z } from "zod";
-import { atomicWrite } from "./files.ts";
+import { atomicWrite, readJsonFile } from "./files.ts";
 import { claudeJsonIn, readClaudeLogin } from "./claude-local.ts";
 import { CONFIG_DIR, liveOnly, LOCAL_URL, PORT, type Store } from "./store.ts";
 
@@ -174,7 +174,6 @@ export function codexConfig(existing = "", command = selfCommand(), env = agentE
 const object = z.record(z.string(), z.unknown());
 /** The keys of a Claude Code or Cursor JSON config that agentgate edits; every other key is written back as it was. */
 const configFile = z.looseObject({ mcpServers: object.optional(), env: object.optional() });
-const readJsonFile = (file: string): unknown => (existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : {});
 const json = (file: string) => {
   const parsed = configFile.safeParse(readJsonFile(file));
   if (parsed.success) return parsed.data;

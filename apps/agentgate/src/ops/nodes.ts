@@ -1,4 +1,3 @@
-import { homedir } from "node:os";
 import { isAbsolute, resolve } from "node:path";
 import { machineHealthSchema, type MachineHealth } from "@agentgate/protocol";
 import { getErrorMessage } from "hanzio";
@@ -28,6 +27,7 @@ import type { Store } from "../store.ts";
 import { join, pairCode, peers, tailscale, unpair } from "../sync.ts";
 import { nodeUpdate, routeNode, updateTracked } from "../update.ts";
 import { asUserError, controlOp, onOff, parseWords, UserError } from "./registry.ts";
+import { expandHome } from "../files.ts";
 
 /** The machines family's control operations: pairing, the relay, and what one machine changes on another. */
 
@@ -490,7 +490,7 @@ controlOp({
       }
     }
     for (const [id, dir] of dirs) {
-      if (dir) handoffDirs.set(s, id, resolve(dir.replace(/^~(?=\/|$)/, homedir())));
+      if (dir) handoffDirs.set(s, id, resolve(expandHome(dir)));
     }
 
     // Loaded on use, not imported at the top: daemon.ts imports this file.

@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
 import { type Credentials, InvalidGrant, pkce, type Tokens } from "../credentials.ts";
-import { fetchHeaders, sleep, readText, readJson, fetchJson as fetchJsonAt } from "../runtime.ts";
+import { fetchHeaders, sleep, readText, readJson, fetchJson as fetchJsonAt, sha256Hex } from "../runtime.ts";
 import type { Store } from "../store.ts";
 import { fetchJson } from "./http.ts";
 import { jwtClaims, toTokens, upsertAccount, type Observation, type Provider } from "./provider.ts";
@@ -198,7 +198,7 @@ async function save(s: Store, tokens: Tokens, label?: string) {
   const subject = text(me?.authId) ?? text(jwtClaims(tokens.accessToken).sub);
   if (!subject) throw new Error("Cursor login did not identify the account");
   // The same subject always gets the same id, so logging in again updates the account.
-  const id = `cursor-${new Bun.CryptoHasher("sha256").update(subject).digest("hex").slice(0, 8)}`;
+  const id = `cursor-${sha256Hex(subject).slice(0, 8)}`;
   return upsertAccount(s, "cursor", id, { label, email: text(me?.email), plan }, tokens);
 }
 

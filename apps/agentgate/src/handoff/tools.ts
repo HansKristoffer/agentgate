@@ -1,8 +1,8 @@
-import { Server, type CallToolResult, type ListToolsResult, type Tool } from "@modelcontextprotocol/server";
+import { Server, type ListToolsResult, type Tool } from "@modelcontextprotocol/server";
 import { getErrorMessage } from "hanzio";
 import { z } from "zod";
 import { BUILTIN_ALIAS } from "../mcp/gateway.ts";
-import { inProcessSource } from "../mcp/source.ts";
+import { inProcessSource, toolFail, toolText } from "../mcp/source.ts";
 import type { Handoffs } from "./jobs.ts";
 import { t3State } from "./t3.ts";
 import { MAX_AGENTS_MD, handoffTargets } from "@agentgate/protocol";
@@ -11,10 +11,7 @@ import { revision } from "../configuration.ts";
 import { agentsMdPath } from "../skill-links.ts";
 import { allNodes, requestHandoff } from "./threads.ts";
 
-const text = (value: unknown): CallToolResult => ({
-  content: [{ type: "text", text: JSON.stringify(value, null, 2) }],
-});
-const fail = (value: string): CallToolResult => ({ isError: true, content: [{ type: "text", text: value }] });
+const text = (value: unknown) => toolText(JSON.stringify(value, null, 2));
 /** What an agent is told about arguments a tool refuses: the first problem, by its field. */
 function refused(error: z.ZodError) {
   const issue = error.issues[0]!;
@@ -84,15 +81,15 @@ function handoffServer(h: Handoffs): Server {
         return text({ status: input.text ? "saved" : "removed", revision: revision(h.s, "project", "*") });
       }
       if (req.params.name === "handoff_targets") return text(handoffTargets(await allNodes(h), h.s.nodeId));
-      if (req.params.name !== "handoff_thread") return fail(`unknown tool ${req.params.name}`);
-      if (typeof args.threadId !== "string" || !args.threadId) return fail("threadId is required");
+      if (req.params.name !== "handoff_thread") return toolFail(`unknown tool ${req.params.name}`);
+      if (typeof args.threadId !== "string" || !args.threadId) return toolFail("threadId is required");
       const started = await requestHandoff(h, {
         threadId: args.threadId,
         to: typeof args.to === "string" ? args.to : undefined,
       });
       return text({ status: "started", ...started });
     } catch (e) {
-      return fail(e instanceof z.ZodError ? refused(e) : getErrorMessage(e));
+      return toolFail(e instanceof z.ZodError ? refused(e) : getErrorMessage(e));
     }
   });
   return server;

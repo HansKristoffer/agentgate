@@ -1,13 +1,12 @@
 import { ConfigurationConflict, settingsPatchSchema, type SettingsUpdateResult } from "@agentgate/protocol";
 import type { Kind, Store } from "./store.ts";
+import { sha256Hex } from "./runtime.ts";
 
 /** A record's version as clients see it. Every write and merge moves rev, node or updated_at, so the hash leaves out
  * the data: a project's carries env file contents, and status shows its revision to every client. */
 export function revision(s: Store, kind: Kind, id: string): string {
   const r = s.record(kind, id);
-  return new Bun.CryptoHasher("sha256")
-    .update(JSON.stringify(r ? [r.rev, r.node, r.updated_at, r.deleted] : null))
-    .digest("hex");
+  return sha256Hex(JSON.stringify(r ? [r.rev, r.node, r.updated_at, r.deleted] : null));
 }
 
 export function checkRevision(s: Store, kind: Kind, id: string, expected: string) {

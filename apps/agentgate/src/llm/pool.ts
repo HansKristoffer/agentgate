@@ -4,7 +4,7 @@ import { z } from "zod";
 import { type Credentials, NeedsLogin, refreshFailure } from "../credentials.ts";
 import { revision } from "../configuration.ts";
 import { defineLocal } from "../local-state.ts";
-import { BodyTooLarge, MAX_PROXY_BODY, fetchHeaders, readBody, sleep, streamBody } from "../runtime.ts";
+import { BodyTooLarge, MAX_PROXY_BODY, fetchHeaders, readBody, sleep, streamBody, sha256Hex } from "../runtime.ts";
 import { sent, type Account, type Credential, type Data, type Store, type Usage } from "../store.ts";
 import { Budget, cool, cooldowns, retryAfterMs } from "./policy.ts";
 import { PLACEHOLDER_TOKEN } from "../setup.ts";
@@ -159,7 +159,7 @@ export async function proxy(
   const own = bearer && bearer !== PLACEHOLDER_TOKEN ? bearer : undefined;
   // Affinity keys on the hash of the client's session id.
   const clientSession = provider.session?.(req.headers, json);
-  const session = clientSession && new Bun.CryptoHasher("sha256").update(clientSession).digest("hex");
+  const session = clientSession && sha256Hex(clientSession);
   const previousResponse = provider.stateful?.(json) ? String(json?.previous_response_id ?? "") : undefined;
   const requiredAccount =
     options.accountId ?? (previousResponse ? continuationAccount(s, previousResponse) : undefined);

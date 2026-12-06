@@ -1,16 +1,13 @@
-import { Server, type CallToolResult, type ListToolsResult } from "@modelcontextprotocol/server";
+import { Server, type ListToolsResult } from "@modelcontextprotocol/server";
 import { isVirtual, safePath } from "@agentgate/protocol";
 import { skillSummaries } from "../skills.ts";
 import type { Store } from "../store.ts";
-import { inProcessSource } from "./source.ts";
+import { inProcessSource, toolFail, toolText } from "./source.ts";
 
 const PAGE = 100;
 const DESCRIPTION = 1024;
 const CHUNK = 128 * 1024; // characters per read
 const LISTED_FILES = 500;
-
-const text = (value: string): CallToolResult => ({ content: [{ type: "text", text: value }] });
-const fail = (value: string): CallToolResult => ({ isError: true, content: [{ type: "text", text: value }] });
 
 /** Skill ids a project may read right now; read on every call, so an unassigned skill stops working mid-session. */
 function assigned(s: Store, project: string): string[] {
@@ -61,30 +58,30 @@ function skillsServer(s: Store, project: string): Server {
     const ids = assigned(s, project);
     if (req.params.name === "list") {
       const start = Number(args.cursor ?? 0);
-      if (!Number.isInteger(start) || start < 0) return fail("invalid cursor");
+      if (!Number.isInteger(start) || start < 0) return toolFail("invalid cursor");
       const descriptions = new Map(skillSummaries(s).map((skill) => [skill.id, skill.description]));
       const page = ids
         .slice(start, start + PAGE)
         .map((id) => ({ id, description: (descriptions.get(id) ?? "").slice(0, DESCRIPTION) }));
-      return text(
+      return toolText(
         JSON.stringify({ skills: page, ...(start + PAGE < ids.length && { nextCursor: String(start + PAGE) }) }),
       );
     }
-    if (req.params.name !== "read") return fail(`unknown tool ${req.params.name}`);
+    if (req.params.name !== "read") return toolFail(`unknown tool ${req.params.name}`);
     const id = String(args.id ?? "");
     const path = String(args.path ?? "SKILL.md");
     const offset = Number(args.offset ?? 0);
-    if (!ids.includes(id)) return fail(`no skill ${id}`);
-    if (!safePath(path)) return fail("invalid path");
-    if (!Number.isInteger(offset) || offset < 0) return fail("invalid offset");
+    if (!ids.includes(id)) return toolFail(`no skill ${id}`);
+    if (!safePath(path)) return toolFail("invalid path");
+    if (!Number.isInteger(offset) || offset < 0) return toolFail("invalid offset");
     const skill = s.get("skill", id)!;
     const file = skill.files.find((f) => f.path === path);
-    if (!file) return fail(`${id} has no file ${path}`);
+    if (!file) return toolFail(`${id} has no file ${path}`);
     let content: string;
     try {
       content = new TextDecoder("utf-8", { fatal: true }).decode(Buffer.from(file.data, "base64"));
     } catch {
-      return fail(`${path} is a binary file and can't be read as text`);
+      return toolFail(`${path} is a binary file and can't be read as text`);
     }
     let out = content.slice(offset, offset + CHUNK);
     if (offset + CHUNK < content.length)
@@ -97,7 +94,7 @@ function skillsServer(s: Store, project: string): Server {
       const more = files.length > LISTED_FILES ? `\n… and ${files.length - LISTED_FILES} more` : "";
       out += `\n\n---\nFiles in this skill (read with skills__read):\n${listed}${more}`;
     }
-    return text(out);
+    return toolText(out);
   });
   return server;
 }

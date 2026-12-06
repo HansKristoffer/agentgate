@@ -1,11 +1,11 @@
 import type { Status } from "@agentgate/protocol";
 import type { ControlOps } from "@agentgate/protocol/control";
-import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { controlOps, shownError } from "../ops/index.ts";
 import { previewLines, sourceFrom } from "../ops/skills.ts";
 import { store, type Store } from "../store.ts";
 import { die, initialized, management, noDaemon, showHelp, stringOption, type Run } from "./common.ts";
+import { expandHome } from "../files.ts";
 
 /**
  * Control operations called one after another through the running daemon, or all in this process when none answers
@@ -41,7 +41,7 @@ export const run: Run = async (_cmd, [sub, ...rest], opts) => {
   if (sub === "prepare") {
     const projects = (opts.project as string[] | undefined) ?? [];
     if (projects.length > 1) die("skills prepare accepts one --project");
-    const path = resolve((rest[0] ?? process.cwd()).replace(/^~(?=\/|$)/, homedir()));
+    const path = resolve(expandHome(rest[0] ?? process.cwd()));
     const result = await management<{ checkout?: string; errors?: { path: string; message: string }[] }>(
       "/checkout",
       "POST",

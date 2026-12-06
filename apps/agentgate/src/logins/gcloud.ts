@@ -6,6 +6,7 @@ import { atomicWrite } from "../files.ts";
 import type { Store } from "../store.ts";
 import { fileText, googleEmail, host, realHome } from "./host.ts";
 import { defineLogin } from "./kind.ts";
+import { outputLine } from "../runtime.ts";
 
 /**
  * gcloud's application-default credentials, which Google's client libraries and `gcloud auth application-default
@@ -122,7 +123,7 @@ export const gcloud = defineLogin("gcloud", {
     if (!login) throw new Error("install the Google Cloud CLI (gcloud) to sign in");
     if (!login.ok) {
       // gcloud's errors name the step that failed, never a token.
-      const last = printed.trim().split("\n").at(-1)?.trim().slice(0, 200);
+      const last = outputLine(printed, { cap: 200 });
       throw new Error(last ? `the gcloud login did not finish: ${last}` : "the gcloud login did not finish");
     }
     return undefined;

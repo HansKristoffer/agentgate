@@ -1,6 +1,5 @@
 import { modelPolicySchema, providerSchema } from "@agentgate/protocol";
 import { readFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { z } from "zod";
 import { cancelLocalClaudeLogin, finishLocalClaudeLogin, startLocalClaudeLogin } from "../claude-local.ts";
@@ -14,6 +13,7 @@ import { resetRouting } from "../llm/routing.ts";
 import { setAccount } from "../operations.ts";
 import type { Account, Store } from "../store.ts";
 import { asUserError, controlOp, parseWords, UserError } from "./registry.ts";
+import { expandHome } from "../files.ts";
 
 /** The accounts family's control operations. */
 
@@ -240,7 +240,7 @@ controlOp({
   needs: "store",
   loopbackOnly: true,
   async run({ provider, dir, label }, { s }) {
-    const from = dir.replace(/^~(?=$|\/)/, homedir());
+    const from = expandHome(dir);
     return { id: await asUserError(() => providerLogins[provider].importFrom(s, from, label)) };
   },
   terminal: {

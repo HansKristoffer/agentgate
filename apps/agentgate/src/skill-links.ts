@@ -39,6 +39,7 @@ import { defineLocal } from "./local-state.ts";
 import { UserError } from "./ops/registry.ts";
 import { agentsMd, setAgentsMd } from "./agents-md.ts";
 import { atomicWrite } from "./files.ts";
+import { sha256Hex } from "./runtime.ts";
 
 export const SKILLS_DIR = join(CONFIG_DIR, "skills");
 const EXCLUDE_HEADER = "# agentgate skills (symlinks into ~/.config/agentgate/skills)";
@@ -151,7 +152,6 @@ export function globalSkillDirs(
 
 /** Where a node keeps the global AGENTS.md, next to its skills: the file to open in an editor. */
 export const agentsMdPath = (root = SKILLS_DIR) => join(dirname(root), "AGENTS.md");
-const digest = (text: string) => new Bun.CryptoHasher("sha256").update(text).digest("hex");
 
 // What `/status` shows about skills on this node.
 const healthLocal = defineLocal("skillHealth", statusSchema.shape.skillHealth, { topic: "status" });
@@ -409,7 +409,7 @@ export class SkillLinks {
                 path: f.path,
                 size: bytes.length,
                 executable: !!f.executable,
-                digest: new Bun.CryptoHasher("sha256").update(bytes).digest("hex"),
+                digest: sha256Hex(bytes),
               };
             }),
           };
@@ -425,7 +425,7 @@ export class SkillLinks {
 
               // The digest is only read again when the file was touched since the last pass.
               const touched = f.mtime !== st.mtimeMs;
-              if (touched && new Bun.CryptoHasher("sha256").update(readFileSync(path)).digest("hex") !== f.digest) {
+              if (touched && sha256Hex(readFileSync(path)) !== f.digest) {
                 return false;
               }
               f.mtime = st.mtimeMs;
@@ -684,14 +684,14 @@ export class SkillLinks {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
     let text = stored;
-    if (disk !== undefined && disk !== stored && digest(disk) !== synced) {
+    if (disk !== undefined && disk !== stored && sha256Hex(disk) !== synced) {
       setAgentsMd(this.s, disk);
       text = disk;
     } else if (disk !== stored) {
       atomicWrite(file, stored);
     }
 
-    if (digest(text) !== synced) agentsSyncedLocal.set(this.s, undefined, digest(text));
+    if (sha256Hex(text) !== synced) agentsSyncedLocal.set(this.s, undefined, sha256Hex(text));
   }
 
   /** Editors save by renaming a new file over the old one, so the folder is watched rather than the file. */

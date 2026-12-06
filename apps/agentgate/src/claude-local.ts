@@ -1,11 +1,10 @@
-import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { localClaudeLoginSchema } from "@agentgate/protocol";
 import { z } from "zod";
 import { defineLocal } from "./local-state.ts";
-import { keychainPassword, killGroup } from "./runtime.ts";
+import { keychainPassword, killGroup, sha256Hex } from "./runtime.ts";
 import { DEV, liveOnly, type Store } from "./store.ts";
 
 const credentials = z.object({
@@ -23,7 +22,7 @@ export const claudeJsonIn = (dir: string, home = homedir()) =>
 /** Claude Code's Keychain items for a config dir: suffixed with a short hash of the dir, then the plain name the
  * primary dir uses. */
 export const keychainNames = (dir: string) => [
-  `Claude Code-credentials-${createHash("sha256").update(dir).digest("hex").slice(0, 8)}`,
+  `Claude Code-credentials-${sha256Hex(dir).slice(0, 8)}`,
   "Claude Code-credentials",
 ];
 
