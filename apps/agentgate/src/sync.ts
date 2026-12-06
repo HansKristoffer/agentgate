@@ -5,7 +5,7 @@ import { z } from "zod";
 import { PEER_TOPICS, type Changes, type PeerTopic } from "./changes.ts";
 import { defineLocal } from "./local-state.ts";
 import { MAX_BODY, fetchHeaders, readBody, runProcess, readJson, fetchJson } from "./runtime.ts";
-import { isRetired, parseEnvelope, PORT, type Rec, type Store } from "./store.ts";
+import { parseEnvelope, PORT, type Store } from "./store.ts";
 
 export const PULL_INTERVAL = 15_000;
 // 4: byte-bounded pages with explicit continuation, plus validated skill bundles.
@@ -32,7 +32,6 @@ const joinInput = z.object({
   url: peerUrl,
   protocol: z.literal(SYNC_PROTOCOL),
 });
-const retiredSeq = z.object({ seq: z.number().int().nonnegative() });
 const batchSchema = z.object({
   protocol: z.literal(SYNC_PROTOCOL),
   records: z.array(z.unknown()).max(100000),
@@ -180,11 +179,8 @@ async function doPull(s: Store, requested: Peer): Promise<number> {
         maxBytes: 16 * 1024 * 1024,
       }),
     );
-    // Only the envelope here: `merge` parses a record's data once it knows the record wins. A kind the factory wrote
-    // (an older peer still sends them) keeps its place in the sequence but is never merged.
-    const records: (Rec | { seq: number; retired: true })[] = body.records.map((r) =>
-      isRetired(r) ? { seq: retiredSeq.parse(r).seq, retired: true } : parseEnvelope(r),
-    );
+    // Only the envelope here: `merge` parses a record's data once it knows the record wins.
+    const records = body.records.map(parseEnvelope);
     // Records must climb from the cursor to the page's seq, and a page that says more must end on that seq.
     const outOfOrder = records.some(
       (r, index) => r.seq === undefined || r.seq > body.seq || r.seq <= (index ? records[index - 1]!.seq! : p.cursor),
@@ -200,7 +196,6 @@ async function doPull(s: Store, requested: Peer): Promise<number> {
       }
       let taken = 0;
       for (const r of records) {
-        if ("retired" in r) continue;
         try {
           if (s.merge(r)) taken++;
         } catch {

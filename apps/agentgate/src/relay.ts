@@ -243,16 +243,6 @@ const rotation = defineLocal("relay:rotation", z.object({ invite: z.string(), st
 const rotatedAt = defineLocal("relay:rotatedAt", z.string(), { topic: "status" });
 export const serviceKey = (s: Store) => process.env.AGENTGATE_RELAY_KEY || s.local("relay:serviceKey") || undefined;
 
-function tables(s: Store) {
-  s.db.run(
-    "create table if not exists relay_counters (grp text not null, generation text not null, node text not null, key text not null, counter integer not null, primary key (grp, generation, node, key))",
-  );
-  // At most one unacknowledged chunk per group: its exact request body, resent byte for byte.
-  s.db.run(
-    "create table if not exists relay_pending (grp text primary key, generation text not null, checkpoint integer not null, body text not null)",
-  );
-}
-
 const counter = (s: Store, grp: string, gen: string, node: string, key: string) =>
   s.db
     .query<{ counter: number }, [string, string, string, string]>(
@@ -292,7 +282,6 @@ const runtimes = new WeakMap<Store, Runtime>();
 function rt(s: Store): Runtime {
   let r = runtimes.get(s);
   if (!r) {
-    tables(s);
     runtimes.set(
       s,
       (r = {

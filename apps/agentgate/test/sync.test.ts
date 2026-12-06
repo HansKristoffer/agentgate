@@ -290,53 +290,19 @@ test("a continuation page cannot skip records by advertising a higher sequence",
   }
 });
 
-test("a pull takes what follows the factory's records an older peer still sends, and drops them", async () => {
-  const s = node("receiver");
-  const record = (kind: string, id: string, seq: number, data: object) => ({
-    kind,
-    id,
-    rev: 1,
-    node: "sender",
-    updated_at: 1,
-    deleted: 0,
-    seq,
-    data: JSON.stringify(data),
-  });
-  const server = Bun.serve({
-    port: 0,
-    fetch: () =>
-      Response.json({
-        protocol: SYNC_PROTOCOL,
-        seq: 3,
-        records: [
-          record("secret", "GITHUB_TOKEN", 1, { name: "GITHUB_TOKEN", value: "x" }),
-          record("account", "a", 2, { id: "a", provider: "claude", label: "a" }),
-          record("factoryFolder", "folder", 3, { files: {} }),
-        ],
-      }),
-  });
-  try {
-    s.db.run("insert into peers values ('sender', ?, 'token', 0, null)", [`http://127.0.0.1:${server.port}`]);
-    await pullPeer(s, peers(s)[0]!);
-    expect(s.get("account", "a")).toBeDefined();
-    expect(peers(s)[0]!.cursor).toBe(3);
-    expect(s.db.query("select kind from records").all()).toEqual([{ kind: "account" }]);
-  } finally {
-    server.stop(true);
-    s.close();
-  }
-});
-
-test("a store drops what the factory left in it when it opens", () => {
+test("a store drops what older versions left in it when it opens", () => {
   const path = join(tmp(), "agentgate.db");
   const old = new Store(path);
   old.db.run("create table factory_items (id text primary key)");
+  old.db.run("create table request_log (at integer)");
   old.db.run("insert into records values ('secret', 'GITHUB_TOKEN', 1, 'n', 1, 0, '{}', 1)");
   old.db.run("insert into local values ('factory:paused', '1'), ('node', 'n')");
   old.close();
 
   const s = new Store(path);
-  expect(s.db.query("select name from sqlite_master where name like 'factory_%'").all()).toEqual([]);
+  expect(
+    s.db.query("select name from sqlite_master where name like 'factory_%' or name = 'request_log'").all(),
+  ).toEqual([]);
   expect(s.db.query("select kind from records").all()).toEqual([]);
   expect(s.db.query("select key from local").all()).toEqual([{ key: "node" }]);
   s.close();

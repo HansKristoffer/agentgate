@@ -254,18 +254,8 @@ const HOUR = 3600000;
 /** The rows of every `tokens` record, kept in a node-local table so a read is an indexed sum rather than a parse of
  * every record's JSON. Records arrive through sync, the relay, backups and the CLI's own connection, so instead of
  * hooking each, a read first replaces the rows of the records written since the last one, by `seq`. Never synced or
- * backed up: the records are the source, and a store without the table refills it from them. */
-const tokenTables = new WeakSet<Store>();
+ * backed up: the records are the source. */
 function refreshTokenRecords(s: Store) {
-  if (!tokenTables.has(s)) {
-    s.db.run(
-      "create table if not exists token_records (record text not null, node text not null, hour integer not null, provider text not null, model text not null, account text not null, input integer not null, output integer not null, cache_read integer not null, cache_write integer not null, primary key (hour, record, provider, model, account)) without rowid",
-    );
-    s.db.run("create index if not exists token_records_record on token_records(record)");
-    // Cursor's few rows are read apart from the rest, to count each account's hour once.
-    s.db.run("create index if not exists token_records_cursor on token_records(hour) where provider = 'cursor'");
-    tokenTables.add(s);
-  }
   const from = Number(s.local("tokens:table") ?? 0);
   if (!s.db.query("select 1 from records where seq > ? and kind = 'tokens' limit 1").get(from)) return;
   s.transaction(() => {

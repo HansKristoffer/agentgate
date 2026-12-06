@@ -16,9 +16,8 @@ export function scrubDevStore(s: Store) {
     s.db.run(`delete from records where kind in (${SECRET_KINDS.map(() => "?").join(", ")})`, SECRET_KINDS);
     s.db.run("delete from peers");
     s.db.run("delete from local");
-    // Node-local tables the daemon creates when it needs them. A handoff in flight on the live machine would
-    // otherwise resume in the dev daemon on start.
-    for (const table of ["relay_counters", "relay_pending", "handoffs"]) s.db.run(`drop table if exists ${table}`);
+    // Node-local tables. A handoff in flight on the live machine would otherwise resume in the dev daemon on start.
+    for (const table of ["relay_counters", "relay_pending", "handoffs"]) s.db.run(`delete from ${table}`);
 
     for (const row of s.db.query("select id, data from records where kind = 'mcp' and deleted = 0").all() as {
       id: string;

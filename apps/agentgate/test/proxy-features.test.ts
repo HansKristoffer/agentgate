@@ -1,7 +1,4 @@
 import { afterEach, expect, jest, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { accountPatchSchema, aliasesSchema, settingsPatchSchema } from "@agentgate/protocol";
 import { patchSettings, revision } from "../src/configuration.ts";
 import { Credentials } from "../src/credentials.ts";
@@ -792,11 +789,8 @@ test("verification reports capabilities, partial failures, and errors inside an 
   expect(batch.map((r) => r.ok)).toEqual([true, false]);
 });
 
-test("migration drops obsolete relay upload chunks and backup v4 preserves policy", () => {
-  const dir = mkdtempSync(join(tmpdir(), "agentgate-policy-migration-"));
-  cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
-  const path = join(dir, "db");
-  let s = new Store(path);
+test("backup v4 preserves policy", () => {
+  const s = new Store(":memory:");
   s.put("account", "a", {
     id: "a",
     provider: "claude",
@@ -804,17 +798,7 @@ test("migration drops obsolete relay upload chunks and backup v4 preserves polic
     policy: { retryLimit: 0, excludeModels: ["opus"] },
   });
   s.put("setting", "settings", { sessionAffinity: true });
-  s.setLocal("relay:pushed", "123");
-  s.setLocal("relay:x:pushed", "123");
-  s.db.run("create table relay_pending(grp text primary key,generation text,checkpoint integer,body text)");
-  s.db.run("insert into relay_pending values('old','generation',123,'obsolete')");
-  s.db.run("pragma user_version = 1");
-  s.close();
-  s = new Store(path);
   try {
-    expect(s.local("relay:pushed")).toBeUndefined();
-    expect(s.local("relay:x:pushed")).toBeUndefined();
-    expect(s.db.query("select * from relay_pending").all()).toEqual([]);
     const backup = exportBackup(s);
     expect(backup.agentgate).toBe(4);
     const restored = new Store(":memory:");

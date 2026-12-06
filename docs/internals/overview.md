@@ -81,8 +81,8 @@ Nodes upgrade independently, so a new field or kind must not break a node on the
   (`packages/protocol`) incompatible app and daemon pairs, and `RELAY_PROTOCOL` incompatible relay
   payloads. The sync version also travels inside the encrypted relay payload, so older nodes skip
   newer entries instead of stripping their fields.
-- A store migration that changes the record payload format must clear `relay:*pushed` keys and
-  `relay_pending` so the relay copy is republished (migration 2 in `store.ts`).
+- A change to the record payload format must clear the `relay:pushed` and `relay:rot:pushed` keys
+  and `relay_pending` when the store opens, so each node republishes its relay copy.
 
 ## Credential refresh
 

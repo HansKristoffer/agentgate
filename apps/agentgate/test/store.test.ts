@@ -90,6 +90,7 @@ test("a backup from before the factory was removed restores without the factory'
       { kind: "account", id: "a", data: { id: "a", provider: "claude", label: "a" } },
       { kind: "secret", id: "GITHUB_TOKEN", data: { name: "GITHUB_TOKEN", value: "x" } },
       { kind: "factoryFolder", id: "folder", data: { files: {} } },
+      { kind: "skill", id: "factory-triage", data: { id: "factory-triage", source: "factory:folder" } },
     ],
   });
   expect(s.get("account", "a")).toBeDefined();
@@ -126,25 +127,32 @@ test("restore validates every record before applying and preserves sequence on f
   s.close();
 });
 
-test("legacy MCP tokens migrate separately once and full backups round trip", () => {
+test("an old backup's MCP tokens restore as their own credential, and full backups round trip", () => {
   const dir = mkdtempSync(join(tmpdir(), "agentgate-migrate-")),
     path = join(dir, "db");
   let s = new Store(path);
   s.setLocal("node", "n");
-  s.put("mcp", "m", {
-    id: "m",
-    template: "custom-http",
-    transport: "http",
-    url: "https://x/mcp",
-    oauth: { tokens: { access_token: "access", refresh_token: "refresh", token_type: "Bearer" } },
+  importBackup(s, {
+    agentgate: 1,
+    records: [
+      {
+        kind: "mcp",
+        id: "m",
+        data: {
+          id: "m",
+          template: "custom-http",
+          transport: "http",
+          url: "https://x/mcp",
+          oauth: { tokens: { access_token: "access", refresh_token: "refresh", token_type: "Bearer" } },
+        },
+      },
+    ],
   });
-  s.db.run("pragma user_version = 0");
-  s.close();
-  s = new Store(path);
   expect(s.get("mcp", "m")?.oauth).toBeUndefined();
   expect(s.get("mcpCredential", "m")?.holder).toBe("n");
   const seq = s.seq();
   s.close();
+  // Opening a store writes no records.
   s = new Store(path);
   expect(s.seq()).toBe(seq);
   const restored = new Store(":memory:");

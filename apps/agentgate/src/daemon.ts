@@ -375,8 +375,6 @@ export async function serve(
       version: packageInfo.version,
     });
   }
-  // Skills the software factory installed from its folder: since it was removed, nothing updates them.
-  for (const skill of s.list("skill")) if (skill.source?.startsWith("factory:")) s.del("skill", skill.id);
 
   let tailnet: ReturnType<typeof listen> | undefined;
   let address: string | undefined;
