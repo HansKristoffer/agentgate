@@ -1,13 +1,14 @@
 import { existsSync, readFileSync } from "node:fs";
-import { clamp, isRecord, safeJsonParse } from "hanzio";
+import { clamp, safeJsonParse } from "hanzio";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
 import { type Credentials, InvalidGrant, pkce, type Tokens } from "../credentials.ts";
-import { fetchHeaders, readBody, sleep } from "../runtime.ts";
+import { fetchHeaders, sleep, readText, readJson, fetchJson as fetchJsonAt, sha256Hex } from "../runtime.ts";
 import type { Store } from "../store.ts";
 import { fetchJson } from "./http.ts";
-import { jwtClaims, toTokens, upsertAccount, type Observation, type Provider } from "./provider.ts";
+import { jwtClaims, record, text, toTokens, upsertAccount, type Observation, type Provider } from "./provider.ts";
+import { addHour, type Hours } from "./token-history.ts";
 
 // Undocumented upstream details from the Cursor CLI and IDE bundles, kept in one place. Mutable so tests can point them at fakes.
 export const CURSOR = {
@@ -51,9 +52,6 @@ function dashboard(method: string, accessToken: string, signal: AbortSignal) {
   return connect(`/aiserver.v1.DashboardService/${method}`, accessToken, signal);
 }
 
-const text = (value: unknown) => (typeof value === "string" && value ? value : undefined);
-const record = (value: unknown) => (isRecord(value) ? value : undefined);
-
 /** Model ids from `GetUsableModels`. Display-only rows are skipped. */
 export function parseModels(payload: unknown): string[] {
   const models = record(payload)?.models;
@@ -65,7 +63,7 @@ export function parseModels(payload: unknown): string[] {
 }
 
 /** The model a Cursor request asked for: the probe's `modelName`, or the agent run's model details. */
-export function requestedModel(body: Record<string, unknown> | undefined): string | undefined {
+function requestedModel(body: Record<string, unknown> | undefined): string | undefined {
   if (!body) return undefined;
   return (
     text(body.modelName) ??
@@ -76,7 +74,7 @@ export function requestedModel(body: Record<string, unknown> | undefined): strin
 }
 
 /** Put a resolved alias back into the same field `requestedModel` read. */
-export function rewriteModel(body: Record<string, unknown>, model: string): Record<string, unknown> {
+function rewriteModel(body: Record<string, unknown>, model: string): Record<string, unknown> {
   if (text(body.modelName)) return { ...body, modelName: model };
   const details = record(body.modelDetails);
   if (details && text(details.modelId)) return { ...body, modelDetails: { ...details, modelId: model } };
@@ -135,13 +133,14 @@ export const cursor: Provider = {
   classify429: () => "rate",
 
   async refresh(refreshToken) {
+    const deadline = AbortSignal.timeout(30_000);
     const res = await fetch(`${CURSOR.api}/oauth/token`, {
       method: "POST",
       headers: { "content-type": "application/json", accept: "application/json" },
       body: JSON.stringify({ grant_type: "refresh_token", client_id: CURSOR.clientId, refresh_token: refreshToken }),
-      signal: AbortSignal.timeout(30_000),
+      signal: deadline,
     });
-    const raw = new TextDecoder().decode(await readBody(res.body, 1024 * 1024, AbortSignal.timeout(30_000)));
+    const raw = await readText(res.body, 1024 * 1024, deadline);
     const body = safeJsonParse<{ access_token?: unknown; shouldLogout?: unknown }>(raw).data ?? {};
     if (body.shouldLogout === true) throw new InvalidGrant("Cursor ended this login");
     if (!res.ok || typeof body.access_token !== "string" || !body.access_token)
@@ -175,9 +174,7 @@ export async function finish(
       10000,
     );
     if (res.ok) {
-      const poll = pollResponse.parse(
-        JSON.parse(new TextDecoder().decode(await readBody(res.body, 64 * 1024, signal))),
-      );
+      const poll = pollResponse.parse(await readJson(res.body, 64 * 1024, signal));
       return save(s, toTokens(poll.accessToken, poll.refreshToken), label);
     }
     await res.body?.cancel();
@@ -199,7 +196,7 @@ async function save(s: Store, tokens: Tokens, label?: string) {
   const subject = text(me?.authId) ?? text(jwtClaims(tokens.accessToken).sub);
   if (!subject) throw new Error("Cursor login did not identify the account");
   // The same subject always gets the same id, so logging in again updates the account.
-  const id = `cursor-${new Bun.CryptoHasher("sha256").update(subject).digest("hex").slice(0, 8)}`;
+  const id = `cursor-${sha256Hex(subject).slice(0, 8)}`;
   return upsertAccount(s, "cursor", id, { label, email: text(me?.email), plan }, tokens);
 }
 
@@ -242,10 +239,6 @@ const DAY = 86400_000;
 const TOKENS_EVERY = 15 * 60_000;
 const LATE = 7 * 86400_000;
 
-type Hourly = Map<
-  string,
-  { hour: number; model: string; input: number; output: number; cacheRead: number; cacheWrite: number }
->;
 // Token counts are non-negative safe integers; anything else means Cursor changed its format.
 const count = (value: unknown) => {
   if (value === undefined || value === null) return 0;
@@ -255,38 +248,17 @@ const count = (value: unknown) => {
 };
 // Connect JSON sends int64 as a decimal string.
 const whole = (value: unknown) => count(typeof value === "string" && /^\d+$/.test(value) ? Number(value) : value);
-const includedKind = (kind: unknown) => {
-  const name =
-    typeof kind === "number"
-      ? { 3: "INCLUDED_IN_PRO", 4: "INCLUDED_IN_BUSINESS", 8: "INCLUDED_IN_PRO_PLUS", 9: "INCLUDED_IN_ULTRA" }[kind]
-      : typeof kind === "string"
-        ? kind.replace(/^USAGE_EVENT_KIND_/, "")
-        : undefined;
-  return (
-    name === "INCLUDED_IN_PRO" ||
-    name === "INCLUDED_IN_BUSINESS" ||
-    name === "INCLUDED_IN_PRO_PLUS" ||
-    name === "INCLUDED_IN_ULTRA"
-  );
+/** The usage-event kinds of a plan's included allowance, by enum number and by name. */
+const INCLUDED_KINDS: Record<number, string> = {
+  3: "INCLUDED_IN_PRO",
+  4: "INCLUDED_IN_BUSINESS",
+  8: "INCLUDED_IN_PRO_PLUS",
+  9: "INCLUDED_IN_ULTRA",
 };
-
-function addTokens(
-  hours: Hourly,
-  hour: number,
-  model: string,
-  input: number,
-  output: number,
-  cacheRead: number,
-  cacheWrite: number,
-) {
-  const key = `${hour}:${model}`;
-  const sum = hours.get(key) ?? { hour, model, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
-  sum.input += input;
-  sum.output += output;
-  sum.cacheRead += cacheRead;
-  sum.cacheWrite += cacheWrite;
-  hours.set(key, sum);
-}
+const includedKind = (kind: unknown) =>
+  typeof kind === "number"
+    ? kind in INCLUDED_KINDS
+    : typeof kind === "string" && Object.values(INCLUDED_KINDS).includes(kind.replace(/^USAGE_EVENT_KIND_/, ""));
 
 /** Tokens in the included allowance, per model per day. The usage-event list often omits them: included calls have no per-request breakdown, while the API pool does. */
 async function includedSpend(accessToken: string, since: number, until: number, signal: AbortSignal) {
@@ -311,31 +283,23 @@ async function includedSpend(accessToken: string, since: number, until: number, 
 /** Hourly token totals per model between `since` and `until`, from the usage history Cursor's dashboard shows.
  * That endpoint takes the session cookie the website sets, built from the same access token. Included-pool
  * tokens come from the daily spend series and are added on top of the per-request API pool. */
-async function usageHistory(accessToken: string, since: number, until: number, signal: AbortSignal): Promise<Hourly> {
+async function usageHistory(accessToken: string, since: number, until: number, signal: AbortSignal): Promise<Hours> {
   const userId = (text(jwtClaims(accessToken).sub) ?? "").split("|").at(-1);
   if (!userId || !/^[\w-]+$/.test(userId)) throw new Error("Cursor login did not identify the account");
   const cookie = `WorkosCursorSessionToken=${encodeURIComponent(`${userId}::${accessToken}`)}`;
-  const hours: Hourly = new Map();
+  const hours: Hours = new Map();
   const included = new Map<string, number>();
   let page = 1;
   // Pages are capped at 1000: a read that would need more is refused, not cut short.
   for (; page <= 1000; page++) {
-    const res = await fetchHeaders(
-      CURSOR.usageEvents,
-      {
-        method: "POST",
-        redirect: "error",
-        signal,
-        headers: { "content-type": "application/json", origin: "https://cursor.com", cookie },
-        body: JSON.stringify({ startDate: String(since), endDate: String(until), page, pageSize: CURSOR.usagePage }),
-      },
-      30_000,
-    );
-    if (!res.ok) {
-      await res.body?.cancel();
-      throw new Error(`Cursor usage history returned ${res.status}`);
-    }
-    const body = JSON.parse(new TextDecoder().decode(await readBody(res.body, 16 * 1024 * 1024, signal))) as {
+    const body = (await fetchJsonAt(CURSOR.usageEvents, (status) => `Cursor usage history returned ${status}`, {
+      method: "POST",
+      redirect: "error",
+      signal,
+      headers: { "content-type": "application/json", origin: "https://cursor.com", cookie },
+      body: JSON.stringify({ startDate: String(since), endDate: String(until), page, pageSize: CURSOR.usagePage }),
+      maxBytes: 16 * 1024 * 1024,
+    })) as {
       usageEventsDisplay?: unknown;
       totalUsageEventsCount?: unknown;
     };
@@ -364,7 +328,7 @@ async function usageHistory(accessToken: string, since: number, until: number, s
       const output = count(row.tokenUsage.outputTokens);
       const cacheRead = count(row.tokenUsage.cacheReadTokens);
       const cacheWrite = count(row.tokenUsage.cacheWriteTokens);
-      addTokens(hours, at - (at % HOUR), row.model, input, output, cacheRead, cacheWrite);
+      addHour(hours, at, row.model, { input, output, cacheRead, cacheWrite });
       if (includedKind(row.kind)) {
         const day = at - (at % DAY);
         const key = `${day}:${row.model}`;
@@ -387,7 +351,7 @@ async function usageHistory(accessToken: string, since: number, until: number, s
     const day = at - (at % DAY);
     // One total per model per day, kept on input. Included events that already had a breakdown are subtracted.
     const extra = whole(row.totalTokens ?? row.total_tokens) - (included.get(`${day}:${row.category}`) ?? 0);
-    if (extra > 0) addTokens(hours, at - (at % HOUR), row.category, extra, 0, 0, 0);
+    if (extra > 0) addHour(hours, at, row.category, { input: extra, output: 0, cacheRead: 0, cacheWrite: 0 });
   }
   return hours;
 }
@@ -398,7 +362,7 @@ function saveWindow(
   accountId: string,
   since: number,
   until: number,
-  hours: Hourly,
+  hours: Hours,
   key: string,
   coveredTo: number,
   readAt: number,
@@ -466,14 +430,7 @@ export async function pollTokens(s: Store, creds: Pick<Credentials, "token">, si
       }
     } catch (e) {
       if (!signal.aborted)
-        s.log(
-          "cursor",
-          account.id,
-          "",
-          0,
-          0,
-          (e instanceof Error ? e.message : "usage history read failed").slice(0, 200),
-        );
+        s.event("cursor", account.id, (e instanceof Error ? e.message : "usage history read failed").slice(0, 200));
     }
   }
 }

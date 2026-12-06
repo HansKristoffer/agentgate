@@ -134,6 +134,26 @@ test("an older daemon gets no entry over the legacy limit; one that names the la
   expect((await c.changes({ generation, since: 0, node: "b", blobBytes: 1024 })).status).toBe(400);
 });
 
+/** Reads node b's whole change feed, checking that every page stays under the message limit in UTF-8 bytes. */
+async function readAll(c: ReturnType<typeof client>, generation: string) {
+  let since = 0,
+    count = 0,
+    pages = 0;
+  for (let more = true; more; pages++) {
+    const res = await c.relay.fetch(
+      `https://relay.test/g/${G}/changes?generation=${generation}&since=${since}&node=b&blobBytes=${RELAY_LIMITS.blobBytes}`,
+      { headers: { authorization: `Bearer ${T}` } },
+    );
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    expect(bytes.length).toBeLessThanOrEqual(RELAY_LIMITS.messageBytes);
+    const page = JSON.parse(new TextDecoder().decode(bytes)) as ChangesResponse;
+    count += page.entries.length;
+    since = page.nextCursor;
+    more = page.more;
+  }
+  return { count, pages };
+}
+
 test("pages stay under the byte limit", async () => {
   const c = client();
   const { generation } = (await c.create()).body;
@@ -141,22 +161,7 @@ test("pages stay under the byte limit", async () => {
   for (let i = 0; i < 12; i++) {
     await c.push(generation, "a", [{ key: key(i), pusherSeq: 1, blob: blob(i, big) }]);
   }
-  let since = 0;
-  let count = 0;
-  let pages = 0;
-  for (;;) {
-    const res = await c.relay.fetch(
-      `https://relay.test/g/${G}/changes?generation=${generation}&since=${since}&node=b&blobBytes=${RELAY_LIMITS.blobBytes}`,
-      { headers: { authorization: `Bearer ${T}` } },
-    );
-    const text = await res.text();
-    expect(text.length).toBeLessThanOrEqual(RELAY_LIMITS.messageBytes);
-    const page = JSON.parse(text) as ChangesResponse;
-    count += page.entries.length;
-    since = page.nextCursor;
-    pages++;
-    if (!page.more) break;
-  }
+  const { count, pages } = await readAll(c, generation);
   expect(count).toBe(12);
   expect(pages).toBeGreaterThan(1);
 });
@@ -169,21 +174,7 @@ test("pages count UTF-8 bytes, not characters", async () => {
     const entries = Array.from({ length: 500 }, (_, j) => ({ key: key(i + j), pusherSeq: 1, blob: blob(i + j, 6900) }));
     await c.push(generation, node, entries);
   }
-  let since = 0;
-  let count = 0;
-  for (;;) {
-    const res = await c.relay.fetch(
-      `https://relay.test/g/${G}/changes?generation=${generation}&since=${since}&node=b&blobBytes=${RELAY_LIMITS.blobBytes}`,
-      { headers: { authorization: `Bearer ${T}` } },
-    );
-    const bytes = new Uint8Array(await res.arrayBuffer());
-    expect(bytes.length).toBeLessThanOrEqual(RELAY_LIMITS.messageBytes);
-    const page = JSON.parse(new TextDecoder().decode(bytes)) as ChangesResponse;
-    count += page.entries.length;
-    since = page.nextCursor;
-    if (!page.more) break;
-  }
-  expect(count).toBe(1000);
+  expect((await readAll(c, generation)).count).toBe(1000);
 });
 
 test("an interrupted create is removed by its alarm, which frees the slot", async () => {

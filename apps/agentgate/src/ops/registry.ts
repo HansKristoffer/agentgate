@@ -1,4 +1,4 @@
-import { operationFor, type ControlOps } from "@agentgate/protocol/control";
+import type { ControlOps } from "@agentgate/protocol/control";
 import { parseArgs, type ParseArgsOptionsConfig } from "node:util";
 import { z } from "zod";
 import type { Ctx } from "../daemon.ts";
@@ -58,9 +58,20 @@ export interface TerminalResult {
   code: number;
 }
 
-/** The operation the CLI words name: the one with the longest name they start with. */
+/** The entry the CLI words name: the one with the longest name they start with, so `remote enable X` is
+ * `remote enable` and not `remote`. The CLI's own commands (cli/) match the same way. */
+export function longestNamed<T extends { name: string }>(entries: Iterable<T>, words: readonly string[]) {
+  let found: T | undefined;
+  for (const entry of entries) {
+    const name = entry.name.split(" ");
+    if (name.every((word, i) => words[i] === word) && name.length > (found?.name.split(" ").length ?? 0)) found = entry;
+  }
+  return found;
+}
+
+/** The operation the CLI words name. */
 export const terminalOpFor = (words: readonly string[]) =>
-  operationFor(
+  longestNamed(
     [...controlOps.values()].filter((op): op is TerminalOp => !!op.terminal),
     words,
   );
@@ -108,9 +119,18 @@ export const onOff = (word: string | undefined) => {
   return word === "on";
 };
 
-/** A plain `Error`'s message: the record changes and provider adapters word those for the caller. A subclass, such as
- * a TypeError from `URL` quoting credentials or a SyntaxError quoting a credentials file, stays hidden. */
-export const plainMessage = (e: unknown) => (e instanceof Error && e.constructor === Error ? e.message : undefined);
+/** A plain `Error`'s message: the record changes, logins and provider adapters word those for the caller. A subclass,
+ * such as a TypeError from `URL` quoting credentials or a SyntaxError quoting a credentials file, stays hidden, and so
+ * does a system error: on Bun a file or SQLite error is a plain Error with a `code`, and its message names paths. */
+export const plainMessage = (e: unknown) =>
+  e instanceof Error && e.constructor === Error && !("code" in e) ? e.message : undefined;
+
+/** For `asUserError`: a plain Error's message (plainMessage), or the message of an error of one of `classes`, which
+ * their modules word for the caller. */
+export const plainOr =
+  (...classes: (abstract new (...args: never[]) => Error)[]) =>
+  (e: unknown) =>
+    classes.some((c) => e instanceof c) ? (e as Error).message : plainMessage(e);
 
 /** Runs `fn`, sync or async, and rethrows an error `shown` gives a message for as a UserError with that message. */
 export function asUserError<T>(fn: () => T, shown: (e: unknown) => string | undefined = plainMessage): T {

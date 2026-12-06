@@ -19,13 +19,29 @@ import {
 } from "./jobs.ts";
 import { CHANNEL_CHUNK } from "../channel.ts";
 import { sessionLines } from "./history.ts";
-import { CODEX_PROTOCOL, isSessionDriver, realPath, sessionProvider, unmovable } from "./session.ts";
-import { ACTIVE, T3Error, dispatch, projection, providerInstance, t3Client } from "./t3.ts";
-import { QUEUED_MAX, peerStatusSchema, send as sendMessage, type Manifest } from "./destination.ts";
-import { FILES_PROTOCOL, localEdits, managedFiles } from "../checkout-files.ts";
-import { canonicalProject, parseRemote } from "../mcp/gateway.ts";
+import {
+  CODEX_PROTOCOL,
+  SESSION_DRIVERS,
+  realPath,
+  sessionProviders,
+  unmovable,
+  type SessionDriver,
+} from "./session.ts";
+import {
+  ACTIVE,
+  T3Error,
+  activeProvider,
+  dispatch,
+  projection,
+  providerInstance,
+  sendMessage,
+  t3Client,
+} from "./t3.ts";
+import { QUEUED_MAX, peerStatusSchema, type Manifest } from "./destination.ts";
+import { localEdits, managedFiles } from "../checkout-files.ts";
+import { parseRemote } from "../git.ts";
 import { handoffTimingSchema, type HandoffCancel } from "@agentgate/protocol";
-import { nodesBelow } from "../store.ts";
+import { canonicalProject, nodesBelow } from "../store.ts";
 
 /** The steps on the thread's own machine (A): resolve → stop → package → send → await → finish.
  * B prepares its checkout while A stops the agent and packs. Until B reports `imported`, A may abort: the user's
@@ -37,7 +53,7 @@ const timings = z.array(handoffTimingSchema);
 const begun = z.object({
   title: z.string().optional(),
   sessionId: z.string().optional(),
-  driver: z.string().optional(),
+  driver: z.enum(SESSION_DRIVERS).optional(),
   /** Where the session lives: the home of the thread's provider (Claude Code or Codex), named before Codex moved. */
   claudeHome: z.string().optional(),
   projectTitle: z.string().optional(),
@@ -114,7 +130,6 @@ const RELAY_MAX = 512 * 1024 * 1024;
 const UPLOAD_CONCURRENCY = 6;
 const LOST = 30 * 60_000;
 const FINISH_TRIES = 120;
-const BEFORE_IMPORT = new Set(["resolve", "stop", "package", "send", "await"]);
 /** On zlib's thread pool: a session can be hundreds of megabytes, and every other stream here waits while one gzips. */
 const gzip = promisify(gzipCallback);
 
@@ -122,21 +137,21 @@ const gzip = promisify(gzipCallback);
  * cannot move fails here; the agent is interrupted only after the caller has the job id. */
 export async function startHandoff(h: Handoffs, threadId: string, target: string): Promise<string> {
   if (target === h.s.nodeId) throw new T3Error("the thread already runs on this node");
-  if (h.list("source").some((j) => j.thread === threadId && !["done", "failed", "finish"].includes(j.step)))
-    throw new T3Error("a handoff of this thread is already running");
+  if (h.handingOff(threadId)) throw new T3Error("a handoff of this thread is already running");
   const id = crypto.randomUUID();
-  const job = h.create({
+  const job: SourceJob<"resolve"> = {
     id,
     role: "source",
     thread: threadId,
     target,
     step: "resolve",
     state: { warnings: [], timings: [] },
-  });
+    createdAt: h.s.now(),
+    updatedAt: h.s.now(),
+  };
+  h.create(job);
   h.starting.add(id);
   try {
-    // A random id: a job already there would be another handoff's.
-    if (job.step !== "resolve") throw new T3Error(`handoff ${id} exists already`);
     await resolve(h, job);
   } catch (e) {
     h.fail(job, `resolve on ${h.s.nodeId}: ${getErrorMessage(e)}`);
@@ -156,9 +171,9 @@ async function resolve(h: Handoffs, job: SourceJob<"resolve">) {
     const t = p.thread;
     if (t.archivedAt) throw new T3Error("the thread is archived");
 
-    const native = p.providerThreads.find((pt) => pt.id === t.activeProviderThreadId);
-    const driver = native?.driver;
-    if (!isSessionDriver(driver)) throw new T3Error(unmovable(driver));
+    const native = activeProvider(p);
+    const driver = SESSION_DRIVERS.find((d) => d === native?.driver);
+    if (!driver) throw new T3Error(unmovable(native?.driver));
     if (driver === "codex" && nodesBelow(h.s, CODEX_PROTOCOL).includes(job.target))
       throw new T3Error(`update agentgate on ${job.target} to hand off Codex threads`);
     const sessionId = native?.nativeThreadRef?.strength === "strong" && native.nativeThreadRef.nativeId;
@@ -241,7 +256,8 @@ export async function runSource(h: Handoffs, id: string) {
       // A stop cuts the step short (its git is killed); it runs again on the next start.
       if (h.closed) return;
       const message = `${job.step} on ${h.s.nodeId}: ${getErrorMessage(e)}`;
-      if (!BEFORE_IMPORT.has(job.step)) {
+      // Finishing, B has the thread: only archiving it here is left.
+      if (job.step === "finish") {
         st.warnings.push(message);
         h.save(job);
         return;
@@ -264,8 +280,7 @@ async function stop(h: Handoffs, job: SourceJob<"stop">) {
         st.wasWorking = true;
         h.save(job);
       }
-      const tasks =
-        p.providerThreads.find((pt) => pt.id === p.thread.activeProviderThreadId)?.pendingBackgroundTasks ?? [];
+      const tasks = activeProvider(p)?.pendingBackgroundTasks ?? [];
       if (tasks.length > 0 && !st.background) {
         st.background = tasks
           .slice(0, 20)
@@ -310,8 +325,7 @@ async function stop(h: Handoffs, job: SourceJob<"stop">) {
       if (!st.background) return;
       p = await projection(call, job.thread);
       const latest = p.runs.at(-1);
-      const left =
-        p.providerThreads.find((pt) => pt.id === p.thread.activeProviderThreadId)?.pendingBackgroundTasks ?? [];
+      const left = activeProvider(p)?.pendingBackgroundTasks ?? [];
       if (left.length === 0 || !latest) return;
       await dispatch(call, {
         type: "run.interrupt",
@@ -401,10 +415,10 @@ async function pack(h: Handoffs, job: SourceJob<"package">) {
 }
 
 /** The thread's session files, or why they cannot move. */
-function locate(driver: string, home: string, sessionId: string, cwd: string) {
+function locate(driver: SessionDriver, home: string, sessionId: string, cwd: string) {
   let located;
   try {
-    located = sessionProvider(driver)?.locate(home, sessionId, cwd);
+    located = sessionProviders[driver].locate(home, sessionId, cwd);
   } catch (e) {
     throw new T3Error(`the thread cannot be handed off: ${getErrorMessage(e)}`);
   }
@@ -412,12 +426,17 @@ function locate(driver: string, home: string, sessionId: string, cwd: string) {
   return located;
 }
 
+/** What the file store lists for the repository at `remoteUrl`; undefined for a remote that names none. */
+function listedFiles(h: Handoffs, remoteUrl: string) {
+  const repo = parseRemote(remoteUrl);
+  return repo ? (h.s.get("project", canonicalProject(h.s, repo))?.fileList ?? []) : undefined;
+}
+
 /** The files the file store manages for this checkout; they travel through it, never in the snapshot. */
 async function storeFiles(h: Handoffs, job: SourceJob<"package">): Promise<string[]> {
   const root = h.options.filesRoot;
-  const repo = parseRemote(job.state.remoteUrl);
-  if (!root || !repo) return [];
-  const listed = h.s.get("project", canonicalProject(h.s, repo))?.fileList ?? [];
+  const listed = listedFiles(h, job.state.remoteUrl);
+  if (!root || !listed) return [];
   // A checkout the file store cannot list leaves its managed files out of the snapshot.
   return managedFiles(root, job.state.cwd, listed).catch(() => []);
 }
@@ -429,16 +448,7 @@ async function carriedFiles(h: Handoffs, job: SourceJob<"package">): Promise<str
   const root = h.options.filesRoot;
   if (!root) return [];
   try {
-    const repo = parseRemote(st.remoteUrl);
-    const listed = repo ? (h.s.get("project", canonicalProject(h.s, repo))?.fileList ?? []) : [];
-    const paths = await localEdits(root, st.cwd, listed);
-    if (paths.length && nodesBelow(h.s, FILES_PROTOCOL).includes(job.target)) {
-      st.warnings.push(
-        `Your changes to ${paths.join(", ")} stayed on ${h.s.nodeId}: update agentgate on ${job.target} to carry them`,
-      );
-      return [];
-    }
-    return paths;
+    return await localEdits(root, st.cwd, listedFiles(h, st.remoteUrl) ?? []);
   } catch (e) {
     st.warnings.push(`Changes to gitignored files stayed on ${h.s.nodeId}: ${getErrorMessage(e)}`);
     return [];

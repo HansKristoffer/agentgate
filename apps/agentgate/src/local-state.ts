@@ -35,3 +35,14 @@ export function defineLocal<S extends z.ZodType>(prefix: string, schema: S, opts
     },
   };
 }
+
+/** State a store's process keeps in memory only, created on first use: one value per store, so tests that open several
+ * stores in one process keep them apart. */
+export function perStore<T>(create: () => T): (s: Store) => T {
+  const values = new WeakMap<Store, T>();
+  return (s) => {
+    let value = values.get(s);
+    if (value === undefined) values.set(s, (value = create()));
+    return value;
+  };
+}

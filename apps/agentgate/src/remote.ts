@@ -1,10 +1,10 @@
 import { isVirtual, type PublicProject, type RemoteSummary } from "@agentgate/protocol";
-import { randomToken } from "hanzio/crypto";
+import { randomToken, sha256Hex } from "hanzio/crypto";
 import { exponentialBackoff } from "hanzio";
 import {
   REMOTE_LIMITS,
   relayFrame,
-  sha256Hex,
+  rpcError,
   type remoteRequestFrame,
   type RemoteResponseFrame,
 } from "@agentgate/protocol/remote";
@@ -12,26 +12,14 @@ import { z } from "zod";
 import { defineLocal } from "./local-state.ts";
 import type { Gateway } from "./mcp/gateway.ts";
 import { RelaySocket } from "./relay-socket.ts";
-import { checkRelayUrl, relayUrl, serviceKeyFor } from "./relay.ts";
+import { checkRelayUrl, relayHeaders, relayUrl, serviceKeyFor } from "./relay.ts";
 import { fetchHeaders, serialTask } from "./runtime.ts";
-import { nodesBelow, requireNodeProtocol, sent, type Data, type Project, type Store } from "./store.ts";
+import { sent, type Data, type Project, type Store } from "./store.ts";
 
 /**
  * Remote endpoints (docs/internals/remote-mcp.md): a virtual project's tools at a public relay URL for clients like
  * Grok. The serving node keeps a WebSocket open to the relay and answers each request from its gateway.
  */
-
-/** Sync features this daemon understands: 2 keeps remote endpoints intact, 3 knows `tokens` records (llm/token-history.ts),
- * 4 knows `login` records, 5 the Infisical machine identity login (logins.ts), 6 checkout files on project records
- * (checkout-files.ts), 7 the health dashboard setting on node records, since removed, 8 and 9 the software factory, since
- * removed, 10 the `opencode` login (logins.ts), 11 the global AGENTS.md on Global defaults (agents-md.ts), 12 the
- * `antigravity` login (logins.ts), 13 every Infisical CLI profile in the `infisical` login (logins.ts), 14 `shellVar`
- * records (shell-vars.ts), 15 the `vercel` and `gcloud` logins (logins.ts), `setupScript` on project records
- * (t3-scripts.ts), 16 held logins: the `vercel` login with its refresh token and holder, and `login` refresh requests
- * (credentials.ts), 17 Codex sessions in thread handoffs (handoff/session.ts). A feature waits until every node reports
- * its protocol. */
-export const NODE_PROTOCOL = 17;
-const REMOTE_PROTOCOL = 2;
 
 type Remote = NonNullable<Project["remote"]>;
 const fresh = (relay: string, servedBy: string, enabled: boolean): Remote => ({
@@ -53,14 +41,12 @@ function virtualProject(s: Store, id: string): Project {
 
 /** An always-on node is the natural host; otherwise this one. */
 function defaultServer(s: Store): string {
-  const old = nodesBelow(s, REMOTE_PROTOCOL);
-  return s.list("node").find((n) => n.alwaysOn && !old.includes(n.id))?.id ?? s.nodeId;
+  return s.list("node").find((n) => n.alwaysOn)?.id ?? s.nodeId;
 }
 
 export function enableRemote(s: Store, id: string, servedBy?: string): { url: string; secret: string } {
   return s.transaction(() => {
     const p = virtualProject(s, id);
-    requireNodeProtocol(s, REMOTE_PROTOCOL, "can't keep remote endpoints in sync");
     if (servedBy && !s.get("node", servedBy)) throw new Error(`no machine ${servedBy}`);
     const remote: Remote = p.remote
       ? { ...p.remote, enabled: true, servedBy: servedBy ?? p.remote.servedBy }
@@ -132,7 +118,7 @@ const deletes = defineLocal(
       relay: z.string(),
       key: z.string(),
       token: z.string(),
-      // Absent on entries queued before retries backed off, and on new ones: those go out on the next pass.
+      // Absent on a new entry, which goes out on the next pass.
       attempts: z.number().optional(),
       nextAt: z.number().optional(),
     }),
@@ -263,20 +249,12 @@ export class RemoteEndpoints {
 
     const marker = this.pushedValue(r, r.enabled);
     if (this.s.local(`remote:pushed:${r.key}`) === marker) return;
-    const key = serviceKeyFor(this.s, r.relay);
     const res = await fetchHeaders(
       `${r.relay}/e/${r.key}`,
       {
         method: "PUT",
-        headers: {
-          authorization: `Bearer ${r.token}`,
-          "content-type": "application/json",
-          ...(key && { "x-relay-key": key }),
-        },
-        body: JSON.stringify({
-          secretHash: await sha256Hex(r.secret),
-          enabled: r.enabled,
-        }),
+        headers: { ...relayHeaders(r.token, serviceKeyFor(this.s, r.relay)), "content-type": "application/json" },
+        body: JSON.stringify({ secretHash: await sha256Hex(r.secret), enabled: r.enabled }),
       },
       10_000,
     );
@@ -312,14 +290,12 @@ export class RemoteEndpoints {
     const socket: RelaySocket = new RelaySocket({
       dial: async () => {
         await this.put(c.remote);
-        const key = serviceKeyFor(this.s, c.remote.relay);
         // The relay authenticates the upgrade with the endpoint token. Bun reads headers from the options object, which
         // its typings declare as a protocols list, hence the cast.
         return new WebSocket(`${c.remote.relay.replace(/^http/, "ws")}/e/${c.remote.key}/connect`, {
           headers: {
-            authorization: `Bearer ${c.remote.token}`,
+            ...relayHeaders(c.remote.token, serviceKeyFor(this.s, c.remote.relay)),
             "x-agentgate-node": this.s.nodeId,
-            ...(key && { "x-relay-key": key }),
           },
         } as unknown as string[]);
       },
@@ -372,38 +348,22 @@ export class RemoteEndpoints {
 
     const abort = new AbortController();
     inflight.set(id, abort);
-    const started = Date.now();
     const failure = (status: number, code: number, message: string): RemoteResponseFrame => ({
       t: "res",
       id,
       status,
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ jsonrpc: "2.0", error: { code, message }, id: null }),
+      body: JSON.stringify(rpcError(code, message)),
     });
-    let status = 500;
-    let label = "request";
-    try {
-      const message = JSON.parse(frame.body) as { method?: string; params?: { name?: string } };
-      label =
-        message.method === "tools/call"
-          ? `tools/call ${message.params?.name ?? ""}`
-          : String(message.method ?? "request");
-    } catch {
-      /* the gateway answers with a parse error */
-    }
     try {
       const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(REMOTE_LIMITS.timeoutMs)]);
-      const answered = await this.gateway.handleRemote(c.id, frame.body, frame.headers, signal);
-      const response = answered.response;
-      c.failed = answered.failed;
-      const text = await response.text();
-      status = response.status;
-      if (text.length > REMOTE_LIMITS.responseBytes) {
-        status = 413;
-        return send(failure(status, -32000, "response too large for the relay (4 MiB)"));
+      const answer = await this.gateway.handleRemote(c.id, frame.body, frame.headers, signal);
+      c.failed = answer.failed;
+      if (answer.body.length > REMOTE_LIMITS.responseBytes) {
+        return send(failure(413, -32000, "response too large for the relay (4 MiB)"));
       }
-      const type = response.headers.get("content-type");
-      send({ t: "res", id, status, headers: type ? { "content-type": type } : {}, body: text });
+      const headers: Record<string, string> = answer.contentType ? { "content-type": answer.contentType } : {};
+      send({ t: "res", id, status: answer.status, headers, body: answer.body });
     } catch (e) {
       if (abort.signal.aborted) return; // the relay already answered the client
       send(failure(500, -32603, "agentgate failed to handle the request"));
@@ -411,7 +371,6 @@ export class RemoteEndpoints {
     } finally {
       inflight.delete(id);
       c.lastCall = Date.now();
-      this.s.log("remote", c.id, label.slice(0, 200), status, Date.now() - started);
     }
   }
 
@@ -422,10 +381,9 @@ export class RemoteEndpoints {
     const left: typeof queue = [];
     for (const d of queue) {
       try {
-        const key = serviceKeyFor(this.s, d.relay);
         const res = await fetchHeaders(
           `${d.relay}/e/${d.key}`,
-          { method: "DELETE", headers: { authorization: `Bearer ${d.token}`, ...(key && { "x-relay-key": key }) } },
+          { method: "DELETE", headers: relayHeaders(d.token, serviceKeyFor(this.s, d.relay)) },
           10_000,
         );
         await res.body?.cancel();

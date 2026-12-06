@@ -4,9 +4,10 @@ import { join, resolve } from "node:path";
 import type { T3NodeState, T3PairingLink } from "@agentgate/protocol";
 import { z } from "zod";
 import { defineLocal } from "../local-state.ts";
-import { fetchHeaders, readBody } from "../runtime.ts";
+import { fetchHeaders, runProcess, readText, outputLine } from "../runtime.ts";
 import type { Store } from "../store.ts";
 import type { SessionDriver } from "./session.ts";
+import { expandHome } from "../files.ts";
 
 /** A minimal client for the T3 Code server on this machine (loopback HTTP and its Effect RPC WebSocket).
  * Talks to unmodified upstream T3 Code; the shapes below are the fields of its contracts we use. */
@@ -16,7 +17,6 @@ const T3_PROTOCOL = 2;
 const PROTOCOL_HEADER = "x-t3-orchestration-protocol";
 /** Bearer tokens live 30 days with no refresh token; ask for a new pairing a few days ahead. */
 const REPAIR_AHEAD = 3 * 86_400_000;
-const STREAM_PING_MS = 15_000;
 
 const hostedSegment = (id: string) =>
   encodeURIComponent(id).replace(/[.!~*'()]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
@@ -156,7 +156,7 @@ export class T3 {
     }).catch(() => {
       throw new T3Error(`T3 Code on ${this.node} is not reachable at ${this.url}`);
     });
-    const text = new TextDecoder().decode(await readBody(res.body, 64 * 1024 * 1024, signal));
+    const text = await readText(res.body, 64 * 1024 * 1024, signal);
 
     if (res.status === 426 || text.includes("orchestration_protocol_incompatible")) {
       throw new T3Error(`T3 Code on ${this.node} uses a newer protocol; update agentgate`);
@@ -259,61 +259,11 @@ export class T3 {
       ws.close();
     }
   }
-
-  /** Read one of T3's streaming RPCs, such as `orchestration.subscribeShell`, on its own WebSocket until T3 ends it,
-   * the socket drops or `signal` aborts. T3 sends the next chunk only after the last one is acknowledged, so each is
-   * acknowledged once `onValues` has taken it. T3 never pings a client, so a ping that goes unanswered for a whole
-   * interval ends the stream instead of leaving it hanging on a dead connection. */
-  async stream(method: string, payload: unknown, onValues: (values: unknown[]) => void, signal: AbortSignal) {
-    signal.throwIfAborted();
-    const ws = await this.open();
-    const id = "1";
-    let ping: ReturnType<typeof setInterval> | undefined;
-    let onAbort = () => {};
-    try {
-      await new Promise<void>((resolve, reject) => {
-        onAbort = () => reject(signal.reason);
-        signal.addEventListener("abort", onAbort);
-        if (signal.aborted) return onAbort(); // aborted while the socket opened
-        let heard = true;
-        ping = setInterval(() => {
-          if (!heard) return reject(new T3Error(`T3 Code on ${this.node} stopped answering ${method}`));
-          heard = false;
-          ws.send(JSON.stringify({ _tag: "Ping" }));
-        }, STREAM_PING_MS);
-        ws.onclose = () => reject(new T3Error(`T3 Code on ${this.node} closed the WebSocket`));
-        ws.onerror = () => reject(new T3Error(`T3 Code on ${this.node} broke the WebSocket`));
-        ws.onmessage = (event) => {
-          heard = true;
-          const frame = parseFrame(event.data);
-          if (frame?._tag === "Ping") return ws.send(JSON.stringify({ _tag: "Pong" }));
-          if (frame?.requestId !== id) return;
-          if (frame._tag === "Chunk") {
-            try {
-              onValues(Array.isArray(frame.values) ? frame.values : []);
-            } catch (error) {
-              return reject(error);
-            }
-            ws.send(JSON.stringify({ _tag: "Ack", requestId: id }));
-          } else if (frame._tag === "Exit") {
-            if (frame.exit?._tag === "Success") resolve();
-            else reject(failure(this.node, frame.exit?.cause));
-          }
-        };
-        ws.send(JSON.stringify({ _tag: "Request", id, tag: method, payload, headers: [] }));
-      });
-    } finally {
-      clearInterval(ping);
-      signal.removeEventListener("abort", onAbort);
-      ws.close();
-    }
-  }
 }
 
 type Frame = {
   _tag?: string;
   requestId?: string;
-  values?: unknown;
   exit?: { _tag: string; value?: unknown; cause?: unknown };
 };
 function parseFrame(data: unknown): Frame | undefined {
@@ -353,6 +303,30 @@ export const dispatch = (call: Call, command: Record<string, unknown>) =>
   call("orchestration.dispatchCommand", { ...command, commandId: crypto.randomUUID() });
 export const projection = async (call: Call, threadId: string) =>
   projectionSchema.parse(await call("orchestration.getThreadProjection", { threadId }));
+/** The provider thread that holds the thread's agent session now. */
+export const activeProvider = (p: z.output<typeof projectionSchema>) =>
+  p.providerThreads.find((pt) => pt.id === p.thread.activeProviderThreadId);
+
+/** Send `text` as the user's message; its id. */
+export async function sendMessage(
+  call: Call,
+  threadId: string,
+  text: string,
+  mode: "start_immediately" | "queue_after_active",
+) {
+  const messageId = crypto.randomUUID();
+  await dispatch(call, {
+    type: "message.dispatch",
+    threadId,
+    messageId,
+    text,
+    attachments: [],
+    dispatchMode: { type: mode },
+    createdBy: "user",
+    creationSource: "web",
+  });
+  return messageId;
+}
 
 /** What connecting takes: T3's pairing link, its URL and the token `t3 pair` prints, or `create` to have this machine's
  * T3 Code create the link itself. */
@@ -383,7 +357,7 @@ export function activeT3(home: string) {
 }
 
 /** T3 Code's own CLI: the running server's own binary first, because the `t3` on PATH can be an older launcher whose
- * pairing tokens the server refuses and which lacks `--scope`; then `t3` on PATH, then the launcher T3 Code's desktop
+ * pairing tokens the server refuses; then `t3` on PATH, then the launcher T3 Code's desktop
  * app writes. Tests point it elsewhere. */
 export const host = {
   t3: () =>
@@ -393,12 +367,12 @@ export const host = {
 };
 
 export const pairingLinkInput = z.object({ tailscale: z.boolean().optional() }).strict();
-type PairOptions = { label?: string; tailscale?: boolean; scopes?: string[] };
+type PairOptions = { label?: string; tailscale?: boolean };
 
 /** A new single-use pairing link from the T3 Code server running on this machine, made by its `t3 pair`, which writes
  * straight into T3's own state: no token of ours is needed, so it also works when agentgate's token expired. With
  * `tailscale`, T3 Code publishes itself over Tailscale Serve (a lasting change T3 reports in the notes) so the link
- * works from other machines. `scopes` replaces T3's default set of permissions for the link. */
+ * works from other machines. */
 export async function createPairingLink(s: Store, options: PairOptions = {}): Promise<T3PairingLink> {
   return (await pair(s, options)).link;
 }
@@ -410,7 +384,7 @@ async function pair(s: Store, options: PairOptions) {
     throw new T3Error(
       `T3 Code's t3 command is not installed on ${s.nodeId}; open T3 Code there once, or create a pairing link in its Settings → Connections`,
     );
-  const child = Bun.spawn(
+  const r = await runProcess(
     [
       bin,
       "pair",
@@ -418,28 +392,22 @@ async function pair(s: Store, options: PairOptions) {
       "error",
       ...(options.label ? ["--label", options.label] : []),
       ...(options.tailscale ? ["--tailscale"] : []),
-      ...(options.scopes ?? []).flatMap((scope) => ["--scope", scope]),
     ],
     {
       // Run inside a T3 worktree, `t3 pair` looks for a server in the worktree's own `.t3` and finds none.
       cwd: homedir(),
-      stdin: "ignore",
-      stdout: "pipe",
-      stderr: "pipe",
-      timeout: 60_000,
+      timeoutMs: 60_000,
     },
   );
-  const [out, err, code] = await Promise.all([
-    new Response(child.stdout).text(),
-    new Response(child.stderr).text(),
-    child.exited,
-  ]);
+  const { out, err, code } = r;
   const line = (key: string) => out.match(new RegExp(`^${key}: (.+)$`, "m"))?.[1]?.trim();
   const url = line("Pairing URL");
   // stdout holds the token; only stderr may go into an error. The binary is named so that a `t3` that is not the
   // running server's shows: an older one prints its usage for a flag it does not know.
-  if (code !== 0 || !url) {
-    const why = err.trim().split("\n").at(-1)?.slice(0, 300) || (code ? `exit ${code}` : "it printed no pairing link");
+  if (!r.ok || !url) {
+    const why =
+      outputLine(err) ||
+      (r.timedOut ? "it did not finish in time" : code ? `exit ${code}` : "it printed no pairing link");
     throw new T3Error(`t3 pair failed on ${s.nodeId} (${bin}): ${why}`);
   }
   return {
@@ -482,9 +450,10 @@ export const t3Local = defineLocal("t3:", z.string(), { topic: "threads" });
 export async function connectT3(s: Store, input: { url: string; token: string }, mintedBy?: string) {
   const url = loopback(input.url);
 
+  const deadline = AbortSignal.timeout(15_000);
   const res = await fetchHeaders(`${url}/oauth/token`, {
     method: "POST",
-    signal: AbortSignal.timeout(15_000),
+    signal: deadline,
     headers: { "content-type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams({
       grant_type: "urn:ietf:params:oauth:grant-type:token-exchange",
@@ -496,7 +465,7 @@ export async function connectT3(s: Store, input: { url: string; token: string },
   }).catch(() => {
     throw new T3Error(`T3 Code is not reachable at ${url}`);
   });
-  const text = new TextDecoder().decode(await readBody(res.body, 1024 * 1024, AbortSignal.timeout(15_000)));
+  const text = await readText(res.body, 1024 * 1024, deadline);
   if (res.status === 400 || res.status === 401)
     throw new T3Error(
       mintedBy
@@ -573,7 +542,7 @@ export function t3Client(s: Store): T3 {
 }
 
 function real(path: string) {
-  const absolute = resolve(path.replace(/^~(?=\/|$)/, homedir()));
+  const absolute = resolve(expandHome(path));
   try {
     return realpathSync(absolute);
   } catch {

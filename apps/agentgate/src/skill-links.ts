@@ -1,6 +1,6 @@
 import type { SkillHealth } from "@agentgate/protocol";
 import { getErrorMessage } from "hanzio";
-import { SKILL_MARKER as MARKER, isVirtual, projectIdSchema, statusSchema } from "@agentgate/protocol";
+import { SKILL_ID, SKILL_MARKER as MARKER, isVirtual, projectIdSchema, statusSchema } from "@agentgate/protocol";
 import {
   cpSync,
   existsSync,
@@ -21,7 +21,7 @@ import {
   type FSWatcher,
 } from "node:fs";
 import { basename, dirname, join, resolve, sep } from "node:path";
-import { canonicalProject, parseRemote } from "./mcp/gateway.ts";
+import { parseRemote } from "./git.ts";
 import {
   ANTIGRAVITY_DIR,
   antigravityRouted,
@@ -33,14 +33,15 @@ import {
   T3_ANTIGRAVITY_DIR,
   t3AntigravityDirs,
 } from "./setup.ts";
-import { CONFIG_DIR, liveOnly, SKILL_ID, timerSync, type Rec, type Store } from "./store.ts";
+import { CONFIG_DIR, canonicalProject, liveOnly, syncSoon, type Rec, type Store } from "./store.ts";
 import { z } from "zod";
 import { defineLocal } from "./local-state.ts";
 import { UserError } from "./ops/registry.ts";
 import { agentsMd, setAgentsMd } from "./agents-md.ts";
 import { atomicWrite } from "./files.ts";
+import { sha256Hex } from "./runtime.ts";
 
-export const SKILLS_DIR = join(CONFIG_DIR, "skills");
+const SKILLS_DIR = join(CONFIG_DIR, "skills");
 const EXCLUDE_HEADER = "# agentgate skills (symlinks into ~/.config/agentgate/skills)";
 const IGNORE_MARK = "# agentgate: links into this machine's ~/.config/agentgate/skills; never commit them";
 
@@ -151,7 +152,6 @@ export function globalSkillDirs(
 
 /** Where a node keeps the global AGENTS.md, next to its skills: the file to open in an editor. */
 export const agentsMdPath = (root = SKILLS_DIR) => join(dirname(root), "AGENTS.md");
-const digest = (text: string) => new Bun.CryptoHasher("sha256").update(text).digest("hex");
 
 // What `/status` shows about skills on this node.
 const healthLocal = defineLocal("skillHealth", statusSchema.shape.skillHealth, { topic: "status" });
@@ -183,7 +183,7 @@ export class SkillLinks {
     { rev: string; files: { path: string; size: number; executable: boolean; digest: string; mtime?: number }[] }
   >();
   private errors: SkillHealth["errors"] = [];
-  private timers: ReturnType<typeof setTimeout>[] = [];
+  private retries: ReturnType<typeof syncSoon>;
   private closed = false;
 
   /** `root` null turns disk work off (in-memory stores, tests): skills never touch the real agent folders. */
@@ -192,7 +192,9 @@ export class SkillLinks {
     private root: string | null = SKILLS_DIR,
     private globalDirs: () => [dir: string | undefined, on: boolean, instructions?: string][] = globalSkillDirs,
     private io: { rename?: typeof renameSync; watch?: typeof watch } = {},
-  ) {}
+  ) {
+    this.retries = syncSoon(s, "skills", () => this.sync(), [50, 600, 2000, 5000, 10000]);
+  }
 
   health(): SkillHealth {
     return healthLocal.get(this.s) ?? { errors: [] };
@@ -307,18 +309,8 @@ export class SkillLinks {
     return main;
   }
 
-  /** Events prompt bounded retries; the independent periodic pass provides eventual repair. */
   soon() {
-    if (this.closed || !this.root) return;
-    for (const t of this.timers) clearTimeout(t);
-    this.timers = [50, 600, 2000, 5000, 10000].map((ms) => {
-      const t = setTimeout(
-        timerSync(this.s, "skills", () => this.sync()),
-        ms,
-      );
-      t.unref?.();
-      return t;
-    });
+    if (!this.closed && this.root) this.retries.soon();
   }
 
   sync() {
@@ -354,7 +346,7 @@ export class SkillLinks {
 
   close() {
     this.closed = true;
-    for (const t of this.timers) clearTimeout(t);
+    this.retries.close();
     for (const { watcher } of this.watchers.values()) watcher.close();
     this.watchers.clear();
     this.agentsWatcher?.close();
@@ -376,23 +368,6 @@ export class SkillLinks {
     const rows = this.records();
     const keep = new Set(rows.map((r) => r.id));
     const rename = this.io.rename ?? renameSync;
-    // Recover a previous copy before attempting publication or cleaning recognized leftovers.
-    for (const name of readdirSync(root)) {
-      if (keep.has(name)) continue;
-      const artifact = name.match(/^(.+)\.[0-9a-f-]{36}\.(old|tmp)$/);
-      if (!artifact || !SKILL_ID.test(artifact[1]!)) continue;
-      this.attempt(join(root, name), () => {
-        const path = join(root, name);
-        const dir = join(root, artifact[1]!);
-        const isRestorable =
-          artifact[2] === "old" &&
-          keep.has(artifact[1]!) &&
-          !lstatSync(dir, { throwIfNoEntry: false }) &&
-          existsSync(join(path, MARKER));
-        if (isRestorable) rename(path, dir);
-        else rmSync(path, { recursive: true, force: true });
-      });
-    }
     for (const row of rows) {
       const dir = join(root, row.id);
       const rev = `${row.rev}:${row.node}:${row.updated_at}`;
@@ -409,7 +384,7 @@ export class SkillLinks {
                 path: f.path,
                 size: bytes.length,
                 executable: !!f.executable,
-                digest: new Bun.CryptoHasher("sha256").update(bytes).digest("hex"),
+                digest: sha256Hex(bytes),
               };
             }),
           };
@@ -425,7 +400,7 @@ export class SkillLinks {
 
               // The digest is only read again when the file was touched since the last pass.
               const touched = f.mtime !== st.mtimeMs;
-              if (touched && new Bun.CryptoHasher("sha256").update(readFileSync(path)).digest("hex") !== f.digest) {
+              if (touched && sha256Hex(readFileSync(path)) !== f.digest) {
                 return false;
               }
               f.mtime = st.mtimeMs;
@@ -465,13 +440,14 @@ export class SkillLinks {
       });
     }
 
+    // A removed skill's folder, and copies an interrupted swap left behind: the store rebuilt what they held.
     for (const name of readdirSync(root)) {
-      const isStale =
-        !keep.has(name) &&
-        !/^.+\.[0-9a-f-]{36}\.(old|tmp)$/.test(name) &&
-        SKILL_ID.test(name) &&
-        existsSync(join(root, name, MARKER));
-      if (isStale) this.attempt(join(root, name), () => rmSync(join(root, name), { recursive: true, force: true }));
+      if (keep.has(name)) continue;
+      const leftover = name.match(/^(.+)\.[0-9a-f-]{36}\.(old|tmp)$/);
+      const isOurs = leftover
+        ? SKILL_ID.test(leftover[1]!)
+        : SKILL_ID.test(name) && existsSync(join(root, name, MARKER));
+      if (isOurs) this.attempt(join(root, name), () => rmSync(join(root, name), { recursive: true, force: true }));
     }
 
     for (const id of this.manifests.keys()) {
@@ -506,19 +482,7 @@ export class SkillLinks {
     const checkouts = this.checkouts();
     const live: Record<string, string> = {};
     const watched = new Set<string>();
-    const catalog = this.s.list("project");
-    const projects = new Map(catalog.map((p) => [p.id.toLowerCase(), p]));
-    const seen = new Set<string>();
-    for (const p of catalog) {
-      const id = p.id.toLowerCase();
-      if (seen.has(id)) {
-        this.errors.push({
-          path: p.id,
-          message: "Case-variant project IDs already exist. Consolidate their assignments before removing one.",
-        });
-      }
-      seen.add(id);
-    }
+    const projects = new Map(this.s.list("project").map((p) => [p.id.toLowerCase(), p]));
     for (const [main, project] of Object.entries(checkouts)) {
       this.attempt(main, () => {
         const common = join(main, ".git");
@@ -684,14 +648,14 @@ export class SkillLinks {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
     let text = stored;
-    if (disk !== undefined && disk !== stored && digest(disk) !== synced) {
+    if (disk !== undefined && disk !== stored && sha256Hex(disk) !== synced) {
       setAgentsMd(this.s, disk);
       text = disk;
     } else if (disk !== stored) {
       atomicWrite(file, stored);
     }
 
-    if (digest(text) !== synced) agentsSyncedLocal.set(this.s, undefined, digest(text));
+    if (sha256Hex(text) !== synced) agentsSyncedLocal.set(this.s, undefined, sha256Hex(text));
   }
 
   /** Editors save by renaming a new file over the old one, so the folder is watched rather than the file. */

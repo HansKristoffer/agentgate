@@ -5,10 +5,8 @@ import { TrayIcon } from "@tauri-apps/api/tray";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { isPermissionGranted, requestPermission, sendNotification } from "@tauri-apps/plugin-notification";
 import { problems } from "@agentgate/protocol/attention";
-import { tightest } from "./views/ClaudeDesktop.tsx";
+import { nameOf, tightest, usable } from "./views/ClaudeDesktop.tsx";
 
-const name = (l: { label?: string; email?: string; accountUuid: string }) =>
-  l.label ?? l.email ?? l.accountUuid.slice(0, 8);
 const pct = (data: Status, accountId?: string) => {
   const w = tightest(data.accounts.find((a) => a.account.id === accountId));
   return w ? `${Math.round(w.usedPct)}%` : "";
@@ -47,14 +45,14 @@ export function useDesktopTray(
       desktop.mode === "pool"
         ? "✳ Shared"
         : current
-          ? `✳ ${name(current)} ${pct(data, current.accountId)}`.trim()
+          ? `✳ ${nameOf(current)} ${pct(data, current.accountId)}`.trim()
           : "✳";
-    const usable = desktop.logins.filter((l) => !l.expired && !l.problem);
+    const logins = desktop.logins.filter(usable);
     const key = JSON.stringify([
       title,
       desktop.mode,
       current?.accountUuid,
-      usable.map((l) => [l.accountUuid, name(l), pct(data, l.accountId)]),
+      logins.map((l) => [l.accountUuid, nameOf(l), pct(data, l.accountId)]),
     ]);
     if (key === shown.current) return;
     shown.current = key;
@@ -65,9 +63,9 @@ export function useDesktopTray(
           enabled: false,
         }),
         ...(await Promise.all(
-          usable.map((l) =>
+          logins.map((l) =>
             CheckMenuItem.new({
-              text: `${name(l)}${pct(data, l.accountId) ? `  ${pct(data, l.accountId)}` : ""}`,
+              text: `${nameOf(l)}${pct(data, l.accountId) ? `  ${pct(data, l.accountId)}` : ""}`,
               checked: desktop.mode === "signed-in" && current?.accountUuid === l.accountUuid,
               action: () => handlers.current.use(l),
             }),
@@ -149,14 +147,13 @@ export function useDesktopNotifications(
       const other = desktop.logins.find(
         (l) =>
           l.accountUuid !== current.accountUuid &&
-          !l.expired &&
-          !l.problem &&
+          usable(l) &&
           !data.accounts.find((a) => a.account.id === l.accountId)?.exhausted,
       );
       void notify(
         `limit:${current.accountUuid}:${until ?? ""}`,
-        `${name(current)} has reached its limit`,
-        `${until ? `It resets ${new Date(until).toLocaleString(undefined, { weekday: "short", hour: "2-digit", minute: "2-digit" })}. ` : ""}${other ? `Switch Claude Desktop to ${name(other)} from the menu bar or in Agentgate.` : "Add or connect another account in Agentgate to keep going."}`,
+        `${nameOf(current)} has reached its limit`,
+        `${until ? `It resets ${new Date(until).toLocaleString(undefined, { weekday: "short", hour: "2-digit", minute: "2-digit" })}. ` : ""}${other ? `Switch Claude Desktop to ${nameOf(other)} from the menu bar or in Agentgate.` : "Add or connect another account in Agentgate to keep going."}`,
       );
     }
     for (const l of desktop.logins) {
@@ -164,7 +161,7 @@ export function useDesktopNotifications(
       if (l.accountUuid !== current?.accountUuid && days > 0 && days <= 3)
         void notify(
           `expiry:${l.accountUuid}:${l.sessionExpiresAt}`,
-          `${name(l)} will disconnect from Claude Desktop soon`,
+          `${nameOf(l)} will disconnect from Claude Desktop soon`,
           `Use it in Claude Desktop once in the next ${Math.ceil(days)} day${days > 1 ? "s" : ""} to keep it connected.`,
         );
     }

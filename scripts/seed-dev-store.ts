@@ -7,8 +7,15 @@ import { Database } from "bun:sqlite";
 import { existsSync, mkdirSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { NODE_PROTOCOL } from "../apps/agentgate/src/remote.ts";
-import { CONFIG_DIR, DEV, type Kind, LOCAL_URL, SECRET_KINDS, Store } from "../apps/agentgate/src/store.ts";
+import {
+  CONFIG_DIR,
+  DEV,
+  type Kind,
+  LOCAL_URL,
+  NODE_PROTOCOL,
+  SECRET_KINDS,
+  Store,
+} from "../apps/agentgate/src/store.ts";
 
 /** Drops everything a dev daemon must not act on: secrets, peers, relay membership, node-local state and MCP secrets. */
 export function scrubDevStore(s: Store) {
@@ -16,14 +23,8 @@ export function scrubDevStore(s: Store) {
     s.db.run(`delete from records where kind in (${SECRET_KINDS.map(() => "?").join(", ")})`, SECRET_KINDS);
     s.db.run("delete from peers");
     s.db.run("delete from local");
-    const tables = (s.db.query("select name from sqlite_master where type = 'table'").all() as { name: string }[]).map(
-      (t) => t.name,
-    );
-    for (const table of tables) {
-      if (["relay_counters", "relay_pending"].includes(table)) {
-        s.db.run(`delete from ${table}`);
-      }
-    }
+    // Node-local tables. A handoff in flight on the live machine would otherwise resume in the dev daemon on start.
+    for (const table of ["relay_counters", "relay_pending", "handoffs"]) s.db.run(`delete from ${table}`);
 
     for (const row of s.db.query("select id, data from records where kind = 'mcp' and deleted = 0").all() as {
       id: string;

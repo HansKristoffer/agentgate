@@ -1,13 +1,13 @@
-import { existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync } from "node:fs";
 import { getErrorMessage } from "hanzio";
 import { join } from "node:path";
 import { projectIdSchema, projectSchema } from "@agentgate/protocol";
-import { canonicalProject, parseRemote, scanRepos } from "../mcp/gateway.ts";
+import { originOf, parseRemote, scanRepos } from "../git.ts";
+import { canonicalProject } from "../store.ts";
 import { z } from "zod";
 import { defineLocal } from "../local-state.ts";
 import { registeredCheckouts } from "../skill-links.ts";
 import { syncSetupScripts } from "../t3-scripts.ts";
-import { run } from "./code.ts";
 import type { Handoffs } from "./jobs.ts";
 import { T3PermissionError, t3Client, t3Local, t3State, type T3 } from "./t3.ts";
 
@@ -21,9 +21,6 @@ import { T3PermissionError, t3Client, t3Local, t3State, type T3 } from "./t3.ts"
  * counts once it has arrived: removing a failed clone in T3 lets the next round try again. */
 
 const KNOWN = defineLocal("t3:repos", z.array(z.string()));
-// The key an earlier version wrote. Cleared on every sync, so the list it kept, which also held clones that never
-// arrived, stays gone.
-const OLD_KNOWN = defineLocal("t3:knownRepos", z.string());
 /** Clones this node started, as lowercase `owner/repo` → destination. Whatever arrives there counts, even when its
  * origin names another repository: GitHub redirects a renamed one, so a clone of `old/name` checks out `new/name`. */
 const CLONES = defineLocal("t3:clones", z.record(z.string(), z.string()));
@@ -32,24 +29,37 @@ const SETUP = defineLocal("t3:setupScripts", z.literal(true));
 
 /** T3 projects on this node, with the GitHub `owner/repo` and origin URL of those whose checkout has one. */
 async function t3Projects(t3: T3) {
-  const out: { repo?: string; origin?: string; project: Awaited<ReturnType<T3["shell"]>>["projects"][number] }[] = [];
-  for (const project of (await t3.shell()).projects) {
-    const origin = await originOf(project.workspaceRoot);
-    const repo = github(origin) ? parseRemote(origin) : undefined;
-    out.push(repo && projectIdSchema.safeParse(repo).success ? { repo, origin, project } : { project });
-  }
-  return out;
+  const { projects } = await t3.shell();
+  return Promise.all(
+    projects.map(async (project): Promise<{ repo?: string; origin?: string; project: typeof project }> => {
+      const origin = await originOf(project.workspaceRoot);
+      const repo = github(origin) ? parseRemote(origin) : undefined;
+      return repo && projectIdSchema.safeParse(repo).success ? { repo, origin, project } : { project };
+    }),
+  );
 }
 
-/** A checkout's origin URL, or "". Sync runs every 30 s over every T3 project, so a main checkout's config is read
- * rather than spawning git, as scanRepos does. A worktree's .git is a file and a folder inside a checkout has none:
- * those ask git. */
-async function originOf(path: string) {
-  if (!existsSync(path)) return "";
-  const config = join(path, ".git", "config");
-  if (!existsSync(config)) return (await run(path, ["config", "--get", "remote.origin.url"])).out;
-  const url = readFileSync(config, "utf8").match(/\[remote "origin"\][^[]*?\burl\s*=\s*(.+)/)?.[1];
-  return url?.trim() ?? "";
+/** Make the checkout at `workspaceRoot` a T3 project; its id. */
+export async function createT3Project(t3: T3, title: string, workspaceRoot: string) {
+  const command = {
+    type: "project.create",
+    commandId: crypto.randomUUID(),
+    projectId: crypto.randomUUID(),
+    title,
+    workspaceRoot,
+  };
+  const project = await t3.rpc((call) => call("projects.mutate", command));
+  return z.object({ id: z.string() }).passthrough().parse(project).id;
+}
+
+/** A folder in the clone folder for a clone of `name`: `name`, else `name-2`, `name-3`…, the first that is free or that
+ * `reuse` accepts. */
+export async function cloneTarget(h: Handoffs, name: string, reuse?: (dir: string) => Promise<boolean>) {
+  mkdirSync(h.options.cloneDir, { recursive: true });
+  for (let n = 1; ; n++) {
+    const dir = join(h.options.cloneDir, n === 1 ? name : `${name}-${n}`);
+    if (!existsSync(dir) || (await reuse?.(dir))) return dir;
+  }
 }
 
 // ponytail: an SSH host alias (git@github-work:…) is not recognised; match on `gh` hosts if anyone uses one.
@@ -94,7 +104,6 @@ export async function syncT3Projects(h: Handoffs) {
   }
 
   if (!s.settings().t3ProjectSync) return report(setupErrors);
-  OLD_KNOWN.set(s, undefined, undefined);
   const known = new Set(KNOWN.get(s));
   const remember = (repo: string) => {
     known.add(repo.toLowerCase());
@@ -120,7 +129,7 @@ export async function syncT3Projects(h: Handoffs) {
   for (const key of Object.keys(clones)) if (known.has(key)) delete clones[key];
   saveClones();
 
-  const local = localCheckouts(h);
+  const local = await localCheckouts(h);
   for (const p of s.list("project")) {
     if (!p.t3Title || known.has(p.id.toLowerCase())) continue;
     try {
@@ -129,23 +138,12 @@ export async function syncT3Projects(h: Handoffs) {
       // The project T3 Code keeps for a clone this node started: without a checkout yet, it is running or failed.
       const started = clones[key] && all.find((a) => a.project.workspaceRoot === clones[key]);
       if (path) {
-        await t3.rpc((call) =>
-          call("projects.mutate", {
-            type: "project.create",
-            commandId: crypto.randomUUID(),
-            projectId: crypto.randomUUID(),
-            title: p.t3Title,
-            workspaceRoot: path,
-          }),
-        );
+        await createT3Project(t3, p.t3Title, path);
         remember(p.id);
       } else if (started) {
         if (started.repo) remember(p.id);
       } else if (!denied) {
-        const name = p.id.split("/")[1]!;
-        mkdirSync(h.options.cloneDir, { recursive: true });
-        let dir = join(h.options.cloneDir, name);
-        for (let n = 2; existsSync(dir); n++) dir = join(h.options.cloneDir, `${name}-${n}`);
+        const dir = await cloneTarget(h, p.id.split("/")[1]!);
         // T3 registers the project at once and clones in the background, showing progress in its sidebar.
         await t3.rpc((call) =>
           call("projectClone.start", {
@@ -175,12 +173,12 @@ export async function syncT3Projects(h: Handoffs) {
 }
 
 /** This node's main checkouts by lowercase `owner/repo`: registered ones, then clones in the clone folder. */
-function localCheckouts(h: Handoffs) {
+async function localCheckouts(h: Handoffs) {
   const found = new Map<string, string>();
   const add = (repo: string, path: string) => {
     if (existsSync(join(path, ".git")) && !found.has(repo.toLowerCase())) found.set(repo.toLowerCase(), path);
   };
   for (const [path, repo] of Object.entries(registeredCheckouts(h.s))) add(repo, path);
-  if (existsSync(h.options.cloneDir)) for (const { repo, path } of scanRepos(h.options.cloneDir)) add(repo, path);
+  if (existsSync(h.options.cloneDir)) for (const { repo, path } of await scanRepos(h.options.cloneDir)) add(repo, path);
   return found;
 }

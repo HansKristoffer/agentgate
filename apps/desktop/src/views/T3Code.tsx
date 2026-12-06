@@ -1,10 +1,9 @@
 import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
 import { Alert, Button, toast } from "@heroui/react";
 import { isTruthy, typedSwitch, typedSwitchGroup } from "hanzio";
-import { ArrowLeft, ArrowRight, Copy, GitBranch, LoaderCircle, Monitor, SquareTerminal } from "lucide-react";
+import { ArrowLeft, ArrowRight, GitBranch, LoaderCircle, Monitor, SquareTerminal } from "lucide-react";
 import {
   firstServer,
-  handoffCancelSchema,
   handoffJobSchema,
   handoffTargets,
   nodeThreadsSchema,
@@ -16,6 +15,7 @@ import {
 import { problems } from "@agentgate/protocol/attention";
 import {
   Badge,
+  CopyButton,
   Disclosure,
   Empty,
   Field,
@@ -27,7 +27,7 @@ import {
   ActionButton,
 } from "../components/ui.tsx";
 import type { ViewProps } from "../types.ts";
-import { openExternal, request } from "../api.ts";
+import { control, openExternal, request } from "../api.ts";
 import { ago, elapsed, field, since } from "./utils.ts";
 import { useDaemon } from "../useDaemon.ts";
 
@@ -108,12 +108,11 @@ function MachinesDialog({
   const [pairingNode, setPairingNode] = useState<string>();
   const [link, setLink] = useState<T3PairingLink & { node: string }>();
   const elsewhere = pairingNode !== here;
-  const at = (node: string) => `?node=${encodeURIComponent(node)}`;
 
   const connect = (node: string) =>
     perform(async () => {
       try {
-        await request(conn, `/t3/connect${at(node)}`, "POST", { create: true });
+        await control(conn, "t3 connect", { node, connect: { create: true } });
       } catch (e) {
         setPairingNode(node);
         throw e;
@@ -125,7 +124,7 @@ function MachinesDialog({
     perform(async () => {
       setLink({
         node,
-        ...(await request<T3PairingLink>(conn, `/t3/pairing-link${at(node)}`, "POST", tailscale ? { tailscale } : {})),
+        ...(await control(conn, "t3 pair", { node, ...(tailscale && { tailscale }) })),
       });
     });
 
@@ -133,14 +132,14 @@ function MachinesDialog({
     e.preventDefault();
     const pairingUrl = field(new FormData(e.currentTarget), "pairingUrl");
     void perform(async () => {
-      await request(conn, `/t3/connect?node=${encodeURIComponent(node)}`, "POST", { pairingUrl });
+      await control(conn, "t3 connect", { node, connect: { pairingUrl } });
       await connected();
       close();
     }, `T3 Code connected on ${node}`);
   };
   const disconnect = (node: string) =>
     perform(async () => {
-      await request(conn, `/t3?node=${encodeURIComponent(node)}`, "DELETE");
+      await control(conn, "t3 disconnect", { node });
       await connected();
     }, `T3 Code disconnected on ${node}`);
 
@@ -223,15 +222,7 @@ function MachinesDialog({
                 <small key={n}>{n}</small>
               ))}
             </span>
-            <Button
-              isIconOnly
-              size="sm"
-              variant="ghost"
-              aria-label="Copy pairing link"
-              onPress={() => void perform(() => navigator.clipboard.writeText(link.url), "Pairing link copied")}
-            >
-              <Copy size={15} />
-            </Button>
+            <CopyButton text={link.url} done="Pairing link copied" label="Copy pairing link" />
           </div>
         </Panel>
       )}
@@ -389,7 +380,7 @@ export function T3Code({ data, connection: conn, perform, local }: ViewProps) {
   const { error, reload } = threads;
   // Opening the page catches T3 Code up with projects added on other machines.
   useEffect(() => {
-    if (data.settings.t3ProjectSync) void request(conn, "/t3/projects/sync", "POST").catch(() => {});
+    if (data.settings.t3ProjectSync) void control(conn, "t3 sync", {}).catch(() => {});
   }, [conn]);
 
   const views = threads.data?.nodes ?? [];
@@ -447,7 +438,7 @@ export function T3Code({ data, connection: conn, perform, local }: ViewProps) {
             void perform(
               async () => {
                 const body = { threadId: t.id, node: t.node, to: toHere ? "here" : "server" };
-                const r = await request<Started>(conn, "/handoffs", "POST", body);
+                const r = await control(conn, "handoff", body);
                 track.started.push({ handoffId: r.handoffId, node: r.node });
                 setFollowing(true);
                 void reload();
@@ -530,8 +521,7 @@ export function T3Code({ data, connection: conn, perform, local }: ViewProps) {
                   onPress={() =>
                     void perform(
                       async () => {
-                        const path = `/handoffs/${j.id}/cancel?node=${encodeURIComponent(j.node)}`;
-                        toast(handoffCancelSchema.parse(await request(conn, path, "POST")).message);
+                        toast((await control(conn, "handoffs cancel", { id: j.id, node: j.node })).message);
                         await reload();
                       },
                       undefined,
@@ -604,14 +594,7 @@ export function T3Code({ data, connection: conn, perform, local }: ViewProps) {
           label="Keep projects in sync"
           description="Every machine with T3 Code connected adds the GitHub projects your other machines have, cloning them into its clone folder. Removing a project stays on that machine."
           isSelected={data.settings.t3ProjectSync}
-          onChange={(on) =>
-            perform(
-              // One key needs no revision, so a change to another setting never refuses this toggle.
-              () => request(conn, "/settings", "PATCH", { patch: { t3ProjectSync: on } }),
-              undefined,
-              "t3ProjectSync",
-            )
-          }
+          onChange={(on) => perform(() => control(conn, "t3 sync", { on }), undefined, "t3ProjectSync")}
         />
         {views
           .filter((v) => v.t3?.projectSyncError)
@@ -626,13 +609,7 @@ export function T3Code({ data, connection: conn, perform, local }: ViewProps) {
           label="Show messages from other machines"
           description="A thread that comes back shows the messages it got on your other machines. agentgate writes them into T3 Code's own database, which T3 Code does not support; turn this off if T3 Code misbehaves after a handoff."
           isSelected={data.settings.t3HandoffHistory}
-          onChange={(on) =>
-            perform(
-              () => request(conn, "/settings", "PATCH", { patch: { t3HandoffHistory: on } }),
-              undefined,
-              "t3HandoffHistory",
-            )
-          }
+          onChange={(on) => perform(() => control(conn, "t3 history", { on }), undefined, "t3HandoffHistory")}
         />
       </Panel>
     </>

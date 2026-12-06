@@ -9,7 +9,7 @@ import { CHANNEL_CHUNK } from "../channel.ts";
 import { jsonInput } from "../http.ts";
 import { MAX_BODY, readBody } from "../runtime.ts";
 import type { Peer } from "../sync.ts";
-import { abort, checkoutFile, manifestSchema, peerStatus, prepare, prepareSchema, start } from "./destination.ts";
+import { abort, handoffFile, manifestSchema, peerStatus, prepare, prepareSchema, start } from "./destination.ts";
 import type { Handoffs } from "./jobs.ts";
 import { safeRelative } from "./session.ts";
 import { cancelHandoff, startHandoff } from "./source.ts";
@@ -25,14 +25,10 @@ import { routeHere } from "../setup.ts";
 const MAX_TOTAL = 1024 * 1024 * 1024;
 const id = z.string().uuid();
 const gunzip = promisify(gunzipCallback);
-/** Bytes each destination job holds on disk, kept up by its chunks. Counted from disk once per `Handoffs` (so again
- * after a restart), and shared by the Tailscale and relay routes, which one handoff may switch between. */
-const received = new WeakMap<Handoffs, Map<string, number>>();
 
 /** `maxTotal` is for tests. */
 export function handoffRoutes(h: Handoffs, maxTotal = MAX_TOTAL) {
-  const counts = received.get(h) ?? new Map<string, number>();
-  received.set(h, counts);
+  const counts = h.received;
   const app = new Hono<{ Variables: { peer: Peer } }>();
   app.onError((error, c) => {
     if (error instanceof z.ZodError) return c.json({ error: "invalid handoff request" }, 400);
@@ -106,8 +102,7 @@ export function handoffRoutes(h: Handoffs, maxTotal = MAX_TOTAL) {
 
     const path = c.req.query("path") ?? "";
     const offset = Number(c.req.query("offset"));
-    if (!safeRelative(path) || !(path === "bundle" || path.startsWith("session/") || checkoutFile(path)))
-      return c.json({ error: "invalid path" }, 400);
+    if (!safeRelative(path) || !handoffFile(path)) return c.json({ error: "invalid path" }, 400);
     if (!Number.isInteger(offset) || offset < 0) return c.json({ error: "invalid offset" }, 400);
 
     const chunk = await gunzip(await readBody(c.req.raw.body, MAX_BODY, c.req.raw.signal), {

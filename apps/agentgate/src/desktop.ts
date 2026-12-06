@@ -1,11 +1,13 @@
-import type { DesktopLogin, DesktopMode, DesktopStatus } from "@agentgate/protocol";
+import type { DesktopMode, DesktopStatus } from "@agentgate/protocol";
 import { getErrorMessage, isRecord, mapValues, pick } from "hanzio";
 import { Database } from "bun:sqlite";
-import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, rmSync, statSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
 import { join } from "node:path";
-import { atomicWrite } from "./files.ts";
-import { antigravityMcpEnabled, claudeStatus, CURSOR_MCP_FILE, mcpFileEnabled, PRIMARY_CLAUDE_DIR } from "./setup.ts";
+import { z } from "zod";
+import { atomicWrite, readJsonFile, readText } from "./files.ts";
+import { defineLocal } from "./local-state.ts";
+import { toolsState } from "./setup.ts";
 import { CONFIG_DIR, liveOnly, LOCAL_URL, type Store } from "./store.ts";
 
 /** Claude Desktop's undocumented storage, kept in one place (docs/internals/claude-desktop.md). Mutable so tests can use fixtures.
@@ -21,12 +23,10 @@ export const DESKTOP = {
   hosts: ["claude.ai", "claude.com", "anthropic.com"],
   keys: ["oauth:tokenCache", "oauth:tokenCacheV2", "lastKnownAccountUuid"],
   quitTimeout: 15_000,
-  /** Claude Code's config, which Desktop's Code tab shares. */
-  claude: PRIMARY_CLAUDE_DIR,
 };
 
-/** `read`'s last result while none of the files it depends on changed. The app asks for status on every refresh, and
- * a stat is far cheaper than spawning plutil or parsing a ~/.claude.json that grows with every session. */
+/** `read`'s last result while none of the files it depends on changed. The daemon reads Desktop's state every 2 s, and
+ * a stat is far cheaper than spawning plutil. */
 function unlessChanged<T>(files: (arg: string) => string[], read: (arg: string) => T) {
   let last: { stamp: string; value: T } | undefined;
   return (arg: string) => {
@@ -51,19 +51,11 @@ const appVersion = unlessChanged(
     return r.exitCode === 0 ? r.stdout.toString().trim() : undefined;
   },
 );
-// The files claudeStatus reads: ~/.claude.json sits beside ~/.claude, not in it (claudeJsonIn in setup.ts).
-const claudeCode = unlessChanged(
-  (dir) => [
-    join(dir, "settings.json"),
-    dir === PRIMARY_CLAUDE_DIR ? join(homedir(), ".claude.json") : join(dir, ".claude.json"),
-  ],
-  claudeStatus,
-);
 
 /** Process control, replaced in tests. */
 export const host = {
   installed: () => process.platform === "darwin" && existsSync(DESKTOP.app),
-  running: () => Bun.spawnSync(["/usr/bin/pgrep", "-x", "Claude"]).exitCode === 0,
+  running: () => Bun.spawnSync(["/usr/bin/pgrep", "-x", "Claude"], { timeout: 5_000 }).exitCode === 0,
   async quit() {
     // Not spawnSync: AppleScript waits for Desktop's answer, up to two minutes when it asks about unsaved work, and the
     // daemon would stop serving meanwhile.
@@ -88,22 +80,53 @@ export const host = {
   version: (): string | undefined => appVersion(DESKTOP.app),
 };
 
-type Row = Record<string, string | number | null | { b64: string }>;
+const loginSchema = z.object({
+  accountUuid: z.string(),
+  capturedAt: z.number(),
+  desktopVersion: z.string().optional(),
+  cookieSchema: z.string(),
+  sessionExpiresAt: z.number().optional(),
+  /** Cookie rows as SQLite gives them, blobs in base64. */
+  cookies: z.array(z.record(z.string(), z.union([z.string(), z.number(), z.null(), z.object({ b64: z.string() })]))),
+  config: z.record(z.string(), z.unknown()),
+});
+type Login = z.infer<typeof loginSchema>;
+type Row = Login["cookies"][number];
 /** A cookie column as SQLite gives it, or as a saved login keeps it (blobs in base64). */
 type Cell = Row[string] | Uint8Array;
-interface Login {
-  accountUuid: string;
-  capturedAt: number;
-  desktopVersion?: string;
-  cookieSchema: string;
-  sessionExpiresAt?: number;
-  cookies: Row[];
-  config: Record<string, unknown>;
-}
+
+const pendingAddSchema = z.object({
+  since: z.number(),
+  expected: z.string().optional(),
+  /** The account Desktop was signed in to before, put back when the add is cancelled or times out. */
+  previous: z.string().optional(),
+});
+type PendingAdd = z.infer<typeof pendingAddSchema>;
+
+/** Node-local state, keyed `desktop:*`. */
+const local = {
+  /** Each saved login, by account uuid. */
+  login: defineLocal("desktop:login:", loginSchema),
+  /** The account agentgate last put in Desktop. */
+  current: defineLocal("desktop:current", z.string()),
+  /** An add waiting for the user to sign in. */
+  pendingAdd: defineLocal("desktop:pendingAdd", pendingAddSchema),
+  /** The last add was signed in to another account than asked for. */
+  addMismatch: defineLocal("desktop:addMismatch", z.object({ expected: z.string(), accountUuid: z.string() })),
+  /** The account the last add saved, and when, so a waiting CLI sees the daemon finished it. */
+  lastAdd: defineLocal("desktop:lastAdd", z.object({ accountUuid: z.string(), at: z.number() })),
+  /** The id of agentgate's entry in Desktop's gateway configuration library. */
+  gatewayEntry: defineLocal("desktop:gatewayEntry", z.string()),
+  /** The folder of the one backup taken before the first change. */
+  backup: defineLocal("desktop:backup", z.string()),
+  /** Set while Desktop's cookies and config.json are being replaced: they may belong to two accounts until it is cleared. */
+  switching: defineLocal("desktop:switching", z.object({ target: z.string().nullable() })),
+  /** The gateway files as they were before a change that has not finished (gatewayPaths order; null for none). */
+  gatewayBefore: defineLocal("desktop:gatewayBefore", z.array(z.string().nullable())),
+};
 
 const MIN = 60_000;
 const ADD_TIMEOUT = 10 * MIN;
-const key = (uuid: string) => `desktop:login:${uuid}`;
 const cookiesFile = () => join(DESKTOP.data, "Cookies");
 const configFile = () => join(DESKTOP.data, "config.json");
 const gatewayFile = () => join(DESKTOP.data3p, "claude_desktop_config.json");
@@ -111,8 +134,13 @@ const libraryDir = () => join(DESKTOP.data3p, "configLibrary");
 const gatewayUrl = () => `${LOCAL_URL}/anthropic`;
 
 function readJson(file: string): Record<string, unknown> {
-  if (!existsSync(file)) return {};
-  const value = JSON.parse(readFileSync(file, "utf8"));
+  let value: unknown;
+  try {
+    value = readJsonFile(file);
+  } catch (e) {
+    if (!(e instanceof SyntaxError)) throw e;
+    throw new Error(`${file} is not valid JSON; fix or remove it, then try again`);
+  }
   if (!isRecord(value)) throw new Error(`${file}: expected an object`);
   return value;
 }
@@ -210,7 +238,7 @@ function unreadable(): boolean {
 }
 
 /** writeLogin could not put the old cookies back after a failed config write: Desktop now mixes two accounts. */
-class HalfSwitched extends Error {
+export class HalfSwitched extends Error {
   constructor(cause: unknown) {
     super(getErrorMessage(cause), { cause });
   }
@@ -266,7 +294,7 @@ function writeLogin(login: Login | undefined) {
 
 /** One copy of everything this module touches, taken before its first change. */
 function backupOnce(s: Store) {
-  if (s.local("desktop:backup")) return;
+  if (local.backup.get(s)) return;
   const dir = join(DESKTOP.backups, new Date().toISOString().replace(/[:.]/g, "-"));
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   chmodSync(DESKTOP.backups, 0o700);
@@ -285,13 +313,10 @@ function backupOnce(s: Store) {
   ] as const) {
     if (existsSync(from)) cpSync(from, join(dir, to), { recursive: true });
   }
-  s.setLocal("desktop:backup", dir);
+  local.backup.set(s, undefined, dir);
 }
 
-function saved(s: Store, uuid: string): Login | undefined {
-  const raw = s.local(key(uuid));
-  return raw ? JSON.parse(raw) : undefined;
-}
+const saved = (s: Store, uuid: string) => local.login.get(s, uuid);
 
 /** The pool account for a Claude account uuid, if it is in the pool. */
 function poolAccount(s: Store, uuid: string) {
@@ -300,13 +325,13 @@ function poolAccount(s: Store, uuid: string) {
 }
 
 function save(s: Store, login: Login) {
-  s.setLocal(key(login.accountUuid), JSON.stringify(login));
-  s.setLocal("desktop:current", login.accountUuid);
+  local.login.set(s, login.accountUuid, login);
+  local.current.set(s, undefined, login.accountUuid);
   return login.accountUuid;
 }
 
 function log(s: Store, uuid: string | undefined, note: string) {
-  s.log("claude-desktop", (uuid && poolAccount(s, uuid)?.id) ?? "", "", 0, 0, note);
+  s.event("claude-desktop", (uuid && poolAccount(s, uuid)?.id) ?? "", note);
 }
 const nameOf = (s: Store, uuid: string) => {
   const account = poolAccount(s, uuid);
@@ -314,8 +339,6 @@ const nameOf = (s: Store, uuid: string) => {
 };
 
 const LEASE = "desktop:switch";
-/** Set while Desktop's cookies and config.json are being replaced: they may belong to two accounts until it is cleared. */
-const JOURNAL = "desktop:switching";
 const INTERRUPTED = "An earlier Claude Desktop switch was interrupted. Switch accounts once in Agentgate to finish it.";
 
 /** Run synchronous `fn` with the switch lock held; undefined when another process holds it. Saving a login goes through here. */
@@ -332,16 +355,16 @@ function locked<T>(s: Store, fn: () => T): T | undefined {
 /** Replace Desktop's login, recording the switch first so a crash between the cookie and config writes can be finished later. */
 function switchLogin(s: Store, target: string | null) {
   // Already set: an earlier switch left Desktop half-switched, and only a switch that finishes makes it whole again.
-  const halfSwitched = !!s.local(JOURNAL);
-  s.setLocal(JOURNAL, JSON.stringify({ target }));
+  const halfSwitched = !!local.switching.get(s);
+  local.switching.set(s, undefined, { target });
   try {
     writeLogin(target ? saved(s, target) : undefined);
   } catch (e) {
     // Otherwise writeLogin failed before changing anything or put the old login back, so Desktop is still whole.
-    if (!halfSwitched && !(e instanceof HalfSwitched)) s.setLocal(JOURNAL, undefined);
+    if (!halfSwitched && !(e instanceof HalfSwitched)) local.switching.set(s, undefined, undefined);
     throw e;
   }
-  s.setLocal(JOURNAL, undefined);
+  local.switching.set(s, undefined, undefined);
 }
 
 /** Run `fn` with Desktop quit, then reopen it. One switch at a time, across the CLI and the daemon. */
@@ -359,11 +382,11 @@ async function withDesktopClosed<T>(s: Store, fn: () => T | Promise<T>): Promise
       // A large first backup can outlast the lease; never change Desktop after another process took it over.
       if (!(mine = lock())) throw new Error("Another Claude Desktop change started meanwhile; nothing was changed");
       // Undo a gateway change and finish a login switch that a crash left halfway, before anything reads Desktop's files.
-      const gatewayBefore = s.local(GATEWAY_JOURNAL);
-      if (gatewayBefore) restoreGateway(s, JSON.parse(gatewayBefore));
-      const journal = s.local(JOURNAL);
+      const gatewayBefore = local.gatewayBefore.get(s);
+      if (gatewayBefore) restoreGateway(s, gatewayBefore);
+      const journal = local.switching.get(s);
       if (journal) {
-        const { target } = JSON.parse(journal) as { target: string | null };
+        const { target } = journal;
         // The login being left was saved before the crash; if the target can't go back in (e.g. after a Desktop update), sign out on this Mac.
         // If that fails too, the record stays, so nothing saves Desktop's mixed login until a later switch finishes.
         try {
@@ -385,7 +408,7 @@ async function withDesktopClosed<T>(s: Store, fn: () => T | Promise<T>): Promise
 /** Save the login Desktop has now. */
 export function capture(s: Store): string {
   const uuid = locked(s, () => {
-    if (s.local(JOURNAL)) throw new Error(INTERRUPTED);
+    if (local.switching.get(s)) throw new Error(INTERRUPTED);
     const login = readLogin();
     if (!login) {
       throw new Error("Claude Desktop is not signed in (or has not saved its sign-in yet; wait a few seconds)");
@@ -435,17 +458,10 @@ export async function use(s: Store, uuid: string): Promise<void> {
       switchLogin(s, uuid);
     }
     setGatewayMode(s, false);
-    s.setLocal("desktop:current", uuid);
+    local.current.set(s, undefined, uuid);
     clearAdd(s);
   });
   log(s, uuid, `switched Claude Desktop to ${nameOf(s, uuid)}`);
-}
-
-interface PendingAdd {
-  since: number;
-  expected?: string;
-  /** The account Desktop was signed in to before, put back when the add is cancelled or times out. */
-  previous?: string;
 }
 
 /** Sign Desktop out on this Mac only (no request to Anthropic, so saved logins stay valid) and wait for the next sign-in. */
@@ -454,23 +470,26 @@ export async function add(s: Store, expected?: string): Promise<void> {
     const previous = saveOutgoing(s)?.accountUuid;
     switchLogin(s, null);
     setGatewayMode(s, false);
-    s.setLocal("desktop:current", undefined);
+    local.current.set(s, undefined, undefined);
     clearAdd(s);
-    s.setLocal("desktop:pendingAdd", JSON.stringify({ since: Date.now(), expected, previous } satisfies PendingAdd));
+    local.pendingAdd.set(s, undefined, { since: Date.now(), expected, previous });
   });
 }
 
 function clearAdd(s: Store) {
-  s.setLocal("desktop:pendingAdd", undefined);
-  s.setLocal("desktop:addMismatch", undefined);
+  local.pendingAdd.set(s, undefined, undefined);
+  local.addMismatch.set(s, undefined, undefined);
 }
+
+/** Whether an add is waiting for the user to sign in. */
+export const adding = (s: Store) => !!local.pendingAdd.get(s);
 
 /** Stop waiting for a sign-in and put Desktop back on the account it had, and dismiss a "signed in with a different
  * account" notice. */
 export async function cancelAdd(s: Store) {
-  const raw = s.local("desktop:pendingAdd");
+  const pending = local.pendingAdd.get(s);
   clearAdd(s);
-  if (raw) await signBackIn(s, (JSON.parse(raw) as PendingAdd).previous);
+  if (pending) await signBackIn(s, pending.previous);
 }
 
 /** Switch Desktop back to the account an unfinished add signed out. When that can't be done, mark Desktop as signed out
@@ -480,10 +499,10 @@ async function signBackIn(s: Store, previous: string | undefined) {
   try {
     if (saved(s, previous) && host.installed()) return await use(s, previous);
   } catch (e) {
-    s.setLocal("desktop:current", previous);
+    local.current.set(s, undefined, previous);
     throw e;
   }
-  s.setLocal("desktop:current", previous);
+  local.current.set(s, undefined, previous);
 }
 
 /** The user was asked to sign in as `expected` (an email) but signed in as `uuid`. Unknown when neither account is in the pool. */
@@ -498,13 +517,12 @@ function mismatch(s: Store, expected: string, uuid: string): boolean {
 
 /** Called every few seconds by the daemon (and the CLI while it waits): save the login once the user has signed in. */
 export async function pollDesktopLogin(s: Store): Promise<string | undefined> {
-  if (!s.local("desktop:pendingAdd")) return undefined;
+  if (!adding(s)) return undefined;
   let expired: PendingAdd | undefined;
   // Under the switch lock: mid-switch, Desktop's files can hold one account's cookies and another's tokens.
   const uuid = locked(s, () => {
-    const raw = s.local("desktop:pendingAdd");
-    if (!raw || s.local(JOURNAL)) return undefined;
-    const pending = JSON.parse(raw) as PendingAdd;
+    const pending = local.pendingAdd.get(s);
+    if (!pending || local.switching.get(s)) return undefined;
     if (Date.now() - pending.since > ADD_TIMEOUT) {
       clearAdd(s);
       expired = pending;
@@ -515,10 +533,10 @@ export async function pollDesktopLogin(s: Store): Promise<string | undefined> {
     clearAdd(s);
     // A different account than asked for is still a real sign-in: keep it, and say so.
     if (pending.expected && mismatch(s, pending.expected, login.accountUuid)) {
-      s.setLocal("desktop:addMismatch", JSON.stringify({ expected: pending.expected, accountUuid: login.accountUuid }));
+      local.addMismatch.set(s, undefined, { expected: pending.expected, accountUuid: login.accountUuid });
     }
     // Whoever saved it (the daemon or a waiting CLI), the other can tell the add finished.
-    s.setLocal("desktop:lastAdd", JSON.stringify({ accountUuid: login.accountUuid, at: Date.now() }));
+    local.lastAdd.set(s, undefined, { accountUuid: login.accountUuid, at: Date.now() });
     return save(s, login);
   });
   if (uuid) log(s, uuid, `connected ${nameOf(s, uuid)} to Claude Desktop`);
@@ -533,17 +551,15 @@ export async function pollDesktopLogin(s: Store): Promise<string | undefined> {
 
 /** The account the last add saved, if it finished after `since`. */
 export function addedSince(s: Store, since: number): string | undefined {
-  const raw = s.local("desktop:lastAdd");
-  const last = raw ? (JSON.parse(raw) as { accountUuid: string; at: number }) : undefined;
+  const last = local.lastAdd.get(s);
   return last && last.at >= since ? last.accountUuid : undefined;
 }
 
 export function forget(s: Store, uuid: string) {
-  if (!s.local(key(uuid))) throw new Error("No saved Claude Desktop login for that account");
-  s.setLocal(key(uuid), undefined);
+  if (!s.local(local.login.key(uuid))) throw new Error("No saved Claude Desktop login for that account");
+  local.login.set(s, uuid, undefined);
 }
 
-const GATEWAY_JOURNAL = "desktop:gatewayBefore";
 const gatewayPaths = () => [gatewayFile(), join(libraryDir(), "_meta.json")];
 
 /** Put the gateway files back as recorded before a change that failed or was cut short by a crash. */
@@ -553,27 +569,27 @@ function restoreGateway(s: Store, before: (string | null)[]) {
     if (typeof b === "string") atomicWrite(f, b);
     else rmSync(f, { force: true });
   });
-  s.setLocal(GATEWAY_JOURNAL, undefined);
+  local.gatewayBefore.set(s, undefined, undefined);
 }
 
 /** Write the gateway profile's mode. Desktop must not be running. A failed write puts the user's previous gateway setup back. */
 function setGatewayMode(s: Store, on: boolean) {
-  const before = gatewayPaths().map((f) => (existsSync(f) ? readFileSync(f, "utf8") : null));
-  s.setLocal(GATEWAY_JOURNAL, JSON.stringify(before));
+  const before = gatewayPaths().map((f) => readText(f) ?? null);
+  local.gatewayBefore.set(s, undefined, before);
   try {
     writeGatewayMode(s, on);
   } catch (e) {
     restoreGateway(s, before);
     throw e;
   }
-  s.setLocal(GATEWAY_JOURNAL, undefined);
+  local.gatewayBefore.set(s, undefined, undefined);
 }
 
 function writeGatewayMode(s: Store, on: boolean) {
   const config = readJson(gatewayFile());
   if (on) {
-    const id = s.local("desktop:gatewayEntry") ?? crypto.randomUUID();
-    s.setLocal("desktop:gatewayEntry", id);
+    const id = local.gatewayEntry.get(s) ?? crypto.randomUUID();
+    local.gatewayEntry.set(s, undefined, id);
     writeJson(join(libraryDir(), `${id}.json`), {
       inferenceProvider: "gateway",
       inferenceGatewayBaseUrl: gatewayUrl(),
@@ -618,17 +634,24 @@ export function mode(): DesktopMode {
   }
 }
 
+/** What the app's Claude Desktop panel shows. The coding tools' routing and MCP state rides along for the Settings
+ * view; it is read only here, when asked, never by the daemon's 2 s poll (desktopState). */
 export function status(s: Store): DesktopStatus {
-  const { routing, mcp } = claudeCode(DESKTOP.claude);
-  const base = {
-    routing,
-    mcp,
-    cursorMcp: mcpFileEnabled(CURSOR_MCP_FILE),
-    antigravityMcp: antigravityMcpEnabled(),
-    logins: [] as DesktopLogin[],
-    signedOut: false,
+  const tools = toolsState();
+  return {
+    routing: tools.claude,
+    mcp: tools.mcp,
+    cursorMcp: tools.cursorMcp,
+    antigravityMcp: tools.antigravityMcp,
+    ...desktopState(s),
   };
-  if (!host.installed()) return { ...base, available: false, running: false, mode: "signed-in" };
+}
+
+type OwnStatus = Omit<DesktopStatus, "routing" | "mcp" | "cursorMcp" | "antigravityMcp">;
+
+/** Claude Desktop's own part of status(), which the daemon polls for changes. */
+export function desktopState(s: Store): OwnStatus {
+  if (!host.installed()) return { available: false, running: false, mode: "signed-in", logins: [], signedOut: false };
   let cookies: Database | undefined;
   try {
     cookies = openCookies(true);
@@ -636,19 +659,15 @@ export function status(s: Store): DesktopStatus {
     // Without a cookie store, Desktop shows as signed out.
   }
   try {
-    return installedStatus(s, cookies, base);
+    return installedStatus(s, cookies);
   } finally {
     cookies?.close();
   }
 }
 
-/** status() for an installed Desktop. `cookies` is its cookie store, opened once for the whole call, or undefined when
- * it would not open. */
-function installedStatus(
-  s: Store,
-  cookies: Database | undefined,
-  base: Omit<DesktopStatus, "available" | "running" | "mode">,
-): DesktopStatus {
+/** desktopState() for an installed Desktop. `cookies` is its cookie store, opened once for the whole call, or undefined
+ * when it would not open. */
+function installedStatus(s: Store, cookies: Database | undefined): OwnStatus {
   const now = Date.now();
   const version = host.version();
   let schema = "";
@@ -661,8 +680,10 @@ function installedStatus(
     const a = poolAccount(s, uuid);
     return { accountUuid: uuid, accountId: a?.id, label: a?.label, email: a?.email };
   };
-  const logins = s.localPrefixed("desktop:login:").map(([, raw]) => {
-    const l = JSON.parse(raw) as Login;
+  const prefix = local.login.key();
+  const logins = s.localPrefixed(prefix).flatMap(([k]) => {
+    const l = local.login.get(s, k.slice(prefix.length));
+    if (!l) return [];
     const expired = !!l.sessionExpiresAt && l.sessionExpiresAt <= now;
     return {
       ...who(l.accountUuid),
@@ -683,26 +704,24 @@ function installedStatus(
   } catch {
     // Unreadable files leave the current account unknown.
   }
-  const pending = s.local("desktop:pendingAdd");
-  const wrong = s.local("desktop:addMismatch");
+  const pending = local.pendingAdd.get(s);
+  const mismatch = local.addMismatch.get(s);
   let m: DesktopMode = "signed-in";
   try {
     m = mode();
   } catch {
     // An unreadable gateway profile is shown as the default mode.
   }
-  const mismatch = wrong ? (JSON.parse(wrong) as { expected: string; accountUuid: string }) : undefined;
   return {
-    ...base,
     available: true,
     version,
     running: host.running(),
     mode: m,
     current,
     logins,
-    pendingAdd: pending ? pick(JSON.parse(pending) as PendingAdd, ["since", "expected"]) : undefined,
+    pendingAdd: pending ? pick(pending, ["since", "expected"]) : undefined,
     addMismatch: mismatch ? { expected: mismatch.expected, ...who(mismatch.accountUuid) } : undefined,
     // Desktop was on an account agentgate put there and now has none: the user signed out in Desktop.
-    signedOut: m === "signed-in" && !signedIn && !pending && !!s.local("desktop:current"),
+    signedOut: m === "signed-in" && !signedIn && !pending && !!local.current.get(s),
   };
 }

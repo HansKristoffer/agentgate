@@ -1,19 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { Button, Spinner } from "@heroui/react";
-import {
-  ArrowRight,
-  CheckCircle2,
-  GitPullRequest,
-  Layers,
-  Monitor,
-  Plus,
-  RefreshCw,
-  Search,
-  Sparkles,
-} from "lucide-react";
+import { ArrowRight, CheckCircle2, GitPullRequest, Layers, Plus, RefreshCw, Search, Sparkles } from "lucide-react";
 import type { ViewProps } from "../types.ts";
 import { factoryEmbedUrl, factoryHealth, factoryOrigin, openExternal, type FactoryHealth } from "../api.ts";
-import { Badge, HeaderActions, Panel } from "../components/ui.tsx";
+import { Badge, HeaderActions, MachineSelect, Panel } from "../components/ui.tsx";
 
 export type FactorySection = "board" | "dashboard" | "intake" | "done" | "settings";
 
@@ -25,22 +15,25 @@ export const FACTORY_SECTIONS: readonly { id: FactorySection; label: string; has
   { id: "settings", label: "Settings", hash: "#/settings" },
 ];
 
+/** What the embedded page reports that the app's sidebar and header show. */
 export type FactoryLiveState = {
   section: FactorySection;
-  hash: string;
-  open: number;
   needsYou: number;
-  repos: string[];
-  repoScope: string;
   connected: boolean;
   loaded: boolean;
   issueTitle: string | null;
+};
+export const FACTORY_IDLE: FactoryLiveState = {
+  section: "board",
+  needsYou: 0,
+  connected: false,
+  loaded: false,
+  issueTitle: null,
 };
 
 export type FactoryHandle = {
   navigate: (hash: string) => void;
   prefetch: (hash: string) => void;
-  refresh: () => void;
 };
 
 const STORAGE_MACHINE = "agentgate-factory-machine";
@@ -56,24 +49,21 @@ export function warmFactoryHealth(origin: string, { force = false }: { force?: b
     const inflight = healthInflight.get(origin);
     if (inflight) return inflight;
   }
-  const req = factoryHealth(origin)
-    .then((health) => {
-      healthyOrigins.set(origin, health);
-      return health;
-    })
-    .catch((err) => {
-      healthyOrigins.delete(origin);
-      throw err;
+  const req: Promise<FactoryHealth> = factoryHealth(origin)
+    .then(
+      (health) => {
+        healthyOrigins.set(origin, health);
+        return health;
+      },
+      (err) => {
+        healthyOrigins.delete(origin);
+        throw err;
+      },
+    )
+    .finally(() => {
+      if (healthInflight.get(origin) === req) healthInflight.delete(origin);
     });
   healthInflight.set(origin, req);
-  void req.then(
-    () => {
-      if (healthInflight.get(origin) === req) healthInflight.delete(origin);
-    },
-    () => {
-      if (healthInflight.get(origin) === req) healthInflight.delete(origin);
-    },
-  );
   return req;
 }
 
@@ -134,17 +124,8 @@ export function Factory({
     const cached = origin ? healthyOrigins.get(origin) : undefined;
     return cached ? { machine, status: "ready", health: cached } : { machine, status: "checking" };
   });
-  const [live, setLive] = useState<FactoryLiveState>({
-    section: "board",
-    hash: initialHash,
-    open: 0,
-    needsYou: 0,
-    repos: [],
-    repoScope: "",
-    connected: false,
-    loaded: false,
-    issueTitle: null,
-  });
+  // The page's repositories and the one it is scoped to, for the header's scope select.
+  const [scope, setScope] = useState<{ repos: string[]; repo: string }>({ repos: [], repo: "" });
 
   // Sort machines with the connected daemon first, then online machines, then alphabetically.
   const machines = useMemo(() => {
@@ -189,28 +170,18 @@ export function Factory({
     }
     let cancelled = false;
     frameConnectedRef.current = false;
+    // A cached healthy origin mounts the frame at once and checks again behind it.
     const cached = probeSeq === 0 ? healthyOrigins.get(origin) : undefined;
-    if (cached) {
-      setProbe({ machine, status: "ready", health: cached });
-      void warmFactoryHealth(origin, { force: true })
-        .then((health) => {
-          if (!cancelled) setProbe({ machine, status: "ready", health });
-        })
-        .catch((e) => {
-          if (!cancelled && !frameConnectedRef.current) {
-            setProbe({ machine, status: "error", error: e instanceof Error ? e.message : String(e) });
-          }
-        });
-    } else {
-      setProbe({ machine, status: "checking" });
-      void warmFactoryHealth(origin, { force: probeSeq > 0 })
-        .then((health) => {
-          if (!cancelled) setProbe({ machine, status: "ready", health });
-        })
-        .catch((e) => {
-          if (!cancelled) setProbe({ machine, status: "error", error: e instanceof Error ? e.message : String(e) });
-        });
-    }
+    setProbe(cached ? { machine, status: "ready", health: cached } : { machine, status: "checking" });
+    void warmFactoryHealth(origin, { force: !!cached || probeSeq > 0 })
+      .then((health) => {
+        if (!cancelled) setProbe({ machine, status: "ready", health });
+      })
+      .catch((e) => {
+        // A frame that already connected stays; it reconnects on its own.
+        if (!cancelled && !frameConnectedRef.current)
+          setProbe({ machine, status: "error", error: e instanceof Error ? e.message : String(e) });
+      });
     return () => {
       cancelled = true;
     };
@@ -220,7 +191,7 @@ export function Factory({
     iframeRef.current?.contentWindow?.postMessage(msg, "*");
   }, []);
 
-  // Expose imperative navigation/prefetch/refresh so clicking Board or Done while viewing an issue always fires.
+  // Expose imperative navigation/prefetch so clicking Board or Done while viewing an issue always fires.
   useEffect(() => {
     controlRef.current = {
       navigate: (hash) => {
@@ -229,9 +200,6 @@ export function Factory({
       },
       prefetch: (hash) => {
         postToFrame({ type: "factory:prefetch", hash });
-      },
-      refresh: () => {
-        postToFrame({ type: "factory:action", action: "refresh" });
       },
     };
     return () => {
@@ -264,21 +232,18 @@ export function Factory({
             .catch(() => {});
         }
         frameConnectedRef.current = connected;
-        const hash = typeof msg.hash === "string" ? msg.hash : "#/";
-        pendingHashRef.current = hash;
-        const next: FactoryLiveState = {
-          section: sectionFromPage(msg.page),
-          hash,
-          open: typeof msg.open === "number" ? msg.open : 0,
-          needsYou: typeof msg.needsYou === "number" ? msg.needsYou : 0,
+        pendingHashRef.current = typeof msg.hash === "string" ? msg.hash : "#/";
+        setScope({
           repos: Array.isArray(msg.repos) ? msg.repos.filter((r: unknown): r is string => typeof r === "string") : [],
-          repoScope: typeof msg.repoScope === "string" ? msg.repoScope : "",
+          repo: typeof msg.repoScope === "string" ? msg.repoScope : "",
+        });
+        onStateChange({
+          section: sectionFromPage(msg.page),
+          needsYou: typeof msg.needsYou === "number" ? msg.needsYou : 0,
           connected,
           loaded: true,
           issueTitle: typeof msg.title === "string" ? msg.title : null,
-        };
-        setLive(next);
-        onStateChange(next);
+        });
       }
     };
     window.addEventListener("message", onMessage);
@@ -312,26 +277,22 @@ export function Factory({
     <>
       {active && (
         <HeaderActions>
-          <label className="factory-select-wrap" aria-label="Factory machine">
-            <Monitor size={14} className="muted" />
-            <select className="factory-select" value={machine} onChange={(e) => selectMachine(e.target.value)}>
-              {machines.map((m) => (
-                <option key={m.id} value={m.id}>
-                  {m.id}
-                  {m.id === data.node ? " (this machine)" : ""}
-                </option>
-              ))}
-            </select>
-          </label>
-          {ready && live.repos.length > 1 && (
+          <MachineSelect
+            label="Factory machine"
+            value={machine}
+            onChange={selectMachine}
+            machines={machines.map((m) => m.id)}
+            self={data.node}
+          />
+          {ready && scope.repos.length > 1 && (
             <select
               className="factory-select"
               aria-label="Repository scope"
-              value={live.repoScope}
+              value={scope.repo}
               onChange={(e) => postToFrame({ type: "factory:scope", repo: e.target.value })}
             >
               <option value="">All repos</option>
-              {live.repos.map((r) => (
+              {scope.repos.map((r) => (
                 <option key={r} value={r}>
                   {r}
                 </option>

@@ -1,12 +1,8 @@
 import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { root, tauriTarget } from "./targets.ts";
 
-const root = resolve(import.meta.dir, "..");
-const target =
-  process.env.TAURI_ENV_TARGET_TRIPLE ??
-  Bun.spawnSync(["rustc", "-vV"])
-    .stdout.toString()
-    .match(/^host: (.+)$/m)?.[1];
+const target = tauriTarget();
 
 // `tauri_build::build()` requires the sidecar path declared in tauri.conf.json to exist on disk.
 // On a fresh checkout that has not built the sidecar yet, create a temporary empty placeholder for clippy.

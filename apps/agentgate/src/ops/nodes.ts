@@ -1,11 +1,9 @@
-import { homedir } from "node:os";
 import { isAbsolute, resolve } from "node:path";
 import { machineHealthSchema, type MachineHealth } from "@agentgate/protocol";
 import { getErrorMessage } from "hanzio";
 import { z } from "zod";
 import type { Ctx } from "../daemon.ts";
-import { PeerError, peerCall } from "../handoff/jobs.ts";
-import { defineLocal } from "../local-state.ts";
+import { PeerError, handoffDirs, handoffOptions, peerCall } from "../handoff/jobs.ts";
 import {
   cleanupRelay,
   createRelay,
@@ -20,6 +18,7 @@ import {
   relayInvite,
   relayStatus,
   rotateRelay,
+  serviceKey,
   setServiceKey,
   via,
 } from "../relay.ts";
@@ -28,6 +27,7 @@ import type { Store } from "../store.ts";
 import { join, pairCode, peers, tailscale, unpair } from "../sync.ts";
 import { nodeUpdate, routeNode, updateTracked } from "../update.ts";
 import { asUserError, controlOp, onOff, parseWords, UserError } from "./registry.ts";
+import { expandHome } from "../files.ts";
 
 /** The machines family's control operations: pairing, the relay, and what one machine changes on another. */
 
@@ -97,7 +97,7 @@ controlOp({
         command: installAndJoin(args, named),
         args,
         notes: [
-          ...(process.env.AGENTGATE_RELAY_KEY || s.local("relay:serviceKey")
+          ...(serviceKey(s)
             ? ["This relay needs a service key: set AGENTGATE_RELAY_KEY on the other machine before joining."]
             : []),
           ...(pushError ? [`Upload not finished yet: ${pushError}. The daemon keeps retrying.`] : []),
@@ -251,12 +251,6 @@ async function machineHealth(s: Store, daemon: Ctx, node: string) {
   try {
     return await peerCall(s, node, "/health", machineHealthSchema);
   } catch (e) {
-    // Its /health route never answers 404, so a 404 is a daemon from before it.
-    if (e instanceof PeerError && e.status === 404) {
-      throw new UserError(
-        `${node} runs an older Agentgate that cannot report its health. Update it with \`agentgate update ${node}\`.`,
-      );
-    }
     throw new UserError(getErrorMessage(e));
   }
 }
@@ -467,10 +461,6 @@ controlOp({
   },
 });
 
-/** Where handoffs put new worktrees and clones on this machine (`handoffOptions` in daemon.ts reads them). Stored raw,
- * so folders set before the key was typed still read. */
-export const handoffDirs = defineLocal("handoff:", z.string());
-
 /** A folder as given, with `~` for this machine's home; a relative one names a folder under the CLI's directory. */
 const folder = z.string().min(1).max(4096);
 
@@ -490,11 +480,9 @@ controlOp({
       }
     }
     for (const [id, dir] of dirs) {
-      if (dir) handoffDirs.set(s, id, resolve(dir.replace(/^~(?=\/|$)/, homedir())));
+      if (dir) handoffDirs.set(s, id, resolve(expandHome(dir)));
     }
 
-    // Loaded on use, not imported at the top: daemon.ts imports this file.
-    const { handoffOptions } = await import("../daemon.ts");
     const o = handoffOptions(s);
     return { worktreesDir: o.worktreesDir, cloneDir: o.cloneDir };
   },

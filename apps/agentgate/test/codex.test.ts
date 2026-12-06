@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { Credentials } from "../src/credentials.ts";
-import { codex, exchange } from "../src/llm/codex.ts";
+import { codex, exchange, parseQuota } from "../src/llm/codex.ts";
 import { proxy } from "../src/llm/pool.ts";
 import { Store } from "../src/store.ts";
 
@@ -97,4 +97,26 @@ test("Codex login rejects a mismatched callback state before requesting tokens",
     exchange(s, "http://localhost:1455/auth/callback?code=x&state=wrong", "verifier", undefined, "expected"),
   ).rejects.toThrow("state");
   s.close();
+});
+
+test("Codex fixtures normalize read-only windows and reject malformed data", () => {
+  const parsed = parseQuota({
+    rate_limit: { primary_window: { used_percent: 42, limit_window_seconds: 18000, reset_at: 2000000000 } },
+    additional_rate_limits: [
+      {
+        limit_name: "gpt-5-codex",
+        rate_limit: { secondary_window: { used_percent: 100, limit_window_seconds: 604800 } },
+      },
+    ],
+  });
+  expect(parsed?.windows[0]).toMatchObject({
+    usedPct: 42,
+    durationMs: 18000000,
+    resetsAt: 2000000000000,
+    scope: { kind: "account" },
+  });
+  expect(parsed?.windows[1]?.scope).toEqual({ kind: "model", model: "gpt-5-codex" });
+  expect(
+    parseQuota({ rate_limit: { primary_window: { used_percent: "42", limit_window_seconds: -1 } } }),
+  ).toBeUndefined();
 });

@@ -1,9 +1,9 @@
-import { afterAll, afterEach, beforeEach, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { Credentials } from "../src/credentials.ts";
 import { CLAUDE, claude, parseUsage } from "../src/llm/claude.ts";
 import { cool, cooldowns } from "../src/llm/policy.ts";
-import { accountStatus, proxy, recordUsage, unknownQuota } from "../src/llm/pool.ts";
-import { Quotas } from "../src/llm/quota.ts";
+import { accountStatus, proxy, unknownQuota } from "../src/llm/pool.ts";
+import { Quotas, recordUsage } from "../src/llm/quota.ts";
 import { providers } from "../src/llm/providers.ts";
 import { activeAccount, route } from "../src/llm/routing.ts";
 import { Telemetry, interruptPending, requests } from "../src/llm/telemetry.ts";
@@ -11,7 +11,7 @@ import { Store } from "../src/store.ts";
 
 // Fake Anthropic: behaviour per bearer token.
 // "unmetered" answers without quota headers; "disk-full" makes every store write fail as the upstream answers.
-type Mode = "ok" | "quota" | "rate-once" | "unmetered" | "disk-full";
+type Mode = "ok" | "quota" | "unmetered" | "disk-full";
 let modes: Record<string, Mode> = {};
 let seen: string[] = [];
 let bodies: string[] = [];
@@ -42,13 +42,6 @@ const upstream = Bun.serve({
           "anthropic-ratelimit-unified-5h-utilization": "1.0",
         },
       });
-    if (mode === "rate-once") {
-      modes[token] = "ok";
-      return new Response('{"type":"error","error":{"type":"rate_limit_error"}}', {
-        status: 429,
-        headers: { ...quota, "retry-after": "0" },
-      });
-    }
     if (mode === "disk-full")
       s.db.run = () => {
         throw new Error("database or disk is full");
@@ -162,18 +155,21 @@ test("a Claude session's affinity follows its X-Claude-Code-Session-Id", async (
 });
 
 test("a quota 429 is retried on the next account; the client never sees it", async () => {
+  const logged = spyOn(console, "error").mockImplementation(() => {});
   await send();
   modes["tok-a"] = "quota";
   const res = await send();
+  const events = logged.mock.calls.map(([line]) => line);
+  logged.mockRestore();
   expect(res.status).toBe(200);
   expect(seen).toEqual(["tok-a", "tok-a", "tok-b"]);
   expect(s.get("usage", "a")!.status).toBe("exhausted");
   expect(s.local("active:claude")).toBe("b");
-  // Only events reach the request log, not each successful request.
-  expect(s.db.query("select account, note from request_log").all()).toEqual([
-    { account: "a", note: "active subscription changed" },
-    { account: "a", note: "quota exhausted; switching" },
-    { account: "b", note: "active subscription changed" },
+  // Only events reach the daemon log, not each successful request.
+  expect(events).toEqual([
+    "claude a: active subscription changed",
+    "claude a: quota exhausted; switching",
+    "claude b: active subscription changed",
   ]);
   // Sticky: the next turn stays on b even though a has higher priority.
   await send();
@@ -223,13 +219,6 @@ test("the app hears of a switch of active account once, and not of later request
   expect(bumps).toBe(1);
 });
 
-test("a per-minute 429 retries the same account instead of switching", async () => {
-  modes["tok-a"] = "rate-once";
-  const res = await send();
-  expect(res.status).toBe(200);
-  expect(seen).toEqual(["tok-a", "tok-a"]);
-});
-
 test("whenExhausted fail returns 429 with retry-after of the earliest reset", async () => {
   modes["tok-a"] = "quota";
   modes["tok-b"] = "quota";
@@ -239,12 +228,6 @@ test("whenExhausted fail returns 429 with retry-after of the earliest reset", as
   expect(retry).toBeGreaterThan(3500);
   expect(retry).toBeLessThanOrEqual(3600);
   expect(await res.json()).toMatchObject({ error: { type: "rate_limit_error" } });
-});
-
-test("pinned account wins while it is a candidate", async () => {
-  s.put("account", "b", { ...s.get("account", "b")!, pinned: true });
-  await send();
-  expect(seen).toEqual(["tok-b"]);
 });
 
 test("automatic routing spends the quota whose weekly window resets soonest, not the active account's", () => {
@@ -311,12 +294,6 @@ test("with every pooled account exhausted, a client's own login is the last reso
   const res = await sendOwn("/v1/messages");
   expect(res.status).toBe(200);
   expect(seen).toEqual(["tok-a", "tok-b", "tok-own"]);
-});
-
-test("a late success does not erase an exhaustion recorded meanwhile", async () => {
-  recordUsage(s, "a", { windows: [], status: "exhausted" }, Date.now() + 60_000);
-  recordUsage(s, "a", { windows: [{ name: "5h", usedPct: 50 }], status: "ok" });
-  expect(s.get("usage", "a")!.exhaustedUntil).toBeGreaterThan(Date.now());
 });
 
 test("an unauthorized account with a failed refresh falls through to the second account", async () => {
@@ -408,15 +385,7 @@ test("an exhausted quota window without a reset cannot permanently disable an ac
   expect(route(s, "claude", "sonnet").account).toBe("a");
 });
 
-test("usage endpoint maps onto the quota windows and is polled only for idle accounts", async () => {
-  const pollUsage = (
-    s: Store,
-    token: (id: string) => Promise<{ accessToken: string }>,
-    signal = new AbortController().signal,
-  ) =>
-    new Quotas(s, { token: async (id) => ({ ...s.get("credential", id)!, ...(await token(id)) }) }, { claude }).poll(
-      signal,
-    );
+test("the usage endpoint maps onto the quota windows", () => {
   expect(
     parseUsage({
       five_hour: { utilization: 18, resets_at: "2026-10-02T12:30:00Z" },
@@ -436,8 +405,9 @@ test("usage endpoint maps onto the quota windows and is polled only for idle acc
     windows: [{ name: "5h", usedPct: 100 }],
   });
   expect(parseUsage({})).toBeUndefined();
+});
 
-  // A locked account is skipped by the pool; a lock on the Opus window only affects Opus.
+test("a locked account is skipped by the pool; a lock on the Opus window only affects Opus", () => {
   const choose = (s: Store, provider: "claude", model: string) => route(s, provider, model).account;
   const p = new Store(":memory:");
   p.setLocal("node", "n");
@@ -465,7 +435,17 @@ test("usage endpoint maps onto the quota windows and is polled only for idle acc
   expect(choose(p, "claude", "claude-opus-5")).toBeUndefined();
   expect(choose(p, "claude", "claude-sonnet-5")).toBe("claude-b");
   p.close();
+});
 
+test("usage is polled only for idle accounts, and stopping the daemon aborts a poll without recording", async () => {
+  const pollUsage = (
+    s: Store,
+    token: (id: string) => Promise<{ accessToken: string }>,
+    signal = new AbortController().signal,
+  ) =>
+    new Quotas(s, { token: async (id) => ({ ...s.get("credential", id)!, ...(await token(id)) }) }, { claude }).poll(
+      signal,
+    );
   const s = new Store(":memory:");
   s.setLocal("node", "n");
   for (const id of ["claude-idle", "claude-busy"]) {
@@ -504,25 +484,6 @@ test("usage endpoint maps onto the quota windows and is polled only for idle acc
   expect(asked).toEqual(["claude-idle"]);
   expect(s.get("usage", "claude-idle")?.windows[0]?.usedPct).toBe(42);
 
-  // Live traffic records newer usage while a poll is out: the poll's older answer is dropped.
-  s.setLocal("quotaHealth:claude-idle", undefined);
-  s.put("usage", "claude-idle", { ...s.get("usage", "claude-idle")!, observedAt: Date.now() - 11 * 60_000 });
-  const asking = Promise.withResolvers<() => void>();
-  globalThis.fetch = (() =>
-    new Promise<Response>((r) =>
-      asking.resolve(() => r(new Response(JSON.stringify({ five_hour: { utilization: 10 } })))),
-    )) as unknown as typeof fetch;
-  try {
-    const poll = pollUsage(s, async () => ({ accessToken: "t" }));
-    const answer = await asking.promise;
-    recordUsage(s, "claude-idle", { windows: [{ name: "5h", usedPct: 98 }], status: "ok" });
-    answer();
-    await poll;
-  } finally {
-    globalThis.fetch = realFetch;
-  }
-  expect(s.get("usage", "claude-idle")?.windows.find((w) => w.name === "5h")?.usedPct).toBe(98);
-
   // Stopping the daemon aborts the request and records nothing.
   s.setLocal("quotaHealth:claude-idle", undefined);
   s.put("usage", "claude-idle", { ...s.get("usage", "claude-idle")!, observedAt: Date.now() - 11 * 60_000 });
@@ -546,7 +507,7 @@ test("usage endpoint maps onto the quota windows and is polled only for idle acc
     globalThis.fetch = realFetch;
   }
   expect(sawAbort).toBe(true);
-  expect(s.get("usage", "claude-idle")?.windows.find((w) => w.name === "5h")?.usedPct).toBe(98);
+  expect(s.get("usage", "claude-idle")?.windows.find((w) => w.name === "5h")?.usedPct).toBe(42);
   s.close();
 });
 

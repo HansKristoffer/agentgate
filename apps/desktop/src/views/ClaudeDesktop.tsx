@@ -1,9 +1,10 @@
 import { Alert, Button } from "@heroui/react";
 import { confirmDialog } from "@hanskristoffer/taurio/runtime";
 import type { AccountStatus, Connection, DesktopLogin, DesktopStatus, Status } from "@agentgate/protocol";
-import { request } from "../api.ts";
+import { control } from "../api.ts";
 import { Modal } from "../components/ui.tsx";
 import type { Perform, ViewProps } from "../types.ts";
+import { askFirst } from "./utils.ts";
 
 const DAY = 86_400_000;
 
@@ -11,6 +12,7 @@ const DAY = 86_400_000;
 export const tightest = (a?: AccountStatus) => a?.windows.slice().sort((x, y) => y.usedPct - x.usedPct)[0];
 export const nameOf = (l: { label?: string; email?: string; accountUuid: string }) =>
   l.label ?? l.email ?? `Account ${l.accountUuid.slice(0, 8)}`;
+export const usable = (l?: DesktopLogin) => !!l && !l.expired && !l.problem;
 
 /** Switching restarts Desktop; say so once, then trust the user. */
 async function confirmRestart() {
@@ -25,25 +27,26 @@ async function confirmRestart() {
 
 /** Desktop actions shared by this screen and the menu bar. */
 export function desktopActions(connection: Connection, perform: Perform) {
-  const run = async (path: string, body: unknown, message: string) => {
-    if (await confirmRestart()) await perform(() => request(connection, path, "POST", body), message);
+  const run = async (change: () => Promise<unknown>, message: string) => {
+    if (await confirmRestart()) await perform(change, message);
   };
   return {
     use: (l: DesktopLogin) =>
-      run("/desktop/use", { accountUuid: l.accountUuid }, `Claude Desktop is restarting with ${nameOf(l)}`),
+      run(
+        () => control(connection, "desktop use", { accountUuid: l.accountUuid }),
+        `Claude Desktop is restarting with ${nameOf(l)}`,
+      ),
     connect: (email?: string) =>
       run(
-        "/desktop/add",
-        { expected: email },
+        () => control(connection, "desktop add", { expected: email }),
         `Claude Desktop restarted. Sign in${email ? ` with ${email}` : ""} there; Agentgate saves it automatically.`,
       ),
     /** Keep the login Desktop runs now, so switching back to it later needs no sign-in. */
     save: () =>
-      perform(() => request(connection, "/desktop/capture", "POST"), "Login saved; you can switch back to it any time"),
+      perform(() => control(connection, "desktop capture", {}), "Login saved; you can switch back to it any time"),
     pool: (on: boolean) =>
       run(
-        "/desktop/gateway",
-        { on },
+        () => control(connection, "desktop gateway", { on }),
         on
           ? "Claude Desktop is restarting; its Code tab now shares your subscriptions"
           : "Claude Desktop is restarting with its own sign-in",
@@ -58,7 +61,7 @@ function suggestion(data: Status, desktop: DesktopStatus) {
   const now = tightest(byId(desktop.current.accountId));
   if (!now || now.usedPct < data.settings.threshold) return undefined;
   const room = desktop.logins
-    .filter((l) => l.accountId && l.accountUuid !== desktop.current?.accountUuid && !l.expired && !l.problem)
+    .filter((l) => l.accountId && l.accountUuid !== desktop.current?.accountUuid && usable(l))
     .map((l) => ({ login: l, used: tightest(byId(l.accountId))?.usedPct ?? 0 }))
     .filter((x) => x.used < data.settings.threshold && !byId(x.login.accountId)?.exhausted)
     .sort((a, b) => a.used - b.used)[0];
@@ -66,7 +69,6 @@ function suggestion(data: Status, desktop: DesktopStatus) {
 }
 
 type Actions = ReturnType<typeof desktopActions>;
-export const usable = (l?: DesktopLogin) => !!l && !l.expired && !l.problem;
 const isCurrent = (desktop: DesktopStatus, l?: DesktopLogin) =>
   !!l && desktop.mode === "signed-in" && desktop.current?.accountUuid === l.accountUuid;
 
@@ -81,19 +83,12 @@ export function desktopNote(desktop: DesktopStatus, l?: DesktopLogin) {
   return undefined;
 }
 
-export function forgetLogin(connection: Connection, perform: Perform, l: DesktopLogin) {
-  return async () => {
-    if (
-      await confirmDialog(`Forget the saved Claude Desktop login for ${nameOf(l)}? You can connect it again later.`, {
-        okLabel: "Forget",
-      })
-    )
-      void perform(
-        () => request(connection, `/desktop/logins/${encodeURIComponent(l.accountUuid)}`, "DELETE"),
-        "Login forgotten",
-      );
-  };
-}
+export const forgetLogin = (connection: Connection, perform: Perform, l: DesktopLogin) =>
+  askFirst(
+    `Forget the saved Claude Desktop login for ${nameOf(l)}? You can connect it again later.`,
+    { okLabel: "Forget" },
+    () => perform(() => control(connection, "desktop forget", { accountUuid: l.accountUuid }), "Login forgotten"),
+  );
 
 /** Sign-in progress and problems, shown above the accounts. */
 export function DesktopAlerts({
@@ -105,7 +100,7 @@ export function DesktopAlerts({
 }: ViewProps & { desktop: DesktopStatus; act: Actions }) {
   const suggest = suggestion(data, desktop);
   const mismatch = desktop.addMismatch;
-  const dismiss = () => void perform(() => request(connection, "/desktop/add", "DELETE"));
+  const dismiss = () => void perform(() => control(connection, "desktop add cancel", {}));
   return (
     <>
       {desktop.pendingAdd && (

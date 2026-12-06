@@ -1,12 +1,11 @@
 import { useState } from "react";
-import { Copy, Eye, EyeOff } from "lucide-react";
+import { Eye, EyeOff } from "lucide-react";
 import { Button } from "@heroui/react";
-import { confirmDialog } from "@hanskristoffer/taurio/runtime";
 import type { PublicProject } from "@agentgate/protocol";
-import { Badge, Choice } from "../components/ui.tsx";
+import { Badge, Choice, CopyButton } from "../components/ui.tsx";
 import type { ViewProps } from "../types.ts";
 import { control, request } from "../api.ts";
-import { idPath, relative } from "./utils.ts";
+import { askFirst, idPath, relative } from "./utils.ts";
 import { useDaemon } from "../useDaemon.ts";
 
 type Endpoint = { url: string; secret: string };
@@ -28,7 +27,6 @@ export function EndpointDetails({ project, data, connection, perform, local }: V
       await change();
       await secret.reload();
     }, message);
-  const copy = (text: string, what: string) => perform(() => navigator.clipboard.writeText(text), `${what} copied`);
   const serving = data.nodes.find((n) => n.id === remote?.servedBy);
   const statusDetail = [
     !remote?.connected &&
@@ -73,15 +71,7 @@ export function EndpointDetails({ project, data, connection, perform, local }: V
                 <code>{remote.url}</code>
               </small>
             </span>
-            <Button
-              isIconOnly
-              size="sm"
-              variant="ghost"
-              aria-label="Copy URL"
-              onPress={() => void copy(remote.url, "URL")}
-            >
-              <Copy size={15} />
-            </Button>
+            <CopyButton text={remote.url} done="URL copied" label="Copy URL" />
           </div>
           <div className="item">
             <span className="grow">
@@ -107,15 +97,11 @@ export function EndpointDetails({ project, data, connection, perform, local }: V
                 >
                   {reveal ? <EyeOff size={15} /> : <Eye size={15} />}
                 </Button>
-                <Button
-                  isIconOnly
-                  size="sm"
-                  variant="ghost"
-                  aria-label="Copy Authorization value"
-                  onPress={() => void copy(`Bearer ${shown.secret}`, "Authorization value")}
-                >
-                  <Copy size={15} />
-                </Button>
+                <CopyButton
+                  text={`Bearer ${shown.secret}`}
+                  done="Authorization value copied"
+                  label="Copy Authorization value"
+                />
               </>
             )}
           </div>
@@ -158,18 +144,15 @@ export function EndpointDetails({ project, data, connection, perform, local }: V
               size="sm"
               variant="tertiary"
               isDisabled={!local}
-              onPress={async () => {
-                if (
-                  await confirmDialog(
-                    `Create a new secret for ${id}? Clients using the current secret will stop working until updated.`,
-                    { okLabel: "New secret" },
-                  )
-                )
-                  void changeEndpoint(
+              onPress={askFirst(
+                `Create a new secret for ${id}? Clients using the current secret will stop working until updated.`,
+                { okLabel: "New secret" },
+                () =>
+                  changeEndpoint(
                     () => control(connection, "remote secret", { id }),
                     "New secret created; update it in your client",
-                  );
-              }}
+                  ),
+              )}
             >
               New secret
             </Button>
@@ -177,18 +160,15 @@ export function EndpointDetails({ project, data, connection, perform, local }: V
               size="sm"
               variant="tertiary"
               isDisabled={!local}
-              onPress={async () => {
-                if (
-                  await confirmDialog(
-                    `Create a new URL and secret for ${id}? Clients using the current URL will stop working until updated.`,
-                    { okLabel: "New URL" },
-                  )
-                )
-                  void changeEndpoint(
+              onPress={askFirst(
+                `Create a new URL and secret for ${id}? Clients using the current URL will stop working until updated.`,
+                { okLabel: "New URL" },
+                () =>
+                  changeEndpoint(
                     () => control(connection, "remote regenerate", { id }),
                     "New URL and secret created; update both in your client",
-                  );
-              }}
+                  ),
+              )}
             >
               New URL
             </Button>

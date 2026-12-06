@@ -1,9 +1,10 @@
 import { isHeldLogin, type HeldLoginId, type LoginRecord } from "@agentgate/protocol";
+import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import { encodeBase64Url, randomToken, sha256 } from "hanzio/crypto";
 import type { ProviderName } from "./llm/provider.ts";
-import { readBody, sleep, Unavailable } from "./runtime.ts";
-import { defineLocal } from "./local-state.ts";
+import { sleep, Unavailable, readText, sha256Hex } from "./runtime.ts";
+import { defineLocal, perStore } from "./local-state.ts";
 import { refreshHash, rotatedAway, rotations, type Credential, type Data, type Store, type Stored } from "./store.ts";
 import { awakeFor, lastSeen, listeningFor } from "./sync.ts";
 
@@ -19,7 +20,7 @@ export class NeedsLogin extends Error {}
  * with a rotating refresh token (a held login: Vercel's). */
 type OwnedKind = "credential" | "mcpCredential" | "login";
 /** A held login (LOGIN_KINDS) this machinery refreshes: one that carries its refresh token and holder. */
-export type HeldLogin = LoginRecord<HeldLoginId> & { refreshToken: string; holder: string };
+type HeldLogin = LoginRecord<HeldLoginId> & { refreshToken: string; holder: string };
 type OwnedOf<K extends OwnedKind> = K extends "login" ? HeldLogin : Data<K>;
 type Owned = OwnedOf<OwnedKind>;
 /** Whether a login record is held, as only those carry a refresh token. */
@@ -37,10 +38,10 @@ const label = (s: Store, kind: OwnedKind, id: string) =>
   kind === "credential" ? (s.get("account", id)?.provider ?? "oauth") : kind === "login" ? id : "mcp";
 const MIN = 60_000;
 const EXPIRED_PULL_WAIT = 3_000;
-const flights = new WeakMap<Store, Map<string, Promise<Owned>>>();
+const flights = perStore(() => new Map<string, Promise<Owned>>());
 const accessToken = (c: Owned) =>
   "accessToken" in c ? c.accessToken : "token" in c ? c.token : (c.tokens?.access_token ?? "");
-export const tokenHash = (c: Owned) => new Bun.CryptoHasher("sha256").update(accessToken(c)).digest("hex");
+export const tokenHash = (c: Owned) => sha256Hex(accessToken(c));
 
 // The tokens and login id: a change in either is a new login, whoever holds it.
 const login = (c: Owned) =>
@@ -59,6 +60,18 @@ const failures = defineLocal(
   z.object({ at: z.number(), tokenHash: z.string(), error: z.string().optional() }),
   { topic: "status" },
 );
+/** Per `<kind>:<id>`: the hash of a refresh token its provider refused, never sent again. */
+const refusedTokens = defineLocal("refused:", z.string());
+
+/** Forgets this node's state about a credential whose login was replaced: its failed refresh and refused token. Once
+ * the credential is `gone`, also the refresh tokens it rotated away, which guard it against a peer's older copy. */
+export function forgetCredential(s: Store, kind: OwnedKind, id: string, gone = false) {
+  const key = `${kind}:${id}`;
+  failures.set(s, key, undefined);
+  refusedTokens.set(s, key, undefined);
+  if (gone) rotations.set(s, key, undefined);
+}
+
 /** This node's last failed refresh of a credential, while the credential still has the tokens it failed with. Once
  * newer tokens arrive (another machine refreshed, or a new login), the failure is no longer this credential's. */
 export function refreshFailure(s: Store, kind: OwnedKind, id: string) {
@@ -105,8 +118,7 @@ export function refreshOwned<K extends OwnedKind>(
   pull: () => Promise<unknown>,
   force = true,
 ): Promise<OwnedOf<K> | Stored<OwnedOf<K>>> {
-  const active = flights.get(s) ?? new Map<string, Promise<Owned>>();
-  flights.set(s, active);
+  const active = flights(s);
   const key = `${kind}:${id}`;
   const running = active.get(key);
   if (running) return running as Promise<OwnedOf<K> | Stored<OwnedOf<K>>>;
@@ -169,7 +181,7 @@ export function refreshOwned<K extends OwnedKind>(
       const original = c;
       try {
         // Refused once already: sending it again only tells the provider a revoked token is in use.
-        if (s.local(`refused:${key}`) === tokenHash(original)) throw new InvalidGrant("refresh token was refused");
+        if (refusedTokens.get(s, key) === tokenHash(original)) throw new InvalidGrant("refresh token was refused");
         const next = await refresh(original);
         return s.transaction(() => {
           const current = owned(s, kind, id);
@@ -189,13 +201,10 @@ export function refreshOwned<K extends OwnedKind>(
           const requested = s.get("refreshRequest", key);
           if (requested?.tokenHash === tokenHash(original)) s.del("refreshRequest", key);
           failures.set(s, key, undefined);
-          s.setLocal(`refused:${key}`, undefined);
-          s.log(
+          refusedTokens.set(s, key, undefined);
+          s.event(
             label(s, kind, id),
             id,
-            "",
-            0,
-            0,
             original.holder === s.nodeId ? "refresh" : `refresh (took over from ${original.holder})`,
           );
           return saved;
@@ -211,13 +220,13 @@ export function refreshOwned<K extends OwnedKind>(
         // one has been awake for two minutes without hearing from them.
         const refused = e instanceof InvalidGrant;
         if (refused && (synced || awakeFor(s) >= 2 * MIN)) {
-          s.setLocal(`refused:${key}`, undefined);
+          refusedTokens.set(s, key, undefined);
           save(s, kind, id, { ...current, needsLogin: true });
-          s.log(label(s, kind, id), id, "", 401, 0, "invalid_grant; needs login");
+          s.event(label(s, kind, id), id, "invalid_grant; needs login");
           throw new NeedsLogin(id);
         }
-        const first = !refused || s.local(`refused:${key}`) !== tokenHash(original);
-        if (refused) s.setLocal(`refused:${key}`, tokenHash(original));
+        const first = !refused || refusedTokens.get(s, key) !== tokenHash(original);
+        if (refused) refusedTokens.set(s, key, tokenHash(original));
         failures.set(s, key, {
           at: s.now(),
           tokenHash: tokenHash(original),
@@ -227,7 +236,7 @@ export function refreshOwned<K extends OwnedKind>(
           const note = refused
             ? "refresh token refused; waiting to hear from the other machines"
             : "token refresh failed";
-          s.log(label(s, kind, id), id, "", 0, 0, note);
+          s.event(label(s, kind, id), id, note);
         }
         // Forced or not, a token that is still valid serves better than an error.
         if (current.expiresAt && current.expiresAt > s.now()) return current;
@@ -243,7 +252,7 @@ export function refreshOwned<K extends OwnedKind>(
 }
 
 export async function drainRefresh(s: Store) {
-  await Promise.allSettled(flights.get(s)?.values() ?? []);
+  await Promise.allSettled(flights(s).values());
 }
 
 type Refresh = (provider: ProviderName, refreshToken: string) => Promise<Tokens>;
@@ -264,8 +273,8 @@ export class Credentials {
     return c;
   }
   /** Waits for other machines' copies only briefly, so a request another account could serve is not held up by a slow
-   * peer; the pull itself goes on. */
-  private pullBriefly = () => Promise.race([this.pull(), sleep(EXPIRED_PULL_WAIT).then(() => ["no answer yet"])]);
+   * peer; the pull itself goes on. The wait never keeps the process alive on its own. */
+  private pullBriefly = () => Promise.race([this.pull(), delay(EXPIRED_PULL_WAIT, ["no answer yet"], { ref: false })]);
 
   refresh(accountId: string, force = true, pull = this.pullBriefly): Promise<Credential> {
     return refreshOwned(
@@ -310,6 +319,9 @@ const tokenResponse = z.object({
 
 /** POST a token request; maps OAuth errors that mean "this refresh token is dead" to InvalidGrant. */
 export async function tokenRequest(url: string, body: Record<string, string>, form = false) {
+  // One deadline for the headers and the body. A stall throws TimeoutError, never Unavailable: refresh bookkeeping
+  // (refreshOwned) tells the two apart.
+  const deadline = AbortSignal.timeout(30_000);
   const res = await fetch(url, {
     method: "POST",
     headers: {
@@ -317,9 +329,9 @@ export async function tokenRequest(url: string, body: Record<string, string>, fo
       accept: "application/json",
     },
     body: form ? new URLSearchParams(body).toString() : JSON.stringify(body),
-    signal: AbortSignal.timeout(30_000),
+    signal: deadline,
   });
-  const text = new TextDecoder().decode(await readBody(res.body, 1024 * 1024, AbortSignal.timeout(30000)));
+  const text = await readText(res.body, 1024 * 1024, deadline);
   if (res.ok) return tokenResponse.parse(JSON.parse(text));
   // The wording providers use for a refresh token that can no longer be used.
   if (/invalid_grant|refresh_token_(reused|expired|invalidated)/.test(text)) {

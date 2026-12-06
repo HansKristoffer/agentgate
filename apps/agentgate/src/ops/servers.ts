@@ -6,16 +6,26 @@ import {
   projectIdSchema,
   slugify,
   type ProjectChange,
+  type ServerSummary,
 } from "@agentgate/protocol";
-import type { ControlOps } from "@agentgate/protocol/control";
+import type { ServerTuning } from "@agentgate/protocol/control";
 import { getUniqueValues } from "hanzio";
 import { z } from "zod";
 import type { Ctx } from "../daemon.ts";
-import { canonicalProject, definitionChars, listAllTools, needsLogin, serverTools } from "../mcp/gateway.ts";
+import { forgetCredential, refreshFailure } from "../credentials.ts";
+import { definitionChars, needsLogin, recordHealth, serverHealth, serverTools } from "../mcp/gateway.ts";
 import { GCLOUD_SIGN_IN, loginCommand, usesGcloud } from "../mcp/google.ts";
-import { fromPreset, newInstance, parseHeaders, preset, validId } from "../mcp/templates.ts";
+import { fromPreset, newInstance, parseHeaders, preset, readableEndpoint, validId } from "../mcp/templates.ts";
 import { saveProject } from "../operations.ts";
-import { sent, type Data, type McpInstance, type Project, type Store, type Stored } from "../store.ts";
+import {
+  canonicalProject,
+  sent,
+  type Data,
+  type McpInstance,
+  type Project,
+  type Store,
+  type Stored,
+} from "../store.ts";
 import { asUserError, controlOp, parseWords, plainMessage, UserError } from "./registry.ts";
 
 /** The MCP servers family's control operations. None is loopback-only: a remote node's servers are managed from the
@@ -103,8 +113,7 @@ export function createInstance(
 
 /** Changes only the name shown in the app; the id and tool prefix stay, so project mappings keep working. */
 export function labelInstance(s: Store, id: string, label: string) {
-  const inst = s.get("mcp", id);
-  if (!inst) throw new Error(`no MCP server ${id}`);
+  const inst = server(s, id);
   const name = label.trim();
   if (!name || name.length > 100) throw new Error("name: 1 to 100 characters");
   s.put("mcp", id, { ...inst, label: name === id ? undefined : name });
@@ -116,32 +125,35 @@ function tuneInstance(
   id: string,
   change: Partial<Pick<McpInstance, "tools" | "instructions" | "maxResultChars">>,
 ) {
-  const inst = s.get("mcp", id);
-  if (!inst) throw new Error(`no MCP server ${id}`);
-  s.put("mcp", id, { ...inst, ...change });
+  return s.put("mcp", id, { ...server(s, id), ...change });
 }
 
 /** One tool's result limit or default arguments; a key set to `undefined` goes back to the server's. */
 function tuneTool(s: Store, id: string, tool: string, change: NonNullable<McpInstance["toolOptions"]>[string]) {
-  const inst = s.get("mcp", id);
-  if (!inst) throw new Error(`no MCP server ${id}`);
+  const inst = server(s, id);
   const options = { ...inst.toolOptions, [tool]: { ...inst.toolOptions?.[tool], ...change } };
   // A tool setting with nothing left in it goes away, so the stored record stays as it was before.
   for (const [name, o] of Object.entries(options)) {
     if (o.maxResultChars === undefined && o.defaults === undefined) delete options[name];
   }
-  s.put("mcp", id, { ...inst, toolOptions: Object.keys(options).length ? options : undefined });
+  return s.put("mcp", id, { ...inst, toolOptions: Object.keys(options).length ? options : undefined });
 }
 
 const unmap = (s: Store, p: Project, id: string) =>
   s.put("project", p.id, { ...p, mcp: Object.fromEntries(Object.entries(p.mcp).filter(([, v]) => v !== id)) });
+
+/** Forgets this node's state about a server that is gone: its credential's and its last health check. */
+function forgetServer(s: Store, id: string) {
+  forgetCredential(s, "mcpCredential", id, true);
+  recordHealth(s, id, undefined);
+}
 
 export function deleteInstance(s: Store, id: string) {
   s.transaction(() => {
     s.del("mcp", id);
     s.del("mcpCredential", id);
     s.del("refreshRequest", `mcpCredential:${id}`);
-    s.setLocal(`refreshError:mcpCredential:${id}`, undefined);
+    forgetServer(s, id);
     for (const p of s.list("project")) {
       if (Object.values(p.mcp).includes(id)) unmap(s, p, id);
     }
@@ -153,8 +165,7 @@ export function deleteInstance(s: Store, id: string) {
  * already has it keeps its tool prefix; a new mapping uses the server's id. */
 export function changeServerProjects(s: Store, id: string, change: ProjectChange) {
   s.transaction(() => {
-    const inst = s.get("mcp", id);
-    if (!inst) throw new Error(`no MCP server ${id}`);
+    const inst = server(s, id);
     const mapped = s.list("project").filter((p) => Object.values(p.mcp).includes(id));
     const remove = new Set("remove" in change ? change.remove.map((p) => canonicalProject(s, p)) : []);
     const projects =
@@ -181,8 +192,7 @@ export function changeServerProjects(s: Store, id: string, change: ProjectChange
 
 export function renameInstance(s: Store, from: string, to: string) {
   s.transaction(() => {
-    const inst = s.get("mcp", from);
-    if (!inst) throw new Error(`no MCP server ${from}`);
+    const inst = server(s, from);
     if (!validId(to)) throw new Error("name: letters, digits, - and _");
     if (from === to) return;
     if (s.get("mcp", to)) throw new Error(`${to} already exists`);
@@ -204,15 +214,34 @@ export function renameInstance(s: Store, from: string, to: string) {
     s.del("mcp", from);
     s.del("mcpCredential", from);
     s.del("refreshRequest", `mcpCredential:${from}`);
+    forgetServer(s, from);
   });
 }
-
-type ServerTuning = ControlOps["mcp test"]["result"]["tuning"];
 
 const tuningOf = (inst: McpInstance): ServerTuning => {
   const { id, tools, instructions, maxResultChars, toolOptions } = sent<Data<"mcp">>(inst);
   return { id, tools, instructions, maxResultChars, toolOptions };
 };
+
+/** A server as status and `mcp ls` show it: this node's last check of it and its login, never a credential. */
+export function serverStatus(s: Store, inst: McpInstance): ServerSummary {
+  const health = serverHealth(s, inst.id);
+  const cred = s.get("mcpCredential", inst.id);
+  return {
+    id: inst.id,
+    label: inst.label,
+    template: inst.template,
+    transport: inst.transport,
+    mode: inst.mode,
+    endpoint: readableEndpoint(inst.url),
+    loggedIn: !!cred?.tokens,
+    needsLogin: !!cred?.needsLogin || !!health?.needsLogin,
+    gcloud: usesGcloud(inst) || undefined,
+    available: health?.ok,
+    checkedAt: health?.at,
+    refreshError: refreshFailure(s, "mcpCredential", inst.id) ? "Token refresh failed" : undefined,
+  };
+}
 
 /** How a server is offered to agents, where it differs from the default, for `mcp ls` and `mcp test`. */
 export function tuningNotes(t: Stored<ServerTuning>) {
@@ -232,7 +261,7 @@ export function tuningNotes(t: Stored<ServerTuning>) {
 export async function toolList(ctx: Ctx, inst: McpInstance) {
   if (inst.mode === "perSession" || ctx.gateway.upstreams.get(inst.id)?.state.kind === "backoff")
     return serverTools(ctx.s, inst);
-  return listAllTools(await ctx.gateway.shared(inst));
+  return ctx.gateway.tools(inst);
 }
 
 controlOp({
@@ -322,7 +351,6 @@ controlOp({
   input: z.object({ id: serverId, label: z.string().max(200) }).strict(),
   needs: "store",
   run(input, { s }) {
-    server(s, input.id);
     asUserError(() => labelInstance(s, input.id, input.label));
     return { id: input.id };
   },
@@ -343,7 +371,6 @@ controlOp({
   input: z.object({ id: serverId, to: serverId }).strict(),
   needs: "store",
   run(input, { s }) {
-    server(s, input.id);
     asUserError(() => renameInstance(s, input.id, input.to));
     return { id: input.to };
   },
@@ -367,7 +394,6 @@ controlOp({
   ]),
   needs: "store",
   run({ id: name, ...change }, { s }) {
-    server(s, name);
     asUserError(() => changeServerProjects(s, name, change));
     return { projects: s.list("project").flatMap((p) => (Object.values(p.mcp).includes(name) ? [p.id] : [])) };
   },
@@ -390,9 +416,7 @@ controlOp({
   input: z.object({ id: serverId, tools: z.array(toolId).min(1).max(1000).optional() }).strict(),
   needs: "store",
   run(input, { s }) {
-    server(s, input.id);
-    tuneInstance(s, input.id, { tools: input.tools });
-    return tuningOf(server(s, input.id));
+    return tuningOf(tuneInstance(s, input.id, { tools: input.tools }));
   },
   terminal: {
     usage: "mcp tools <name> [<tool> ...]",
@@ -411,9 +435,7 @@ controlOp({
   input: z.object({ id: serverId, instructions: z.string().max(4000).optional() }).strict(),
   needs: "store",
   run(input, { s }) {
-    server(s, input.id);
-    tuneInstance(s, input.id, { instructions: input.instructions });
-    return tuningOf(server(s, input.id));
+    return tuningOf(tuneInstance(s, input.id, { instructions: input.instructions }));
   },
   terminal: {
     usage: "mcp instructions <name> [<text>] [--hide]",
@@ -437,10 +459,9 @@ controlOp({
   input: z.object({ id: serverId, tool: toolId.optional(), chars: z.number().int().nonnegative().optional() }).strict(),
   needs: "store",
   run({ id: name, tool, chars }, { s }) {
-    server(s, name);
-    if (tool) tuneTool(s, name, tool, { maxResultChars: chars });
-    else tuneInstance(s, name, { maxResultChars: chars });
-    return tuningOf(server(s, name));
+    return tuningOf(
+      tool ? tuneTool(s, name, tool, { maxResultChars: chars }) : tuneInstance(s, name, { maxResultChars: chars }),
+    );
   },
   terminal: {
     usage: "mcp limit <name> <chars|off|default> [--tool <tool>]",
@@ -469,9 +490,7 @@ controlOp({
   input: z.object({ id: serverId, tool: toolId, defaults: z.record(z.string(), z.unknown()).optional() }).strict(),
   needs: "store",
   run({ id: name, tool, defaults }, { s }) {
-    server(s, name);
-    tuneTool(s, name, tool, { defaults });
-    return tuningOf(server(s, name));
+    return tuningOf(tuneTool(s, name, tool, { defaults }));
   },
   terminal: {
     usage: "mcp defaults <name> <tool> [<json>]",

@@ -2,15 +2,14 @@ import { projectSchema } from "@agentgate/protocol";
 import { z } from "zod";
 import type { Call } from "./handoff/t3.ts";
 import { defineLocal } from "./local-state.ts";
-import { canonicalProject } from "./mcp/gateway.ts";
-import { requireNodeProtocol, type Store } from "./store.ts";
+import { canonicalProject, requireNodeProtocol, type Store } from "./store.ts";
 
 /** A repository's setup command: what T3 Code runs in each new worktree of it, on every machine. It is kept on the
  * synced project record, and each node writes it into its own T3 Code's settings for the T3 projects of that
  * repository. */
 
-/** The node protocol that keeps `setupScript` on project records (see NODE_PROTOCOL in remote.ts). */
-export const SETUP_SCRIPT_PROTOCOL = 15;
+/** The node protocol that keeps `setupScript` on project records (see NODE_PROTOCOL in store.ts). */
+const SETUP_SCRIPT_PROTOCOL = 15;
 
 /** Set, or with no command remove, the setup command of `project` on every machine. */
 export function setSetupScript(s: Store, project: string, command: string | undefined) {

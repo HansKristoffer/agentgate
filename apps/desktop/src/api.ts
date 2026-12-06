@@ -40,7 +40,7 @@ export const signInStarted = (id: SignInLoginId) =>
  * takes a `profile` (by default the next one that expired), or with `add` another account or organization as that new
  * profile. */
 export async function signInTo(connection: Connection, id: SignInLoginId, body?: { profile: string; add?: boolean }) {
-  const r = await request<{ url?: string; opened: boolean }>(connection, `/logins/${id}/signin`, "POST", body);
+  const r = await control(connection, "logins signin", { id, ...body });
   if (r.url && !r.opened) await openExternal(r.url);
 }
 /** The commands `local_action` in src-tauri/src/lib.rs runs with this machine's own CLI. */
@@ -59,13 +59,8 @@ export const desktopStatus = (connection: Connection) => request<DesktopStatus>(
 
 const FACTORY_PORT = 4440;
 
-export type FactoryHealth = {
-  ok: boolean;
-  version?: string;
-  pid?: number;
-  port?: number;
-  tailnet?: { ip: string; name: string | null } | null;
-};
+/** The factory service's `/health`; the app reads only its version. */
+export type FactoryHealth = { version?: string };
 
 /** Derives a machine's direct Factory HTTP origin from the connected daemon or its synced Tailscale URL. */
 export function factoryOrigin(
@@ -93,7 +88,6 @@ export function factoryOrigin(
 
 /** Probes a machine's local skill-factory directly over HTTP (localhost or Tailscale) through Rust. */
 export function factoryHealth(origin: string): Promise<FactoryHealth> {
-  if (!native) return Promise.reject(new Error("Open the Agentgate native app to connect to your setup."));
   return invoke<FactoryHealth>("factory_health", { origin });
 }
 

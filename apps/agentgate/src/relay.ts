@@ -14,7 +14,7 @@ import { bytesToHex, encodeBase64Url, randomToken } from "hanzio/crypto";
 import { exponentialBackoff, isTruthy, trimTrailingSlash } from "hanzio";
 import { z } from "zod";
 import { defineLocal } from "./local-state.ts";
-import { fetchHeaders, readBody } from "./runtime.ts";
+import { fetchHeaders, readJson } from "./runtime.ts";
 import { isRetired, parseEnvelope, type Rec, type Store } from "./store.ts";
 import { lastSeen, noteSyncRound, peers, pullAll, SYNC_PROTOCOL } from "./sync.ts";
 
@@ -25,7 +25,7 @@ import { lastSeen, noteSyncRound, peers, pullAll, SYNC_PROTOCOL } from "./sync.t
 
 /** The hosted relay, used when neither --relay-url nor AGENTGATE_RELAY_URL is given. */
 export const DEFAULT_RELAY_URL: string = "https://agentgate-relay.hanskristoffer.dk";
-export function relayUrlDefault() {
+function relayUrlDefault() {
   return process.env.AGENTGATE_RELAY_URL || DEFAULT_RELAY_URL;
 }
 
@@ -60,7 +60,7 @@ export function checkRelayUrl(input: string): string {
   return trimTrailingSlash(u.toString());
 }
 
-export interface Invite {
+interface Invite {
   text: string;
   url: string;
   secret: Uint8Array<ArrayBuffer>;
@@ -129,7 +129,7 @@ export async function entryKey(keys: Keys, kind: string, id: string): Promise<st
   );
 }
 
-export interface Aad {
+interface Aad {
   groupId: string;
   generation: string;
   node: string;
@@ -139,18 +139,18 @@ export interface Aad {
 const aad = (a: Aad) =>
   new TextEncoder().encode(JSON.stringify([1, a.groupId, a.generation, a.node, a.key, a.pusherSeq]));
 
-export async function seal(
+/**
+ * AES-GCM under the group key, as base64url of a random 12-byte nonce followed by the ciphertext and tag. Relay
+ * entries and node channel messages share this format; only their authenticated data differs.
+ */
+export async function sealBytes(
   keys: Keys,
-  a: Aad,
-  plaintext: string,
+  additionalData: Uint8Array<ArrayBuffer>,
+  plain: Uint8Array<ArrayBuffer>,
   nonce = crypto.getRandomValues(new Uint8Array(12)),
 ): Promise<string> {
   const ct = new Uint8Array(
-    await crypto.subtle.encrypt(
-      { name: "AES-GCM", iv: nonce, additionalData: aad(a) },
-      keys.enc,
-      new TextEncoder().encode(plaintext),
-    ),
+    await crypto.subtle.encrypt({ name: "AES-GCM", iv: nonce, additionalData }, keys.enc, plain),
   );
   const out = new Uint8Array(12 + ct.length);
   out.set(nonce);
@@ -158,31 +158,44 @@ export async function seal(
   return encodeBase64Url(out);
 }
 
-export async function open(keys: Keys, a: Aad, blob: string): Promise<string> {
-  const bytes = unb64url(blob);
-  if (bytes.length < 28) throw new RelayError("sealed entry too short");
-  const pt = await crypto.subtle.decrypt(
-    { name: "AES-GCM", iv: bytes.subarray(0, 12), additionalData: aad(a) },
-    keys.enc,
-    bytes.subarray(12),
+export async function openBytes(
+  keys: Keys,
+  additionalData: Uint8Array<ArrayBuffer>,
+  sealed: string,
+): Promise<Uint8Array<ArrayBuffer>> {
+  const bytes = unb64url(sealed);
+  if (bytes.length < 28) throw new RelayError("sealed data too short");
+  return new Uint8Array(
+    await crypto.subtle.decrypt(
+      { name: "AES-GCM", iv: bytes.subarray(0, 12), additionalData },
+      keys.enc,
+      bytes.subarray(12),
+    ),
   );
-  return new TextDecoder().decode(pt);
 }
+
+export const seal = (keys: Keys, a: Aad, plaintext: string, nonce?: Uint8Array<ArrayBuffer>) =>
+  sealBytes(keys, aad(a), new TextEncoder().encode(plaintext), nonce);
+
+export const open = async (keys: Keys, a: Aad, blob: string) =>
+  new TextDecoder().decode(await openBytes(keys, aad(a), blob));
 
 /** "active" is the group in use; "rot" is a replacement group being seeded by a rotation. */
 type Target = "active" | "rot";
-type Field =
-  | "invite"
-  | "generation"
-  | "pushed"
-  | "cursor"
-  | "phase"
-  | "readCursor"
-  | "pushError"
-  | "pullError"
-  | "skipped"
-  | "oversize"
-  | "blobBytes";
+const FIELDS = [
+  "invite",
+  "generation",
+  "pushed",
+  "cursor",
+  "phase",
+  "readCursor",
+  "pushError",
+  "pullError",
+  "skipped",
+  "oversize",
+  "blobBytes",
+] as const;
+type Field = (typeof FIELDS)[number];
 /** Reconciliation: "read" everything (this node's entries included), then "upload" what the relay lacks, then "done",
  * after which pushes and pulls only move cursors. */
 type Phase = "read" | "upload" | "done";
@@ -202,19 +215,15 @@ function put(s: Store, t: Target, f: Field, v: string | number | undefined) {
   s.setLocal(k(t, f), text);
   if (t === "active" && STATUS_FIELDS.has(f)) s.bump("status");
 }
-const FIELDS: Field[] = [
-  "invite",
-  "generation",
-  "pushed",
-  "cursor",
-  "phase",
-  "readCursor",
-  "pushError",
-  "pullError",
-  "skipped",
-  "oversize",
-  "blobBytes",
-];
+const clear = (s: Store, t: Target) => {
+  for (const f of FIELDS) put(s, t, f, undefined);
+};
+/** Start `t` over on `invite`: its next sync reads the whole group before uploading. */
+const adopt = (s: Store, t: Target, invite: string) => {
+  clear(s, t);
+  put(s, t, "invite", invite);
+  setPhase(s, t, "read");
+};
 
 const cleanupList = defineLocal(
   "relay:cleanup",
@@ -233,16 +242,6 @@ const rotation = defineLocal("relay:rotation", z.object({ invite: z.string(), st
 });
 const rotatedAt = defineLocal("relay:rotatedAt", z.string(), { topic: "status" });
 export const serviceKey = (s: Store) => process.env.AGENTGATE_RELAY_KEY || s.local("relay:serviceKey") || undefined;
-
-function tables(s: Store) {
-  s.db.run(
-    "create table if not exists relay_counters (grp text not null, generation text not null, node text not null, key text not null, counter integer not null, primary key (grp, generation, node, key))",
-  );
-  // At most one unacknowledged chunk per group: its exact request body, resent byte for byte.
-  s.db.run(
-    "create table if not exists relay_pending (grp text primary key, generation text not null, checkpoint integer not null, body text not null)",
-  );
-}
 
 const counter = (s: Store, grp: string, gen: string, node: string, key: string) =>
   s.db
@@ -283,7 +282,6 @@ const runtimes = new WeakMap<Store, Runtime>();
 function rt(s: Store): Runtime {
   let r = runtimes.get(s);
   if (!r) {
-    tables(s);
     runtimes.set(
       s,
       (r = {
@@ -338,15 +336,21 @@ export async function stopRelay(s: Store) {
   await r.queue.catch(() => {});
 }
 
-interface Conn {
+export interface Conn {
   invite: Invite;
   keys: Keys;
   serviceKey?: string;
 }
-async function conn(s: Store, invite: string, key = serviceKey(s)): Promise<Conn> {
+/** A group's relay URL, keys and the service key its requests carry. */
+export async function conn(s: Store, invite: string, key = serviceKey(s)): Promise<Conn> {
   const parsed = parseInvite(invite);
   return { invite: parsed, keys: await deriveKeys(parsed.secret), serviceKey: key };
 }
+/** What every request to the relay carries: the bearer token and, for a self-hosted relay, its service key. */
+export const relayHeaders = (token: string, serviceKey?: string): Record<string, string> => ({
+  authorization: `Bearer ${token}`,
+  ...(serviceKey && { "x-relay-key": serviceKey }),
+});
 
 async function call(
   c: Conn,
@@ -355,8 +359,7 @@ async function call(
   body: unknown,
   signal: AbortSignal,
 ): Promise<{ status: number; json: unknown }> {
-  const headers: Record<string, string> = { authorization: `Bearer ${c.keys.authToken}` };
-  if (c.serviceKey) headers["x-relay-key"] = c.serviceKey;
+  const headers = relayHeaders(c.keys.authToken, c.serviceKey);
   if (body !== undefined) headers["content-type"] = "application/json";
   const timeout = AbortSignal.timeout(30_000);
   const both = AbortSignal.any([signal, timeout]);
@@ -383,7 +386,7 @@ async function call(
   }
   let json: unknown;
   try {
-    json = JSON.parse(new TextDecoder().decode(await readBody(res.body, RELAY_LIMITS.messageBytes + 64 * 1024, both)));
+    json = await readJson(res.body, RELAY_LIMITS.messageBytes + 64 * 1024, both);
   } catch (e) {
     if (signal.aborted) throw e;
     throw new RelayError(`The relay returned an unreadable response (${res.status})`, res.status);
@@ -844,10 +847,8 @@ async function rotationStep(s: Store, signal: AbortSignal, force = false): Promi
   const oldGroup = active ? (await conn(s, active)).keys.groupId : undefined;
   s.transaction(() => {
     const old = get(s, "active", "invite");
-    for (const f of FIELDS) {
-      put(s, "active", f, get(s, "rot", f));
-      put(s, "rot", f, undefined);
-    }
+    for (const f of FIELDS) put(s, "active", f, get(s, "rot", f));
+    clear(s, "rot");
     rotation.set(s, undefined, undefined);
     if (old) {
       setCleanups(s, [
@@ -868,7 +869,7 @@ async function abandonRotation(s: Store) {
   const invite = get(s, "rot", "invite") ?? rotation.get(s)!.invite;
   const grp = (await conn(s, invite)).keys.groupId;
   s.transaction(() => {
-    for (const f of FIELDS) put(s, "rot", f, undefined);
+    clear(s, "rot");
     rotation.set(s, undefined, undefined);
     dropGroup(s, grp);
     setCleanups(s, [
@@ -901,7 +902,7 @@ export function relaySync(s: Store, want: { push?: boolean; pull?: boolean; forc
       // dark wakes while it slept, say nothing about the network now, and would otherwise hold sync off for minutes.
       if (s.now() - r.lastTurn > 60_000) r.backoff.clear();
       r.lastTurn = s.now();
-      if (!s.local("relay:invite") && !cleanupList.get(s) && !rotation.get(s)) continue;
+      if (!relayInvite(s) && !cleanupList.get(s) && !rotation.get(s)) continue;
       await withRelay(
         s,
         async (signal) => {
@@ -949,18 +950,12 @@ export function createRelay(s: Store, url?: string): Promise<string> {
       return existing;
     }
     const invite = makeInvite(url ?? relayUrlDefault());
-    s.transaction(() => {
-      for (const f of FIELDS) put(s, "active", f, undefined);
-      put(s, "active", "invite", invite);
-      setPhase(s, "active", "read");
-    });
+    s.transaction(() => adopt(s, "active", invite));
     const c = await conn(s, invite);
     try {
       await call(c, "POST", "", { protocol: RELAY_PROTOCOL }, signal);
     } catch (e) {
-      s.transaction(() => {
-        for (const f of FIELDS) put(s, "active", f, undefined);
-      });
+      s.transaction(() => clear(s, "active"));
       throw e;
     }
     rt(s).started.add(`active|${invite}`);
@@ -992,11 +987,7 @@ export function joinRelay(s: Store, text: string, force = false): Promise<{ node
     } catch (e) {
       if (!(e instanceof RelayError && e.status === 404)) throw e;
     }
-    s.transaction(() => {
-      for (const f of FIELDS) put(s, "active", f, undefined);
-      put(s, "active", "invite", invite.text);
-      setPhase(s, "active", "read");
-    });
+    s.transaction(() => adopt(s, "active", invite.text));
     rt(s).started.add(`active|${invite.text}`);
     try {
       await reconcile(s, "active", c, signal);
@@ -1035,9 +1026,7 @@ export function rotateRelay(s: Store): Promise<{ command: string; cleanupPending
       if (!active) throw new RelayError("This machine does not use a relay");
       const invite = makeInvite(parseInvite(active).url);
       s.transaction(() => {
-        for (const f of FIELDS) put(s, "rot", f, undefined);
-        put(s, "rot", "invite", invite);
-        setPhase(s, "rot", "read");
+        adopt(s, "rot", invite);
         rotation.set(s, undefined, { invite, startedAt: s.now() });
       });
     }
@@ -1069,9 +1058,8 @@ export function leaveRelay(s: Store, wipe = false): Promise<{ cleanupPending: bo
           ...groups.map((g) => ({ invite: g.invite, serviceKey: serviceKey(s), attempts: 0, nextAt: 0 })),
         ]);
       }
-      for (const t of ["active", "rot"] as const) {
-        for (const f of FIELDS) put(s, t, f, undefined);
-      }
+      clear(s, "active");
+      clear(s, "rot");
       rotation.set(s, undefined, undefined);
       rotatedAt.set(s, undefined, undefined);
       for (const g of groups) dropGroup(s, g.grp);

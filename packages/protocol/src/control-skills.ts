@@ -21,8 +21,6 @@ export interface SkillOps {
   "skills repo rm": { input: { url: string }; result: null };
   /** Replaces the skill another source installed under `id` with the repository's copy, on every machine. */
   "skills repo use": { input: { url: string; id: string }; result: SkillRepoSummary };
-  /** The global AGENTS.md (Global defaults' `agentsMd`) and where this node keeps it. */
-  "agents-md": { input: Record<string, never>; result: { text: string; path: string } };
   /** Empty text removes it. `revision` is the Global defaults revision the editor opened; a newer one refuses the save. */
   "agents-md set": { input: { text: string; revision?: string }; result: null };
   /** A skill folder in a checkout on this machine that clashes with agentgate's copy: link ours, or keep it. */

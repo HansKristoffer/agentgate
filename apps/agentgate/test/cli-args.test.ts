@@ -84,3 +84,14 @@ test("an unknown option exits with code 2 and names it", async () => {
   expect(await new Response(child.stdout).text()).toBe("");
   expect(await new Response(child.stderr).text()).toContain("Unknown option --no-secret");
 });
+
+test("an unknown word after mcp prints the help instead of starting the shim", async () => {
+  const child = Bun.spawn([process.execPath, join(import.meta.dir, "../src/cli.ts"), "mcp", "typo"], {
+    stdin: "pipe", // the shim would wait on it
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  expect(await child.exited).toBe(1);
+  expect(await new Response(child.stdout).text()).toBe("");
+  expect(await new Response(child.stderr).text()).toContain("mcp ls | presets | login <name>");
+});

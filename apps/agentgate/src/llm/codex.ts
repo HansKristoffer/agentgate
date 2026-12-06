@@ -1,4 +1,4 @@
-import { isRecord } from "hanzio";
+import type { QuotaWindow } from "@agentgate/protocol";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -8,13 +8,13 @@ import { fetchJson } from "./http.ts";
 import {
   jwtClaims,
   loginInTempDir,
+  record,
+  text,
   toTokens,
   upsertAccount,
   type Observation,
   type Provider,
-  type Window,
 } from "./provider.ts";
-import { codexSession } from "./sessions.ts";
 
 // Undocumented upstream details, kept in one place. Mutable so tests can point them at fakes.
 export const CODEX = {
@@ -29,9 +29,6 @@ export const CODEX = {
 };
 
 const AUTH_CLAIM = "https://api.openai.com/auth";
-
-const text = (value: unknown) => (typeof value === "string" && value ? value : undefined);
-const record = (value: unknown) => (isRecord(value) ? value : undefined);
 
 /** Windows are named by their length, never by the primary/secondary slot they arrive in. */
 function windowName(minutes: number, family: string): string {
@@ -55,7 +52,10 @@ export const codex: Provider = {
       return typeof id === "string" ? [id] : [];
     });
   },
-  session: codexSession,
+  session: (headers) => {
+    const id = headers.get("session_id") ?? headers.get("x-codex-session-id");
+    return id && id.length <= 128 ? id : undefined;
+  },
   stateful: (body) => typeof body?.previous_response_id === "string" && !!body.previous_response_id,
   classifyFailure: (status, _headers, body) =>
     (status === 404 || status === 400) && /model_not_found|model_not_supported/.test(body)
@@ -81,7 +81,7 @@ export const codex: Provider = {
   },
 
   usage(h) {
-    const windows: Window[] = [];
+    const windows: QuotaWindow[] = [];
     h.forEach((value, key) => {
       const m = key.match(/^x-(.+)-(primary|secondary)-used-percent$/);
       if (!m) return;
@@ -146,7 +146,7 @@ export function parseQuota(payload: unknown): Observation | undefined {
   } | null;
   if (!object || typeof object !== "object") return undefined;
 
-  const windows: Window[] = [];
+  const windows: QuotaWindow[] = [];
   const add = (raw: unknown, family = "") => {
     const w = raw as {
       used_percent?: unknown;

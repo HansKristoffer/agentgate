@@ -3,7 +3,7 @@ import { afterEach, expect, test } from "bun:test";
 import { existsSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { sha256Hex } from "@agentgate/protocol/remote";
+import { sha256Hex } from "hanzio/crypto";
 import { app, makeCtx } from "../src/daemon.ts";
 import { Gateway } from "../src/mcp/gateway.ts";
 import { newInstance } from "../src/mcp/templates.ts";
@@ -13,6 +13,7 @@ import { enableRemote, queueDelete, regenerateAfterUnpair, RemoteEndpoints, rota
 import { writeSkillMd } from "../src/skills.ts";
 import { DEFAULT_RELAY_URL, makeInvite, serviceKeyFor, setServiceKey } from "../src/relay.ts";
 import { exportBackup, Store } from "../src/store.ts";
+import { until } from "./fixtures/until.ts";
 
 const cleanup: (() => unknown)[] = [];
 afterEach(async () => {
@@ -37,7 +38,7 @@ function upstream(name: string) {
 function store() {
   const s = new Store(":memory:");
   s.setLocal("node", "mac");
-  s.put("node", "mac", { id: "mac", protocol: 2 });
+  s.put("node", "mac", { id: "mac", protocol: 12 });
   cleanup.push(() => s.close());
   return s;
 }
@@ -81,9 +82,8 @@ test("a virtual project answers stateless JSON requests with its servers and ski
   const gateway = new Gateway(s);
   cleanup.push(() => gateway.close());
   const call = async (body: string) => {
-    const { response, failed } = await gateway.handleRemote("@grok", body, {}, new AbortController().signal);
-    const text = await response.text();
-    return { status: response.status, json: text ? JSON.parse(text) : undefined, failed };
+    const answer = await gateway.handleRemote("@grok", body, {}, new AbortController().signal);
+    return { status: answer.status, json: answer.body ? JSON.parse(answer.body) : undefined, failed: answer.failed };
   };
 
   const init = await call(INIT);
@@ -127,13 +127,13 @@ test("a virtual project's endpoint never offers the * skills, even on a record t
   s.put("project", "@grok", { id: "@grok", skills: ["public"], inheritDefaults: true });
   const gateway = new Gateway(s);
   cleanup.push(() => gateway.close());
-  const { response } = await gateway.handleRemote(
+  const answer = await gateway.handleRemote(
     "@grok",
     rpc("tools/call", { name: "skills__list", arguments: {} }),
     {},
     new AbortController().signal,
   );
-  const body = (await response.json()) as { result: { content: { text: string }[] } };
+  const body = JSON.parse(answer.body) as { result: { content: { text: string }[] } };
   expect(JSON.parse(body.result.content[0]!.text)).toEqual({ skills: [{ id: "public", description: "for grok" }] });
 });
 
@@ -159,11 +159,10 @@ test("aborting a remote request cancels the upstream tool call", async () => {
     {},
     abort.signal,
   );
-  while (!gateway.upstreams.get("slow")?.calls) await Bun.sleep(5);
+  await until(() => gateway.upstreams.get("slow")?.calls, "the call to reach the server");
   abort.abort();
   await expect(pending).rejects.toBeDefined();
-  for (let i = 0; i < 50 && !existsSync(cancelled); i++) await Bun.sleep(100);
-  expect(existsSync(cancelled)).toBe(true);
+  await until(() => existsSync(cancelled), "the server to see the cancellation", 2_000);
 });
 
 test("an endpoint uses this node's relay, and the service key goes to no other relay", () => {
@@ -179,15 +178,13 @@ test("an endpoint uses this node's relay, and the service key goes to no other r
   expect(serviceKeyFor(s, "https://relay.self-hosted.example")).toBe("deploy-secret");
 });
 
-test("enabling waits for every node's version; status and backups never show endpoint keys", async () => {
+test("an always-on machine serves by default; status and backups never show endpoint keys", async () => {
   const s = store();
   saveProject(s, "@grok", {});
-  s.put("node", "old", { id: "old" });
-  expect(() => enableRemote(s, "@grok")).toThrow("Update agentgate on old");
-  s.put("node", "old", { id: "old", protocol: 2, alwaysOn: true });
+  s.put("node", "nas", { id: "nas", protocol: 12, alwaysOn: true });
   const { url, secret } = enableRemote(s, "@grok");
   expect(url).toMatch(/\/mcp\/[A-Za-z0-9_-]{22}$/);
-  expect(s.get("project", "@grok")!.remote!.servedBy).toBe("old"); // always-on nodes serve by default
+  expect(s.get("project", "@grok")!.remote!.servedBy).toBe("nas"); // always-on nodes serve by default
   expect(() => enableRemote(s, "o/r")).toThrow("virtual");
 
   const ctx = makeCtx(s),
@@ -209,7 +206,7 @@ test("enabling waits for every node's version; status and backups never show end
   expect(status).not.toContain(s.get("project", "@grok")!.remote!.token);
   expect(JSON.parse(status).projects.find((p: { id: string }) => p.id === "@grok").remote).toMatchObject({
     enabled: true,
-    servedBy: "old",
+    servedBy: "nas",
     url,
   });
   expect((await get("/api/projects/remote?id=@grok", "tailnet")).status).toBe(403);
@@ -217,7 +214,7 @@ test("enabling waits for every node's version; status and backups never show end
   expect(JSON.stringify(exportBackup(s, false))).not.toContain(secret);
 
   // Unpairing the serving machine gives a new URL served here.
-  const [moved] = regenerateAfterUnpair(s, "old");
+  const [moved] = regenerateAfterUnpair(s, "nas");
   expect(moved!.url).not.toBe(url);
   expect(s.get("project", "@grok")!.remote!.servedBy).toBe("mac");
   expect(JSON.parse(s.local("remote:delete")!)).toHaveLength(1);
@@ -273,10 +270,7 @@ function fakeRelay() {
     while (!frames.length) await new Promise<void>((r) => waiters.push(r));
     return frames.shift()!;
   };
-  const connected = async () => {
-    while (!socket) await Bun.sleep(10);
-    return socket;
-  };
+  const connected = () => until(() => socket, "the endpoint to connect to the relay");
   return { control, url: `http://127.0.0.1:${server.port}`, puts, upgrades, deletes, next, connected };
 }
 
@@ -319,15 +313,10 @@ test("the serving node pushes the secret hash, answers requests over its socket 
   const res = await relay.next();
   expect(res).toMatchObject({ t: "res", id: "1", status: 200, headers: { "content-type": "application/json" } });
   expect(JSON.parse(res.body).result.content[0].text).toBe("linear");
-  expect(s.db.query("select provider, account, model from request_log where provider = 'remote'").get()).toEqual({
-    provider: "remote",
-    account: "@grok",
-    model: "tools/call linear__whoami",
-  });
 
   const rotated = rotateSecret(s, "@grok");
   endpoints.reconcile();
-  for (let i = 0; i < 50 && relay.puts.length < 2; i++) await Bun.sleep(20);
+  await until(() => relay.puts.length >= 2, "the new secret's push");
   expect(relay.puts[1]!.body.secretHash).toBe(await sha256Hex(rotated.secret));
   expect(endpoints.summary(s.get("project", "@grok")!)).toMatchObject({ connected: true, updating: false });
 });
@@ -353,9 +342,8 @@ function serving() {
     const endpoints = new RemoteEndpoints(s, gateway);
     cleanup.push(() => endpoints.close());
     endpoints.reconcile();
-    const error = async (text: string) => {
-      while (!endpoints.summary(s.get("project", "@grok")!)?.error?.includes(text)) await Bun.sleep(5);
-    };
+    const error = (text: string) =>
+      until(() => endpoints.summary(s.get("project", "@grok")!)?.error?.includes(text), `the error "${text}"`);
     return { endpoints, error };
   };
   return { s, relay, serve };
@@ -381,7 +369,7 @@ test("an endpoint the relay deleted is not pushed again until its record changes
   socket.close(4001, "endpoint deleted");
   await first.error("deleted");
   // The first retry, after 0.5 s, finds the endpoint deleted and schedules the next one after 1 s.
-  while (!delays.includes(1000)) await Bun.sleep(5);
+  await until(() => delays.includes(1000), "the second retry to be scheduled");
   expect({ puts: relay.puts.length, upgrades: relay.upgrades.length }).toEqual({ puts: 1, upgrades: 1 });
   first.endpoints.close();
 
@@ -392,7 +380,7 @@ test("an endpoint the relay deleted is not pushed again until its record changes
   // A new secret is a deliberate change to the record: the endpoint is pushed and served again.
   const { secret } = rotateSecret(s, "@grok");
   restarted.endpoints.reconcile();
-  while (relay.upgrades.length < 2) await Bun.sleep(5);
+  await until(() => relay.upgrades.length >= 2, "the endpoint to connect again");
   expect(relay.puts[1]!.body.secretHash).toBe(await sha256Hex(secret));
 });
 
@@ -403,10 +391,10 @@ test("an endpoint connecting and dropping each mark status changed", async () =>
   const { endpoints } = serve();
   const connected = () => endpoints.summary(s.get("project", "@grok")!)?.connected;
   const socket = await relay.connected();
-  while (!connected()) await Bun.sleep(5);
+  await until(connected, "the endpoint to connect");
   expect(bumps).toEqual(["status"]);
   socket.close(1000, "relay restarting");
-  while (connected()) await Bun.sleep(5);
+  await until(() => !connected(), "the endpoint to drop");
   expect(bumps).toEqual(["status", "status"]);
 });
 
@@ -430,7 +418,7 @@ test("a machine that stops serving an endpoint no record names any more deletes 
   regenerateAfterUnpair(s, "gone"); // as if synced from another machine: the record now names a new key
   s.setLocal("remote:delete", undefined); // ...whose deletion queue lives on that machine
   endpoints.reconcile();
-  while (!relay.deletes.includes(key)) await Bun.sleep(5);
+  await until(() => relay.deletes.includes(key), "the relay deletion");
 });
 
 test("a deletion the relay keeps failing is retried less and less often, at most hourly", async () => {
@@ -465,7 +453,7 @@ test("a deletion the relay keeps failing is retried less and less often, at most
     const before = attempts();
     endpoints.reconcile();
     if (!due) return;
-    while (attempts() === before) await Bun.sleep(1);
+    await until(() => attempts() !== before, "the deletion's failure to be recorded");
   };
 
   await pass(0, true);
@@ -484,22 +472,22 @@ test("a new secret the relay refused is pushed again on the next pass, and only 
   const { s, relay, serve } = serving();
   const { endpoints } = serve();
   const project = () => s.get("project", "@grok")!;
-  while (!endpoints.summary(project())?.connected) await Bun.sleep(5);
+  await until(() => endpoints.summary(project())?.connected, "the endpoint to connect");
 
   relay.control.failPuts = 1;
   const { secret } = rotateSecret(s, "@grok");
   endpoints.reconcile();
-  while (!endpoints.summary(project())?.error?.includes("503")) await Bun.sleep(5);
+  await until(() => endpoints.summary(project())?.error?.includes("503"), "the refused push");
   expect(endpoints.summary(project())).toMatchObject({ connected: true, updating: true });
 
   endpoints.reconcile();
-  while (relay.puts.length < 2) await Bun.sleep(5);
+  await until(() => relay.puts.length >= 2, "the second push");
   expect(relay.puts[1]!.body.secretHash).toBe(await sha256Hex(secret));
   // Pushes go out in order, so the acknowledged secret sent again would arrive before the next rotation's.
   endpoints.reconcile();
   const next = rotateSecret(s, "@grok");
   endpoints.reconcile();
-  while (relay.puts.length < 3) await Bun.sleep(5);
+  await until(() => relay.puts.length >= 3, "the third push");
   expect(relay.puts[2]!.body.secretHash).toBe(await sha256Hex(next.secret));
 });
 
@@ -511,7 +499,7 @@ test("a relay socket that never opens is closed at the deadline and connects aga
   relay.control.hang = true;
   const { error } = serve();
   await error("could not connect to the relay");
-  while (relay.upgrades.length < 2) await Bun.sleep(5);
+  await until(() => relay.upgrades.length >= 2, "a second connection attempt");
 });
 
 test("a failed request shows a fixed message in status, never the error's text", async () => {

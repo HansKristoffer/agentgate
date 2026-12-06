@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useChanges } from "./useChanges.ts";
-import { prefetch, useDaemon } from "./useDaemon.ts";
+import { useDaemon } from "./useDaemon.ts";
 import { Feed } from "./AppContext.tsx";
 import { trimTrailingSlash } from "hanzio";
 import { Alert, Button, ScrollShadow, Spinner, Toast, toast } from "@heroui/react";
@@ -25,13 +25,7 @@ import {
   SquareTerminal,
   Users,
 } from "lucide-react";
-import {
-  nodeThreadsSchema,
-  type Connection,
-  type ModelTokens,
-  type RequestPage,
-  type TokenHour,
-} from "@agentgate/protocol";
+import type { Connection } from "@agentgate/protocol";
 import {
   desktopStatus,
   factoryOrigin,
@@ -39,23 +33,21 @@ import {
   localAction,
   localConnection,
   native,
-  request,
   saveConnection,
   status,
 } from "./api.ts";
+import { Accounts } from "./views/Accounts.tsx";
+import { ActivityView } from "./views/Activity.tsx";
+import { Dashboard } from "./views/Dashboard.tsx";
+import { Nodes } from "./views/Nodes.tsx";
+import { Projects } from "./views/Projects.tsx";
+import { Servers } from "./views/Servers.tsx";
+import { Settings } from "./views/Settings.tsx";
+import { Skills } from "./views/Skills.tsx";
+import { T3Code } from "./views/T3Code.tsx";
 import {
-  Accounts,
-  ActivityView,
-  Dashboard,
   Factory,
-  Nodes,
-  Projects,
-  Servers,
-  Settings,
-  Skills,
-  T3Code,
-} from "./views/index.ts";
-import {
+  FACTORY_IDLE,
   FACTORY_SECTIONS,
   loadSavedFactoryMachine,
   warmFactoryHealth,
@@ -64,7 +56,6 @@ import {
   type FactorySection,
 } from "./views/Factory.tsx";
 import { desktopActions } from "./views/ClaudeDesktop.tsx";
-import { tokenYearStart } from "./views/utils.ts";
 import { problems } from "@agentgate/protocol/attention";
 import { useDesktopNotifications, useDesktopTray } from "./desktopTray.ts";
 import type { Perform } from "./types.ts";
@@ -85,6 +76,7 @@ const navigation = [
 ] as const;
 const sidebarNav = navigation.filter((n) => n.id !== "settings");
 type View = (typeof navigation)[number]["id"];
+const titleOf = (id: View) => navigation.find((n) => n.id === id)!.title;
 const FACTORY_SUB_ICONS: Record<FactorySection, typeof Layers> = {
   board: Layers,
   dashboard: BarChart3,
@@ -144,7 +136,6 @@ export function App() {
     <Feed value={{ connection, versions, cache }}>
       <Main
         connection={connection}
-        cache={cache}
         connect={setConnection}
         local={trimTrailingSlash(connection.url.replace("localhost", "127.0.0.1")) === localUrl}
         ready={ready && native}
@@ -156,14 +147,12 @@ export function App() {
 
 function Main({
   connection,
-  cache,
   connect,
   local,
   ready,
   loadError,
 }: {
   connection: Connection;
-  cache: Map<string, unknown>;
   connect: (c: Connection) => void;
   local: boolean;
   ready: boolean;
@@ -174,17 +163,7 @@ function Main({
   const [factoryMachine, setFactoryMachine] = useState("");
   const [factoryHash, setFactoryHash] = useState("#/");
   const factoryRef = useRef<FactoryHandle | null>(null);
-  const [factoryState, setFactoryState] = useState<FactoryLiveState>({
-    section: "board",
-    hash: "#/",
-    open: 0,
-    needsYou: 0,
-    repos: [],
-    repoScope: "",
-    connected: false,
-    loaded: false,
-    issueTitle: null,
-  });
+  const [factoryState, setFactoryState] = useState<FactoryLiveState>(FACTORY_IDLE);
   const version = useAppVersion();
   const [welcome, setWelcome] = useState(false);
   // Actions under way, by key: each control shows its own, and the rest of the window stays usable. Only actions
@@ -213,27 +192,6 @@ function Main({
   const [actions, setActions] = useState<HTMLDivElement | null>(null);
   const running = useRef(new Set<string>());
   const unkeyed = useRef(new Set<string>());
-  const selected = navigation.find((n) => n.id === view)!;
-
-  // Warm Overview's token charts in parallel with /status on launch instead of waiting for /status to resolve first.
-  useEffect(() => {
-    if (!ready) return;
-    const todayStart = new Date().setHours(0, 0, 0, 0);
-    void prefetch(
-      cache,
-      connection,
-      "token-hours",
-      () => request<TokenHour[]>(connection, `/proxy/tokens/hours?since=${tokenYearStart()}`),
-      30_000,
-    );
-    void prefetch(
-      cache,
-      connection,
-      "tokens:today",
-      () => request<ModelTokens[]>(connection, `/proxy/tokens?since=${todayStart}`),
-      30_000,
-    );
-  }, [ready, cache, connection]);
 
   // The two reads the whole app shares. They follow the change feed, also while the window is hidden, because the
   // tray menu and the notifications depend on them; only their safety interval slows.
@@ -268,22 +226,19 @@ function Main({
     return () => toast.close(id);
   }, [updater.update, updater.install, dismissed]);
 
+  /** Opens a Factory section, also when an issue is open in it. */
+  const goToFactory = (section: (typeof FACTORY_SECTIONS)[number]) => {
+    setFactoryMounted(true);
+    setView("factory");
+    setFactoryHash(section.hash);
+    factoryRef.current?.navigate(section.hash);
+    setFactoryState((prev) => ({ ...prev, section: section.id, issueTitle: null }));
+  };
+  // Factory again, from Factory, goes back to its board.
   const openView = (id: View) => {
-    if (id === "factory") {
-      setFactoryMounted(true);
-      if (view === "factory") {
-        setFactoryHash("#/");
-        factoryRef.current?.navigate("#/");
-        setFactoryState((prev) => ({
-          ...prev,
-          section: "board",
-          hash: "#/",
-          issueTitle: null,
-        }));
-      } else {
-        setView("factory");
-      }
-    } else {
+    if (id === "factory" && view === "factory") goToFactory(FACTORY_SECTIONS[0]!);
+    else {
+      if (id === "factory") setFactoryMounted(true);
       setView(id);
     }
   };
@@ -345,35 +300,13 @@ function Main({
     void warmFactoryHealth(selectedFactoryOrigin).catch(() => {});
   }, [data, selectedFactoryOrigin]);
 
-  // Warm heavier views on sidebar hover / pointerDown so clicking them renders cached data immediately.
-  const warmView = (id: View) => {
-    if (!ready || !data) return;
-    if (id === "factory" && selectedFactoryOrigin) {
-      void warmFactoryHealth(selectedFactoryOrigin).catch(() => {});
-    } else if (id === "t3") {
-      void prefetch(
-        cache,
-        connection,
-        "threads",
-        async () => {
-          const parsed = nodeThreadsSchema.array().safeParse(await request(connection, "/threads"));
-          if (!parsed.success) throw new Error("Incompatible thread data");
-          return { nodes: parsed.data, jobs: {} };
-        },
-        8_000,
-      );
-    } else if (id === "activity") {
-      void prefetch(cache, connection, "activity?", () => request<RequestPage>(connection, "/requests?"), 5_000);
-    }
-  };
-
   const activeFactorySection = FACTORY_SECTIONS.find((s) => s.id === factoryState.section) ?? FACTORY_SECTIONS[0]!;
   const props = data && { data, connection, perform, local, desktop };
   const renderView = () => {
     if (!props) return null;
     switch (view) {
       case "overview":
-        return <Dashboard {...props} navigate={setView} />;
+        return <Dashboard {...props} navigate={setView} titleOf={titleOf} />;
       case "accounts":
         return <Accounts {...props} />;
       case "servers":
@@ -443,8 +376,6 @@ function Main({
                         <button
                           aria-current={view === n.id && n.id !== "factory" ? "page" : undefined}
                           className={`group flex h-[34px] cursor-pointer w-full items-center gap-2.5 rounded-[10px] px-2.5 text-left text-sm font-medium whitespace-nowrap text-(--tau-side-fg) transition-[background-color,color,transform] duration-150 hover:bg-(--tau-side-row-hover) active:scale-[0.985] aria-[current=page]:bg-(--tau-side-row)${view === "factory" && n.id === "factory" ? " bg-(--tau-side-row-hover)" : ""}`}
-                          onMouseEnter={() => warmView(n.id)}
-                          onPointerDown={() => warmView(n.id)}
                           onClick={() => openView(n.id)}
                         >
                           <n.icon
@@ -474,18 +405,7 @@ function Main({
                                   className="group flex h-[30px] cursor-pointer w-full items-center gap-2 rounded-[8px] px-2.5 text-left text-[13px] font-medium whitespace-nowrap text-(--tau-side-fg-2) transition-[background-color,color,transform] duration-150 hover:bg-(--tau-side-row-hover) hover:text-(--tau-side-fg) active:scale-[0.985] aria-[current=page]:bg-(--tau-side-row) aria-[current=page]:text-(--tau-side-fg)"
                                   onMouseEnter={() => factoryRef.current?.prefetch(sub.hash)}
                                   onPointerDown={() => factoryRef.current?.prefetch(sub.hash)}
-                                  onClick={() => {
-                                    setFactoryMounted(true);
-                                    setView("factory");
-                                    setFactoryHash(sub.hash);
-                                    factoryRef.current?.navigate(sub.hash);
-                                    setFactoryState((prev) => ({
-                                      ...prev,
-                                      section: sub.id,
-                                      hash: sub.hash,
-                                      issueTitle: null,
-                                    }));
-                                  }}
+                                  onClick={() => goToFactory(sub)}
                                 >
                                   <SubIcon size={14} className="shrink-0 opacity-80" />
                                   {sub.label}
@@ -542,7 +462,7 @@ function Main({
           >
             <header className="card-header" data-tauri-drag-region="deep">
               <div className="card-title-row">
-                <h1>{view === "factory" ? activeFactorySection.label : selected.title}</h1>
+                <h1>{view === "factory" ? activeFactorySection.label : titleOf(view)}</h1>
                 {!local && <Badge>Remote</Badge>}
                 {view === "factory" && factoryState.loaded && !factoryState.connected && <Badge>Reconnecting</Badge>}
                 {pending.size > 0 && <Spinner size="sm" color="current" aria-label="Working" />}
@@ -560,16 +480,7 @@ function Main({
                     machine={selectedFactoryMachine}
                     onMachineChange={(node) => {
                       setFactoryMachine(node);
-                      setFactoryState((prev) => ({
-                        ...prev,
-                        open: 0,
-                        needsYou: 0,
-                        repos: [],
-                        repoScope: "",
-                        connected: false,
-                        loaded: false,
-                        issueTitle: null,
-                      }));
+                      setFactoryState((prev) => ({ ...FACTORY_IDLE, section: prev.section }));
                     }}
                     initialHash={factoryHash}
                     controlRef={factoryRef}

@@ -8,11 +8,10 @@ const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 export type Versions = Record<Topic, number>;
 const none = Object.fromEntries(TOPICS.map((t) => [t, 0])) as Versions;
 
-/** The topics that moved between two answers whose tokens differ. A topic either answer leaves out counts as moved: an
- * older daemon sends no versions at all, and one that does not track a topic cannot say it stayed. Topics this build
- * does not know are ignored. */
-export function moved(before?: Record<string, number>, after?: Record<string, number>) {
-  return TOPICS.filter((t) => before?.[t] === undefined || after?.[t] === undefined || before[t] !== after[t]);
+/** The topics that moved between two answers whose tokens differ. A topic either answer leaves out counts as moved: a
+ * daemon that does not track a topic cannot say it stayed. Topics this build does not know are ignored. */
+export function moved(before: Record<string, number>, after: Record<string, number>) {
+  return TOPICS.filter((t) => before[t] === undefined || after[t] === undefined || before[t] !== after[t]);
 }
 
 /**
@@ -25,7 +24,7 @@ export function useChanges(connection: Connection, enabled: boolean) {
     if (!native || !enabled) return;
     let stopped = false;
     void (async () => {
-      let last: { token: string; versions?: Record<string, number> } | undefined;
+      let last: { token: string; versions: Record<string, number> } | undefined;
       while (!stopped) {
         try {
           const query = last ? `&after=${encodeURIComponent(last.token)}` : "";

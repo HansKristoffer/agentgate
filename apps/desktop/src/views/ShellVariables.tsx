@@ -2,13 +2,12 @@ import { useState } from "react";
 import { Terminal } from "lucide-react";
 import { Button, toast } from "@heroui/react";
 import { SHELL_VAR_NAME } from "@agentgate/protocol";
-import { confirmDialog } from "@hanskristoffer/taurio/runtime";
 import { Badge, Modal, Panel, RowMenu } from "../components/ui.tsx";
 import { EnvRows, ShowValues } from "../components/EnvFileEditor.tsx";
-import { emptyRow, type EnvRow } from "../components/env-file.ts";
+import { emptyRow, envProblem, type EnvRow } from "../components/env-file.ts";
 import type { ViewProps } from "../types.ts";
 import { control } from "../api.ts";
-import { ago } from "./utils.ts";
+import { ago, askFirst } from "./utils.ts";
 
 /** Shell variables every machine's shells and agent sessions get (shell-vars.ts in the daemon), and whether this
  * machine's shells read them. Values are edited only on the daemon's own machine, where they may be shown. */
@@ -43,15 +42,10 @@ export function ShellVariables({ data, connection, perform, local }: ViewProps) 
       setEditing(rows.length ? rows : [emptyRow()]);
     });
   const save = (rows: EnvRow[]) => {
+    const wrong = envProblem(rows, SHELL_VAR_NAME);
+    if (wrong) return setProblem(wrong);
     const filled = rows.filter((r) => r.key || r.value);
-    const seen = new Set<string>();
-    for (const r of filled) {
-      if (!r.key) return setProblem("Give every value a name");
-      if (!SHELL_VAR_NAME.test(r.key))
-        return setProblem(`${r.key} is not a variable name: use letters, digits and underscores`);
-      if (seen.has(r.key)) return setProblem(`${r.key} is set twice`);
-      seen.add(r.key);
-    }
+    const seen = new Set(filled.map((r) => r.key));
     const next: Record<string, string | null> = Object.fromEntries(filled.map((r) => [r.key, r.value]));
     for (const v of vars) if (!seen.has(v.name)) next[v.name] = null;
     if (!Object.keys(next).length) return setEditing(undefined);
@@ -95,15 +89,11 @@ export function ShellVariables({ data, connection, perform, local }: ViewProps) 
               {
                 label: "Remove from every machine",
                 danger: true,
-                onAction: async () => {
-                  if (
-                    await confirmDialog(`Remove ${v.name} from every machine?`, {
-                      destructive: true,
-                      okLabel: "Remove",
-                    })
-                  )
-                    void perform(() => control(connection, "env rm", { names: [v.name] }), `${v.name} removed`);
-                },
+                onAction: askFirst(
+                  `Remove ${v.name} from every machine?`,
+                  { destructive: true, okLabel: "Remove" },
+                  () => perform(() => control(connection, "env rm", { names: [v.name] }), `${v.name} removed`),
+                ),
               },
             ]}
           />

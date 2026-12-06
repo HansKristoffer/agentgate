@@ -1,6 +1,6 @@
 import { ArrowRight, Boxes, Monitor, TriangleAlert, Users } from "lucide-react";
 import { Button } from "@heroui/react";
-import { Badge, Empty, Panel, ProviderIcon, type BadgeTone } from "../components/ui.tsx";
+import { Badge, Empty, Panel, ProblemBadge, ProviderIcon } from "../components/ui.tsx";
 import { AccountQuota } from "../features/proxy/AccountQuota.tsx";
 import { TokenCalendar } from "../features/proxy/TokenCalendar.tsx";
 import { TokenUsage } from "../features/proxy/TokenUsage.tsx";
@@ -9,28 +9,14 @@ import { signInStarted, signInTo } from "../api.ts";
 import { accountProblem, problems, type Page } from "@agentgate/protocol/attention";
 import { providerName, toolName } from "./utils.ts";
 
-function problemTone(problem: string): BadgeTone {
-  if (problem === "Refresh failed") return "danger";
-  if (problem === "Disabled") return "default";
-  return "warning";
-}
-
-const pageTitle: Record<Page, string> = {
-  accounts: "Accounts",
-  servers: "MCP servers",
-  skills: "Skills",
-  projects: "Projects",
-  nodes: "Machines",
-  t3: "T3 Code",
-};
-
 export function Dashboard({
   data,
   connection,
   perform,
   local,
   navigate,
-}: ViewProps & { navigate: (view: Page) => void }) {
+  titleOf,
+}: ViewProps & { navigate: (view: Page) => void; titleOf: (view: Page) => string }) {
   const issues = problems(data);
   const enabledAccounts = data.accounts.filter((a) => a.account.enabled).length;
   const onlineNodes = data.nodes.filter((n) => n.online).length;
@@ -94,7 +80,7 @@ export function Dashboard({
                 </Button>
               ) : (
                 <Button size="sm" variant="tertiary" onPress={() => navigate(p.page)}>
-                  {pageTitle[p.page]}
+                  {titleOf(p.page)}
                   <ArrowRight size={14} />
                 </Button>
               )}
@@ -154,7 +140,7 @@ export function Dashboard({
                   </small>
                 </div>
                 {problem ? (
-                  <Badge tone={problemTone(problem)}>{problem}</Badge>
+                  <ProblemBadge problem={problem} />
                 ) : (
                   a.active && a.account.enabled && <Badge good>In {toolName(a.account.provider)}</Badge>
                 )}

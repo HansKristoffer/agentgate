@@ -1,6 +1,5 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { LOGIN_KINDS } from "@agentgate/protocol";
 import { groupBy, typedEntries } from "hanzio";
 import {
   antigravityMtime,
@@ -14,13 +13,11 @@ import {
 import { z } from "zod";
 import { defineLocal } from "../local-state.ts";
 import { CLAUDE_DIR, CODEX_DIR, PRIMARY_CLAUDE_DIR, PRIMARY_CODEX_DIR } from "../setup.ts";
-import { nodesBelow, parseData, type Data, type Rec, type Store } from "../store.ts";
+import { parseData, type Data, type Rec, type Store } from "../store.ts";
 import type { Tokens } from "./telemetry.ts";
 
 const HOUR = 3_600_000;
 const DAY = 86_400_000;
-/** The node protocol that understands `tokens` records (see NODE_PROTOCOL in remote.ts). */
-const TOKENS_PROTOCOL = 3;
 /** The Claude Code and Codex homes whose session logs hold this machine's usage: the user's own, and agentgate's. Then
  * Antigravity's data folders: the desktop app's, and the CLI's (agy), which keeps its own. */
 export const LOG_DIRS = {
@@ -29,9 +26,11 @@ export const LOG_DIRS = {
   antigravity: [join(homedir(), ".gemini", "antigravity"), join(homedir(), ".gemini", "antigravity-cli")],
 };
 
-type Hours = Map<string, Tokens & { hour: number; model: string }>;
+type HourTokens = Tokens & { hour: number; model: string };
+export type Hours = Map<string, HourTokens>;
 
-function add(hours: Hours, at: number, model: string, t: Tokens) {
+/** Adds `t` to the total of `model` in the hour `at` falls in. No tokens add no row. */
+export function addHour(hours: Hours, at: number, model: string, t: Tokens) {
   if (!(t.input + t.output + t.cacheRead + t.cacheWrite)) return;
   const hour = at - (at % HOUR);
   const key = `${hour}\0${model}`;
@@ -41,6 +40,15 @@ function add(hours: Hours, at: number, model: string, t: Tokens) {
   sum.cacheRead += t.cacheRead;
   sum.cacheWrite += t.cacheWrite;
   hours.set(key, sum);
+}
+
+/** Adds hourly counts to this node's own `token_usage` rows. */
+export function addTokenUsage(s: Store, provider: string, rows: Iterable<HourTokens>) {
+  for (const h of rows)
+    s.db.run(
+      "insert into token_usage values (?,?,?,?,?,?,?) on conflict(hour, provider, model) do update set input=input+excluded.input, output=output+excluded.output, cache_read=cache_read+excluded.cache_read, cache_write=cache_write+excluded.cache_write",
+      [h.hour, provider, h.model, h.input, h.output, h.cacheRead, h.cacheWrite],
+    );
 }
 
 /** One session log's usage from before `before`. The parsers are tokenmaxxing's, shared through llm-usage-extraction;
@@ -56,7 +64,7 @@ async function logFile(provider: "claude" | "codex", path: string, before: numbe
       if (seen.has(key)) continue;
       seen.add(key);
     }
-    add(hours, e.timestamp, e.model, {
+    addHour(hours, e.timestamp, e.model, {
       input: e.inputTokens,
       output: e.outputTokens,
       cacheRead: e.cacheReadTokens,
@@ -91,11 +99,7 @@ export async function backfillTokens(
       }
     }
     s.transaction(() => {
-      for (const h of hours.values())
-        s.db.run(
-          "insert into token_usage values (?,?,?,?,?,?,?) on conflict(hour, provider, model) do update set input=input+excluded.input, output=output+excluded.output, cache_read=cache_read+excluded.cache_read, cache_write=cache_write+excluded.cache_write",
-          [h.hour, provider, h.model, h.input, h.output, h.cacheRead, h.cacheWrite],
-        );
+      addTokenUsage(s, provider, hours.values());
       s.setLocal(key, String(before));
       // Clearing the marker makes publishTokens send the backfilled hours.
       s.setLocal("tokens:published", undefined);
@@ -134,7 +138,7 @@ export async function collectAntigravity(s: Store, dirs = LOG_DIRS.antigravity) 
       const hours: Hours = new Map();
       for (const e of read.events)
         if (e.messageType !== "user")
-          add(hours, e.timestamp, e.model, {
+          addHour(hours, e.timestamp, e.model, {
             input: e.inputTokens,
             output: e.outputTokens,
             cacheRead: e.cacheReadTokens,
@@ -216,24 +220,16 @@ function foldTokens(s: Store) {
  * every machine can show all of them. Cursor rows carry their account: its history is account-wide, and whichever node
  * holds the login reads it. */
 export function publishTokens(s: Store) {
-  // An older daemon stalls its Tailscale sync on a record kind it does not know.
-  if (!s.has("node", s.nodeId) || nodesBelow(s, TOKENS_PROTOCOL).length) return;
-  // and rejects a record with Antigravity's rows, which therefore wait. The first round with every node on a version
-  // that knows them sends the whole history with them.
-  const antigravity = !nodesBelow(s, LOGIN_KINDS.antigravity.since).length;
-  if (antigravity && !s.local("tokens:antigravityPublished")) {
-    s.setLocal("tokens:published", undefined);
-    s.setLocal("tokens:antigravityPublished", "1");
-  }
+  if (!s.has("node", s.nodeId)) return;
   const from = Number(s.local("tokens:published") ?? 0);
   const rows = s.db
-    .query<Data<"tokens">["rows"][number] & { account: string | null }, [number, number]>(
+    .query<Data<"tokens">["rows"][number] & { account: string | null }, [number]>(
       `select hour, provider, model, null as account, input, output, cache_read as cacheRead, cache_write as cacheWrite from token_usage where hour >= ?1
      union all select hour, 'cursor', model, account, input, output, cache_read, cache_write from cursor_tokens where hour >= ?1
-     union all select hour, 'antigravity', model, null, sum(input), sum(output), sum(cache_read), sum(cache_write) from antigravity_tokens where hour >= ?1 and ?2 group by hour, model
+     union all select hour, 'antigravity', model, null, sum(input), sum(output), sum(cache_read), sum(cache_write) from antigravity_tokens where hour >= ?1 group by hour, model
      order by hour, provider, model, account`,
     )
-    .all(from, antigravity ? 1 : 0);
+    .all(from);
   const tokenRows: Data<"tokens">["rows"] = rows.map(({ account, ...row }) => (account ? { ...row, account } : row));
   const days = groupBy(tokenRows, (row) => new Date(row.hour).toISOString().slice(0, 10));
   for (const [day, dayRows = []] of typedEntries(days)) {

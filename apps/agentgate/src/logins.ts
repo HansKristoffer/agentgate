@@ -13,7 +13,7 @@ import {
 import { canRefresh, isHeld, reclaimHolder, refreshOwned, tokenHash } from "./credentials.ts";
 import { syncAll } from "./relay.ts";
 import { getErrorMessage } from "hanzio";
-import { nodesBelow, requireNodeProtocol, type Store } from "./store.ts";
+import { nodesBelow, type Store } from "./store.ts";
 import { antigravity } from "./logins/antigravity.ts";
 import { gcloud } from "./logins/gcloud.ts";
 import { github } from "./logins/github.ts";
@@ -24,6 +24,7 @@ import type { Login, LoginAdapter, SignInOptions } from "./logins/kind.ts";
 import { loginState, setLoginState } from "./logins/state.ts";
 import { opencode } from "./logins/opencode.ts";
 import { vercel } from "./logins/vercel.ts";
+import { sha256Hex } from "./runtime.ts";
 
 /**
  * Logins of one machine, shared with every paired machine so a new server clones, reads secrets and reaches the same
@@ -36,9 +37,6 @@ import { vercel } from "./logins/vercel.ts";
 export { host } from "./logins/host.ts";
 export { infisicalMcpEnv } from "./logins/identity.ts";
 export { bindCheckouts, bindInfisicalRepo, infisicalSite } from "./logins/infisical.ts";
-
-/** The node protocol that understands `login` records (see NODE_PROTOCOL in remote.ts). */
-export const LOGINS_PROTOCOL = 4;
 
 /** Each login's adapter. Adding a login to LOGIN_KINDS without one here does not compile. */
 const ADAPTERS = {
@@ -53,11 +51,12 @@ const ADAPTERS = {
 /** A login's adapter, typed for any login: the record it gets is always that login's (`l.id`). */
 const adapter = (id: LoginId) => ADAPTERS[id] as LoginAdapter<LoginId>;
 
-const hash = (l: Login) => new Bun.CryptoHasher("sha256").update(JSON.stringify(l)).digest("hex");
+const hash = (l: Login) => sha256Hex(JSON.stringify(l));
 
 /** This machine's login, or why it has none to share. */
 async function read(s: Store, id: SharedLoginId): Promise<LoginRecord | string> {
-  const old = nodesBelow(s, LOGIN_KINDS[id].since);
+  const kind = LOGIN_KINDS[id];
+  const old = nodesBelow(s, "since" in kind ? kind.since : 0);
   if (old.length) return `update agentgate on ${old.join(", ")} first`;
   return ADAPTERS[id].read(s);
 }
@@ -65,7 +64,6 @@ async function read(s: Store, id: SharedLoginId): Promise<LoginRecord | string> 
 /** Share this machine's logins with every node. Logins this machine does not use are skipped, never shared. */
 export async function shareLogins(s: Store, only?: LoginId) {
   realHome("Sharing this machine's logins");
-  requireNodeProtocol(s, LOGINS_PROTOCOL, "can't sync this login");
   if (only && !isSharedLogin(only)) {
     throw new Error("set the Infisical machine identity with agentgate logins identity");
   }
@@ -90,7 +88,6 @@ export async function setInfisicalIdentity(
   input: { clientId: string; clientSecret: string; siteUrl: string },
 ) {
   realHome("Setting the Infisical machine identity");
-  requireNodeProtocol(s, LOGIN_KINDS["infisical-identity"].since, "can't sync this login");
   const siteUrl = new URL(input.siteUrl).origin;
   const res = await fetch(`${siteUrl}/api/v1/auth/universal-auth/login`, {
     method: "POST",
@@ -135,37 +132,30 @@ function publish(s: Store) {
 export async function syncLogins(s: Store) {
   for (const l of s.list("login")) {
     const own = adapter(l.id);
-    if (l.from === s.nodeId && isSharedLogin(l.id)) {
+    const sharing = l.from === s.nodeId && isSharedLogin(l.id);
+    let login: Login = l;
+    if (sharing) {
       const current = await read(s, l.id);
       if (typeof current === "string") {
         setLoginState(s, l.id, { error: `${current}; other machines keep the last shared login` });
         continue;
       }
       if (hash(current) !== hash(l)) s.put("login", l.id, current);
-      // A login agentgate owns here too (a held one) is written back once the tool changed it.
-      if (own.stale?.(current, s)) {
-        try {
-          await own.apply(current, s);
-        } catch (e) {
-          setLoginState(s, l.id, { error: getErrorMessage(e) });
-          continue;
-        }
-      }
-      setLoginState(s, l.id, { hash: hash(current), ...(await own.check?.(current, s.now())) });
-      continue;
+      login = current;
     }
-
-    if (loginState(s, l.id).hash !== hash(l) || own.stale?.(l, s)) {
+    // Every other node applies a login that changed; the sharing node, only one agentgate owns there too (a held one)
+    // once the tool changed it.
+    if ((!sharing && loginState(s, l.id).hash !== hash(l)) || own.stale?.(login, s)) {
       try {
-        await own.apply(l, s);
-        s.log(l.id, l.account, "", 0, 0, `signed in with the login shared from ${l.from}`);
+        await own.apply(login, s);
+        if (!sharing) s.event(l.id, l.account, `signed in with the login shared from ${l.from}`);
       } catch (e) {
         setLoginState(s, l.id, { error: getErrorMessage(e) });
         continue;
       }
     }
     // Signed in is not the same as working: a shared Infisical session expires on every machine at once.
-    setLoginState(s, l.id, { hash: hash(l), ...(await own.check?.(l, s.now())) });
+    setLoginState(s, l.id, { hash: hash(login), ...(await own.check?.(login, s.now())) });
   }
   for (const id of loginIds) adapter(id).tidy?.(s, s.get("login", id));
   publish(s);
@@ -176,19 +166,14 @@ export async function syncLogins(s: Store) {
  * a while before it expires or when another machine asked for it, an always-on node takes the holder role from one
  * that sleeps, and a refresh token the provider refused marks it as needing a login (credentials.ts).
  */
-export async function refreshLogin(
-  s: Store,
-  id: HeldLoginId,
-  force = false,
-  pull: () => Promise<unknown> = () => syncAll(s),
-) {
+async function refreshLogin(s: Store, id: HeldLoginId, pull: () => Promise<unknown>) {
   const l = s.get("login", id);
   if (!l || !isHeld(l) || l.needsLogin) return;
   const requested = s.get("refreshRequest", `login:${id}`)?.tokenHash === tokenHash(l);
   const valid = l.expiresAt === undefined || l.expiresAt > s.now();
-  if (!force && !canRefresh(s, l) && !(requested && l.holder === s.nodeId) && valid) return;
+  if (!canRefresh(s, l) && !(requested && l.holder === s.nodeId) && valid) return;
   const refresh = ADAPTERS[id].refresh;
-  await refreshOwned(s, "login", id, (c) => refresh(c, s), pull, force || requested);
+  await refreshOwned(s, "login", id, (c) => refresh(c, s), pull, requested);
 }
 
 /** One minute's round of every held login, as tickMcp does for MCP logins. `pull` hears from the other machines. */
@@ -197,7 +182,7 @@ export async function tickLogins(s: Store, signal?: AbortSignal, pull?: () => Pr
     if (signal?.aborted) break;
     if (!isHeldLogin(l.id) || !isHeld(l) || l.needsLogin) continue;
     reclaimHolder(s, "login", l.id, l);
-    await refreshLogin(s, l.id, false, pull).catch(() => {});
+    await refreshLogin(s, l.id, pull ?? (() => syncAll(s))).catch(() => {});
   }
 }
 
@@ -238,11 +223,11 @@ export function startSignIn(s: Store, id: SignInLoginId, o: Omit<SignInOptions, 
     signInLogin(s, id, { ...o, url: resolve })
       .then(
         (signedIn) => {
-          s.log(id, signedIn, "", 0, 0, `signed in to ${name} again and shared it with every machine`);
+          s.event(id, signedIn, `signed in to ${name} again and shared it with every machine`);
           resolve(undefined);
         },
         (e) => {
-          s.log(id, s.get("login", id)?.account ?? "", "", 0, 0, `${name} sign-in failed: ${getErrorMessage(e)}`);
+          s.event(id, s.get("login", id)?.account ?? "", `${name} sign-in failed: ${getErrorMessage(e)}`);
           reject(e);
         },
       )

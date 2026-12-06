@@ -1,15 +1,21 @@
-import { isModelReason, type AccountState, type AccountStatus, type Failure } from "@agentgate/protocol";
+import {
+  isModelReason,
+  normalizeQuotaWindow,
+  type AccountState,
+  type AccountStatus,
+  type Failure,
+} from "@agentgate/protocol";
 import { clamp, isRecord, raceAbort, safeJsonParse, startTimer, typedSwitch, typedSwitchGroup } from "hanzio";
 import { z } from "zod";
 import { type Credentials, NeedsLogin, refreshFailure } from "../credentials.ts";
 import { revision } from "../configuration.ts";
 import { defineLocal } from "../local-state.ts";
-import { BodyTooLarge, MAX_PROXY_BODY, fetchHeaders, readBody, sleep, streamBody } from "../runtime.ts";
-import { sent, type Account, type Credential, type Data, type Store, type Usage } from "../store.ts";
+import { BodyTooLarge, MAX_PROXY_BODY, fetchHeaders, readBody, sleep, streamBody, sha256Hex } from "../runtime.ts";
+import { sent, type Account, type Credential, type Data, type Store } from "../store.ts";
 import { Budget, cool, cooldowns, retryAfterMs } from "./policy.ts";
 import { PLACEHOLDER_TOKEN } from "../setup.ts";
 import { classify, type Provider, type ProviderName } from "./provider.ts";
-import { exhausted, recordUsage, normalizedWindow, quotaHealth, QUOTA_STALE, relevant } from "./quota.ts";
+import { exhausted, recordUsage, quotaHealth, QUOTA_STALE, relevant } from "./quota.ts";
 import {
   activeAccount,
   beginRoute,
@@ -23,8 +29,7 @@ import {
   resolveModel,
   route,
 } from "./routing.ts";
-import { Telemetry, streamObserver } from "./telemetry.ts";
-export { recordUsage } from "./quota.ts";
+import { Telemetry, bestEffort, streamObserver } from "./telemetry.ts";
 
 /** Rate-limit waits up to this long retry the same account; longer ones move to the next account. */
 const SHORT_RATE_WAIT = 5000;
@@ -61,27 +66,6 @@ function exhaustedResponse(provider: ProviderName, resetAt: number | undefined, 
   return Response.json(body, { status: 429, headers: { "retry-after": String(secs) } });
 }
 
-/** Bookkeeping on the proxy path (telemetry, the request log, local state, observed quota) is best-effort, as in
- * sessions.ts: a full disk or a busy store must not fail a request the upstream can serve, least of all one it already
- * accepted. Each kind of failure is logged once, by error name and SQLite code only. */
-const bookkeepingFailed = new Set<string>();
-
-function bestEffort<T>(kind: string, write: () => T): T | undefined {
-  try {
-    return write();
-  } catch (e) {
-    if (bookkeepingFailed.has(kind)) return;
-    bookkeepingFailed.add(kind);
-    const code = isRecord(e) && typeof e.code === "string" ? ` ${e.code}` : "";
-    console.error(`proxy: ${kind} not recorded: ${e instanceof Error ? e.name : "error"}${code}`);
-    return undefined;
-  }
-}
-
-/** Telemetry over a store that reads as closed records nothing: the stand-in when the real one cannot write. */
-const silentTelemetry = (s: Store, provider: ProviderName, sensitive: string[] = []) =>
-  new Telemetry(Object.assign(Object.create(s) as Store, { closed: true }), provider, sensitive);
-
 function cleanHeaders(h: Headers): Headers {
   const out = new Headers(h);
   for (const key of ["content-encoding", "content-length", "transfer-encoding", "connection"]) out.delete(key);
@@ -103,27 +87,22 @@ export async function proxy(
     req.headers.get("authorization")?.replace(/^Bearer\s+/i, "") ?? "",
     req.headers.get("x-api-key") ?? "",
   ];
-  const telemetry =
-    bestEffort("telemetry", () => new Telemetry(s, provider.name, sensitive)) ??
-    silentTelemetry(s, provider.name, sensitive);
+  const telemetry = new Telemetry(s, provider.name, sensitive);
   const budget = new Budget(req.signal, settings.bootstrapTimeoutMs);
 
-  const track = (write: () => void) => bestEffort("telemetry", write);
-  const attemptOn = (account: string, selection: string) =>
-    bestEffort("telemetry", () => telemetry.attempt(account, selection)) ??
-    silentTelemetry(s, provider.name).attempt(account, selection);
-  const log = (account: string, status: number, ms: number, note: string) =>
-    bestEffort("request log", () => s.log(provider.name, account, telemetry.request.routedModel, status, ms, note));
+  const log = (account: string, note: string) => s.event(provider.name, account, note);
   const observe = (id: string, observation: Parameters<typeof recordUsage>[2], until?: number) =>
     bestEffort("quota", () => recordUsage(s, id, observation, until));
   let body: Uint8Array | undefined;
   let json: Record<string, unknown> | undefined;
-  const error = (status: number, message: string, failure: Failure) => {
+  /** Ends the request without a stream to deliver. */
+  const failed = (status: number, failure: Failure) => {
     budget.close();
-    track(() => {
-      telemetry.headers(status);
-      telemetry.finish(failure === "cancelled" ? "cancelled" : "failed", failure, "none");
-    });
+    telemetry.headers(status);
+    telemetry.finish(failure === "cancelled" ? "cancelled" : "failed", failure, "none");
+  };
+  const error = (status: number, message: string, failure: Failure) => {
+    failed(status, failure);
     return Response.json(
       { error: { type: status === 429 ? "rate_limit_error" : "api_error", message: `agentgate: ${message}` } },
       { status },
@@ -147,7 +126,7 @@ export async function proxy(
   }
   const requestedModel = provider.requestedModel?.(json) ?? (typeof json?.model === "string" ? json.model : undefined);
   const model = resolveModel(s, provider.name, requestedModel);
-  track(() => telemetry.models(requestedModel, model));
+  telemetry.models(requestedModel, model);
   if (json && model && model !== requestedModel) {
     json = provider.rewriteModel?.(json, model) ?? { ...json, model };
     body = new TextEncoder().encode(JSON.stringify(json));
@@ -158,8 +137,8 @@ export async function proxy(
   const bearer = req.headers.get("authorization")?.match(/^Bearer\s+(.+)$/i)?.[1];
   const own = bearer && bearer !== PLACEHOLDER_TOKEN ? bearer : undefined;
   // Affinity keys on the hash of the client's session id.
-  const clientSession = provider.session?.(req.headers, json);
-  const session = clientSession && new Bun.CryptoHasher("sha256").update(clientSession).digest("hex");
+  const clientSession = provider.session(req.headers, json);
+  const session = clientSession && sha256Hex(clientSession);
   const previousResponse = provider.stateful?.(json) ? String(json?.previous_response_id ?? "") : undefined;
   const requiredAccount =
     options.accountId ?? (previousResponse ? continuationAccount(s, previousResponse) : undefined);
@@ -168,7 +147,7 @@ export async function proxy(
   const headerWait = () => Math.min(json && json.stream !== true ? Infinity : limits.headerTimeout, budget.remaining());
   const deliver = (res: Response, accountId: string, release: () => void) => {
     budget.close();
-    track(() => telemetry.headers(res.status));
+    telemetry.headers(res.status);
     const observer = streamObserver((id) => {
       if (accountId) rememberContinuation(s, id, accountId);
     });
@@ -179,33 +158,31 @@ export async function proxy(
       },
       end: (outcome) => {
         release();
-        track(() => telemetry.tokens(observer.tokens));
+        telemetry.tokens(observer.tokens);
         const streamOutcome = outcome === "eof" ? (observer.terminal ?? "eof") : outcome;
-        track(() =>
-          telemetry.finish(
-            outcome === "cancelled"
-              ? "cancelled"
-              : outcome !== "eof"
-                ? "interrupted"
-                : !res.ok || observer.terminal === "provider-error"
-                  ? "failed"
-                  : "success",
-            outcome === "cancelled"
-              ? "cancelled"
-              : !res.ok
-                ? classify(provider, res.status, res.headers, "")
-                : observer.terminal === "provider-error" || outcome !== "eof"
-                  ? "transient"
-                  : undefined,
-            streamOutcome,
-          ),
+        telemetry.finish(
+          outcome === "cancelled"
+            ? "cancelled"
+            : outcome !== "eof"
+              ? "interrupted"
+              : !res.ok || observer.terminal === "provider-error"
+                ? "failed"
+                : "success",
+          outcome === "cancelled"
+            ? "cancelled"
+            : !res.ok
+              ? classify(provider, res.status, res.headers, "")
+              : observer.terminal === "provider-error" || outcome !== "eof"
+                ? "transient"
+                : undefined,
+          streamOutcome,
         );
       },
     });
     return new Response(stream, { status: res.status, statusText: res.statusText, headers: cleanHeaders(res.headers) });
   };
   const passthrough = async () => {
-    const attempt = attemptOn("", "client login fallback");
+    const attempt = telemetry.attempt("", "client login fallback");
     const elapsed = startTimer();
     const up = provider.prepare(path, new Headers(headers), body, {
       accessToken: own,
@@ -219,13 +196,13 @@ export async function proxy(
       attempt.status = res.status;
       attempt.headersMs = Math.round(elapsed());
       if (!res.ok) attempt.failure = classify(provider, res.status, res.headers, "");
-      track(() => telemetry.saveAttempt(attempt));
+      telemetry.saveAttempt(attempt);
       return deliver(res, "", () => {});
     } catch {
       attempt.status = 502;
       attempt.failure = "transient";
       attempt.headersMs = Math.round(elapsed());
-      track(() => telemetry.saveAttempt(attempt));
+      telemetry.saveAttempt(attempt);
       return error(
         req.signal.aborted ? 408 : 502,
         "upstream unreachable or timed out",
@@ -251,11 +228,7 @@ export async function proxy(
     const account = decision.account ? s.get("account", decision.account) : undefined;
     if (!account || accountCount >= settings.maxAccounts) {
       if (rateLimited) {
-        budget.close();
-        track(() => {
-          telemetry.headers(429);
-          telemetry.finish("failed", "rate", "none");
-        });
+        failed(429, "rate");
         return new Response(rateLimited.text, { status: 429, headers: rateLimited.headers });
       }
       if (requiredAccount) return error(409, "selected account cannot serve this continuation or probe", "stateful");
@@ -307,13 +280,8 @@ export async function proxy(
         if (reset) response.headers.set("retry-after", String(Math.max(1, Math.ceil((reset - s.now()) / 1000))));
         return response;
       }
-      const response = exhaustedResponse(provider.name, reset, s.now());
-      budget.close();
-      track(() => {
-        telemetry.headers(429);
-        telemetry.finish("failed", "quota", "none");
-      });
-      return response;
+      failed(429, "quota");
+      return exhaustedResponse(provider.name, reset, s.now());
     }
     accountCount++;
     let credential: Credential;
@@ -322,7 +290,7 @@ export async function proxy(
       credential = await raceAbort(creds.token(account.id), budget.signal);
     } catch (e) {
       if (budget.signal.aborted) continue;
-      if (!(e instanceof NeedsLogin)) log(account.id, 0, 0, "credential unavailable");
+      if (!(e instanceof NeedsLogin)) log(account.id, "credential unavailable");
       tried.add(account.id);
       loginFailed.add(account.id);
       continue;
@@ -332,7 +300,7 @@ export async function proxy(
     for (;;) {
       if (budget.signal.aborted) break;
       const up = provider.prepare(path, new Headers(headers), body, credential, json);
-      const attempt = attemptOn(account.id, decision.reason);
+      const attempt = telemetry.attempt(account.id, decision.reason);
       const elapsed = startTimer();
       const release = beginRoute(s, provider.name, account.id, session);
       let res: Response;
@@ -347,7 +315,7 @@ export async function proxy(
         attempt.status = 502;
         attempt.headersMs = Math.round(elapsed());
         attempt.failure = req.signal.aborted ? "cancelled" : budget.signal.aborted ? "budget" : "transient";
-        track(() => telemetry.saveAttempt(attempt));
+        telemetry.saveAttempt(attempt);
         if (!budget.signal.aborted) cool(s, account.id, "transient", s.now() + 15000);
         return error(
           req.signal.aborted ? 408 : 502,
@@ -378,7 +346,7 @@ export async function proxy(
         release();
         const failure = classify(provider, res.status, res.headers, text);
         attempt.failure = failure;
-        track(() => telemetry.saveAttempt(attempt));
+        telemetry.saveAttempt(attempt);
         if (res.status === 401) {
           if (!authRetried) {
             authRetried = true;
@@ -398,14 +366,14 @@ export async function proxy(
         }
         if (failure === "quota") {
           const windows = observed?.windows.filter((w) => w.usedPct >= 100) ?? [];
-          const global = windows.filter((w) => normalizedWindow(w).scope?.kind === "account");
+          const global = windows.filter((w) => normalizeQuotaWindow(w).scope?.kind === "account");
           const until = global.length
             ? Math.max(...global.map((w) => w.resetsAt ?? s.now() + Math.max(1000, retryAfterMs(res.headers))))
             : !windows.length
               ? s.now() + Math.max(1000, retryAfterMs(res.headers))
               : undefined;
           observe(account.id, { windows: observed?.windows ?? [], status: "exhausted" }, until);
-          log(account.id, 429, Math.round(elapsed()), "quota exhausted; switching");
+          log(account.id, "quota exhausted; switching");
           tried.add(account.id);
           break;
         }
@@ -435,20 +403,16 @@ export async function proxy(
           tried.add(account.id);
           break;
         }
-        budget.close();
-        track(() => {
-          telemetry.headers(res.status);
-          telemetry.finish("failed", failure, "none");
-        });
+        failed(res.status, failure);
         return new Response(text, { status: res.status, headers: cleanHeaders(res.headers) });
       }
       if (!res.ok) attempt.failure = classify(provider, res.status, res.headers, "");
       if (attempt.failure === "transient") cool(s, account.id, "transient", s.now() + 15000);
-      track(() => telemetry.saveAttempt(attempt));
+      telemetry.saveAttempt(attempt);
       if (observed) observe(account.id, observed);
       if (res.ok && activeAccount.get(s, provider.name) !== account.id) {
         bestEffort("local state", () => activeAccount.set(s, provider.name, account.id));
-        log(account.id, 0, 0, "active subscription changed");
+        log(account.id, "active subscription changed");
       }
       const listing = req.method === "GET" && res.ok ? provider.modelList?.(path) : undefined;
       if (listing) {
@@ -466,51 +430,6 @@ export async function proxy(
   }
 }
 
-function deriveAccountState(
-  nodeId: string,
-  account: Account,
-  c: Credential | undefined,
-  u: Usage | undefined,
-  refreshFailed: boolean,
-  isExhausted: boolean,
-  activeCooldowns: ReturnType<typeof cooldowns>,
-  now: number,
-): AccountState {
-  if (!c || c.needsLogin) return { kind: "needs-login" };
-  const expired = c.expiresAt <= now;
-  if (expired && c.holder !== nodeId) return { kind: "waiting-for-holder", holder: c.holder };
-  if (refreshFailed) return { kind: "refresh-failed" };
-  if (expired) return { kind: "refreshing" };
-  if (!account.enabled) return { kind: "disabled" };
-  if (isExhausted) {
-    const resets = relevant(u, undefined, now).flatMap((w) => (w.usedPct >= 100 && w.resetsAt ? [w.resetsAt] : []));
-    if (u?.exhaustedUntil && u.exhaustedUntil > now) resets.push(u.exhaustedUntil);
-    return { kind: "exhausted", until: resets.length ? Math.max(...resets) : undefined };
-  }
-  const benched = activeCooldowns
-    .filter((cooldown) => cooldown.scope === "account")
-    .sort((a, b) => b.retryAt - a.retryAt)[0];
-  if (benched) return { kind: "cooling", until: benched.retryAt, reason: benched.reason };
-  return { kind: "ready" };
-}
-
-/** The one reading of an account's flags that the app and the CLI label it by. A login this machine holds
- * refreshes itself on the next request, and a cooldown benches the account even while its quota has room. */
-export function accountState(s: Store, account: Account, now = s.now()): AccountState {
-  const c = s.get("credential", account.id);
-  const u = s.get("usage", account.id);
-  return deriveAccountState(
-    s.nodeId,
-    account,
-    c,
-    u,
-    !!refreshFailure(s, "credential", account.id),
-    exhausted(u, undefined, now),
-    cooldowns(s, account.id),
-    now,
-  );
-}
-
 export function accountStatus(s: Store, account: Account): AccountStatus & { state: AccountState } {
   const now = s.now();
   const u = s.get("usage", account.id);
@@ -518,11 +437,29 @@ export function accountStatus(s: Store, account: Account): AccountStatus & { sta
   const refreshFailed = !!refreshFailure(s, "credential", account.id);
   const isExhausted = exhausted(u, undefined, now);
   const activeCooldowns = cooldowns(s, account.id);
+  /** The one reading of the flags below that the app and the CLI label an account by. A login this machine holds
+   * refreshes itself on the next request, and a cooldown benches the account even while its quota has room. */
+  const state = ((): AccountState => {
+    if (!c || c.needsLogin) return { kind: "needs-login" };
+    const expired = c.expiresAt <= now;
+    if (expired && c.holder !== s.nodeId) return { kind: "waiting-for-holder", holder: c.holder };
+    if (refreshFailed) return { kind: "refresh-failed" };
+    if (expired) return { kind: "refreshing" };
+    if (!account.enabled) return { kind: "disabled" };
+    if (isExhausted) {
+      const resets = relevant(u, undefined, now).flatMap((w) => (w.usedPct >= 100 && w.resetsAt ? [w.resetsAt] : []));
+      if (u?.exhaustedUntil && u.exhaustedUntil > now) resets.push(u.exhaustedUntil);
+      return { kind: "exhausted", until: resets.length ? Math.max(...resets) : undefined };
+    }
+    const benched = activeCooldowns.filter((cd) => cd.scope === "account").sort((a, b) => b.retryAt - a.retryAt)[0];
+    if (benched) return { kind: "cooling", until: benched.retryAt, reason: benched.reason };
+    return { kind: "ready" };
+  })();
   return {
-    state: deriveAccountState(s.nodeId, account, c, u, refreshFailed, isExhausted, activeCooldowns, now),
+    state,
     account: sent<Data<"account">>(account),
     windows: (u?.windows ?? []).map((w) => ({
-      ...normalizedWindow(w),
+      ...normalizeQuotaWindow(w),
       inferredReset: w.inferredReset || !!(w.resetsAt && w.resetsAt <= now),
     })),
     exhausted: isExhausted,

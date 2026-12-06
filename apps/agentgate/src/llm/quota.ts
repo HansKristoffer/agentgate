@@ -1,9 +1,4 @@
-import {
-  quotaHealthSchema,
-  normalizeQuotaWindow as normalizedWindow,
-  matchesQuotaWindow as matchesWindow,
-  type QuotaWindow,
-} from "@agentgate/protocol";
+import { matchesQuotaWindow, normalizeQuotaWindow, quotaHealthSchema, type QuotaWindow } from "@agentgate/protocol";
 import { pMap, raceAbort } from "hanzio";
 import type { Credentials } from "../credentials.ts";
 import type { Store, Usage } from "../store.ts";
@@ -15,11 +10,10 @@ import type { Observation, Provider, ProviderName } from "./provider.ts";
 const QUOTA_POLL = 10 * 60_000;
 /** Usage counts as out of date once a poll round was missed: the holder is asleep or offline, or its poll failed. */
 export const QUOTA_STALE = 2 * QUOTA_POLL;
-export { normalizedWindow, matchesWindow };
 
 export function relevant(u: Usage | undefined, model: string | undefined, now: number): QuotaWindow[] {
   return (u?.windows ?? [])
-    .filter((w) => matchesWindow(w, model))
+    .filter((w) => matchesQuotaWindow(w, model))
     .map((w) => (w.resetsAt && w.resetsAt <= now ? { ...w, usedPct: 0 } : w));
 }
 
@@ -36,9 +30,9 @@ export function recordUsage(
 ) {
   if (!s.get("account", id)) return;
   const previous = s.get("usage", id);
-  const windows = new Map((previous?.windows ?? []).map((w) => [w.name, normalizedWindow(w)]));
+  const windows = new Map((previous?.windows ?? []).map((w) => [w.name, normalizeQuotaWindow(w)]));
   for (let w of observation.windows) {
-    w = normalizedWindow(w);
+    w = normalizeQuotaWindow(w);
     if (w.usedPct >= 100 && !w.resetsAt) w = { ...w, resetsAt: until ?? s.now() + 60000, inferredReset: true };
     const old = windows.get(w.name);
     // Model responses can arrive late; a fresh usage poll can confirm an early reset.
@@ -60,8 +54,8 @@ export function recordUsage(
         : undefined),
   };
   const key = (u: Usage) =>
+    // `status` follows from the windows and exhaustedUntil, so it is not compared.
     JSON.stringify([
-      u.status,
       u.exhaustedUntil,
       u.source,
       u.windows.map((w) => [w.name, Math.round(w.usedPct), Math.round((w.resetsAt ?? 0) / 60000), w.scope]),
@@ -71,12 +65,26 @@ export function recordUsage(
   s.put("usage", id, next);
 }
 
-const health = defineLocal("quotaHealth:", quotaHealthSchema, { topic: "status" });
-export const quotaHealth = (s: Store, id: string) => health.get(s, id) ?? {};
+export const quotaHealthState = defineLocal("quotaHealth:", quotaHealthSchema, { topic: "status" });
+export const quotaHealth = (s: Store, id: string) => quotaHealthState.get(s, id) ?? {};
 
-const flights = new WeakMap<Store, Map<string, Promise<boolean>>>();
+/** One check of an account at a time: a second caller waits for the running one, within its own signal. */
+export function coalesce<T>(running: Map<string, Promise<T>>, id: string, signal: AbortSignal, run: () => Promise<T>) {
+  const current = running.get(id);
+  if (current) return raceAbort(current, signal);
+  const task = run();
+  running.set(id, task);
+  void task.finally(() => running.delete(id)).catch(() => {});
+  return task;
+}
+
+/** Whether the account still has the login a check started from, so the check's result or error still applies. */
+export const unchanged = (s: Store, id: string, credentialRevision: string) =>
+  !s.closed && !!s.get("account", id) && revision(s, "credential", id) === credentialRevision;
 
 export class Quotas {
+  private running = new Map<string, Promise<boolean>>();
+
   constructor(
     readonly s: Store,
     readonly creds: Pick<Credentials, "token">,
@@ -84,14 +92,7 @@ export class Quotas {
   ) {}
 
   refresh(id: string, signal: AbortSignal, force = false): Promise<boolean> {
-    const map = flights.get(this.s) ?? new Map<string, Promise<boolean>>();
-    flights.set(this.s, map);
-    const running = map.get(id);
-    if (running) return raceAbort(running, signal);
-    const task = this.fetch(id, signal, force);
-    map.set(id, task);
-    void task.finally(() => map.delete(id)).catch(() => {});
-    return task;
+    return coalesce(this.running, id, signal, () => this.fetch(id, signal, force));
   }
 
   private async fetch(id: string, signal: AbortSignal, force: boolean) {
@@ -101,7 +102,7 @@ export class Quotas {
     if (!account || !credential || credential.needsLogin || !account.enabled)
       throw new Error("Account has no usable login or is disabled");
     const provider = this.providers[account.provider];
-    if (!provider?.fetchQuota) throw new Error("Usage refresh is unsupported");
+    if (!provider) throw new Error("Usage refresh is unsupported");
     if (!force && account.provider === "codex" && !s.settings().codexQuotaPolling) return false;
     const prior = quotaHealth(s, id);
     const usageRev = revision(s, "usage", id);
@@ -123,14 +124,18 @@ export class Quotas {
       credentialRev = revision(s, "credential", id);
       const result = await provider.fetchQuota(token, combined);
       combined.throwIfAborted();
-      if (s.closed || !s.get("account", id) || revision(s, "credential", id) !== credentialRev) return false;
+      if (!unchanged(s, id, credentialRev)) return false;
       if (!result) throw new Error("Provider returned no recognizable quota windows");
       if (revision(s, "usage", id) === usageRev) recordUsage(s, id, result, undefined, "poll");
-      health.set(s, id, { attemptedAt, succeededAt: s.now() });
+      quotaHealthState.set(s, id, { attemptedAt, succeededAt: s.now() });
       return true;
     } catch (error) {
-      if (!s.closed && !signal.aborted && s.get("account", id) && revision(s, "credential", id) === credentialRev)
-        health.set(s, id, { ...prior, attemptedAt, error: "Usage refresh failed; last observation retained" });
+      if (!signal.aborted && unchanged(s, id, credentialRev))
+        quotaHealthState.set(s, id, {
+          ...prior,
+          attemptedAt,
+          error: "Usage refresh failed; last observation retained",
+        });
       throw error;
     }
   }

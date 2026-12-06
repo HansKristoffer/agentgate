@@ -8,7 +8,6 @@ import {
 } from "@agentgate/protocol";
 import { truncate } from "hanzio";
 import { readFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { z } from "zod";
 import { agentsMd, setAgentsMd } from "../agents-md.ts";
@@ -19,7 +18,6 @@ import {
   changeSkillRepoProjects,
   connectSkillRepo,
   deleteSkill,
-  fetchSkills,
   installSkills,
   repoUrl,
   setSkillRepoProjects,
@@ -34,7 +32,8 @@ import {
 } from "../skills.ts";
 import type { Store } from "../store.ts";
 import { agentsMdPath } from "../skill-links.ts";
-import { asUserError, controlOp, parseWords, plainMessage, shownError, UserError } from "./registry.ts";
+import { asUserError, controlOp, parseWords, plainOr, shownError, UserError } from "./registry.ts";
+import { expandHome } from "../files.ts";
 
 /** The skills family's control operations. None is loopback-only: the app manages a paired server's skills too. */
 
@@ -43,7 +42,7 @@ const repoSchema = z.string().trim().min(1).max(512);
 const skillMdSchema = z.string().max(1024 * 1024);
 
 /** A path the CLI was given, from the folder it ran in. */
-const absolute = (path: string, cwd = process.cwd()) => resolve(cwd, path.replace(/^~(?=\/|$)/, homedir()));
+const absolute = (path: string, cwd = process.cwd()) => resolve(cwd, expandHome(path));
 /** A source that looks like a folder is read on this machine, so it is made absolute where the CLI ran. */
 export const sourceFrom = (source: string, cwd?: string) =>
   /^(\.{1,2}(\/|$)|~(\/|$)|\/)/.test(source) ? absolute(source, cwd) : source;
@@ -228,10 +227,9 @@ controlOp({
   input: z.object({ id: z.string().min(1).max(256).optional() }).strict(),
   needs: "store",
   async run({ id }, { s, daemon }) {
-    const fetch = daemon?.imports.fetchFresh ?? fetchSkills;
     const signal = daemon?.abort.signal;
-    if (id) return [{ name: id, outcome: outcome(await updateSkill(s, id, fetch, signal)) }];
-    const skills = (await updateSkills(s, fetch, signal)).map((r) => ({ name: r.id, outcome: r.outcome }));
+    if (id) return [{ name: id, outcome: outcome(await updateSkill(s, id, undefined, signal)) }];
+    const skills = (await updateSkills(s, undefined, signal)).map((r) => ({ name: r.id, outcome: r.outcome }));
     const repos = await syncRepos(
       s,
       skillRepoSummaries(s).map((r) => r.url),
@@ -410,10 +408,7 @@ controlOp({
   input: z.object({ text: z.string().max(MAX_AGENTS_MD), revision: z.string().max(1024).optional() }).strict(),
   needs: "store",
   run({ text, revision }, { s }) {
-    asUserError(
-      () => setAgentsMd(s, text, revision),
-      (e) => (e instanceof ConfigurationConflict ? e.message : plainMessage(e)),
-    );
+    asUserError(() => setAgentsMd(s, text, revision), plainOr(ConfigurationConflict));
     return null;
   },
   terminal: {

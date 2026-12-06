@@ -6,9 +6,8 @@ import {
   skillIdSchema,
   type ToolPreview,
 } from "@agentgate/protocol";
-import { readdir, readFile, realpath, stat } from "node:fs/promises";
-import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { realpath } from "node:fs/promises";
+import { isAbsolute, relative, resolve } from "node:path";
 import { z } from "zod";
 import {
   addFileAt,
@@ -21,33 +20,29 @@ import {
 } from "../checkout-files.ts";
 import { revision } from "../configuration.ts";
 import type { Ctx } from "../daemon.ts";
-import { aliasesFor, canonicalProject, definitionChars, parseRemote, toolName } from "../mcp/gateway.ts";
+import { aliasesFor, definitionChars, toolName } from "../mcp/gateway.ts";
 import { bindInfisicalRepo } from "../logins.ts";
 import { saveProject } from "../operations.ts";
 import { setSetupScript } from "../t3-scripts.ts";
+import { scanRepos } from "../git.ts";
 import { deleteProject, disableRemote, enableRemote, regenerate, rotateSecret } from "../remote.ts";
-import type { Store } from "../store.ts";
-import { asUserError, controlOp, onOff, UserError } from "./registry.ts";
+import { runProcess } from "../runtime.ts";
+import { canonicalProject, type Store } from "../store.ts";
+import { asUserError, controlOp, onOff, plainOr, UserError } from "./registry.ts";
 import { toolList } from "./servers.ts";
+import { expandHome } from "../files.ts";
 
 /** The projects family's control operations: projects, their env files and virtual projects' endpoints. */
 
-/** The project, file and endpoint helpers throw a plain Error whose message is meant for the caller. A system error
- * (it has a `code`) or any other class is not shown. */
-const shown = <T>(fn: () => T) =>
-  asUserError(fn, (e) =>
-    e instanceof ConfigurationConflict ||
-    e instanceof StoreBusy ||
-    (e instanceof Error && e.constructor === Error && !("code" in e))
-      ? e.message
-      : undefined,
-  );
+/** The project, file and endpoint helpers throw a plain Error whose message is meant for the caller (plainMessage). The
+ * projects' reads (api/projects.ts) show the same. */
+export const projectErrors = plainOr(ConfigurationConflict, StoreBusy);
+const shown = <T>(fn: () => T) => asUserError(fn, projectErrors);
 
 /** A git command's output, or undefined when it fails or runs past its deadline. */
 async function git(cwd: string, ...args: string[]) {
-  const child = Bun.spawn(["git", ...args], { cwd, stdin: "ignore", stdout: "pipe", stderr: "ignore", timeout: 5000 });
-  const [out, code] = await Promise.all([new Response(child.stdout).text(), child.exited]);
-  return code === 0 ? out.trim() : undefined;
+  const r = await runProcess(["git", ...args], { cwd, timeoutMs: 5000 });
+  return r.ok ? r.out.trim() : undefined;
 }
 
 /** The checkout a path is in, as its real path. */
@@ -265,38 +260,6 @@ controlOp({
   },
 });
 
-/** The git repositories directly inside `dir` whose origin names owner/repo, read without blocking the daemon: the
- * origin comes from `.git/config`, and only a worktree, whose `.git` is a file, asks git. */
-async function scanRepos(dir: string) {
-  const names = await readdir(dir).catch(() => {
-    throw new UserError(`Cannot read the folder ${dir}`);
-  });
-  const found = await Promise.all(
-    names
-      .filter((name) => !name.startsWith("."))
-      .map(async (name) => {
-        const path = join(dir, name);
-        const info = await stat(join(path, ".git")).catch(() => undefined);
-        if (!info) return;
-        const origin = info.isDirectory()
-          ? (await readFile(join(path, ".git", "config"), "utf8").catch(() => "")).match(
-              /\[remote "origin"\][^[]*?\burl\s*=\s*(.+)/,
-            )?.[1]
-          : await git(path, "remote", "get-url", "origin");
-        const repo = origin && parseRemote(origin);
-        return repo ? { repo, path, worktree: !info.isDirectory() } : undefined;
-      }),
-  );
-  return found.filter((r) => !!r).sort((a, b) => a.path.localeCompare(b.path));
-}
-
-/** A checkout's main checkout, where its skills are linked. */
-async function mainCheckout(path: string, worktree: boolean) {
-  if (!worktree) return realpath(path);
-  const common = await git(path, "rev-parse", "--path-format=absolute", "--git-common-dir");
-  return common && basename(common) === ".git" ? realpath(dirname(common)) : undefined;
-}
-
 controlOp({
   name: "project scan",
   summary: "find the repositories in a folder here; their checkouts get their projects' skills",
@@ -305,14 +268,17 @@ controlOp({
   loopbackOnly: true,
   async run({ dir }, { s, daemon }) {
     const { skills } = needsDaemon(daemon);
-    const found = await scanRepos(dir.replace(/^~(?=$|\/)/, homedir()));
-    // Registering spawns git; a checkout already registered for its repository needs none.
+    const folder = expandHome(dir);
+    const found = await scanRepos(folder).catch(() => {
+      throw new UserError(`Cannot read the folder ${folder}`);
+    });
+    // Registering spawns git, which finds a worktree's main checkout; a main checkout already registered for its
+    // repository needs none.
     const registered = skills.checkouts();
     for (const r of found) {
-      const main = await mainCheckout(r.path, r.worktree).catch(() => undefined);
-      if (main && registered[main]?.toLowerCase() !== canonicalProject(s, r.repo).toLowerCase()) {
-        skills.register(main, r.repo, false);
-      }
+      const main = r.worktree ? undefined : await realpath(r.path).catch(() => undefined);
+      const known = !!main && registered[main]?.toLowerCase() === canonicalProject(s, r.repo).toLowerCase();
+      if (!known) skills.register(r.path, r.repo, false);
     }
     skills.sync();
     return { repos: found.map(({ repo, path }) => ({ repo, path })) };

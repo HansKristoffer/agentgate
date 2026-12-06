@@ -1,13 +1,14 @@
-import { createHash } from "node:crypto";
+import type { QuotaWindow } from "@agentgate/protocol";
 import { clamp, isRecord } from "hanzio";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
 import { join } from "node:path";
 import { tokenRequest, type Tokens } from "../credentials.ts";
+import { claudeAccount, keychainNames } from "../claude-local.ts";
+import { keychainPassword, runProcess } from "../runtime.ts";
 import type { Store } from "../store.ts";
 import { fetchJson } from "./http.ts";
-import { loginInTempDir, toTokens, upsertAccount, type Provider, type Window } from "./provider.ts";
-import { claudeSession } from "./sessions.ts";
+import { loginInTempDir, text, toTokens, upsertAccount, type Provider } from "./provider.ts";
 
 // Undocumented upstream details, kept in one place. Mutable so tests can point them at fakes.
 export const CLAUDE = {
@@ -21,6 +22,20 @@ export const CLAUDE = {
   oauthBeta: "oauth-2025-04-20",
   quotaPrefix: "anthropic-ratelimit-unified-",
 };
+
+/** Claude Code's session id inside `metadata.user_id`, which is either JSON or `user_…_account_<uuid>_session_<id>`. */
+function metadataSession(body: unknown) {
+  const metadata = isRecord(body) ? body.metadata : undefined;
+  const userId = isRecord(metadata) ? metadata.user_id : undefined;
+  if (typeof userId !== "string") return undefined;
+  try {
+    const parsed = JSON.parse(userId);
+    if (typeof parsed?.session_id === "string") return parsed.session_id as string;
+  } catch {
+    // Not JSON: the older underscore form below.
+  }
+  return userId.match(/_session_([\w-]{1,128})$/)?.[1];
+}
 
 /** Claude Code puts the account uuid in metadata.user_id, either as JSON or as `user_…_account_<uuid>_session_…`. */
 function rewriteUserId(userId: string, uuid: string): string {
@@ -51,7 +66,8 @@ export const claude: Provider = {
     if (!Array.isArray(models)) throw new Error("Unrecognized model response");
     return models.flatMap((m) => (isRecord(m) && typeof m.id === "string" ? [m.id] : []));
   },
-  session: claudeSession,
+  // Claude Code names its session in a header; older versions only inside `metadata.user_id`.
+  session: (headers, body) => headers.get("x-claude-code-session-id") ?? metadataSession(body),
   classifyFailure: (status, _headers, body) =>
     status === 404 && /model/i.test(body) ? "model" : status >= 500 ? "transient" : "request",
   probe: {
@@ -82,7 +98,7 @@ export const claude: Provider = {
   },
 
   usage(h) {
-    const windows: Window[] = [];
+    const windows: QuotaWindow[] = [];
     h.forEach((value, key) => {
       const m = key.match(new RegExp(`^${CLAUDE.quotaPrefix}(5h|7d(?:_[a-z0-9]+)?)-utilization$`));
       if (!m) return;
@@ -125,8 +141,8 @@ const USAGE_WINDOWS: Record<string, string> = {
   seven_day_sonnet: "7d:sonnet",
 };
 
-export function parseUsage(body: unknown): { windows: Window[]; status: "ok" | "exhausted" } | undefined {
-  const windows: Window[] = [];
+export function parseUsage(body: unknown): { windows: QuotaWindow[]; status: "ok" | "exhausted" } | undefined {
+  const windows: QuotaWindow[] = [];
   for (const [key, name] of Object.entries(USAGE_WINDOWS)) {
     const w = isRecord(body) ? body[key] : undefined;
     if (!isRecord(w) || typeof w.utilization !== "number") continue;
@@ -202,8 +218,6 @@ function save(s: Store, tokens: Tokens, who: Who, label?: string) {
   );
 }
 
-const text = (value: unknown) => (typeof value === "string" ? value : undefined);
-
 async function profile(accessToken: string): Promise<Who> {
   const p = await fetchJson(
     `${CLAUDE.api}/api/oauth/profile`,
@@ -233,23 +247,12 @@ async function enrich(s: Store, id: string) {
   });
 }
 
-/** Claude Code names its keychain item after a short hash of its config dir; the default dir uses the plain name. */
-const keychainNames = (dir: string) => [
-  `Claude Code-credentials-${createHash("sha256").update(dir).digest("hex").slice(0, 8)}`,
-  "Claude Code-credentials",
-];
-
 /** Who Claude Code itself is signed in as on this machine. Reads only ~/.claude.json, never the keychain or tokens. */
 export function detect(dir = join(homedir(), ".claude")): { email: string; plan?: string } | undefined {
-  const file = dir === join(homedir(), ".claude") ? join(homedir(), ".claude.json") : join(dir, ".claude.json");
-  try {
-    const a = JSON.parse(readFileSync(file, "utf8")).oauthAccount;
-    return typeof a?.emailAddress === "string"
-      ? { email: a.emailAddress, plan: typeof a.organizationType === "string" ? a.organizationType : undefined }
-      : undefined;
-  } catch {
-    return undefined;
-  }
+  const a = claudeAccount(dir);
+  return typeof a?.emailAddress === "string"
+    ? { email: a.emailAddress, plan: typeof a.organizationType === "string" ? a.organizationType : undefined }
+    : undefined;
 }
 
 /** Take over a Claude Code login from a config dir (`.credentials.json`, or the macOS Keychain). */
@@ -259,16 +262,12 @@ export async function importFrom(s: Store, dir: string, label?: string, cleanupK
   const file = join(dir, ".credentials.json");
   if (existsSync(file)) raw = await Bun.file(file).text();
   else if (process.platform === "darwin") {
-    const isDefault = dir === join(homedir(), ".claude");
-    for (const name of isDefault ? keychainNames(dir).slice(1) : keychainNames(dir).slice(0, 1)) {
-      const r = Bun.spawnSync(["security", "find-generic-password", "-a", userInfo().username, "-s", name, "-w"], {
-        timeout: 10000,
-      });
-      if (r.exitCode === 0) {
-        raw = r.stdout.toString().trim();
-        if (cleanupKeychain) cleanupName = name;
-        break;
-      }
+    for (const name of keychainNames(dir)) {
+      // Up to 10 s: the Keychain may ask the user to allow the read.
+      raw = await keychainPassword(name, { account: userInfo().username, timeoutMs: 10_000 });
+      if (raw === undefined) continue;
+      if (cleanupKeychain) cleanupName = name;
+      break;
     }
   }
   const o = raw && JSON.parse(raw).claudeAiOauth;
@@ -287,8 +286,8 @@ export async function importFrom(s: Store, dir: string, label?: string, cleanupK
   const id = save(s, tokens, who, label);
   // The login came from a throwaway config dir, so its Keychain copy goes too.
   if (cleanupName)
-    Bun.spawnSync(["security", "delete-generic-password", "-a", userInfo().username, "-s", cleanupName], {
-      timeout: 10000,
+    await runProcess(["security", "delete-generic-password", "-a", userInfo().username, "-s", cleanupName], {
+      timeoutMs: 10_000,
     });
   if (!who.uuid) await enrich(s, id);
   return id;

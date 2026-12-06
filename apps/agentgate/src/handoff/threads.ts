@@ -13,8 +13,10 @@ import {
   type T3Thread,
 } from "@agentgate/protocol";
 import { getErrorMessage, getUniqueValues, isTruthy, partition } from "hanzio";
+import type { Store } from "../store.ts";
 import { lastSeen } from "../sync.ts";
-import { peerCall, transport, type Handoffs } from "./jobs.ts";
+import { defaultHome, peerCall, transport, type Handoffs } from "./jobs.ts";
+import { SESSION_DRIVERS } from "./session.ts";
 import { cancelHandoff, startHandoff } from "./source.ts";
 import { z } from "zod";
 import {
@@ -38,21 +40,14 @@ import {
 const CACHE = 5 * 60_000;
 const RECENT = 10 * 60_000;
 
-/** A thread as `GET /peer/threads` lists it. `needsYou`: T3 holds a pending runtime request (an approval or a question)
- * for it; absent from nodes on older versions. */
-type ViewThread = T3Thread & { needsYou?: boolean };
-
-async function localThreads(h: Handoffs): Promise<ViewThread[]> {
+async function localThreads(h: Handoffs): Promise<T3Thread[]> {
   const t3 = t3Client(h.s);
   // The provider instances whose threads a handoff can move: Claude Code's and Codex's.
   const movableIds = () =>
     t3.rpc(async (call) =>
-      (
-        await Promise.all([
-          providerHomes(call, "claudeAgent", h.options.claudeDir),
-          providerHomes(call, "codex", h.options.codexDir),
-        ])
-      ).flatMap((homes) => homes.map(([id]) => id)),
+      (await Promise.all(SESSION_DRIVERS.map((d) => providerHomes(call, d, defaultHome(h.options, d))))).flatMap(
+        (homes) => homes.map(([id]) => id),
+      ),
     );
   // Without the environment id the threads are listed without links rather than not at all.
   const environment = h.cache
@@ -90,7 +85,6 @@ async function localThreads(h: Handoffs): Promise<ViewThread[]> {
       ...(running && t.activityRunStartedAt && { workingSince: t.activityRunStartedAt }),
       ...(wakes && { snoozedUntil: wakes }),
       ...(environmentId && { link: hostedThreadLink(environmentId, t.id) }),
-      needsYou: t.pendingRuntimeRequest != null,
     };
   });
 }
@@ -167,13 +161,8 @@ export function sidebarOrder<T extends Ordered>(threads: T[]): T[] {
 /** What this node tells the others (`GET /peer/threads`): its T3 connection, active threads and recent handoffs it drove. */
 export async function localView(
   h: Handoffs,
-): Promise<{ t3: T3NodeState; threads: ViewThread[]; jobs: HandoffJob[]; error?: string }> {
-  const recent = (j: { step: string; updatedAt: number }) =>
-    !["done", "failed"].includes(j.step) || h.s.now() - j.updatedAt < RECENT;
-  const jobs = h
-    .list("source")
-    .filter(recent)
-    .map((j) => h.view(j));
+): Promise<{ t3: T3NodeState; threads: T3Thread[]; jobs: HandoffJob[]; error?: string }> {
+  const jobs = h.list("source", h.s.now() - RECENT).map((j) => h.view(j));
   const t3 = t3State(h.s);
   if (!t3.connected) return { t3, threads: [], jobs };
   try {
@@ -197,9 +186,7 @@ export async function allNodes(h: Handoffs): Promise<NodeThreads[]> {
 
 /** A node's answer to `GET /peer/threads`. Unknown fields from newer nodes are dropped; a node whose answer does not
  * fit is listed with an error, never the reason the others go missing. */
-const peerAnswer = nodeThreadsSchema.pick({ t3: true, jobs: true, error: true }).extend({
-  threads: z.array(nodeThreadsSchema.shape.threads.element.extend({ needsYou: z.boolean().optional() })),
-});
+const peerAnswer = nodeThreadsSchema.pick({ t3: true, threads: true, jobs: true, error: true });
 
 /** How long a node's view is reused: the app, the board and the MCP tools each read every node's at once. */
 const VIEW_TTL = 2000;
@@ -211,10 +198,7 @@ export function forgetView(h: Handoffs, node: string) {
 }
 
 /** Another node's view through `GET /peer/threads`, or why it cannot be read. */
-async function peerView(
-  h: Handoffs,
-  n: { id: string; alwaysOn: boolean },
-): Promise<NodeThreads & { threads: ViewThread[] }> {
+async function peerView(h: Handoffs, n: { id: string; alwaysOn: boolean }): Promise<NodeThreads> {
   // A node heard from within the last minute counts as online.
   const online = h.s.now() - lastSeen(h.s, n.id) < 60_000;
   const base = { node: n.id, server: n.alwaysOn, online, threads: [], jobs: [] };
@@ -279,20 +263,20 @@ export async function requestHandoff(h: Handoffs, input: { threadId: string; nod
 
 /** Connect a node's agentgate to the T3 Code next to it. For another node the pairing token travels over the peer
  * channel, like every other credential, and that node redeems it with its own T3 Code. */
-export async function connectNode(h: Handoffs, node: string | undefined, input: z.infer<typeof connectInput>) {
-  if (!node || node === h.s.nodeId) return connectWith(h.s, input);
-  return peerCall(h.s, node, "/t3/connect", t3NodeStateSchema, { json: input, timeout: 90_000 });
+export async function connectNode(s: Store, node: string | undefined, input: z.infer<typeof connectInput>) {
+  if (!node || node === s.nodeId) return connectWith(s, input);
+  return peerCall(s, node, "/t3/connect", t3NodeStateSchema, { json: input, timeout: 90_000 });
 }
 
 /** A new pairing link from a node's T3 Code, to connect a T3 Code client to it. */
-export async function pairingLinkNode(h: Handoffs, node: string | undefined, input: z.infer<typeof pairingLinkInput>) {
-  if (!node || node === h.s.nodeId) return createPairingLink(h.s, input);
-  return peerCall(h.s, node, "/t3/pairing-link", t3PairingLinkSchema, { json: input, timeout: 90_000 });
+export async function pairingLinkNode(s: Store, node: string | undefined, input: z.infer<typeof pairingLinkInput>) {
+  if (!node || node === s.nodeId) return createPairingLink(s, input);
+  return peerCall(s, node, "/t3/pairing-link", t3PairingLinkSchema, { json: input, timeout: 90_000 });
 }
 
-export async function disconnectNode(h: Handoffs, node: string | undefined) {
-  if (!node || node === h.s.nodeId) return disconnectT3(h.s);
-  await peerCall(h.s, node, "/t3/disconnect", z.unknown(), { method: "POST" });
+export async function disconnectNode(s: Store, node: string | undefined) {
+  if (!node || node === s.nodeId) return disconnectT3(s);
+  await peerCall(s, node, "/t3/disconnect", z.unknown(), { method: "POST" });
 }
 
 /** A job by id, here or on the node that drives it. Falls back to this node's destination copy if the source went away. */

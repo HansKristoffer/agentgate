@@ -1,9 +1,8 @@
 /// <reference types="bun" />
 // The app's tsconfig loads only the browser's types; this test runs under Bun.
 import { describe, expect, test } from "bun:test";
-import { TOPICS } from "@agentgate/protocol";
 import { moved } from "./useChanges.ts";
-import { prefetch, reuse, type Answer } from "./useDaemon.ts";
+import { reuse } from "./useDaemon.ts";
 
 describe("reuse", () => {
   test("an answer equal to the last one is the last one", () => {
@@ -62,49 +61,7 @@ describe("reuse", () => {
   });
 });
 
-describe("prefetch", () => {
-  test("deduplicates in-flight reads, caches fresh values, and isolates different connections", async () => {
-    const cache = new Map<string, unknown>();
-    const connA = { url: "http://127.0.0.1:7878" };
-    const connB = { url: "http://100.64.0.2:7878", token: "tok" };
-    let callsA = 0;
-    let release!: () => void;
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    const readA = async () => {
-      callsA++;
-      await gate;
-      return { items: [1, 2] };
-    };
-    const p1 = prefetch(cache, connA, "threads", readA, 10_000);
-    const p2 = prefetch(cache, connA, "threads", readA, 10_000);
-    expect(p1).toBe(p2);
-    release();
-    await p1;
-    expect(callsA).toBe(1);
-    const cached = cache.get("threads") as Answer<{ items: number[] }>;
-    expect(cached.data).toEqual({ items: [1, 2] });
-    expect(cached.connection).toBe(connA);
-
-    // Fresh cache hit skips another read for the same connection.
-    await prefetch(cache, connA, "threads", readA, 10_000);
-    expect(callsA).toBe(1);
-
-    // A different connection bypasses connA's cached entry and replaces it.
-    await prefetch(cache, connB, "threads", async () => ({ items: [9] }), 10_000);
-    const cachedB = cache.get("threads") as Answer<{ items: number[] }>;
-    expect(cachedB.data).toEqual({ items: [9] });
-    expect(cachedB.connection).toBe(connB);
-  });
-});
-
 describe("moved", () => {
-  test("a daemon without versions moves every topic", () => {
-    expect(moved(undefined, undefined)).toEqual([...TOPICS]);
-    expect(moved({ status: 1 }, undefined)).toEqual([...TOPICS]);
-  });
-
   test("only the topics whose counter changed move, and unknown topics are ignored", () => {
     const before = { status: 1, desktop: 1, threads: 1, activity: 1, someday: 1 };
     expect(moved(before, { ...before, threads: 2, someday: 2 })).toEqual(["threads"]);

@@ -2,7 +2,7 @@ import { afterAll, expect, test } from "bun:test";
 import { join } from "node:path";
 import { Changes } from "../src/changes.ts";
 import { Store } from "../src/store.ts";
-import { removeTmp, tmp } from "./fixtures/git.ts";
+import { removeTmp, tmp } from "./fixtures/tmp.ts";
 
 afterAll(removeTmp);
 

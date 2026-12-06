@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -16,7 +16,7 @@ import {
   mode,
   pollDesktopLogin,
   readLogin,
-  status,
+  desktopState,
   use,
 } from "../src/desktop.ts";
 import { Store } from "../src/store.ts";
@@ -43,8 +43,6 @@ beforeEach(() => {
     data: join(dir, "Claude"),
     data3p: join(dir, "Claude-3p"),
     backups: join(dir, "backups"),
-    // Not "claude": macOS folders are case-insensitive, so it would be the same folder as `data`.
-    claude: join(dir, "dot-claude"),
   });
   mkdirSync(DESKTOP.data);
   mkdirSync(DESKTOP.data3p);
@@ -137,7 +135,7 @@ test("capture → add → sign in → use switches accounts and keeps everything
   await use(s, "bbbb");
   expect(config().lastKnownAccountUuid).toBe("bbbb");
   expect(cookieNames()).not.toContain(".claude.ai extraA");
-  const st = status(s);
+  const st = desktopState(s);
   expect(st.current?.accountUuid).toBe("bbbb");
   expect(st.logins.map((l) => l.accountUuid)).toEqual(["aaaa", "bbbb"]);
   expect(st.signedOut).toBe(false);
@@ -155,10 +153,10 @@ test("refuses expired logins and logins from a different cookie format, without 
   await expect(use(s, "new")).rejects.toThrow("stores logins differently");
   expect(events).toEqual([]); // checked before quitting Desktop
   expect(config().lastKnownAccountUuid).toBe("aaaa"); // unchanged
-  expect(status(s).logins.find((l) => l.accountUuid === "new")?.problem).toBeTruthy();
+  expect(desktopState(s).logins.find((l) => l.accountUuid === "new")?.problem).toBeTruthy();
   await expect(use(s, "missing")).rejects.toThrow("No saved");
   forget(s, "old");
-  expect(status(s).logins.map((l) => l.accountUuid)).toEqual(["aaaa", "new"]);
+  expect(desktopState(s).logins.map((l) => l.accountUuid)).toEqual(["aaaa", "new"]);
 });
 
 test("gateway mode points Desktop's third-party profile at the pool and back, keeping other configurations", async () => {
@@ -202,9 +200,9 @@ test("detects a sign-out done in Desktop and an unknown account", async () => {
   signIn("aaaa");
   capture(s);
   writeFileSync(join(DESKTOP.data, "config.json"), JSON.stringify({ locale: "da" }));
-  expect(status(s).signedOut).toBe(true);
+  expect(desktopState(s).signedOut).toBe(true);
   signIn("cccc");
-  const st = status(s);
+  const st = desktopState(s);
   expect(st.signedOut).toBe(false);
   expect(st.current).toMatchObject({ accountUuid: "cccc", saved: false });
 });
@@ -233,7 +231,7 @@ test("a login saved by another major Desktop version is refused before anything 
   await expect(use(s, "old")).rejects.toThrow("Claude Desktop 1.9.0");
   expect(events).toEqual([]);
   expect(mode()).toBe("pool"); // a refused switch leaves pool mode on
-  const st = status(s);
+  const st = desktopState(s);
   expect(st.logins.find((l) => l.accountUuid === "old")?.problem).toContain("1.9.0");
   expect(st.logins.find((l) => l.accountUuid === "patch")?.problem).toBeUndefined(); // a minor update is fine
 });
@@ -338,19 +336,19 @@ test("connecting one account but signing in to another keeps the login and says 
   await add(s, "work@example.com");
   signIn("bbbb");
   expect(await pollDesktopLogin(s)).toBe("bbbb");
-  expect(status(s).addMismatch).toMatchObject({
+  expect(desktopState(s).addMismatch).toMatchObject({
     expected: "work@example.com",
     accountUuid: "bbbb",
     email: "home@example.com",
   });
   await cancelAdd(s);
-  expect(status(s).addMismatch).toBeUndefined();
+  expect(desktopState(s).addMismatch).toBeUndefined();
 
   await add(s, "work@example.com");
-  expect(status(s).addMismatch).toBeUndefined();
+  expect(desktopState(s).addMismatch).toBeUndefined();
   signIn("aaaa");
   expect(await pollDesktopLogin(s)).toBe("aaaa");
-  expect(status(s).addMismatch).toBeUndefined();
+  expect(desktopState(s).addMismatch).toBeUndefined();
 });
 
 test("saving a sign-in waits while another process is switching", async () => {
@@ -404,7 +402,7 @@ test("a crash recovery that cannot finish keeps the record, so a mixed login is 
   capture(s);
   s.setLocal("desktop:switching", JSON.stringify({ target: "aaaa" }));
   writeFileSync(join(DESKTOP.data, "config.json"), "{ half-written"); // neither aaaa nor signing out can go in
-  await expect(use(s, "bbbb")).rejects.toThrow();
+  await expect(use(s, "bbbb")).rejects.toThrow("config.json is not valid JSON; fix or remove it");
   expect(s.local("desktop:switching")).toBeDefined();
   expect(() => capture(s)).toThrow("interrupted");
 
@@ -418,10 +416,10 @@ test("cancelling an add, or nobody signing in, puts Desktop back on the account 
   signIn("aaaa");
   capture(s);
   await add(s);
-  expect(status(s).pendingAdd).not.toHaveProperty("previous");
+  expect(desktopState(s).pendingAdd).not.toHaveProperty("previous");
   await cancelAdd(s);
   expect(config()).toMatchObject({ lastKnownAccountUuid: "aaaa", "oauth:tokenCacheV2": "token:aaaa" });
-  expect(status(s)).toMatchObject({ current: { accountUuid: "aaaa" }, signedOut: false, pendingAdd: undefined });
+  expect(desktopState(s)).toMatchObject({ current: { accountUuid: "aaaa" }, signedOut: false, pendingAdd: undefined });
 
   await add(s);
   const pending = JSON.parse(s.local("desktop:pendingAdd")!);
@@ -435,7 +433,7 @@ test("cancelling an add, or nobody signing in, puts Desktop back on the account 
   forget(s, "aaaa");
   await cancelAdd(s);
   expect(readLogin()).toBeUndefined();
-  expect(status(s).signedOut).toBe(true);
+  expect(desktopState(s).signedOut).toBe(true);
 });
 
 test("a failed gateway change keeps the user's own gateway selected", async () => {
@@ -468,22 +466,4 @@ test("a failed gateway change keeps the user's own gateway selected", async () =
   await use(s, "aaaa"); // turns gateway mode off; the restore ran first
   expect(JSON.parse(readFileSync(join(lib, "_meta.json"), "utf8")).appliedId).toBe("theirs");
   expect(s.local("desktop:gatewayBefore")).toBeUndefined();
-});
-
-test("status reads Claude Code's config again only once the file changes", () => {
-  mkdirSync(DESKTOP.claude);
-  const file = join(DESKTOP.claude, ".claude.json");
-  const then = new Date(2026, 0, 1);
-  // Same length, so only the modification time tells the two versions apart.
-  const write = (server: string) => {
-    writeFileSync(file, JSON.stringify({ mcpServers: { [server]: {} } }));
-    utimesSync(file, then, then);
-  };
-  write("other-mcp");
-  expect(status(s).mcp).toBe(false);
-  write("agentgate");
-  expect(status(s).mcp).toBe(false);
-  const later = new Date(then.getTime() + 1000);
-  utimesSync(file, later, later);
-  expect(status(s).mcp).toBe(true);
 });

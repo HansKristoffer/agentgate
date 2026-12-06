@@ -3,8 +3,11 @@ import { Hono } from "hono";
 import { join } from "node:path";
 import { Changes } from "../src/changes.ts";
 import { type Rec, Store } from "../src/store.ts";
-import { removeTmp, tmp } from "./fixtures/git.ts";
+import { closedPort } from "./fixtures/daemon.ts";
 import { startNodes } from "./fixtures/nodes.ts";
+import { addPeer, copyRecords, memStore } from "./fixtures/store.ts";
+import { removeTmp, tmp } from "./fixtures/tmp.ts";
+import { until } from "./fixtures/until.ts";
 import {
   listeningFor,
   pairCode,
@@ -16,21 +19,28 @@ import {
   SYNC_PROTOCOL,
 } from "../src/sync.ts";
 
-function node(name: string) {
-  const s = new Store(":memory:");
-  s.setLocal("node", name);
-  return s;
-}
+const node = memStore;
+
+/** A record as a peer's change feed sends it. */
+const rec = (seq: number, kind: string, id: string, data: string) => ({
+  kind,
+  id,
+  rev: 1,
+  node: "sender",
+  updated_at: 1,
+  deleted: 0,
+  seq,
+  data,
+});
+const account = (seq: number, id: string) =>
+  rec(seq, "account", id, JSON.stringify({ id, provider: "claude", label: id }));
 
 const servers: ReturnType<typeof Bun.serve>[] = [];
 afterAll(() => servers.forEach((x) => x.stop(true)));
 afterAll(removeTmp);
 
 function listen(s: Store) {
-  const app = new Hono().route(
-    "/peer",
-    peerRoutes(s, () => {}),
-  );
+  const app = new Hono().route("/peer", peerRoutes(s));
   const server = Bun.serve({ port: 0, fetch: app.fetch });
   servers.push(server);
   return `http://127.0.0.1:${server.port}`;
@@ -54,9 +64,9 @@ test("tombstones propagate and remain after 30 days to prevent resurrection", ()
   const b = node("b");
   a.put("mcp", "x", { id: "x", template: "custom-http", transport: "http", url: "http://x" });
   const stale = a.changePage(0).records.find((r) => r.kind === "mcp")!;
-  for (const r of a.changePage(0).records) b.merge(r);
+  copyRecords(a, b);
   a.del("mcp", "x");
-  for (const r of a.changePage(0).records) b.merge(r);
+  copyRecords(a, b);
   expect(b.get("mcp", "x")).toBeUndefined();
   expect(b.record("mcp", "x")!.deleted).toBe(1);
   b.now = () => Date.now() + 31 * 86400_000;
@@ -79,7 +89,7 @@ test("pairing, pull from since=0, and passing records on through a middle node",
     body: JSON.stringify({ code, node: "b", url: urlB, protocol: SYNC_PROTOCOL }),
   });
   const { token } = (await res.json()) as { token: string };
-  b.db.run("insert into peers values ('a', ?, ?, 0, null)", [urlA, token]);
+  addPeer(b, "a", urlA, token);
   expect(
     (
       await fetch(`${urlA}/peer/join`, {
@@ -94,8 +104,8 @@ test("pairing, pull from since=0, and passing records on through a middle node",
 
   // c is paired only with b, and still gets a's record (and a's heartbeat).
   const tokC = "c-token";
-  b.db.run("insert into peers values ('c', 'http://unused', ?, 0, null)", [tokC]);
-  c.db.run("insert into peers values ('b', ?, ?, 0, null)", [urlB, tokC]);
+  addPeer(b, "c", "http://unused", tokC);
+  addPeer(c, "b", urlB, tokC);
   await pullPeer(c, peers(c)[0]!);
   expect(c.get("account", "acc")!.label).toBe("work");
   expect(Number(c.local("seen:a"))).toBeGreaterThan(0);
@@ -107,7 +117,7 @@ test("pairing, pull from since=0, and passing records on through a middle node",
     b,
     peers(b).find((p) => p.node === "c")!,
   );
-  a.db.run("insert or replace into peers values ('b', ?, ?, 0, null)", [urlB, token]);
+  addPeer(a, "b", urlB, token);
   await pullPeer(
     a,
     peers(a).find((p) => p.node === "b")!,
@@ -119,30 +129,17 @@ test("pairing, pull from since=0, and passing records on through a middle node",
 
 test("a peer record this version cannot read is skipped, and the records after it still arrive", async () => {
   const s = node("local");
-  const record = (seq: number, kind: string, id: string, data: string) => ({
-    kind,
-    id,
-    rev: 1,
-    node: "peer",
-    updated_at: 1,
-    deleted: 0,
-    seq,
-    data,
-  });
   const server = Bun.serve({
     port: 0,
     fetch: () =>
       Response.json({
         protocol: SYNC_PROTOCOL,
         seq: 2,
-        records: [
-          record(1, "setting", "settings", '{"threshold":1000}'),
-          record(2, "account", "a", '{"id":"a","provider":"claude","label":"a"}'),
-        ],
+        records: [rec(1, "setting", "settings", '{"threshold":1000}'), account(2, "a")],
       }),
   });
   const log = spyOn(console, "error").mockImplementation(() => {});
-  s.db.run("insert into peers values ('peer', ?, 'token', 0, null)", [`http://127.0.0.1:${server.port}`]);
+  addPeer(s, "peer", `http://127.0.0.1:${server.port}`);
   try {
     await pullPeer(s, peers(s)[0]!);
     expect(s.get("account", "a")!.label).toBe("a");
@@ -159,10 +156,8 @@ test("a peer record this version cannot read is skipped, and the records after i
 test("peer cursor validation and protocol mismatch fail cleanly", async () => {
   const s = node("local"),
     url = listen(s);
-  s.db.run("insert into peers values ('p', 'http://unused', 'token', 0, null)");
-  expect((await fetch(`${url}/peer/changes?since=NaN`, { headers: { authorization: "Bearer token" } })).status).toBe(
-    400,
-  );
+  addPeer(s, "p");
+  expect((await fetch(`${url}/peer/changes?since=NaN`, { headers: { authorization: "Bearer tok" } })).status).toBe(400);
   expect(
     (
       await fetch(`${url}/peer/join`, {
@@ -173,13 +168,14 @@ test("peer cursor validation and protocol mismatch fail cleanly", async () => {
   ).toBe(400);
 });
 
-test("byte-bounded pages let initial pairing and offline catch-up exceed 16 MiB", async () => {
+test("byte-bounded pages let initial pairing and offline catch-up exceed one page", async () => {
   const a = node("large-a"),
     b = node("large-b");
   try {
     a.put("account", "acc", { id: "acc", provider: "claude", label: "before skills" });
     const payload = Buffer.alloc(2 * 1024 * 1024, "x").toString("base64");
-    for (let i = 0; i < 6; i++)
+    // Four 2 MiB files are more than one 8 MiB page, so a single page would have to hold what no answer may.
+    for (let i = 0; i < 4; i++)
       a.put("skill", `skill-${i}`, {
         id: `skill-${i}`,
         updatedAt: 1,
@@ -188,19 +184,19 @@ test("byte-bounded pages let initial pairing and offline catch-up exceed 16 MiB"
           { path: "assets/data", data: payload },
         ],
       });
-    expect(Buffer.byteLength(JSON.stringify(a.changePage(0, Infinity)))).toBeGreaterThan(16 * 1024 * 1024);
+    expect(Buffer.byteLength(JSON.stringify(a.changePage(0, Infinity)))).toBeGreaterThan(9 * 1024 * 1024);
     const url = listen(a);
-    a.db.run("insert into peers values ('large-b', 'http://unused', 'token', 0, null)");
-    b.db.run("insert into peers values ('large-a', ?, 'token', 0, null)", [url]);
+    addPeer(a, "large-b");
+    addPeer(b, "large-a", url);
     const first = await (
-      await fetch(`${url}/peer/changes?since=0`, { headers: { authorization: "Bearer token" } })
+      await fetch(`${url}/peer/changes?since=0`, { headers: { authorization: "Bearer tok" } })
     ).text();
     expect(Buffer.byteLength(first)).toBeLessThan(9 * 1024 * 1024);
     const page = JSON.parse(first);
     expect(page.more).toBe(true);
     expect(page.seq).toBe(page.records.at(-1).seq);
-    expect(await pullPeer(b, peers(b)[0]!)).toBe(7);
-    expect(b.list("skill")).toHaveLength(6);
+    expect(await pullPeer(b, peers(b)[0]!)).toBe(5);
+    expect(b.list("skill")).toHaveLength(4);
     expect(b.get("account", "acc")!.label).toBe("before skills");
     expect(peers(b)[0]!.cursor).toBe(a.seq());
     a.del("skill", "skill-0");
@@ -213,21 +209,11 @@ test("byte-bounded pages let initial pairing and offline catch-up exceed 16 MiB"
     a.close();
     b.close();
   }
-}, 30_000); // moves ~24 MiB; takes 1–4 s on CI runners, near the 5 s default
+}, 15_000); // moves ~11 MiB; can take a few seconds on CI runners, near the 5 s default
 
 test("an interrupted paginated pull resumes after the last committed page", async () => {
   const s = node("receiver");
   let fail = true;
-  const record = (id: string, seq: number) => ({
-    kind: "account",
-    id,
-    rev: 1,
-    node: "sender",
-    updated_at: 1,
-    deleted: 0,
-    seq,
-    data: JSON.stringify({ id, provider: "claude", label: id }),
-  });
   const cursors: number[] = [];
   const server = Bun.serve({
     port: 0,
@@ -235,13 +221,13 @@ test("an interrupted paginated pull resumes after the last committed page", asyn
       const since = Number(new URL(req.url).searchParams.get("since"));
       cursors.push(since);
       if (since === 0)
-        return Response.json({ protocol: SYNC_PROTOCOL, records: [record("first", 1)], seq: 1, more: true });
+        return Response.json({ protocol: SYNC_PROTOCOL, records: [account(1, "first")], seq: 1, more: true });
       if (fail) return new Response("interrupted", { status: 503 });
-      return Response.json({ protocol: SYNC_PROTOCOL, records: [record("second", 2)], seq: 2, more: false });
+      return Response.json({ protocol: SYNC_PROTOCOL, records: [account(2, "second")], seq: 2, more: false });
     },
   });
   try {
-    s.db.run("insert into peers values ('sender', ?, 'token', 0, null)", [`http://127.0.0.1:${server.port}`]);
+    addPeer(s, "sender", `http://127.0.0.1:${server.port}`);
     await expect(pullPeer(s, peers(s)[0]!)).rejects.toThrow();
     expect(peers(s)[0]!.cursor).toBe(1);
     expect(s.get("account", "first")).toBeDefined();
@@ -265,22 +251,11 @@ test("a continuation page cannot skip records by advertising a higher sequence",
         protocol: SYNC_PROTOCOL,
         seq: 100,
         more: true,
-        records: [
-          {
-            kind: "account",
-            id: "a",
-            rev: 1,
-            node: "sender",
-            updated_at: 1,
-            deleted: 0,
-            seq: 1,
-            data: '{"id":"a","provider":"claude","label":"a"}',
-          },
-        ],
+        records: [account(1, "a")],
       }),
   });
   try {
-    s.db.run("insert into peers values ('sender', ?, 'token', 0, null)", [`http://127.0.0.1:${server.port}`]);
+    addPeer(s, "sender", `http://127.0.0.1:${server.port}`);
     await expect(pullPeer(s, peers(s)[0]!)).rejects.toThrow(/sequence/);
     expect(s.seq()).toBe(0);
     expect(peers(s)[0]!.cursor).toBe(0);
@@ -290,53 +265,19 @@ test("a continuation page cannot skip records by advertising a higher sequence",
   }
 });
 
-test("a pull takes what follows the factory's records an older peer still sends, and drops them", async () => {
-  const s = node("receiver");
-  const record = (kind: string, id: string, seq: number, data: object) => ({
-    kind,
-    id,
-    rev: 1,
-    node: "sender",
-    updated_at: 1,
-    deleted: 0,
-    seq,
-    data: JSON.stringify(data),
-  });
-  const server = Bun.serve({
-    port: 0,
-    fetch: () =>
-      Response.json({
-        protocol: SYNC_PROTOCOL,
-        seq: 3,
-        records: [
-          record("secret", "GITHUB_TOKEN", 1, { name: "GITHUB_TOKEN", value: "x" }),
-          record("account", "a", 2, { id: "a", provider: "claude", label: "a" }),
-          record("factoryFolder", "folder", 3, { files: {} }),
-        ],
-      }),
-  });
-  try {
-    s.db.run("insert into peers values ('sender', ?, 'token', 0, null)", [`http://127.0.0.1:${server.port}`]);
-    await pullPeer(s, peers(s)[0]!);
-    expect(s.get("account", "a")).toBeDefined();
-    expect(peers(s)[0]!.cursor).toBe(3);
-    expect(s.db.query("select kind from records").all()).toEqual([{ kind: "account" }]);
-  } finally {
-    server.stop(true);
-    s.close();
-  }
-});
-
-test("a store drops what the factory left in it when it opens", () => {
+test("a store drops what older versions left in it when it opens", () => {
   const path = join(tmp(), "agentgate.db");
   const old = new Store(path);
   old.db.run("create table factory_items (id text primary key)");
+  old.db.run("create table request_log (at integer)");
   old.db.run("insert into records values ('secret', 'GITHUB_TOKEN', 1, 'n', 1, 0, '{}', 1)");
   old.db.run("insert into local values ('factory:paused', '1'), ('node', 'n')");
   old.close();
 
   const s = new Store(path);
-  expect(s.db.query("select name from sqlite_master where name like 'factory_%'").all()).toEqual([]);
+  expect(
+    s.db.query("select name from sqlite_master where name like 'factory_%' or name = 'request_log'").all(),
+  ).toEqual([]);
   expect(s.db.query("select kind from records").all()).toEqual([]);
   expect(s.db.query("select key from local").all()).toEqual([{ key: "node" }]);
   s.close();
@@ -348,15 +289,15 @@ test("only a pull that gets an answer counts as listening", async () => {
   const b = node("b");
   let T = Date.now();
   b.now = () => T;
-  b.db.run("insert into peers values ('a', 'http://127.0.0.1:9', 'tok', 0, null)");
+  addPeer(b, "a", `http://127.0.0.1:${closedPort()}`);
   for (let i = 0; i < 12; i++) {
     T += 15_000;
     await pullPeer(b, peers(b)[0]!).catch(() => {});
   }
   expect(listeningFor(b)).toBe(0);
 
-  a.db.run("insert into peers values ('b', 'http://unused', 'tok', 0, null)");
-  b.db.run("update peers set url = ? where node = 'a'", [listen(a)]);
+  addPeer(a, "b");
+  addPeer(b, "a", listen(a));
   for (let i = 0; i < 12; i++) {
     T += 15_000;
     await pullPeer(b, peers(b)[0]!);
@@ -417,22 +358,36 @@ test("a peer whose pull hangs does not hold back another peer's next round", asy
   const b = node("b");
   const asleep = heldPeer();
   const awake = heldPeer();
-  b.db.run("insert into peers values ('asleep', ?, 'tok', 0, null)", [asleep.url]);
-  b.db.run("insert into peers values ('awake', ?, 'tok', 0, null)", [awake.url]);
+  addPeer(b, "asleep", asleep.url);
+  addPeer(b, "awake", awake.url);
   startPulls(b);
   await awake.requests(1);
   awake.answer();
   await asleep.requests(1);
-  while (peers(b).find((p) => p.node === "awake")!.last_seen === null) await Bun.sleep(1);
+  await until(() => peers(b).find((p) => p.node === "awake")!.last_seen !== null, "the awake peer's answer");
   startPulls(b);
   await awake.requests(2);
   expect(asleep.count()).toBe(1); // still pending, and not started twice
 });
 
+test("a poke from a peer, and only from one, makes this machine pull from it at once", async () => {
+  const a = node("a"),
+    b = node("b");
+  addPeer(a, "b");
+  addPeer(b, "a", listen(a));
+  a.put("account", "acc", { id: "acc", provider: "claude", label: "from a" });
+  const poke = (token: string) =>
+    fetch(`${listen(b)}/peer/poke`, { method: "POST", headers: { authorization: `Bearer ${token}` } });
+
+  expect((await poke("wrong")).status).toBe(401);
+  expect((await poke("tok")).status).toBe(200);
+  await until(() => b.get("account", "acc"), "b to pull from a");
+});
+
 test("a poke during a pull brings exactly one more pull after it", async () => {
   const b = node("b");
   const a = heldPeer();
-  b.db.run("insert into peers values ('a', ?, 'tok', 0, null)", [a.url]);
+  addPeer(b, "a", a.url);
   const first = pullPeer(b, peers(b)[0]!);
   await a.requests(1);
   // Two pokes while the first pull reads: the change they announce may be past what it already read.
@@ -451,27 +406,24 @@ test("a pull failure marks status changed once, until the peer recovers", async 
   b.onChange = (topic) => bumps.push(topic);
   const down = Bun.serve({ port: 0, fetch: () => new Response("", { status: 503 }) });
   servers.push(down);
-  a.db.run("insert into peers values ('b', 'http://unused', 'tok', 0, null)");
-  b.db.run("insert into peers values ('a', ?, 'tok', 0, null)", [`http://127.0.0.1:${down.port}`]);
+  addPeer(a, "b");
+  addPeer(b, "a", `http://127.0.0.1:${down.port}`);
 
   expect(await pullAll(b)).toHaveLength(1);
   expect(bumps).toEqual(["status"]);
   await pullAll(b);
   expect(bumps).toEqual(["status"]);
 
-  b.db.run("update peers set url = ? where node = 'a'", [listen(a)]);
+  addPeer(b, "a", listen(a));
   expect(await pullAll(b)).toEqual([]);
   expect(bumps).toEqual(["status", "status"]);
 });
 
 test("/peer/topics needs the peer token and holds the answer until this machine's own threads change", async () => {
   const s = node("a");
-  s.db.run("insert into peers values ('b', 'http://unused', 'tok', 0, null)");
+  addPeer(s, "b");
   const changes = new Changes(s);
-  const routes = new Hono().route(
-    "/peer",
-    peerRoutes(s, () => {}, changes),
-  );
+  const routes = new Hono().route("/peer", peerRoutes(s, changes));
   const topics = async (query = "", token = "tok") =>
     routes.request(`/peer/topics${query}`, { headers: { authorization: `Bearer ${token}` } });
 
@@ -486,7 +438,7 @@ test("/peer/topics needs the peer token and holds the answer until this machine'
   await topics();
   // Neither moves what peers follow: a status change, or a change this machine heard from another peer.
   changes.bump("status");
-  changes.bumpFromPeer("threads");
+  changes.bumpFromPeer();
   await topics();
   expect(answered).toBe(false);
 

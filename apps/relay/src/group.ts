@@ -73,7 +73,7 @@ export interface GroupRequest {
   query?: Record<string, string | undefined>;
 }
 
-export interface Admission {
+interface Admission {
   reserve(groupId: string, ipHash: string): Promise<Reply | undefined>;
   release(groupId: string): Promise<void>;
 }
@@ -84,15 +84,18 @@ const fail = (status: number, error: string, extra: Record<string, unknown> = {}
 });
 const ok = (body: unknown): Reply => ({ status: 200, body });
 
+/** A one-minute budget of requests, or of bytes with `amount`. A refused amount is not counted. */
 export class Window {
   private start = 0;
-  private count = 0;
-  hit(limit: number, now: number): number | undefined {
+  private used = 0;
+  /** Seconds until the window resets when `amount` would go over `limit`; otherwise undefined. */
+  hit(limit: number, now: number, amount = 1): number | undefined {
     if (now - this.start >= 60_000) {
       this.start = now;
-      this.count = 0;
+      this.used = 0;
     }
-    if (++this.count > limit) return Math.max(1, Math.ceil((this.start + 60_000 - now) / 1000));
+    if (this.used + amount > limit) return Math.max(1, Math.ceil((this.start + 60_000 - now) / 1000));
+    this.used += amount;
     return undefined;
   }
 }

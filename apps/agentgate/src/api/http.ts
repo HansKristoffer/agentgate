@@ -1,8 +1,7 @@
-import { ConfigurationConflict, SkillConflict } from "@agentgate/protocol";
 import { HTTPException } from "hono/http-exception";
-import { z } from "zod";
 import type { Ctx } from "../daemon.ts";
 import { jsonInput } from "../http.ts";
+import { asUserError, shownError } from "../ops/registry.ts";
 
 /** The control API's shared helpers, used by every family's routes in this folder. */
 
@@ -23,33 +22,17 @@ export const signal = (ctx: Ctx, req: Request) => AbortSignal.any([req.signal, c
 
 export const optionalJson = async (req: Request) => (req.headers.get("content-type") ? jsonInput(req) : {});
 
-// Operational input errors are safe to show to a signed-in administrator.
-export const input = <T>(fn: () => T): T => {
+/**
+ * Runs a route's work under the control operations' error rule (ops/registry.ts): a UserError, a refused input, or an
+ * error `visible` words is a 400 with its text. Any other error goes on to the daemon's error handler, which answers a
+ * conflict's 409 or a fixed 500 that logs only the error's name.
+ */
+export async function shown<T>(fn: () => T | Promise<T>, visible?: (e: unknown) => string | undefined): Promise<T> {
   try {
-    return fn();
+    return await (visible ? asUserError(fn, visible) : fn());
   } catch (error) {
-    throw inputError(error);
+    const message = shownError(error);
+    if (message !== undefined) throw new HTTPException(400, { message: message || "Invalid operation" });
+    throw error;
   }
-};
-
-export const inputAsync = async <T>(fn: () => Promise<T>): Promise<T> => {
-  try {
-    return await fn();
-  } catch (error) {
-    throw inputError(error);
-  }
-};
-
-/** Errors the routes already answer pass through; any other failure becomes a 400 with its message. */
-const inputError = (error: unknown) => {
-  if (
-    error instanceof z.ZodError ||
-    error instanceof HTTPException ||
-    error instanceof SkillConflict ||
-    error instanceof ConfigurationConflict
-  )
-    return error;
-  return new HTTPException(400, {
-    message: error instanceof Error ? error.message : "Invalid operation",
-  });
-};
+}

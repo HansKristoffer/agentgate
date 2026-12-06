@@ -20,9 +20,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.4.4
+      - uses: oven-sh/setup-bun@v2 # the version is packageManager in package.json
       - run: bun install --frozen-lockfile
       # Formatting, types, the relay's Workers tests and the frontend build come out the same on every OS, so Linux
       # alone runs them and macOS spends its time on what can differ there.
@@ -55,7 +53,7 @@ jobs:
           script: |
             if (context.eventName === 'push') return core.setOutput('native', String(!context.payload.head_commit?.message.startsWith('chore(main): release ')));
             if (context.eventName !== 'pull_request') return core.setOutput('native', 'true');
-            const native = /^(apps\/desktop\/(src-tauri\/|package\.json$)|bun\.lock$|scripts\/(desktop-prepare|check-native)\.ts$|\.github\/workflows\/ci\.yml$)/;
+            const native = /^(apps\/desktop\/(src-tauri\/|package\.json$)|bun\.lock$|scripts\/(desktop-prepare|check-native|targets)\.ts$|\.github\/workflows\/ci\.yml$)/;
             const files = await github.paginate(github.rest.pulls.listFiles, { ...context.repo, pull_number: context.payload.pull_request.number });
             core.setOutput('native', String(files.some((f) => native.test(f.filename) || native.test(f.previous_filename ?? ''))));
 
@@ -72,9 +70,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.4.4
+      - uses: oven-sh/setup-bun@v2 # the version is packageManager in package.json
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt

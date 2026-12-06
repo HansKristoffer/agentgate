@@ -1,6 +1,6 @@
 import { RELAY_LIMITS, relayGroupId } from "@agentgate/protocol/relay";
 import { safeEqual, sha256Hex } from "hanzio/crypto";
-import { remoteKey } from "@agentgate/protocol/remote";
+import { remoteKey, rpcError } from "@agentgate/protocol/remote";
 import { Hono, type Context } from "hono";
 import { HTTPException } from "hono/http-exception";
 import { readBounded } from "./body.ts";
@@ -124,11 +124,7 @@ export function relayApp(deps: RelayDeps) {
       .fetch(new Request(raw.url, { method: raw.method, headers, body: raw.body, signal: raw.signal }));
   };
   app.post("/mcp/:key", endpoint("mcp"));
-  app.all("/mcp/:key", (c) =>
-    c.json({ jsonrpc: "2.0", error: { code: -32000, message: "Method not allowed" }, id: null }, 405, {
-      allow: "POST",
-    }),
-  );
+  app.all("/mcp/:key", (c) => c.json(rpcError(-32000, "Method not allowed"), 405, { allow: "POST" }));
   app.put("/e/:key", endpoint("update"));
   app.delete("/e/:key", endpoint("delete"));
   app.get("/e/:key/connect", endpoint("connect"));

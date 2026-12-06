@@ -6,7 +6,8 @@ registered once ([`ops/registry.ts`](../../apps/agentgate/src/ops/registry.ts)),
 call and the CLI's call through the daemon all come from that entry. The CLI sends a registered operation through the
 running daemon, so the daemon's memory and the app see the change at once. With no daemon running, an operation that
 needs only the store runs in the CLI's own process. Other CLI commands open the store directly, so anything that must
-be exclusive across processes takes a lease. Terms are defined in the [glossary](glossary.md).
+be exclusive across processes takes a lease; each `cli/` file lists them in its `commands` table. Terms are defined in
+the [glossary](glossary.md).
 
 ## Change feed
 
@@ -57,7 +58,7 @@ consensus: every node accepts writes and records converge by last-writer-wins.
 ## Replicated and node-local state
 
 Records sync, including secrets, to every paired node. The `local` table and the `peers`,
-`request_log`, `proxy_*` and `relay_*` tables never sync and are not in backups. Keep a value local
+`proxy_*` and `relay_*` tables never sync and are not in backups. Keep a value local
 when it describes this machine or this daemon's runtime: the node name, admin token, peer tokens,
 registered checkouts, Claude Desktop logins, cooldowns, session affinity, Codex continuation owners,
 model snapshots and telemetry. Account policies and quota observations are replicated, and so are token
@@ -75,14 +76,14 @@ Nodes upgrade independently, so a new field or kind must not break a node on the
 - Old nodes drop fields they do not know when they edit a record, and when they merge one, so they also
   pass the stripped copy on to other nodes. If losing a field matters, gate
   the feature: each daemon writes `protocol: NODE_PROTOCOL` into its own `node` record
-  (`daemon.ts`), and the feature refuses to enable until every node has it (`enableRemote` in
-  `remote.ts` is the example).
+  (`daemon.ts`), and the feature refuses to enable until every node has it (`setSetupScript` in
+  `t3-scripts.ts` is the example). Once every supported node has a protocol, its gate goes.
 - `SYNC_PROTOCOL` (`sync.ts`) rejects incompatible Tailscale peers, `API_VERSION`
   (`packages/protocol`) incompatible app and daemon pairs, and `RELAY_PROTOCOL` incompatible relay
   payloads. The sync version also travels inside the encrypted relay payload, so older nodes skip
   newer entries instead of stripping their fields.
-- A store migration that changes the record payload format must clear `relay:*pushed` keys and
-  `relay_pending` so the relay copy is republished (migration 2 in `store.ts`).
+- A change to the record payload format must clear the `relay:pushed` and `relay:rot:pushed` keys
+  and `relay_pending` when the store opens, so each node republishes its relay copy.
 
 ## Credential refresh
 
@@ -120,11 +121,3 @@ rejects foreign `Host` headers (DNS rebinding), and the control API and `/mcp` r
 Fetch Metadata headers, so a web page cannot use them. The provider proxies do not check those headers yet. On the tailnet listener the control API requires the admin bearer token
 and peer sync (`/peer`) its peer tokens; the proxy and MCP endpoints are never served there. Code that is reachable from the relay, such as remote MCP endpoints, must be called
 directly and never through a loopback listener, so it cannot borrow loopback trust.
-
-## More
-
-- [Relay](relay.md): sync through an encrypted Cloudflare mailbox.
-- [Remote MCP endpoints](remote-mcp.md): virtual projects served at a public relay URL.
-- [Skills](skills.md): synced skill bundles and the links each node maintains.
-- [Checkout files](checkout-files.md): gitignored files between machines through buncargo's file store.
-- [Claude Desktop](claude-desktop.md): switching Desktop's login and gateway mode.

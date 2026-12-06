@@ -106,12 +106,47 @@ describe("remote MCP endpoints", () => {
     const closed = new Promise<void>((r) => first.ws.addEventListener("close", () => r()));
     const second = await connect(key); // closes the first socket
     await closed;
-    expect((await pending).status).toBe(502);
+    const dropped = await pending;
+    expect(dropped.status).toBe(502);
+    expect(await dropped.json()).toEqual({
+      jsonrpc: "2.0",
+      error: { code: -32000, message: "the serving machine disconnected" },
+      id: null,
+    });
     const again = mcp(key);
     const req = await second.next();
     second.ws.send(JSON.stringify({ t: "res", id: req.id, status: 200, headers: {}, body: "{}" }));
     expect((await again).status).toBe(200);
     second.ws.close();
+  });
+
+  it("the in-flight cap and the node's retry answer as JSON-RPC errors; deleting answers what is in flight", async () => {
+    const key = keyOf(6);
+    await put(key, {});
+    const node = await connect(key);
+    const held = [mcp(key), mcp(key), mcp(key), mcp(key)];
+    const frames = [await node.next(), await node.next(), await node.next(), await node.next()];
+    // An answer to an id the relay is not waiting for goes nowhere and keeps the socket open.
+    node.ws.send(JSON.stringify({ t: "res", id: crypto.randomUUID(), status: 200, headers: {}, body: "{}" }));
+    const busy = await mcp(key, ""); // bodiless: the relay answers before reading it
+    expect(busy.status).toBe(503);
+    expect(busy.headers.get("retry-after")).toBe("1");
+    expect(await busy.json()).toMatchObject({ jsonrpc: "2.0", error: { message: "too many requests in flight" } });
+    node.ws.send(JSON.stringify({ t: "res", id: frames[0].id, status: 503, headers: {}, body: "", retry: true }));
+    const retried = await held[0]!;
+    expect(retried.status).toBe(503);
+    expect(retried.headers.get("retry-after")).toBe("1");
+
+    // Deleting the endpoint answers what is still in flight.
+    await exports.default.fetch(`https://relay.test/e/${key}`, {
+      method: "DELETE",
+      headers: { authorization: `Bearer ${TOKEN}` },
+    });
+    for (const r of held.slice(1)) {
+      const res = await r;
+      expect(res.status).toBe(404);
+      expect(await res.json()).toMatchObject({ jsonrpc: "2.0", error: { message: "no such endpoint" } });
+    }
   });
 
   it("connecting and forwarding update the endpoint's row in place, without rewriting its table", async () => {

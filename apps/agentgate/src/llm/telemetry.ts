@@ -6,12 +6,33 @@ import {
   type ProxyAttempt,
   type ProxyRequest,
   type RequestDetail,
+  type RequestFilter,
   type RequestPage,
 } from "@agentgate/protocol";
-import { clamp, safeJsonParse, startTimer } from "hanzio";
+import { clamp, isRecord, safeJsonParse, startTimer } from "hanzio";
+import { perStore } from "../local-state.ts";
 import type { Data, Rec, Store } from "../store.ts";
 import type { ProviderName } from "./provider.ts";
+import { addTokenUsage } from "./token-history.ts";
 
+/** Bookkeeping on the proxy path (telemetry, local state, observed quota) is best-effort: a full disk or a busy store
+ * must not fail a request the upstream can serve, least of all one it already accepted. Each kind of failure is logged
+ * once, by error name and SQLite code only. */
+const bookkeepingFailed = new Set<string>();
+
+export function bestEffort<T>(kind: string, write: () => T): T | undefined {
+  try {
+    return write();
+  } catch (e) {
+    if (bookkeepingFailed.has(kind)) return;
+    bookkeepingFailed.add(kind);
+    const code = isRecord(e) && typeof e.code === "string" ? ` ${e.code}` : "";
+    console.error(`proxy: ${kind} not recorded: ${e instanceof Error ? e.name : "error"}${code}`);
+    return undefined;
+  }
+}
+
+/** One proxied request's row and its attempts' rows. Every write is best-effort, so a caller never guards one. */
 export class Telemetry {
   readonly request: ProxyRequest;
   private elapsed = startTimer();
@@ -37,28 +58,28 @@ export class Telemetry {
     this.save();
   }
 
-  private safeModel(value?: string) {
-    if (!value) return "";
-    const parsed = modelIdSchema.safeParse(value);
-    // A model name that looks like a key, or contains one, is never stored.
-    if (
-      !parsed.success ||
-      /^(sk-|sk_ant|eyJ[A-Za-z0-9_-]+\.)/.test(parsed.data) ||
-      this.sensitive.some((token) => token && value.includes(token)) ||
-      this.s
-        .list("credential")
-        .some(
-          (c) => (c.accessToken && value.includes(c.accessToken)) || (c.refreshToken && value.includes(c.refreshToken)),
-        )
-    )
-      return "[redacted]";
-    return parsed.data;
-  }
-
+  /** Saved with the next write: every request makes an attempt or fails, and both save. */
   models(requested?: string, routed?: string) {
-    this.request.requestedModel = this.safeModel(requested);
-    this.request.routedModel = this.safeModel(routed);
-    this.save();
+    bestEffort("telemetry", () => {
+      const secrets = [
+        ...this.sensitive,
+        ...this.s.list("credential").flatMap((c) => [c.accessToken, c.refreshToken]),
+      ].filter(Boolean);
+      const safe = (value?: string) => {
+        if (!value) return "";
+        const parsed = modelIdSchema.safeParse(value);
+        // A model name that looks like a key, or contains one, is never stored.
+        if (
+          !parsed.success ||
+          /^(sk-|sk_ant|eyJ[A-Za-z0-9_-]+\.)/.test(parsed.data) ||
+          secrets.some((token) => value.includes(token))
+        )
+          return "[redacted]";
+        return parsed.data;
+      };
+      this.request.requestedModel = safe(requested);
+      this.request.routedModel = safe(routed);
+    });
   }
 
   attempt(account: string, selection: string): ProxyAttempt {
@@ -82,13 +103,15 @@ export class Telemetry {
   saveAttempt(attempt: ProxyAttempt) {
     if (this.s.closed) return;
     const data = JSON.stringify(attempt);
-    this.s.db.run("insert or replace into proxy_attempts values (?, ?, ?, ?, ?)", [
-      attempt.id,
-      attempt.requestId,
-      attempt.number,
-      Buffer.byteLength(data),
-      data,
-    ]);
+    bestEffort("telemetry", () =>
+      this.s.db.run("insert or replace into proxy_attempts values (?, ?, ?, ?, ?)", [
+        attempt.id,
+        attempt.requestId,
+        attempt.number,
+        Buffer.byteLength(data),
+        data,
+      ]),
+    );
   }
 
   headers(status: number) {
@@ -112,23 +135,19 @@ export class Telemetry {
     });
     this.save();
     if (this.s.closed) return;
-    trimTelemetry(this.s);
-    bumpActivity(this.s);
-  }
-
-  /** The model a response's tokens count under. */
-  get tokenModel() {
-    return this.request.routedModel || this.request.requestedModel || "unknown";
+    bestEffort("telemetry", () => {
+      trimTelemetry(this.s);
+      bumpActivity(this.s);
+    });
   }
 
   /** Adds a response's token counts to this hour's total for its model. */
   tokens(t: Tokens) {
     if (this.s.closed || !(t.input + t.output + t.cacheRead + t.cacheWrite)) return;
     const now = this.s.now();
-    const model = this.tokenModel;
-    this.s.db.run(
-      "insert into token_usage values (?,?,?,?,?,?,?) on conflict(hour, provider, model) do update set input=input+excluded.input, output=output+excluded.output, cache_read=cache_read+excluded.cache_read, cache_write=cache_write+excluded.cache_write",
-      [now - (now % 3600000), this.request.provider, model, t.input, t.output, t.cacheRead, t.cacheWrite],
+    const model = this.request.routedModel || this.request.requestedModel || "unknown";
+    bestEffort("telemetry", () =>
+      addTokenUsage(this.s, this.request.provider, [{ hour: now - (now % HOUR), model, ...t }]),
     );
   }
 
@@ -136,9 +155,11 @@ export class Telemetry {
     if (this.s.closed) return;
     const r = this.request;
     const data = JSON.stringify(r);
-    this.s.db.run(
-      "insert into proxy_requests (id,at,provider,account,model,outcome,failure,bytes,data) values (?,?,?,?,?,?,?,?,?) on conflict(id) do update set account=excluded.account, model=excluded.model, outcome=excluded.outcome, failure=excluded.failure, bytes=excluded.bytes, data=excluded.data",
-      [r.id, r.at, r.provider, r.account, r.routedModel, r.outcome, r.failure ?? null, Buffer.byteLength(data), data],
+    bestEffort("telemetry", () =>
+      this.s.db.run(
+        "insert into proxy_requests (id,at,provider,account,model,outcome,failure,bytes,data) values (?,?,?,?,?,?,?,?,?) on conflict(id) do update set account=excluded.account, model=excluded.model, outcome=excluded.outcome, failure=excluded.failure, bytes=excluded.bytes, data=excluded.data",
+        [r.id, r.at, r.provider, r.account, r.routedModel, r.outcome, r.failure ?? null, Buffer.byteLength(data), data],
+      ),
     );
   }
 }
@@ -157,19 +178,6 @@ function bumpActivity(s: Store) {
     activityWindows.delete(s);
     if (opened.again && !s.closed) bumpActivity(s);
   }, 1000).unref();
-}
-
-interface RequestFilter {
-  provider?: string;
-  account?: string;
-  model?: string;
-  outcome?: string;
-  failure?: string;
-  search?: string;
-  since?: number;
-  until?: number;
-  cursor?: string;
-  limit?: number;
 }
 
 export function requests(s: Store, filter: RequestFilter = {}): RequestPage {
@@ -254,18 +262,8 @@ const HOUR = 3600000;
 /** The rows of every `tokens` record, kept in a node-local table so a read is an indexed sum rather than a parse of
  * every record's JSON. Records arrive through sync, the relay, backups and the CLI's own connection, so instead of
  * hooking each, a read first replaces the rows of the records written since the last one, by `seq`. Never synced or
- * backed up: the records are the source, and a store without the table refills it from them. */
-const tokenTables = new WeakSet<Store>();
+ * backed up: the records are the source. */
 function refreshTokenRecords(s: Store) {
-  if (!tokenTables.has(s)) {
-    s.db.run(
-      "create table if not exists token_records (record text not null, node text not null, hour integer not null, provider text not null, model text not null, account text not null, input integer not null, output integer not null, cache_read integer not null, cache_write integer not null, primary key (hour, record, provider, model, account)) without rowid",
-    );
-    s.db.run("create index if not exists token_records_record on token_records(record)");
-    // Cursor's few rows are read apart from the rest, to count each account's hour once.
-    s.db.run("create index if not exists token_records_cursor on token_records(hour) where provider = 'cursor'");
-    tokenTables.add(s);
-  }
   const from = Number(s.local("tokens:table") ?? 0);
   if (!s.db.query("select 1 from records where seq > ? and kind = 'tokens' limit 1").get(from)) return;
   s.transaction(() => {
@@ -300,7 +298,7 @@ function refreshTokenRecords(s: Store) {
 /** A read sums every hour of history, about 7 ms for a year from three machines, and the app reads on every activity
  * change, up to once a second while the proxy is busy. An answer is reused for a minute unless a `tokens` record
  * changed since; this node's own counts may lag that minute. */
-const tokenCache = new WeakMap<Store, Map<string, { at: number; seq: number; value: unknown }>>();
+const tokenCache = perStore(() => new Map<string, { at: number; seq: number; value: unknown }>());
 function cachedTokens<T>(s: Store, name: string, since: number, read: (after: number) => T): T {
   // An hour bucket counts if any of it is after `since`, so every `since` within one hour selects the same buckets and
   // the app's "now minus 7 days" shares one entry an hour.
@@ -310,8 +308,7 @@ function cachedTokens<T>(s: Store, name: string, since: number, read: (after: nu
   const seq = s.db
     .query<{ seq: number }, []>("select coalesce(max(seq), 0) as seq from records where kind = 'tokens'")
     .get()!.seq;
-  let cache = tokenCache.get(s);
-  if (!cache) tokenCache.set(s, (cache = new Map()));
+  const cache = tokenCache(s);
   const hit = cache.get(key);
   if (hit && hit.seq === seq && now - hit.at < 60000) return hit.value as T;
   refreshTokenRecords(s);
@@ -348,7 +345,7 @@ export function tokenHours(s: Store, since = 0): TokenHour[] {
   );
 }
 
-/** Requests a previous daemon left pending ended with it: mark them, so retention and metrics count them again. */
+/** Requests a previous daemon left pending ended with it: mark them, so retention can trim them. */
 export function interruptPending(s: Store) {
   s.db.run(
     "update proxy_requests set outcome = 'interrupted', data = json_set(data, '$.outcome', 'interrupted') where outcome = 'pending'",

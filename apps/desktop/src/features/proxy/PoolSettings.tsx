@@ -1,19 +1,12 @@
 import { useMemo, useState, type FormEvent } from "react";
 import { buildQueryString, typedKeys } from "hanzio";
 import { Button } from "@heroui/react";
-import {
-  settingsSchema,
-  settingsPatchSchema,
-  type Settings,
-  type RouteExplanation,
-  type SettingsUpdateResult,
-} from "@agentgate/protocol";
+import { settingsSchema, settingsPatchSchema, type Settings, type RouteExplanation } from "@agentgate/protocol";
 import type { ViewProps } from "../../types.ts";
-import { request } from "../../api.ts";
+import { control, request } from "../../api.ts";
 import { Badge, Choice, Disclosure, Field, NumberInput, Panel, ProviderIcon, Toggle } from "../../components/ui.tsx";
 import { formatBytes, formatDurationMs, providerName, providerOptions } from "../../views/utils.ts";
 import { ModelAliases } from "./ModelAliases.tsx";
-import { useGeneration } from "./useGeneration.ts";
 
 export function PoolSettings({ data, connection, perform }: Pick<ViewProps, "data" | "connection" | "perform">) {
   const [base, setBase] = useState(() => ({
@@ -22,7 +15,6 @@ export function PoolSettings({ data, connection, perform }: Pick<ViewProps, "dat
   }));
   const [draft, setDraft] = useState<Settings>(base.settings);
   const [error, setError] = useState("");
-  const capture = useGeneration(connection);
   const change = <K extends keyof Settings>(key: K, value: Settings[K]) => {
     setDraft((old) => ({ ...old, [key]: value }));
     setError("");
@@ -52,12 +44,7 @@ export function PoolSettings({ data, connection, perform }: Pick<ViewProps, "dat
     if (!Object.keys(patch).length) return;
     setError("");
     void perform(async () => {
-      const current = capture();
-      const { revision, ...settings } = await request<SettingsUpdateResult>(connection, "/settings", "PATCH", {
-        revision: base.revision,
-        patch,
-      });
-      if (!current()) return;
+      const { revision, ...settings } = await control(connection, "settings set", { revision: base.revision, patch });
       setBase({ settings, revision });
       setDraft(settings);
     }, "Pool settings saved");
@@ -212,7 +199,6 @@ export function PoolSettings({ data, connection, perform }: Pick<ViewProps, "dat
 /** Troubleshooting tools tucked into one calm panel at the bottom of Settings. */
 export function Diagnostics({ data, connection, perform }: Pick<ViewProps, "data" | "connection" | "perform">) {
   const [explanation, setExplanation] = useState<RouteExplanation>();
-  const capture = useGeneration(connection);
   const daemon = data.daemon;
   const label = (id?: string) => data.accounts.find((a) => a.account.id === id)?.account.label ?? id;
   const explainRouting = (event: FormEvent<HTMLFormElement>) => {
@@ -223,9 +209,7 @@ export function Diagnostics({ data, connection, perform }: Pick<ViewProps, "data
       model: String(form.get("model") ?? "").trim() || undefined,
     });
     void perform(async () => {
-      const current = capture();
-      const result = await request<RouteExplanation>(connection, `/proxy/route?${query}`);
-      if (current()) setExplanation(result);
+      setExplanation(await request<RouteExplanation>(connection, `/proxy/route?${query}`));
     });
   };
   return (
@@ -270,28 +254,20 @@ export function Diagnostics({ data, connection, perform }: Pick<ViewProps, "data
           </>
         )}
       </Disclosure>
-      <Disclosure
-        summary="Daemon capabilities"
-        detail={
-          daemon
-            ? `v${daemon.version} · ${daemon.build} · ${data.node}`
-            : "This daemon does not advertise optional capabilities"
-        }
-      >
-        {daemon &&
-          typedKeys(daemon.providers).map((provider) => (
-            <div className="item" key={provider}>
-              <ProviderIcon provider={provider} />
-              <strong className="grow">{providerName(provider)}</strong>
-              <div className="row wrap">
-                {Object.entries(daemon.providers[provider]).map(([name, supported]) => (
-                  <Badge key={name} good={supported}>
-                    {supported ? name : `${name} unsupported`}
-                  </Badge>
-                ))}
-              </div>
+      <Disclosure summary="Daemon capabilities" detail={`v${daemon.version} · ${daemon.build} · ${data.node}`}>
+        {typedKeys(daemon.providers).map((provider) => (
+          <div className="item" key={provider}>
+            <ProviderIcon provider={provider} />
+            <strong className="grow">{providerName(provider)}</strong>
+            <div className="row wrap">
+              {Object.entries(daemon.providers[provider]).map(([name, supported]) => (
+                <Badge key={name} good={supported}>
+                  {supported ? name : `${name} unsupported`}
+                </Badge>
+              ))}
             </div>
-          ))}
+          </div>
+        ))}
       </Disclosure>
     </Panel>
   );

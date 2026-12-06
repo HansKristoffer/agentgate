@@ -8,34 +8,18 @@ import {
 } from "@agentgate/protocol";
 import { once } from "hanzio";
 import { z } from "zod";
-import { defineLocal } from "../local-state.ts";
+import { defineLocal, perStore } from "../local-state.ts";
 import type { Account, Store } from "../store.ts";
 import type { ProviderName } from "./provider.ts";
 import { exhausted, relevant } from "./quota.ts";
 import { cooldowns } from "./policy.ts";
 
-interface NodeState {
-  affinity: Map<string, { id: string; expires: number }>;
-  counts: Map<string, number>;
-  rotation: Map<string, string>;
-  continuations: Map<string, { id: string; expires: number }>;
-}
-
-const states = new WeakMap<Store, NodeState>();
-function state(s: Store) {
-  let value = states.get(s);
-  if (!value)
-    states.set(
-      s,
-      (value = {
-        affinity: new Map(),
-        counts: new Map(),
-        rotation: new Map(),
-        continuations: new Map(),
-      }),
-    );
-  return value;
-}
+const state = perStore(() => ({
+  affinity: new Map<string, { id: string; expires: number }>(),
+  counts: new Map<string, number>(),
+  rotation: new Map<string, string>(),
+  continuations: new Map<string, { id: string; expires: number }>(),
+}));
 
 export function resetRouting(s: Store, id: string) {
   const node = state(s);
@@ -137,7 +121,7 @@ export function eligibility(s: Store, account: Account, model?: string, exclude 
   return assess(s, account, model, exclude).reasons;
 }
 
-export function candidates(s: Store, provider: ProviderName, model?: string, exclude = new Set<string>()) {
+function candidates(s: Store, provider: ProviderName, model?: string, exclude = new Set<string>()) {
   return s.list("account").filter((a) => a.provider === provider && !eligibility(s, a, model, exclude).length);
 }
 

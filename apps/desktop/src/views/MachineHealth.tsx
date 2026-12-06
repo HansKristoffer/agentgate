@@ -1,9 +1,9 @@
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type PointerEvent } from "react";
-import { ArrowLeft, Monitor } from "lucide-react";
+import { ArrowLeft } from "lucide-react";
 import { Spinner } from "@heroui/react";
 import type { HealthPoint, MachineHealth as Health } from "@agentgate/protocol";
 import { control } from "../api.ts";
-import { HeaderActions } from "../components/ui.tsx";
+import { HeaderActions, MachineSelect } from "../components/ui.tsx";
 import type { ViewProps } from "../types.ts";
 import { useDaemon } from "../useDaemon.ts";
 
@@ -239,7 +239,7 @@ const SERVICE_NAMES = { tailscale: "Tailscale", docker: "Docker", t3_code: "T3 C
 function Sections({ health: h }: { health: Health }) {
   const { load, memory, disk, pressure, disk_io: io, network: net, workload: w, history } = h;
   const lag = h.daemon_lag;
-  const one = (key: Series["key"]): Series[] => [{ key, label: "", color: "var(--h-series-1)" }];
+  const one = (key: Series["key"]): Series[] => [{ key, label: "", color: "var(--slice-1)" }];
   const dockerDisk = w.containers.disk;
   const hygieneTiles: Tile[] = [
     ...(disk.inodes_used_percent !== undefined
@@ -438,9 +438,9 @@ function Sections({ health: h }: { health: Health }) {
           detail="Share of time some task waited for the resource"
           points={history}
           series={[
-            { key: "pressure_cpu", label: "CPU", color: "var(--h-series-1)" },
-            { key: "pressure_memory", label: "Memory", color: "var(--h-series-2)" },
-            { key: "pressure_io", label: "I/O", color: "var(--h-series-3)" },
+            { key: "pressure_cpu", label: "CPU", color: "var(--slice-1)" },
+            { key: "pressure_memory", label: "Memory", color: "var(--slice-2)" },
+            { key: "pressure_io", label: "I/O", color: "var(--slice-3)" },
           ]}
           axis={{
             max: ceilingOf(["pressure_cpu", "pressure_memory", "pressure_io"], 10, 10),
@@ -453,8 +453,8 @@ function Sections({ health: h }: { health: Health }) {
           detail="Claude Code and Codex sessions, and runners on a job"
           points={history}
           series={[
-            { key: "agents", label: "Agents", color: "var(--h-series-1)" },
-            { key: "runners_busy", label: "Busy CI runners", color: "var(--h-series-2)" },
+            { key: "agents", label: "Agents", color: "var(--slice-1)" },
+            { key: "runners_busy", label: "Busy CI runners", color: "var(--slice-2)" },
           ]}
           axis={{ max: ceilingOf(["agents", "runners_busy"], 4, 2), format: (v) => String(Math.round(v)) }}
           label="Agents running and busy CI runners over the last hour"
@@ -522,17 +522,13 @@ export function MachineHealth({
   return (
     <div className="health">
       <HeaderActions>
-        <label className="factory-select-wrap" aria-label="Machine">
-          <Monitor size={14} className="muted" />
-          <select className="factory-select" value={node} onChange={(e) => onNode(e.target.value)}>
-            {data.nodes.map((n) => (
-              <option key={n.id} value={n.id}>
-                {n.id}
-                {n.id === data.node ? " (this machine)" : ""}
-              </option>
-            ))}
-          </select>
-        </label>
+        <MachineSelect
+          label="Machine"
+          value={node}
+          onChange={onNode}
+          machines={data.nodes.map((n) => n.id)}
+          self={data.node}
+        />
       </HeaderActions>
       <button type="button" className="health-back" onClick={onBack}>
         <ArrowLeft size={13} />

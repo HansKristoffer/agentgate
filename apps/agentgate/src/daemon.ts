@@ -3,9 +3,7 @@ import { safeEqual } from "hanzio/crypto";
 import { getErrorMessage } from "hanzio";
 import { HTTPException } from "hono/http-exception";
 import { z, ZodError } from "zod";
-import { homedir } from "node:os";
-import { join } from "node:path";
-import { projectIdSchema, SkillConflict, ConfigurationConflict } from "@agentgate/protocol";
+import { projectIdSchema, ConfigurationConflict } from "@agentgate/protocol";
 import packageInfo from "../../../package.json";
 import { Credentials, drainRefresh } from "./credentials.ts";
 import { proxy } from "./llm/pool.ts";
@@ -18,10 +16,10 @@ import { ProxyOperations } from "./llm/operations.ts";
 import { Gateway, aliasesFor, gcloudLoginChanged } from "./mcp/gateway.ts";
 import { expireLogins, tickMcp } from "./mcp/oauth.ts";
 import { BodyTooLarge, MAX_PROXY_BODY, serialTask } from "./runtime.ts";
-import { pollDesktopLogin, status as desktopStatus } from "./desktop.ts";
+import { desktopState, pollDesktopLogin } from "./desktop.ts";
 import { Changes } from "./changes.ts";
 import { rotateLogs } from "./service.ts";
-import { CONFIG_DIR, DEV, nodesBelow, PORT, sqliteDetail, type Kind, type Store } from "./store.ts";
+import { DEV, NODE_PROTOCOL, nodesBelow, PORT, sqliteDetail, type Kind, type Store } from "./store.ts";
 import {
   PULL_INTERVAL,
   drainPulls,
@@ -40,20 +38,19 @@ import { jsonInput } from "./http.ts";
 import { HealthSampler, healthPeerRoutes } from "./health.ts";
 import { SkillImports } from "./skill-import.ts";
 import { relaySync, stopRelay, syncAll } from "./relay.ts";
-import { NODE_PROTOCOL, RemoteEndpoints } from "./remote.ts";
+import { RemoteEndpoints } from "./remote.ts";
 import { bindCheckouts, syncLogins, tickLogins } from "./logins.ts";
 import { autoSetupShell, noteStaleServices, writeShellEnv } from "./shell-vars.ts";
 import { appOwned, refreshPathCopyRetrying } from "./update.ts";
-import { keepMcp, PRIMARY_CLAUDE_DIR, PRIMARY_CODEX_DIR, publishRouting } from "./setup.ts";
-import { Handoffs, type HandoffOptions } from "./handoff/jobs.ts";
+import { keepMcp, publishRouting } from "./setup.ts";
+import { Handoffs, handoffOptions, type HandoffOptions } from "./handoff/jobs.ts";
 import { handoffRoutes, relayedRoutes } from "./handoff/routes.ts";
 import { handoffSource } from "./handoff/tools.ts";
 import { forgetView } from "./handoff/threads.ts";
 import { publishT3 } from "./handoff/t3.ts";
 import { NodeChannel } from "./channel.ts";
-import { CheckoutFiles, FILES_ROOT } from "./checkout-files.ts";
+import { CheckoutFiles } from "./checkout-files.ts";
 import { startLagProbe } from "./lag.ts";
-import { handoffDirs } from "./ops/nodes.ts";
 import { WorktreeWatcher } from "./worktree-watch.ts";
 import { localClaudeLogin } from "./claude-local.ts";
 
@@ -80,24 +77,6 @@ export interface Ctx {
   changes: Changes;
 }
 
-/** Where handoffs put new worktrees and clones (node-local, read on each use); a checkout's dev daemon keeps them in its own state. */
-export function handoffOptions(s: Store): HandoffOptions {
-  const home = DEV ? CONFIG_DIR : homedir();
-  return {
-    claudeDir: PRIMARY_CLAUDE_DIR,
-    codexDir: PRIMARY_CODEX_DIR,
-    get worktreesDir() {
-      return handoffDirs.get(s, "worktreesDir") ?? join(home, DEV ? "worktrees" : ".t3/worktrees");
-    },
-    get cloneDir() {
-      return handoffDirs.get(s, "cloneDir") ?? join(home, DEV ? "clones" : "Documents/GitHub");
-    },
-    tempDir: join(CONFIG_DIR, "handoffs"),
-    t3StateDir: DEV ? undefined : join(process.env.T3CODE_HOME || join(homedir(), ".t3"), "userdata"),
-    filesRoot: FILES_ROOT,
-  };
-}
-
 export function makeCtx(
   s: Store,
   options: {
@@ -105,7 +84,6 @@ export function makeCtx(
     files?: CheckoutFiles;
     imports?: SkillImports;
     handoffs?: HandoffOptions;
-    worktreesDir?: () => string;
   } = {},
 ): Ctx {
   const creds = new Credentials(
@@ -127,10 +105,7 @@ export function makeCtx(
     for (const c of checkouts) skills.register(c.path, c.project, false);
     if (JSON.stringify(skills.checkouts()) !== before) skills.sync();
   });
-  const health = new HealthSampler(s, {
-    worktreesDir:
-      options.worktreesDir ?? (() => handoffDirs.get(s, "worktreesDir") ?? join(homedir(), ".t3", "worktrees")),
-  });
+  const health = new HealthSampler(s, () => handoffs.options.worktreesDir);
   const ctx: Ctx = {
     s,
     changes: new Changes(s),
@@ -148,9 +123,9 @@ export function makeCtx(
     health,
     channel: new NodeChannel(s, relayedRoutes(handoffs, healthPeerRoutes(health))),
   };
-  followPeers(s, ctx.changes, ctx.abort.signal, (node, topic) => {
+  followPeers(s, ctx.changes, ctx.abort.signal, (node) => {
     forgetView(handoffs, node);
-    ctx.changes.bumpFromPeer(topic);
+    ctx.changes.bumpFromPeer();
   });
   gateway.builtin = () => handoffSource(handoffs);
   return ctx;
@@ -164,7 +139,7 @@ export function app(ctx: Ctx) {
 
   app.onError((error, c) => {
     if (error instanceof HTTPException) return c.json({ error: error.message || "Request failed" }, error.status);
-    if (error instanceof SkillConflict || error instanceof ConfigurationConflict) {
+    if (error instanceof ConfigurationConflict) {
       return c.json({ error: error.message }, 409);
     }
     if (error instanceof ZodError) {
@@ -267,9 +242,7 @@ export function app(ctx: Ctx) {
   // Handoff and health routes sit behind the peer token check that peerRoutes registers first.
   app.route(
     "/peer",
-    peerRoutes(s, undefined, ctx.changes)
-      .route("/", handoffRoutes(ctx.handoffs))
-      .route("/", healthPeerRoutes(ctx.health)),
+    peerRoutes(s, ctx.changes).route("/", handoffRoutes(ctx.handoffs)).route("/", healthPeerRoutes(ctx.health)),
   );
 
   app.get("/oauth/callback", oauthCallback(ctx));
@@ -339,8 +312,8 @@ export async function serve(
     if (any("mcp", "mcpCredential", "project")) ctx.gateway.toolsChanged();
     if (any("skill", "project")) ctx.skills.soon();
     if (any("project")) ctx.remote.reconcile();
-    // A store arrived from another machine, or the last old node updated so stores may sync.
-    if (any("project", "node")) ctx.files.soon();
+    // A store arrived from another machine.
+    if (any("project")) ctx.files.soon();
     // A project another machine's T3 Code has, or the sync switch, arrived: add it now rather than next round.
     if (any("project", "setting")) void ctx.handoffs.syncProjects().catch(() => {});
     if (any("login"))
@@ -375,8 +348,6 @@ export async function serve(
       version: packageInfo.version,
     });
   }
-  // Skills the software factory installed from its folder: since it was removed, nothing updates them.
-  for (const skill of s.list("skill")) if (skill.source?.startsWith("factory:")) s.del("skill", skill.id);
 
   let tailnet: ReturnType<typeof listen> | undefined;
   let address: string | undefined;
@@ -400,7 +371,10 @@ export async function serve(
       publishRouting(s);
       const changes = await keepMcp(s);
       for (const change of changes) console.log(change);
-      if (changes.length) ctx.skills.soon();
+      if (!changes.length) return;
+      ctx.skills.soon();
+      // The app reads the MCP state with Claude Desktop's.
+      ctx.changes.bump("desktop");
     }, 60_000);
     schedule(() => localClaudeLogin(s), 30_000);
   }
@@ -433,7 +407,7 @@ export async function serve(
     DEV || s.db.filename === ":memory:"
       ? undefined
       : new WorktreeWatcher(
-          () => handoffOptions(s).worktreesDir,
+          () => ctx.handoffs.options.worktreesDir,
           (path) => newWorktree(ctx, path),
         );
   if (worktrees) schedule(() => worktrees.refresh(), 30_000);
@@ -474,12 +448,11 @@ export async function serve(
     if (process.platform !== "darwin") return;
     await pollDesktopLogin(s);
     // Desktop changes behind the daemon (the user signs in, or quits it): tell the app when what it shows moved.
-    const seen = JSON.stringify(desktopStatus(s));
+    const seen = JSON.stringify(desktopState(s));
     if (desktopSeen !== undefined && seen !== desktopSeen) ctx.changes.bump("desktop");
     desktopSeen = seen;
   }, 2000);
   schedule(async () => {
-    s.trimLog();
     expireLogins(s);
     rotateLogs();
   }, 3_600_000);

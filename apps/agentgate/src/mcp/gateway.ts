@@ -19,16 +19,14 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { PassThrough } from "node:stream";
 import { Server, WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/server";
 import { anySignal, exponentialBackoff, getErrorMessage, isTruthy } from "hanzio";
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { join } from "node:path";
 import { isVirtual, projectIdSchema } from "@agentgate/protocol";
-import { REMOTE_LIMITS } from "@agentgate/protocol/remote";
+import { REMOTE_LIMITS, rpcError } from "@agentgate/protocol/remote";
 import { z } from "zod";
 import { NeedsLogin } from "../credentials.ts";
 import { defineLocal } from "../local-state.ts";
 import { infisicalMcpEnv } from "../logins.ts";
 import { killGroup, sleep, Unavailable } from "../runtime.ts";
-import type { McpInstance, Store } from "../store.ts";
+import { canonicalProject, type McpInstance, type Store } from "../store.ts";
 import { gcloudFetch, signsInWithGcloud, usesGcloud } from "./google.ts";
 import { CALL_LIMIT, authenticatedFetch, mcpFetch } from "./oauth.ts";
 import { skillsSource } from "./skills.ts";
@@ -49,28 +47,12 @@ export function toolName(alias: string, tool: string): string {
   return `${full.slice(0, MAX_TOOL_NAME - 5)}_${hash}`;
 }
 
-/** GitHub owner/repo names are case-insensitive: a clone of `geysier/Gey-Mono` is the stored `Geysier/gey-mono`. */
-export function canonicalProject(s: Store, project: string): string {
-  if (project === "*" || s.get("project", project)) return project;
-  const lower = project.toLowerCase();
-  return s.list("project").find((p) => p.id.toLowerCase() === lower)?.id ?? project;
-}
-
 /** alias → instance id for a repo: the `*` defaults (unless turned off), overridden by the repo's own. */
 export function aliasesFor(s: Store, project: string): Record<string, string> {
   const p = project !== "*" ? s.get("project", canonicalProject(s, project)) : undefined;
   if (isVirtual(project)) return { ...(p?.mcp ?? {}) };
   const defaults = !p || p.inheritDefaults ? (s.get("project", "*")?.mcp ?? {}) : {};
   return { ...defaults, ...(p?.mcp ?? {}) };
-}
-
-/** Parse `git remote get-url origin` output into `owner/repo`. */
-export function parseRemote(url: string): string | undefined {
-  // Matches `scheme://user@host:port/path` and scp-style `user@host:path`; the repository is the path's last two segments.
-  const m = url.trim().match(/^(?:[a-z+]+:\/\/)?(?:[^@/]+@)?[^:/]+(?::\d+)?[:/](.+?)(?:\.git)?\/?$/i);
-  const path = m?.[1]?.replace(/^\/+/, "");
-  const parts = path?.split("/");
-  return parts && parts.length >= 2 ? parts.slice(-2).join("/") : undefined;
 }
 
 /** Whether this node last reached the server, from Test or a gateway connection. Node-local: a local command or a
@@ -331,34 +313,11 @@ export async function serverTools(s: Store, inst: McpInstance): Promise<Tool[]> 
   }
 }
 
-/** Each connection's tool list, asked for once. A failed listing is not kept. */
-const toolLists = new WeakMap<Client, Promise<Tool[]>>();
-
-/**
- * Every page: the SDK walks them (at most 64) and caches the list it validates tool results against. The list is
- * kept per connection, so a session's tools/list and its first calls don't ask every server again; asking every
- * upstream on each listing cost 650–800 ms, bound by the slowest server. `fresh` asks again.
- */
-export function listAllTools(c: Client, options: { fresh?: boolean } = {}): Promise<Tool[]> {
-  const kept = options.fresh ? undefined : toolLists.get(c);
-  if (kept) return kept;
-  const listing = c.listTools().then(({ tools }) => {
-    if (tools.length > 10000) throw new Error("MCP tool list exceeds 10000 tools");
-    return tools;
-  });
-  toolLists.set(c, listing);
-  listing.catch(() => {
-    if (toolLists.get(c) === listing) toolLists.delete(c);
-  });
-  return listing;
-}
-
-/** Forgets the connection's tool list when its server says the tools changed, then runs `then`. */
-function watchTools(c: Client, then: () => void) {
-  c.setNotificationHandler("notifications/tools/list_changed", () => {
-    toolLists.delete(c);
-    then();
-  });
+/** Every page: the SDK walks them (at most 64) and caches the list it validates tool results against. */
+async function listAllTools(c: Client): Promise<Tool[]> {
+  const { tools } = await c.listTools();
+  if (tools.length > 10000) throw new Error("MCP tool list exceeds 10000 tools");
+  return tools;
 }
 
 /** The `_meta` key that names the client calling through agentgate, such as Claude Code, for the server's history. */
@@ -374,13 +333,15 @@ export interface Source {
   instance?: McpInstance;
   invoke?: (params: CallToolRequest["params"], options: RequestOptions) => Promise<CallToolResult>;
   /**
-   * Answer listings from the connection's kept tool list. Only the daemon's shared upstream connections keep theirs:
-   * they are the remote servers whose listing is slow, and they say when their tools change. Local sources (the
-   * shim's daemon, per-session children, the built-in tools) are asked every time, since their lists can change
-   * without a notice and a listing is how the shim notices a restarted daemon.
+   * The tools from a kept list unless `fresh`. Only the daemon's shared upstream connections keep theirs (`Gateway.tools`):
+   * they are the remote servers whose listing is slow, and they say when their tools change. Without it the client is
+   * asked every time: local sources (the shim's daemon, per-session children, the built-in tools) can change without
+   * a notice, and a listing is how the shim notices a restarted daemon.
    */
-  keepTools?: boolean;
+  tools?: (fresh: boolean) => Promise<Tool[]>;
 }
+
+const toolsOf = (src: Source, fresh = false) => (src.tools ? src.tools(fresh) : listAllTools(src.client));
 
 /**
  * Claude Code keeps the first 4,096 characters of a server's instructions and drops the rest. The budget stays under
@@ -460,7 +421,7 @@ export function capResult(result: CallToolResult, max: number): CallToolResult {
  * A tool call without the SDK's output-schema check. A proxy passes the server's result on as it came: the check
  * failed valid Railway results over one extra property, and the agent lost them.
  */
-const callTool = (client: Client, params: CallToolRequest["params"], options: RequestOptions) =>
+export const callTool = (client: Client, params: CallToolRequest["params"], options: RequestOptions) =>
   client.request({ method: "tools/call", params }, options) as Promise<CallToolResult>;
 
 /** The size of a tool's definition as the gateway offers it (`offer`), which an agent loads before calling it. */
@@ -497,7 +458,6 @@ export function mergedServer(
     resolveSource,
     callError,
     activity,
-    signal,
     onCall,
   }: {
     onError?: (alias: string, e: unknown) => void;
@@ -506,7 +466,6 @@ export function mergedServer(
     /** What a failed call throws to the client instead of the source's error; the error passes through without it. */
     callError?: (alias: string, e: unknown) => Error;
     activity?: (change: number) => void;
-    signal?: AbortSignal;
     onCall?: (call: CallRecord) => void;
   } = {},
 ): Server {
@@ -533,8 +492,7 @@ export function mergedServer(
     const pages = await Promise.all(
       (await sources()).map(async (src) => {
         try {
-          const fresh = options.fresh || !src.keepTools;
-          return { src, tools: await listAllTools(src.client, { fresh }) };
+          return { src, tools: await toolsOf(src, options.fresh) };
         } catch (e) {
           onError(src.alias, e);
           return { src, tools: [] };
@@ -563,7 +521,7 @@ export function mergedServer(
     try {
       const src = await resolveSource(alias);
       if (!src) return;
-      const tools = await listAllTools(src.client, { fresh: !src.keepTools });
+      const tools = await toolsOf(src);
       const found = offer(src, tools).find((t) => t.name === name);
       if (found) routes.set(name, { alias, tool: found.tool });
     } catch (e) {
@@ -593,9 +551,9 @@ export function mergedServer(
       }
       const progressToken = req.params._meta?.progressToken;
       const options: RequestOptions = {
-        // The SDK does not abort handlers when the HTTP request goes away, so the request's own signal and a
-        // caller-owned one are combined in: a client that dropped the call cancels it upstream.
-        signal: anySignal(ctx.mcpReq.signal, ctx.http?.req?.signal, signal),
+        // The SDK does not abort handlers when the HTTP request goes away, so the request's own signal is combined in:
+        // a client that dropped the call cancels it upstream.
+        signal: anySignal(ctx.mcpReq.signal, ctx.http?.req?.signal),
         timeout: 5 * 60_000,
         maxTotalTimeout: CALL_LIMIT,
         resetTimeoutOnProgress: true,
@@ -644,11 +602,28 @@ function withCaller(meta: Record<string, unknown> | undefined, caller: Implement
   return { ...meta, [CALLER_META_KEY]: { name, version, ...(title && { title }) } };
 }
 
+/** An open shared connection, with its tool list once asked for (`keepListing`). */
+interface Connected {
+  kind: "connected";
+  client: Client;
+  tools?: Promise<Tool[]>;
+}
+
+/** Lists the connection's tools and keeps the listing while it has not failed. */
+function keepListing(state: Connected): Promise<Tool[]> {
+  const listing = listAllTools(state.client);
+  state.tools = listing;
+  listing.catch(() => {
+    if (state.tools === listing) state.tools = undefined;
+  });
+  return listing;
+}
+
 /** One shared connection. A closed one leaves the map, and a changed config replaces it with a new entry. */
 interface Upstream {
   state:
     | { kind: "connecting"; connecting: Promise<Client>; failures: number }
-    | { kind: "connected"; client: Client }
+    | Connected
     /** `failures` connects failed in a row; the next may be tried at `retryAt`. */
     | { kind: "backoff"; failures: number; retryAt: number }
     /** Replaced or idle; its client closes once its last call ends. */
@@ -660,15 +635,15 @@ interface Upstream {
 }
 
 /** The fields a connection depends on: a new label, tool filter or result limit keeps the connection. */
-const connectionKey = (s: Store, inst: McpInstance) => {
+export const connectionKey = (inst: McpInstance, loggedIn: boolean) => {
   const { template, transport, url, headers, command, args, env } = resolve(inst);
-  const loggedIn = !!s.get("mcpCredential", inst.id)?.tokens;
   return JSON.stringify({ template, transport, url, headers, command, args, env, loggedIn });
 };
 
-/** A server that failed to connect is tried again after 30 s, doubling to 5 minutes, not on every listing. */
-const retryDelay = (failures: number) =>
-  exponentialBackoff(failures, { baseMs: 30_000, maxMs: 5 * 60_000, jitter: false });
+/** A server that failed to connect is tried again after `baseMs` (30 s here), doubling to 5 minutes, not on every
+ * listing. */
+export const retryDelay = (failures: number, baseMs = 30_000) =>
+  exponentialBackoff(failures, { baseMs, maxMs: 5 * 60_000, jitter: false });
 
 /** A connect skipped because the server failed recently; already logged when it failed. */
 class Backoff extends Error {}
@@ -682,8 +657,8 @@ export class Gateway {
       transport: WebStandardStreamableHTTPServerTransport;
       server: Server;
       project: string;
-      lastUsed: number;
-      calls: number;
+      /** When it was last used, and its calls in flight, which the idle sweep leaves alone. */
+      usage: { lastUsed: number; calls: number };
       /** What the session's tool list depends on (`toolsKey`), as of its last notice. */
       tools: string;
     }
@@ -694,13 +669,16 @@ export class Gateway {
   /** agentgate's own tools for local sessions, set by the daemon. Never offered on a virtual project's public endpoint. */
   builtin?: () => Promise<Source>;
   private builtinSource?: Promise<Source>;
+  /** How long a new session waits for its servers to connect: the shim gives up on the handshake after 5 s, and one
+   * slow or hung server must not cost the session every tool. */
+  sessionWait = 3000;
 
   constructor(private s: Store) {}
 
   /** One connection per shared instance, opened on first use and reopened when its config changes. */
   async shared(inst: McpInstance): Promise<Client> {
     if (this.closed) throw new Error("MCP gateway is closed");
-    const config = connectionKey(this.s, inst);
+    const config = connectionKey(inst, !!this.s.get("mcpCredential", inst.id)?.tokens);
     let u = this.upstreams.get(inst.id);
     if (u && u.config !== config) {
       this.upstreams.delete(inst.id);
@@ -724,12 +702,16 @@ export class Gateway {
           await c.close();
           throw new Error("MCP configuration changed during connection");
         }
-        entry.state = { kind: "connected", client: c };
-        watchTools(c, () => this.toolsChanged(inst.id));
+        const connected: Connected = { kind: "connected", client: c };
+        entry.state = connected;
+        c.setNotificationHandler("notifications/tools/list_changed", () => {
+          connected.tools = undefined;
+          this.toolsChanged(inst.id);
+        });
         // Listed while the session that asked for the connection is still starting, so its tools/list is ready.
-        void listAllTools(c).catch(() => {});
+        void keepListing(connected).catch(() => {});
         c.onclose = () => {
-          if (entry.state.kind !== "connected" || entry.state.client !== c) return;
+          if (entry.state !== connected) return;
           entry.state = { kind: "retired" };
           if (this.upstreams.get(inst.id) === entry) this.upstreams.delete(inst.id);
         };
@@ -746,6 +728,18 @@ export class Gateway {
     entry.state = state;
     this.upstreams.set(inst.id, entry);
     return connecting;
+  }
+
+  /**
+   * A shared server's tools, listed once per connection and kept until it says they changed or `fresh` asks again,
+   * so a session's tools/list and its first calls don't ask every server again: asking every upstream on each listing
+   * cost 650–800 ms, bound by the slowest server. A failed listing is not kept.
+   */
+  async tools(inst: McpInstance, fresh = false): Promise<Tool[]> {
+    const client = await this.shared(inst);
+    const state = this.upstreams.get(inst.id)?.state;
+    if (state?.kind !== "connected" || state.client !== client) return listAllTools(client);
+    return (!fresh && state.tools) || keepListing(state);
   }
 
   /** Takes an upstream out of use; its client closes now, or when its last call ends. */
@@ -765,7 +759,7 @@ export class Gateway {
       alias,
       client,
       instance: inst,
-      keepTools: true,
+      tools: (fresh) => this.tools(inst, fresh),
       invoke: async (params, options) => {
         // Recheck immediately before sending. A notification is not an authorization check.
         const currentId = aliasesFor(this.s, project)[alias];
@@ -790,18 +784,29 @@ export class Gateway {
     };
   }
 
-  /** With `wait`, the sources that connected within it; the others keep connecting for the next listing. */
-  private async sources(project: string, wait?: number): Promise<Source[]> {
+  /**
+   * The project's mapped shared servers, and agentgate's `builtin` tools in place of a mapping under their alias. A
+   * server that fails to connect is logged, unless it is waiting out a backoff, and left out; with `wait`, so is one
+   * that did not connect within it, which keeps connecting for the next listing.
+   */
+  private async projectSources(
+    project: string,
+    builtin: Source | undefined,
+    { wait, onFail }: { wait?: number; onFail?: (alias: string) => void } = {},
+  ): Promise<Source[]> {
     const out = await Promise.all(
-      Object.keys(aliasesFor(this.s, project)).map((alias) => {
-        const source = this.source(project, alias).catch((e) => {
-          if (!(e instanceof Backoff)) this.s.log("mcp", alias, "", 0, 0, `connect failed: ${e}`);
-          return undefined;
-        });
-        return wait === undefined ? source : Promise.race([source, sleep(wait).then(() => undefined)]);
-      }),
+      Object.keys(aliasesFor(this.s, project))
+        .filter((alias) => alias !== builtin?.alias)
+        .map((alias) => {
+          const source = this.source(project, alias).catch((e) => {
+            onFail?.(alias);
+            if (!(e instanceof Backoff)) this.s.event("mcp", alias, `${project}: connect failed: ${e}`);
+            return undefined;
+          });
+          return wait === undefined ? source : Promise.race([source, sleep(wait).then(() => undefined)]);
+        }),
     );
-    return out.filter(isTruthy);
+    return [...out.filter(isTruthy), ...(builtin ? [builtin] : [])];
   }
 
   private builtinTools(): Promise<Source | undefined> {
@@ -813,9 +818,7 @@ export class Gateway {
   }
 
   private async localSources(project: string, wait?: number): Promise<Source[]> {
-    const builtin = await this.builtinTools().catch(() => undefined);
-    const out = await this.sources(project, wait);
-    return builtin ? [...out.filter((src) => src.alias !== BUILTIN_ALIAS), builtin] : out;
+    return this.projectSources(project, await this.builtinTools().catch(() => undefined), { wait });
   }
 
   /** Streamable HTTP endpoint for shims: `/mcp?project=owner/repo`. */
@@ -823,21 +826,10 @@ export class Gateway {
     const sid = req.headers.get("mcp-session-id");
     if (sid) {
       const sess = this.sessions.get(sid);
-      if (sess) {
-        sess.lastUsed = this.s.now();
-        const active = req.method !== "GET";
-        if (active) sess.calls++;
-        try {
-          return await sess.transport.handleRequest(req);
-        } finally {
-          if (active) sess.calls--;
-          sess.lastUsed = this.s.now();
-        }
-      }
-      return Response.json(
-        { jsonrpc: "2.0", error: { code: -32001, message: "session not found" }, id: null },
-        { status: 404 },
-      );
+      if (!sess) return Response.json(rpcError(-32001, "session not found"), { status: 404 });
+      // A streamed response returns before its call ends; the call counts itself (`activity`) until then.
+      sess.usage.lastUsed = this.s.now();
+      return sess.transport.handleRequest(req);
     }
     if (this.closed) return new Response("gateway stopped", { status: 503 });
     if (this.sessions.size >= 256) return new Response("too many MCP sessions", { status: 503 });
@@ -845,32 +837,26 @@ export class Gateway {
     const project = params.get("project") || "*";
     if (project !== "*" && !projectIdSchema.safeParse(project).success)
       return new Response("invalid project", { status: 400 });
-    // The shim gives up on the handshake after 5 s: one slow or hung server must not cost the session every tool.
-    const instructions = mergeInstructions(await this.localSources(project, 3000), (aliases) => {
+    const instructions = mergeInstructions(await this.localSources(project, this.sessionWait), (aliases) => {
       const key = `${project} ${aliases.join(" ")}`;
       if (this.trimmed.has(key)) return;
       this.trimmed.add(key);
-      this.s.log("mcp", "", "", 0, 0, `${project}: instructions of ${aliases.join(", ")} cut to fit`);
+      this.s.event("mcp", "", `${project}: instructions of ${aliases.join(", ")} cut to fit`);
     });
     const tools = this.toolsKey(project);
     const usage = { lastUsed: this.s.now(), calls: 0 };
     const server = mergedServer(instructions, () => this.localSources(project), {
-      onError: (alias, e) => this.s.log("mcp", alias, "", 0, 0, this.failure(project, alias, e)),
-      resolveSource: async (alias) => {
-        if (alias === BUILTIN_ALIAS && this.builtin) return this.builtinTools();
-        return this.source(project, alias);
-      },
+      onError: (alias, e) => this.s.event("mcp", alias, this.failure(project, alias, e)),
+      resolveSource: async (alias) =>
+        alias === BUILTIN_ALIAS && this.builtin ? this.builtinTools() : this.source(project, alias),
       activity: (delta) => {
         usage.calls += delta;
         usage.lastUsed = this.s.now();
       },
       onCall: (c) =>
-        this.s.log(
+        this.s.event(
           "mcp",
           c.alias,
-          c.tool,
-          c.failed ? 502 : 200,
-          c.ms,
           `${c.tool} ${c.ms} ms, ${c.chars} chars${c.cut ? `, cut to ${c.cut}` : ""}${c.failed ? ", failed" : ""}`,
         ),
     });
@@ -878,24 +864,7 @@ export class Gateway {
       sessionIdGenerator: () => crypto.randomUUID(),
       onsessioninitialized: (id) => {
         this.seen(project);
-        this.sessions.set(id, {
-          transport,
-          server,
-          project,
-          tools,
-          get lastUsed() {
-            return usage.lastUsed;
-          },
-          set lastUsed(value) {
-            usage.lastUsed = value;
-          },
-          get calls() {
-            return usage.calls;
-          },
-          set calls(value) {
-            usage.calls = value;
-          },
-        });
+        this.sessions.set(id, { transport, server, project, tools, usage });
       },
       onsessionclosed: (id) => void this.sessions.delete(id),
     });
@@ -920,9 +889,11 @@ export class Gateway {
     body: string,
     headers: Record<string, string>,
     signal: AbortSignal,
-  ): Promise<{ response: Response; failed: string[] }> {
+  ): Promise<{ status: number; contentType?: string; body: string; failed: string[] }> {
     const error = (status: number, code: number, message: string) => ({
-      response: Response.json({ jsonrpc: "2.0", error: { code, message }, id: null }, { status }),
+      status,
+      contentType: "application/json",
+      body: JSON.stringify(rpcError(code, message)),
       failed: [],
     });
     if (this.closed) return error(503, -32000, "agentgate is stopping");
@@ -937,49 +908,29 @@ export class Gateway {
     if (Array.isArray(message)) return error(400, -32600, "JSON-RPC batches are not supported");
     const failed = new Set<string>();
     const skills = await skillsSource(this.s, project);
-    const builtin = (alias: string) => (alias === skills.alias ? skills : undefined);
-    const sources = async (): Promise<Source[]> => {
-      const out = await Promise.all(
-        Object.keys(aliasesFor(this.s, project))
-          .filter((alias) => !builtin(alias))
-          .map(async (alias) => {
-            try {
-              return await this.source(project, alias);
-            } catch (e) {
-              failed.add(alias);
-              if (!(e instanceof Backoff)) this.s.log("mcp", alias, "", 0, 0, `${project}: connect failed: ${e}`);
-              return undefined;
-            }
-          }),
-      );
-      return [...out.filter(isTruthy), skills];
-    };
+    const sources = () => this.projectSources(project, skills, { onFail: (alias) => failed.add(alias) });
     // Instructions only matter to `initialize`; skip connecting every upstream twice for other requests.
     const instructions =
       (message as { method?: unknown })?.method === "initialize" ? mergeInstructions(await sources()) : "";
     const server = mergedServer(instructions, sources, {
       onError: (alias, e) => {
         failed.add(alias);
-        this.s.log("mcp", alias, "", 0, 0, this.failure(project, alias, e));
+        this.s.event("mcp", alias, this.failure(project, alias, e));
       },
-      resolveSource: async (alias) => builtin(alias) ?? this.source(project, alias),
+      resolveSource: async (alias) => (alias === skills.alias ? skills : this.source(project, alias)),
       // The endpoint is public: a connect error carries the server's stderr and local details, and a server's own
       // error text is the server's to share. Both are logged here; the client learns only which server failed.
       callError: (alias, e) => {
         const connecting = e instanceof ConnectError || e instanceof Backoff;
         if (connecting) failed.add(alias);
         if (!(e instanceof Backoff))
-          this.s.log(
+          this.s.event(
             "mcp",
             alias,
-            "",
-            0,
-            0,
             connecting ? `${project}: connect failed: ${e.message}` : this.failure(project, alias, e),
           );
         return new Error(`${alias} failed`);
       },
-      signal,
     });
     const transport = new WebStandardStreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
@@ -1004,10 +955,11 @@ export class Gateway {
       });
       aborted.catch(() => {});
       const response = await Promise.race([transport.handleRequest(request), aborted]);
-      // Read the body before closing the server, which would cut a JSON response short.
-      const text = await response.text();
       return {
-        response: new Response(text || null, { status: response.status, headers: response.headers }),
+        status: response.status,
+        contentType: response.headers.get("content-type") ?? undefined,
+        // Read before closing the server, which would cut a JSON response short.
+        body: await response.text(),
         failed: [...failed],
       };
     } finally {
@@ -1074,7 +1026,7 @@ export class Gateway {
       }
     // A session nobody has called for half an hour is closed.
     for (const [id, session] of this.sessions)
-      if (!session.calls && this.s.now() - session.lastUsed > 30 * 60_000) {
+      if (!session.usage.calls && this.s.now() - session.usage.lastUsed > 30 * 60_000) {
         this.sessions.delete(id);
         tasks.push(session.server.close().catch(() => {}));
       }
@@ -1091,7 +1043,7 @@ export class Gateway {
           await this.shared(inst);
           this.toolsChanged(inst.id);
         } catch (e) {
-          if (!(e instanceof Backoff) && !this.closed) this.s.log("mcp", inst.id, "", 0, 0, `connect failed: ${e}`);
+          if (!(e instanceof Backoff) && !this.closed) this.s.event("mcp", inst.id, `connect failed: ${e}`);
         }
       }),
     );
@@ -1113,28 +1065,4 @@ export class Gateway {
     this.retired.clear();
     this.sessions.clear();
   }
-}
-
-/** Git repos directly inside `dir` whose origin parses as owner/repo. */
-export function scanRepos(dir: string): { repo: string; path: string }[] {
-  const names = readdirSync(dir).sort((a, b) => a.localeCompare(b));
-  const out: { repo: string; path: string }[] = [];
-  for (const name of names) {
-    const path = join(dir, name);
-    const git = join(path, ".git");
-    if (name.startsWith(".") || !existsSync(git)) continue;
-    let remote: string | undefined;
-    if (statSync(git).isDirectory()) {
-      // Reading the config beats spawning git once per folder.
-      if (!existsSync(join(git, "config"))) continue;
-      const cfg = readFileSync(join(git, "config"), "utf8");
-      remote = cfg.match(/\[remote "origin"\][^[]*?\burl\s*=\s*(.+)/)?.[1];
-    } else {
-      const r = Bun.spawnSync(["git", "remote", "get-url", "origin"], { cwd: path, stderr: "ignore", timeout: 5000 });
-      if (r.exitCode === 0) remote = r.stdout.toString();
-    }
-    const repo = remote && parseRemote(remote);
-    if (repo) out.push({ repo, path });
-  }
-  return out;
 }

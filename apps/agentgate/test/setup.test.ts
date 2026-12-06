@@ -3,26 +3,24 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, wri
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { host as claudeLocalHost } from "../src/claude-local.ts";
-import { plist, rotateLogs, service, stampLogs, unit, waitForService } from "../src/service.ts";
+import { service } from "../src/service.ts";
 import {
   agentEnvironment,
   antigravityMcp,
-  antigravityMcpEnabled,
   antigravityRouted,
-  claudeStatus,
   codexConfig,
   cursorMcp,
-  mcpFileEnabled,
   keepMcp,
-  MCP_RESTORED,
   mcp,
   mcpHere,
+  mcpRestoredAt,
   primary,
   primaryCodex,
   routeByDefault,
   routeHere,
   setup,
   stableBinary,
+  toolsState,
 } from "../src/setup.ts";
 import { CONFIG_DIR, DEV, devPort, PORT, Store } from "../src/store.ts";
 
@@ -66,42 +64,32 @@ test("primary undo restores the previous URL without reverting subsequent settin
   rmSync(dir, { recursive: true });
 });
 
-test("primary gives Claude Code a placeholder login only where it has none of its own, and undo removes it", async () => {
-  const fresh = mkdtempSync(join(tmpdir(), "agentgate-primary-")),
-    signedIn = mkdtempSync(join(tmpdir(), "agentgate-primary-"));
-  writeFileSync(join(signedIn, ".claude.json"), '{"oauthAccount":{"emailAddress":"me@example.com"}}');
-  const env = (dir: string) => JSON.parse(readFileSync(join(dir, "settings.json"), "utf8")).env;
-  await primary(true, fresh);
-  await primary(true, signedIn);
-  expect(env(fresh).ANTHROPIC_AUTH_TOKEN).toBe("agentgate");
-  // Any auth token makes Claude Code turn off the claude.ai connectors of a signed-in user.
-  expect(env(signedIn).ANTHROPIC_AUTH_TOKEN).toBeUndefined();
-  await primary(false, signedIn);
-  expect(env(signedIn)).toBeUndefined();
-  expect(JSON.parse(readFileSync(join(signedIn, ".claude.json"), "utf8")).oauthAccount.emailAddress).toBe(
-    "me@example.com",
-  );
-  await primary(false, fresh);
-  expect(env(fresh)).toBeUndefined();
-  rmSync(fresh, { recursive: true });
-  rmSync(signedIn, { recursive: true });
-});
-
-test("primary preserves configured Claude auth tokens and API keys", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "agentgate-primary-"));
-  const file = join(dir, "settings.json");
-  try {
-    for (const key of ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"]) {
-      writeFileSync(file, JSON.stringify({ env: { [key]: "configured-test-value" } }));
+test("primary gives Claude Code a placeholder login only where it has no login or auth of its own, and undo removes it", async () => {
+  const cases = [
+    { name: "no login", env: {}, auth: "agentgate" },
+    // Any auth token makes Claude Code turn off the claude.ai connectors of a signed-in user.
+    { name: "signed in", env: {}, signedIn: true, auth: undefined },
+    { name: "own auth token", env: { ANTHROPIC_AUTH_TOKEN: "configured-test-value" }, auth: "configured-test-value" },
+    { name: "own API key", env: { ANTHROPIC_API_KEY: "configured-test-value" }, auth: undefined },
+  ];
+  for (const c of cases) {
+    const dir = mkdtempSync(join(tmpdir(), "agentgate-primary-"));
+    const env = () => JSON.parse(readFileSync(join(dir, "settings.json"), "utf8")).env;
+    try {
+      if (c.signedIn) writeFileSync(join(dir, ".claude.json"), '{"oauthAccount":{"emailAddress":"me@example.com"}}');
+      writeFileSync(join(dir, "settings.json"), JSON.stringify({ env: c.env }));
       await primary(true, dir);
-      const routed = JSON.parse(readFileSync(file, "utf8")).env;
-      expect(routed[key]).toBe("configured-test-value");
-      if (key === "ANTHROPIC_API_KEY") expect(routed.ANTHROPIC_AUTH_TOKEN).toBeUndefined();
+      expect(env().ANTHROPIC_AUTH_TOKEN).toBe(c.auth);
       await primary(false, dir);
-      expect(JSON.parse(readFileSync(file, "utf8")).env).toEqual({ [key]: "configured-test-value" });
+      expect(env()).toEqual(Object.keys(c.env).length ? c.env : undefined);
+      if (c.signedIn) {
+        expect(JSON.parse(readFileSync(join(dir, ".claude.json"), "utf8")).oauthAccount.emailAddress).toBe(
+          "me@example.com",
+        );
+      }
+    } finally {
+      rmSync(dir, { recursive: true });
     }
-  } finally {
-    rmSync(dir, { recursive: true });
   }
 });
 
@@ -147,11 +135,7 @@ test("a terminal native Claude login falls back to proxy auth until the user sig
   }
 });
 
-test("generated service definitions propagate custom configuration and quote executable arguments", () => {
-  expect(plist()).toContain("AGENTGATE_HOME");
-  expect(plist()).toContain("AGENTGATE_PORT");
-  expect(unit()).toContain("AGENTGATE_HOME=");
-  expect(unit()).toContain("AGENTGATE_PORT=");
+test("Codex config quotes executable arguments and carries custom configuration", () => {
   const config = Bun.TOML.parse(
     codexConfig("", ["/path with space/bun", "/code/main.ts"], {
       AGENTGATE_HOME: "/custom home",
@@ -162,65 +146,16 @@ test("generated service definitions propagate custom configuration and quote exe
   expect(config.mcp_servers.agentgate.env.AGENTGATE_PORT).toBe("9876");
 });
 
-test("launchd logs are rotated with bounded archives without replacing the open inode", () => {
-  const dir = mkdtempSync(join(tmpdir(), "agentgate-log-")),
-    file = join(dir, "agentgate.log");
-  writeFileSync(file, "12345");
-  const inode = statSync(file).ino;
-  rotateLogs(dir, 1);
-  expect(readFileSync(`${file}.1`, "utf8")).toBe("12345");
-  expect(statSync(file).size).toBe(0);
-  expect(statSync(file).ino).toBe(inode);
-  rmSync(dir, { recursive: true });
-});
-
-test("service readiness retries startup and reports an unhealthy daemon", async () => {
-  let requests = 0;
-  const server = Bun.serve({
-    hostname: "127.0.0.1",
-    port: 0,
-    fetch: () => new Response("", { status: ++requests === 1 ? 503 : 200 }),
-  });
-  try {
-    await waitForService(`http://127.0.0.1:${server.port}`, 2000);
-    expect(requests).toBe(2);
-    server.reload({ fetch: () => new Response("", { status: 503 }) });
-    await expect(waitForService(`http://127.0.0.1:${server.port}`, 50)).rejects.toThrow("did not become ready");
-  } finally {
-    server.stop(true);
-  }
-});
-
-test("service readiness reports a refused connection with recovery instructions", async () => {
-  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("") });
-  const url = `http://127.0.0.1:${server.port}`;
-  server.stop(true);
-  await expect(waitForService(url, 50)).rejects.toThrow("cannot connect until the daemon is running");
-});
-
-test("setup preserves multiline values and quoted/array tables outside managed configuration", () => {
-  const source =
+test("setup keeps TOML outside its own tables: multiline values, quoted and array tables, and stray triple quotes", () => {
+  const multiline =
     'description = """\n[mcp_servers.agentgate]\nordinary text\n"""\n[model_providers."agentgate"]\nname = "replace me"\n[[plugins]]\nname = "keep me"\n';
-  const before = Bun.TOML.parse(source) as any,
-    after = Bun.TOML.parse(codexConfig(source)) as any;
-  expect(after.description).toBe(before.description);
-  expect(after.plugins).toEqual(before.plugins);
-  expect(after.model_providers.agentgate.name).toBe("agentgate");
-});
-
-test("setup ignores triple quotes in comments and single-line strings", () => {
-  const source = '# A comment mentioning """\nexample = \'"""\'\n[mcp_servers.agentgate]\ncommand = "old"\n';
-  expect((Bun.TOML.parse(codexConfig(source)) as any).example).toBe('"""');
-});
-
-test("systemd escapes executable dollar/percent signs while preserving literal environment dollars", () => {
-  const definition = unit(["/path$literal/%binary"], {
-    PATH: "/bin",
-    AGENTGATE_HOME: "/home/$literal",
-    AGENTGATE_PORT: "9876",
-  });
-  expect(definition).toContain('ExecStart="/path$$literal/%%binary"');
-  expect(definition).toContain('Environment="AGENTGATE_HOME=/home/$literal"');
+  const stray = '# A comment mentioning """\nexample = \'"""\'\n[mcp_servers.agentgate]\ncommand = "old"\n';
+  for (const source of [multiline, stray]) {
+    const before = Bun.TOML.parse(source) as any,
+      after = Bun.TOML.parse(codexConfig(source)) as any;
+    for (const key of ["description", "plugins", "example"]) expect(after[key]).toEqual(before[key]);
+    expect(after.model_providers.agentgate.name).toBe("agentgate");
+  }
 });
 
 test("binaries run from an npx/dlx/bunx cache are copied to a stable path", () => {
@@ -269,21 +204,26 @@ test("primary Codex sends its own login through agentgate and undoes cleanly", a
   rmSync(dir, { recursive: true, force: true });
 });
 
-test("setup --mcp adds only the MCP server; claudeStatus reports routing and MCP separately", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "agentgate-mcp-"));
+test("setup --mcp adds only the MCP server; toolsState reports routing and MCP separately", async () => {
+  const tools = ownTools(),
+    dir = tools.dirs.claude;
+  const claudeStatus = () => {
+    const state = toolsState(tools.dirs);
+    return { routing: state.claude, mcp: state.mcp };
+  };
   writeFileSync(join(dir, ".claude.json"), '{"mcpServers":{"other":{"command":"x"}},"keep":1}');
-  expect(claudeStatus(dir)).toEqual({ routing: false, mcp: false });
+  expect(claudeStatus()).toEqual({ routing: false, mcp: false });
   await mcp(true, dir);
   const cfg = JSON.parse(readFileSync(join(dir, ".claude.json"), "utf8"));
   expect(Object.keys(cfg.mcpServers)).toEqual(["other", "agentgate"]);
   expect(cfg.keep).toBe(1);
-  expect(claudeStatus(dir)).toEqual({ routing: false, mcp: true });
+  expect(claudeStatus()).toEqual({ routing: false, mcp: true });
   await primary(true, dir);
-  expect(claudeStatus(dir)).toEqual({ routing: true, mcp: true });
+  expect(claudeStatus()).toEqual({ routing: true, mcp: true });
   await mcp(false, dir);
-  expect(claudeStatus(dir)).toEqual({ routing: true, mcp: false });
+  expect(claudeStatus()).toEqual({ routing: true, mcp: false });
   expect(await mcp(false, dir)).toContain("No agentgate MCP server");
-  rmSync(dir, { recursive: true });
+  rmSync(tools.dir, { recursive: true });
 });
 
 test.skipIf(!!process.env.AGENTGATE_HOME)(
@@ -303,8 +243,9 @@ test.skipIf(!!process.env.AGENTGATE_HOME)(
 );
 
 test("Cursor MCP setup keeps the other servers in mcp.json", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "agentgate-cursor-mcp-")),
-    file = join(dir, "mcp.json");
+  const tools = ownTools({ cursor: true }),
+    file = tools.dirs.cursor;
+  const mcpFileEnabled = (cursor: string) => toolsState({ ...tools.dirs, cursor }).cursorMcp;
   writeFileSync(file, '{"keep":true,"mcpServers":{"grafana":{"command":"grafana"}}}\n');
   expect(mcpFileEnabled(file)).toBe(false);
   expect(await cursorMcp(true, file)).toContain("Cursor");
@@ -321,28 +262,11 @@ test("Cursor MCP setup keeps the other servers in mcp.json", async () => {
   expect(off.mcpServers.grafana.command).toBe("grafana");
   expect(off.mcpServers.agentgate).toBeUndefined();
   expect(await cursorMcp(false, file)).toContain("No agentgate MCP server");
-  expect(mcpFileEnabled(join(dir, "missing.json"))).toBe(false);
-  expect(mcpFileEnabled(join(dir, "no-cursor", "mcp.json"))).toBeUndefined(); // no Cursor on this machine
+  expect(mcpFileEnabled(join(dirname(file), "missing.json"))).toBe(false);
+  expect(mcpFileEnabled(join(tools.dir, "no-cursor", "mcp.json"))).toBeUndefined(); // no Cursor on this machine
   writeFileSync(file, '{"mcpServers":[]}\n');
   await expect(cursorMcp(true, file)).rejects.toThrow("mcpServers must be an object");
-  rmSync(dir, { recursive: true, force: true });
-});
-
-test("daemon log lines start with an ISO 8601 timestamp", () => {
-  const lines: unknown[][] = [];
-  const out = {
-    log: (...a: unknown[]) => lines.push(a),
-    info: (...a: unknown[]) => lines.push(a),
-    warn: (...a: unknown[]) => lines.push(a),
-    error: (...a: unknown[]) => lines.push(a),
-  };
-  stampLogs(out, () => new Date("2026-10-16T08:30:00.000Z"));
-  out.log("agentgate 0.21.1 n: http://127.0.0.1:7878");
-  out.error("request failed:", "x");
-  expect(lines).toEqual([
-    ["2026-10-16T08:30:00.000Z", "agentgate 0.21.1 n: http://127.0.0.1:7878"],
-    ["2026-10-16T08:30:00.000Z", "request failed:", "x"],
-  ]);
+  rmSync(tools.dir, { recursive: true, force: true });
 });
 
 /** Temporary stand-ins for ~/.claude, ~/.codex and ~/.cursor/mcp.json; Codex and Cursor exist only when asked. */
@@ -380,10 +304,6 @@ test("a new store's first service install routes the own tools once, skipping th
   );
   expect(existsSync(join(tools.dir, "cursor"))).toBe(false);
   expect(s.local("setup:routing")).toBe("on");
-  // Reinstalling the service, as an app update does, never routes again: here after the user turned it off.
-  await routeHere(s, false, tools.dirs);
-  expect(await routeByDefault(s, true, tools.dirs)).toBeUndefined();
-  expect(tools.baseUrl()).toBeUndefined();
   rmSync(tools.dir, { recursive: true });
 });
 
@@ -435,10 +355,10 @@ test("the daemon puts back an MCP server Claude Code dropped, unless the user tu
   expect(await keepMcp(s, tools.dirs)).toEqual([`Put back agentgate's MCP server in ${file}`]);
   expect(tools.claudeMcp().args.at(-1)).toBe("mcp");
   expect(JSON.parse(readFileSync(file, "utf8")).projects).toEqual({ "/code": {} });
-  expect(s.local(MCP_RESTORED)).toBeDefined();
+  expect(mcpRestoredAt.get(s)).toBeDefined();
   await mcpHere(s, false, tools.dirs);
-  expect(s.local(MCP_RESTORED)).toBeUndefined();
-  expect(mcpFileEnabled(tools.dirs.cursor)).toBe(false);
+  expect(mcpRestoredAt.get(s)).toBeUndefined();
+  expect(toolsState(tools.dirs).cursorMcp).toBe(false);
   expect(await keepMcp(s, tools.dirs)).toEqual([]);
   expect(tools.claudeMcp()).toBeUndefined();
   // Before the choice was recorded, routing being on is what counts.
@@ -463,12 +383,7 @@ test("maintenance keeps the proxy placeholder only while Claude Code has no logi
   try {
     await routeHere(s, true, tools.dirs);
     await mcpHere(s, false, tools.dirs);
-    const settings = JSON.parse(readFileSync(file, "utf8"));
-    delete settings.env.ANTHROPIC_AUTH_TOKEN;
-    writeFileSync(file, JSON.stringify(settings));
-    expect(await keepMcp(s, tools.dirs)).toEqual([`Updated agentgate's Claude proxy authentication in ${file}`]);
     expect(JSON.parse(readFileSync(file, "utf8")).env.ANTHROPIC_AUTH_TOKEN).toBe("agentgate");
-    expect(tools.claudeMcp()).toBeUndefined();
     expect(await keepMcp(s, tools.dirs)).toEqual([]);
     // Signing in, or an install 0.32.0 gave the placeholder despite a login, drops it again.
     writeFileSync(join(tools.dirs.claude, ".credentials.json"), "{}");
@@ -476,6 +391,7 @@ test("maintenance keeps the proxy placeholder only while Claude Code has no logi
     expect(JSON.parse(readFileSync(file, "utf8")).env).toEqual({
       ANTHROPIC_BASE_URL: `http://127.0.0.1:${PORT}/anthropic`,
     });
+    expect(tools.claudeMcp()).toBeUndefined();
     expect(await keepMcp(s, tools.dirs)).toEqual([]);
     await primary(false, tools.dirs.claude);
     expect(await keepMcp(s, tools.dirs)).toEqual([]);
@@ -517,7 +433,7 @@ test("after the binary or port moved, the daemon points this install's MCP entri
   const after = JSON.parse(readFileSync(tools.dirs.cursor, "utf8"));
   expect(after.mcpServers.agentgate.env).toEqual(agentEnvironment());
   expect(after.mcpServers.other.command).toBe("/other");
-  expect(s.local(MCP_RESTORED)).toBeUndefined();
+  expect(mcpRestoredAt.get(s)).toBeUndefined();
   expect(await keepMcp(s, tools.dirs)).toEqual([]);
 
   // Codex switched to another provider by hand is not taken back, even with an outdated entry.
@@ -531,7 +447,7 @@ test("after the binary or port moved, the daemon points this install's MCP entri
   rmSync(tools.dir, { recursive: true });
 });
 
-test("Antigravity gets the MCP server in agy's empty config, and once agy appears after setup", async () => {
+test("Antigravity gets the MCP server in agy's empty config, and on a machine routed before the MCP choice was recorded", async () => {
   const s = new Store(":memory:"),
     tools = ownTools({ antigravity: true }),
     file = tools.dirs.antigravity;
@@ -550,21 +466,12 @@ test("Antigravity gets the MCP server in agy's empty config, and once agy appear
   await mcpHere(s, false, tools.dirs);
   expect(antigravityRouted(file)).toBe(false);
 
-  // agy installed later makes its folder on its first run; the daemon then adds the server while MCP is on.
-  const later = ownTools();
-  await mcpHere(s, true, later.dirs);
-  expect(await keepMcp(s, later.dirs)).toEqual([]);
-  mkdirSync(dirname(later.dirs.antigravity), { recursive: true });
-  expect(await keepMcp(s, later.dirs)).toEqual([`Added agentgate's MCP server in ${later.dirs.antigravity}`]);
-  expect(antigravityRouted(later.dirs.antigravity)).toBe(true);
-  expect(await keepMcp(s, later.dirs)).toEqual([]);
-
   // A machine routed before the choice was recorded gets it too, on this version's first pass.
   const old = new Store(":memory:"),
     routed = ownTools({ antigravity: true });
   await primary(true, routed.dirs.claude);
   expect(await keepMcp(old, routed.dirs)).toEqual([`Added agentgate's MCP server in ${routed.dirs.antigravity}`]);
-  for (const t of [tools, later, routed]) rmSync(t.dir, { recursive: true });
+  for (const t of [tools, routed]) rmSync(t.dir, { recursive: true });
 });
 
 test("T3 Code's Antigravity provider instances get MCP config alongside ~/.gemini/config and stay synced", async () => {
@@ -579,21 +486,21 @@ test("T3 Code's Antigravity provider instances get MCP config alongside ~/.gemin
   const dirs = { ...tools.dirs, t3Antigravity };
 
   try {
-    expect(antigravityMcpEnabled(dirs.antigravity, t3Antigravity)).toBe(false);
+    expect(toolsState(dirs).antigravityMcp).toBe(false);
     await routeHere(s, true, dirs);
     expect(antigravityRouted(dirs.antigravity)).toBe(true);
     expect(antigravityRouted(inst1)).toBe(true);
-    expect(antigravityMcpEnabled(dirs.antigravity, t3Antigravity)).toBe(true);
+    expect(toolsState(dirs).antigravityMcp).toBe(true);
 
     // A second T3 Antigravity instance added later shows as missing until keepMcp adds it.
     mkdirSync(dirname(inst2), { recursive: true });
     writeFileSync(inst2, '{"mcpServers":{"other":{"command":"other"}}}\n');
-    expect(antigravityMcpEnabled(dirs.antigravity, t3Antigravity)).toBe(false);
+    expect(toolsState(dirs).antigravityMcp).toBe(false);
     expect(await keepMcp(s, dirs)).toEqual([`Added agentgate's MCP server in ${inst2}`]);
     const inst2Cfg = JSON.parse(readFileSync(inst2, "utf8"));
     expect(inst2Cfg.mcpServers.other.command).toBe("other");
     expect(inst2Cfg.mcpServers.agentgate.env).toEqual(agentEnvironment());
-    expect(antigravityMcpEnabled(dirs.antigravity, t3Antigravity)).toBe(true);
+    expect(toolsState(dirs).antigravityMcp).toBe(true);
 
     // Turning MCP off removes agentgate from all Antigravity configs without touching other servers.
     await mcpHere(s, false, dirs);
@@ -601,7 +508,7 @@ test("T3 Code's Antigravity provider instances get MCP config alongside ~/.gemin
     expect(antigravityRouted(inst1)).toBe(false);
     expect(antigravityRouted(inst2)).toBe(false);
     expect(JSON.parse(readFileSync(inst2, "utf8")).mcpServers.other.command).toBe("other");
-    expect(antigravityMcpEnabled(dirs.antigravity, t3Antigravity)).toBe(false);
+    expect(toolsState(dirs).antigravityMcp).toBe(false);
   } finally {
     s.close();
     rmSync(tools.dir, { recursive: true, force: true });

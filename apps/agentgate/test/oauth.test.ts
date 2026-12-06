@@ -1,10 +1,14 @@
 import { McpServer, WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/server";
-import { afterAll, expect, test } from "bun:test";
+import { afterAll, afterEach, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { connect, needsLogin, serverHealth } from "../src/mcp/gateway.ts";
 import { finishLogin, refreshMcp, startLogin, tickMcp } from "../src/mcp/oauth.ts";
 import { newInstance, parseHeaders } from "../src/mcp/templates.ts";
 import { Store } from "../src/store.ts";
+import { cleanup, testDaemon } from "./fixtures/daemon.ts";
+import { addPeer, copyRecords } from "./fixtures/store.ts";
+
+afterEach(cleanup);
 
 // A fake hosted MCP server behind MCP OAuth: discovery, dynamic registration, PKCE, rotating refresh tokens.
 const challenges = new Map<string, string>();
@@ -269,8 +273,8 @@ test("MCP refresh uses holder coordination and concurrent callers rotate once", 
   );
   const remote = new Store(":memory:");
   remote.setLocal("node", "remote");
-  for (const r of holder.changePage(0).records) remote.merge(r);
-  remote.db.run("insert into peers values ('holder', 'http://127.0.0.1:1', 'fake', 0, ?)", [remote.now()]);
+  copyRecords(holder, remote);
+  addPeer(remote, "holder", "http://127.0.0.1:1", "fake", remote.now());
   const first = holder.get("mcpCredential", "fake")!.tokens!.access_token;
   await expect(refreshMcp(remote, "fake", true)).rejects.toThrow("holder");
   expect(remote.get("mcpCredential", "fake")?.tokens?.access_token).toBe(first);
@@ -332,21 +336,12 @@ test("expired MCP OAuth state is refused before token exchange", async () => {
 });
 
 test("tailnet OAuth callback completes with one-time state without an admin bearer token", async () => {
-  const { app, makeCtx } = await import("../src/daemon.ts");
-  const s = new Store(":memory:");
-  s.setLocal("node", "tailnet");
-  s.setLocal("adminToken", "admin-token");
+  const { s, handler } = testDaemon({ node: "tailnet" });
   s.put("mcp", "fake", newInstance({ id: "fake", url: `http://127.0.0.1:${server.port}/mcp` }));
-  const ctx = makeCtx(s);
-  try {
-    const url = await startLogin(s, "fake", "http://127.0.0.1:7878/oauth/callback");
-    const response = await fetch(url!, { redirect: "manual" });
-    const result = await app(ctx).fetch(new Request(response.headers.get("location")!), { listener: "tailnet" });
-    expect(result.status).toBe(200);
-    expect(s.get("mcpCredential", "fake")?.tokens?.access_token).toBeDefined();
-    expect(await result.text()).toContain("Logged in");
-  } finally {
-    await ctx.gateway.close();
-    s.close();
-  }
+  const url = await startLogin(s, "fake", "http://127.0.0.1:7878/oauth/callback");
+  const response = await fetch(url!, { redirect: "manual" });
+  const result = await handler.fetch(new Request(response.headers.get("location")!), { listener: "tailnet" });
+  expect(result.status).toBe(200);
+  expect(s.get("mcpCredential", "fake")?.tokens?.access_token).toBeDefined();
+  expect(await result.text()).toContain("Logged in");
 });

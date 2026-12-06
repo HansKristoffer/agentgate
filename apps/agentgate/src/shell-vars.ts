@@ -3,9 +3,10 @@ import { homedir, userInfo } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { SHELL_VAR_NAME, type ShellVars } from "@agentgate/protocol";
 import { z } from "zod";
-import { atomicWrite } from "./files.ts";
+import { atomicWrite, readText } from "./files.ts";
 import { defineLocal } from "./local-state.ts";
 import { UserError } from "./ops/registry.ts";
+import { editClaudeEnv } from "./setup.ts";
 import { liveOnly, requireNodeProtocol, type Store } from "./store.ts";
 
 /**
@@ -21,8 +22,8 @@ import { liveOnly, requireNodeProtocol, type Store } from "./store.ts";
  * service and the agent sessions it starts inherit.
  */
 
-/** The node protocol that understands `shellVar` records (see NODE_PROTOCOL in remote.ts). */
-export const SHELL_VARS_PROTOCOL = 14;
+/** The node protocol that understands `shellVar` records (see NODE_PROTOCOL in store.ts). */
+const SHELL_VARS_PROTOCOL = 14;
 
 /** Names the system, the shells or agentgate set: sharing one would break the machines that read it. */
 const RESERVED = new Set([
@@ -77,7 +78,7 @@ export const host = {
 };
 
 /** The file of `export` lines, in the agentgate home whose store it is written from. */
-export const shellEnvFile = (s: Store) => join(dirname(s.db.filename), "shell-env.sh");
+const shellEnvFile = (s: Store) => join(dirname(s.db.filename), "shell-env.sh");
 
 const quote = (v: string) => `'${v.replaceAll("'", `'\\''`)}'`;
 
@@ -89,16 +90,9 @@ const exportLine = (name: string, value: string) =>
   FLAG_LISTS.has(name) && value.trim()
     ? `case " \${${name}-} " in *${quote(` ${value} `)}*) ;; *) export ${name}="\${${name}:+\$${name} }"${quote(value)} ;; esac`
     : `export ${name}=${quote(value)}`;
-const read = (path: string) => {
-  try {
-    return readFileSync(path, "utf8");
-  } catch {
-    return undefined;
-  }
-};
 
 /** Every variable's name, the machine that last set it and when. Never the values. */
-export function listShellVars(s: Store): ShellVars["vars"] {
+function listShellVars(s: Store): ShellVars["vars"] {
   return s
     .list("shellVar")
     .map((v) => {
@@ -169,7 +163,7 @@ export function shellEnvText(s: Store, file = shellEnvFile(s)) {
 /** Brings the file up to date. Returns whether it changed. */
 export function writeShellEnv(s: Store, file = shellEnvFile(s)) {
   const text = shellEnvText(s, file);
-  if (read(file) === text) return false;
+  if (readText(file) === text) return false;
   atomicWrite(file, text);
   return true;
 }
@@ -209,7 +203,7 @@ function bashEnvState(file: string): "on" | "off" | "taken" | undefined {
   }
   let on = false;
   for (const name of names) {
-    const line = read(join(dir, name))
+    const line = readText(join(dir, name))
       ?.split("\n")
       .find((l) => /^\s*BASH_ENV\s*=/.test(l));
     if (!line) continue;
@@ -220,7 +214,7 @@ function bashEnvState(file: string): "on" | "off" | "taken" | undefined {
 }
 
 /** Node-local: set by `env setup --undo`, so the daemon stops hooking this machine's shells by itself. */
-const OFF = "shellVars:off";
+const offLocal = defineLocal("shellVars:off", z.string());
 /** User services whose agent sessions run commands with bash -c, and so need BASH_ENV. */
 const AGENT_SERVICES = ["t3code"];
 const staleLocal = defineLocal("shellVars:restart", z.array(z.string()), { topic: "status" });
@@ -245,13 +239,13 @@ export function noteStaleServices(s: Store, file = shellEnvFile(s)) {
 /** The daemon's, at start and on every change: once there is a variable, hooks this machine's shells, unless the user
  * took them out here. Setting a variable is the ask; until then no startup file is touched. */
 export function autoSetupShell(s: Store, file = shellEnvFile(s)) {
-  if (!s.list("shellVar").length || s.local(OFF)) return;
+  if (!s.list("shellVar").length || offLocal.get(s)) return;
   return setupShell(s, false, file);
 }
 
 /** The variables' names and how this machine's shells read them, for `/status` and `env ls`. */
 export function shellVarsStatus(s: Store, file = shellEnvFile(s)): ShellVars {
-  const hooks = hookPaths().map((path) => ({ path, on: !!read(path)?.includes(BEGIN) }));
+  const hooks = hookPaths().map((path) => ({ path, on: !!readText(path)?.includes(BEGIN) }));
   const bashEnv = bashEnvState(file);
   return {
     vars: listShellVars(s),
@@ -260,7 +254,7 @@ export function shellVarsStatus(s: Store, file = shellEnvFile(s)): ShellVars {
       hooks,
       ...(bashEnv && { bashEnv }),
       ...(staleLocal.get(s) && { restart: staleLocal.get(s) }),
-      ...(s.local(OFF) && { off: true }),
+      ...(offLocal.get(s) && { off: true }),
     },
   };
 }
@@ -272,31 +266,24 @@ function claudeBashEnv(undo: boolean, file: string, changes: string[], notes: st
   for (const dir of [join(host.home, ".claude"), join(dirname(file), "claude")]) {
     if (!existsSync(dir)) continue;
     const path = join(dir, "settings.json");
-    let settings: Record<string, unknown>;
+    let change: string | undefined;
     try {
-      settings = z.record(z.string(), z.unknown()).parse(JSON.parse(read(path) ?? "{}"));
+      editClaudeEnv(dir, (env) => {
+        if (undo && env.BASH_ENV === file) {
+          delete env.BASH_ENV;
+          change = `${path} no longer sets BASH_ENV`;
+        } else if (!undo && env.BASH_ENV === undefined) {
+          env.BASH_ENV = file;
+          change = `${path} sets BASH_ENV for Claude Code's commands`;
+        } else if (!undo && env.BASH_ENV !== file) {
+          notes.push(`${path} already sets BASH_ENV, so agentgate left it alone.`);
+        }
+        return !!change;
+      });
     } catch {
       if (!undo) notes.push(`${path} is not a JSON object, so Claude Code there was left without BASH_ENV.`);
-      continue;
     }
-    const env = z
-      .record(z.string(), z.unknown())
-      .catch({})
-      .parse(settings.env ?? {});
-    if (undo) {
-      if (env.BASH_ENV !== file) continue;
-      delete env.BASH_ENV;
-      if (Object.keys(env).length) settings.env = env;
-      else delete settings.env;
-      changes.push(`${path} no longer sets BASH_ENV`);
-    } else if (env.BASH_ENV === undefined) {
-      settings.env = { ...env, BASH_ENV: file };
-      changes.push(`${path} sets BASH_ENV for Claude Code's commands`);
-    } else {
-      if (env.BASH_ENV !== file) notes.push(`${path} already sets BASH_ENV, so agentgate left it alone.`);
-      continue;
-    }
-    atomicWrite(path, `${JSON.stringify(settings, null, 2)}\n`);
+    if (change) changes.push(change);
   }
 }
 
@@ -311,7 +298,7 @@ export function setupShell(s: Store, undo = false, file = shellEnvFile(s)) {
   if (!undo) writeShellEnv(s, file);
 
   for (const path of undo ? ALL_HOOKS.map((name) => join(host.home, name)) : hookPaths()) {
-    const text = read(path);
+    const text = readText(path);
     if (undo) {
       if (!text?.includes(BEGIN)) continue;
       const rest = text.replace(BLOCK, "");
@@ -343,7 +330,7 @@ export function setupShell(s: Store, undo = false, file = shellEnvFile(s)) {
       .find((l) => l.startsWith("BASH_ENV="))
       ?.slice("BASH_ENV=".length);
     if (undo) {
-      if (read(conf)?.includes(bashEnvLine(file))) {
+      if (readText(conf)?.includes(bashEnvLine(file))) {
         rmSync(conf, { force: true });
         if (current === file) host.systemctl(["unset-environment", "BASH_ENV"]);
         changes.push(`${conf} no longer sets BASH_ENV`);
@@ -372,6 +359,6 @@ export function setupShell(s: Store, undo = false, file = shellEnvFile(s)) {
     );
   }
   if (!undo && changes.length) notes.push("Terminals opened from now on have the variables.");
-  s.setLocal(OFF, undo ? "1" : undefined);
+  offLocal.set(s, undefined, undo ? "1" : undefined);
   return { changes, notes };
 }

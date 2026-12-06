@@ -5,13 +5,12 @@ import type { Connection, LocalClaudeLogin, LoginStart, Provider } from "@agentg
 import { control, openExternal } from "../api.ts";
 import type { Perform } from "../types.ts";
 import { field, providerName } from "../views/utils.ts";
-import { useGeneration } from "../features/proxy/useGeneration.ts";
-import { Field, Modal } from "./ui.tsx";
+import { Field, Modal, useMounted } from "./ui.tsx";
 
 /** Claude Code's official login owns the tokens; the app only opens its page and forwards a fallback code. */
 export function useClaudeCodeLogin(connection: Connection, perform: Perform, status?: LocalClaudeLogin) {
   const [url, setUrl] = useState<string>();
-  const capture = useGeneration(connection);
+  const mounted = useMounted();
   const pending = useRef<Connection | undefined>(undefined);
   const cancel = async () => {
     const previous = pending.current;
@@ -32,9 +31,8 @@ export function useClaudeCodeLogin(connection: Connection, perform: Perform, sta
   }, [status]);
   const start = () =>
     perform(async () => {
-      const current = capture();
       const result = await control(connection, "accounts claude-code login", {});
-      if (!current()) {
+      if (!mounted()) {
         await control(connection, "accounts claude-code cancel", {});
         return;
       }
@@ -59,9 +57,8 @@ export function useClaudeCodeLogin(connection: Connection, perform: Perform, sta
           e.preventDefault();
           const code = field(new FormData(e.currentTarget), "code");
           void perform(async () => {
-            const current = capture();
             await control(connection, "accounts claude-code finish", { code });
-            if (current()) {
+            if (mounted()) {
               pending.current = undefined;
               setUrl(undefined);
             }
@@ -86,9 +83,9 @@ export function useClaudeCodeLogin(connection: Connection, perform: Perform, sta
 
 /** The browser sign-in for an account: `start` opens the login page, `dialog` takes the pasted code,
  * or for Cursor waits until the browser sign-in finishes. */
-export function useAccountLogin(connection: Connection, perform: Perform, done?: () => void) {
+export function useAccountLogin(connection: Connection, perform: Perform) {
   const [login, setLogin] = useState<LoginStart>();
-  const capture = useGeneration(connection);
+  // Bumped by each start, a closed dialog and unmounting, which drops what an older attempt finishes.
   const attempt = useRef(0);
   const pending = useRef<{ connection: Connection; state: string } | undefined>(undefined);
   const cancel = async () => {
@@ -108,9 +105,8 @@ export function useAccountLogin(connection: Connection, perform: Perform, done?:
   // This runs outside `perform`, which would hold the app's action lock for the whole sign-in.
   useEffect(() => {
     if (login?.provider !== "cursor") return;
-    const current = capture(),
-      generation = attempt.current,
-      live = () => current() && generation === attempt.current;
+    const generation = attempt.current,
+      live = () => generation === attempt.current;
     void (async () => {
       try {
         let id: string | undefined;
@@ -121,7 +117,6 @@ export function useAccountLogin(connection: Connection, perform: Perform, done?:
         if (!id || !live()) return;
         pending.current = undefined;
         setLogin(undefined);
-        done?.();
         await perform(async () => {}, "Account added");
       } catch (e) {
         if (live()) {
@@ -134,15 +129,14 @@ export function useAccountLogin(connection: Connection, perform: Perform, done?:
   /** `email` pre-selects that account on the provider's login page. */
   const start = (provider: Provider, label: string, email?: string) =>
     perform(async () => {
-      const current = capture(),
-        generation = ++attempt.current;
+      const generation = ++attempt.current;
       await cancel();
       const result = await control(connection, "accounts login start", {
         provider,
         label: label || undefined,
         email,
       });
-      if (!current() || generation !== attempt.current) {
+      if (generation !== attempt.current) {
         await control(connection, "accounts login cancel", { state: result.state }).catch(() => {});
         return;
       }
@@ -174,13 +168,11 @@ export function useAccountLogin(connection: Connection, perform: Perform, done?:
             e.preventDefault();
             const f = new FormData(e.currentTarget);
             void perform(async () => {
-              const current = capture(),
-                generation = attempt.current;
+              const generation = attempt.current;
               await control(connection, "accounts login finish", { state: login.state, code: field(f, "code") });
-              if (!current() || generation !== attempt.current) return;
+              if (generation !== attempt.current) return;
               pending.current = undefined;
               setLogin(undefined);
-              done?.();
             }, "Account added");
           }}
         >

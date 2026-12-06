@@ -12,12 +12,12 @@ import {
   Field,
   Modal,
   Panel,
+  ProblemBadge,
   ProviderIcon,
   HeaderActions,
   RowMenu,
   Segmented,
   usePending,
-  type BadgeTone,
 } from "../components/ui.tsx";
 import type { ViewProps } from "../types.ts";
 import {
@@ -34,12 +34,6 @@ import { accountProblem, accountState } from "@agentgate/protocol/attention";
 import { AccountQuota, QuotaNotes } from "../features/proxy/AccountQuota.tsx";
 import { AccountPolicy } from "../features/proxy/AccountPolicy.tsx";
 import { field, providerName, providerOptions, toolName, confirmDelete, planName } from "./utils.ts";
-
-function problemTone(p?: string): BadgeTone {
-  if (p === "Refresh failed") return "danger";
-  if (p === "Disabled") return "default";
-  return "warning";
-}
 
 /** What a provider's sessions use: Automatic, or the pinned account while it has room. With Claude Desktop on this Mac,
  * pinning an account also moves Desktop to it; Automatic leaves Desktop where it is, since every switch restarts it. */
@@ -279,7 +273,7 @@ export function Accounts({ data, connection, perform, local, desktop }: ViewProp
                     {app?.mode === "signed-in" && app.current?.accountId === a.account.id && (
                       <Badge good>In Claude Desktop</Badge>
                     )}
-                    {problem(a) && <Badge tone={problemTone(problem(a))}>{problem(a)}</Badge>}
+                    {problem(a) && <ProblemBadge problem={problem(a)!} />}
                     {unsaved?.accountId === a.account.id && (
                       <Button size="sm" variant="tertiary" onPress={() => void act.save()}>
                         Save login
@@ -288,7 +282,7 @@ export function Accounts({ data, connection, perform, local, desktop }: ViewProp
                     <AccountQuota
                       account={a}
                       refreshing={pending.has(`quota:${a.account.id}`)}
-                      onRefresh={data.daemon?.providers[provider].quota ? () => refreshUsage(a.account.id) : undefined}
+                      onRefresh={data.daemon.providers[provider].quota ? () => refreshUsage(a.account.id) : undefined}
                     />
                     {localLoginFor(a) && claudeCodeSignIn}
                     {needsLogin(a) && (
@@ -316,7 +310,7 @@ export function Accounts({ data, connection, perform, local, desktop }: ViewProp
                       items={[
                         { label: "Edit", onAction: () => setEdit(a) },
                         // Verify, model discovery, login refresh, backoff reset and probes live in `agentgate accounts`.
-                        !!data.daemon?.providers[provider].quota && {
+                        !!data.daemon.providers[provider].quota && {
                           label: "Refresh usage",
                           onAction: () => refreshUsage(a.account.id),
                         },
@@ -346,13 +340,9 @@ export function Accounts({ data, connection, perform, local, desktop }: ViewProp
                         {
                           label: "Delete",
                           danger: true,
-                          onAction: async () => {
-                            if (await confirmDelete(a.account.label))
-                              void perform(
-                                () => control(connection, "accounts rm", { id: a.account.id }),
-                                "Account deleted",
-                              );
-                          },
+                          onAction: confirmDelete(a.account.label, () =>
+                            perform(() => control(connection, "accounts rm", { id: a.account.id }), "Account deleted"),
+                          ),
                         },
                       ]}
                     />
@@ -365,7 +355,7 @@ export function Accounts({ data, connection, perform, local, desktop }: ViewProp
             app &&
             desktopOnly.map((l) => (
               <div className="item" key={l.accountUuid}>
-                <div className="provider-icon claude">✳</div>
+                <ProviderIcon provider="claude" />
                 <div className="grow">
                   <strong>{nameOf(l)}</strong>
                   <small>
@@ -388,7 +378,7 @@ export function Accounts({ data, connection, perform, local, desktop }: ViewProp
             ))}
           {provider === "claude" && unsaved && !unsaved.accountId && (
             <div className="item">
-              <div className="provider-icon claude">✳</div>
+              <ProviderIcon provider="claude" />
               <div className="grow">
                 <strong>{nameOf(unsaved)}</strong>
                 <small>Not in Agentgate yet. Add it to switch back to it later and use it in Claude Code.</small>

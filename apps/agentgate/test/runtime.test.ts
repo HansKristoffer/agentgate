@@ -1,11 +1,19 @@
 import { expect, test } from "bun:test";
 import { retryAfterMs } from "../src/llm/policy.ts";
-import { BodyTooLarge, fetchHeaders, readBody, serialTask, streamBody } from "../src/runtime.ts";
+import {
+  BodyTooLarge,
+  OutputTooLarge,
+  fetchHeaders,
+  outputLine,
+  readBody,
+  runProcess,
+  serialTask,
+  streamBody,
+} from "../src/runtime.ts";
 
-test("Retry-After remains finite and is not shortened below the upstream minimum", () => {
-  for (const value of ["NaN", "-5", "garbage", "Infinity"])
-    expect(retryAfterMs(new Headers({ "retry-after": value }))).toBeGreaterThanOrEqual(0);
-  expect(retryAfterMs(new Headers({ "retry-after": "99999999999" }))).toBe(99999999999000);
+test("a missing or unreadable Retry-After waits two seconds, and a readable one is kept", () => {
+  for (const value of [undefined, "garbage"])
+    expect(retryAfterMs(new Headers(value === undefined ? {} : { "retry-after": value }))).toBe(2000);
   expect(retryAfterMs(new Headers({ "retry-after": "0" }))).toBe(0);
 });
 
@@ -51,10 +59,7 @@ test("aborted and oversized request bodies cancel and release their readers", as
 test("missing response headers meet a deadline", async () => {
   const upstream = Bun.serve({
     port: 0,
-    fetch: async () => {
-      await Bun.sleep(200);
-      return new Response("late");
-    },
+    fetch: () => new Promise<Response>(() => {}),
   });
   try {
     await expect(fetchHeaders(`http://127.0.0.1:${upstream.port}`, {}, 10)).rejects.toThrow("timeout");
@@ -70,7 +75,7 @@ test("background task invocations coalesce without overlapping work", async () =
   const task = serialTask(async () => {
     max = Math.max(max, ++active);
     runs++;
-    await Bun.sleep(5);
+    await Promise.resolve();
     active--;
   });
   await Promise.all(Array.from({ length: 10 }, () => task()));
@@ -94,4 +99,43 @@ test("a background task call that arrives while the last run is finishing is not
     await late;
     expect(runs).toBe(2);
   }
+});
+
+test("child processes meet their output cap, deadline and abort, even when a grandchild holds the pipes", async () => {
+  const bun = (code: string) => [process.execPath, "-e", code];
+  // Exits 0 at once while a child that left its process group keeps stdout and stderr open for three seconds.
+  const orphan = ["perl", "-MPOSIX", "-e", "exit 0 if fork; POSIX::setsid(); sleep 3"];
+  await expect(
+    runProcess(bun("console.log('x'.repeat(10000))"), { timeoutMs: 5000, maxOutput: 100, detached: true }),
+  ).rejects.toBeInstanceOf(OutputTooLarge);
+
+  let started = Date.now();
+  expect(await runProcess(bun("setInterval(() => {}, 1000)"), { timeoutMs: 50, detached: true })).toMatchObject({
+    ok: false,
+    timedOut: true,
+  });
+  expect(Date.now() - started).toBeLessThan(1000);
+
+  started = Date.now();
+  expect(await runProcess(orphan, { timeoutMs: 100, detached: true })).toMatchObject({ ok: false, timedOut: true });
+  expect(Date.now() - started).toBeLessThan(2500);
+
+  const reason = new Error("stopping");
+  await expect(runProcess(orphan, { timeoutMs: 5000, signal: AbortSignal.abort(reason) })).rejects.toBe(reason);
+  const stop = new AbortController();
+  setTimeout(() => stop.abort(reason), 50);
+  await expect(runProcess(orphan, { timeoutMs: 5000, detached: true, signal: stop.signal })).rejects.toBe(reason);
+
+  const good = await runProcess(bun("console.log(await Bun.stdin.text())"), { timeoutMs: 5000, input: "[]" });
+  expect(good).toMatchObject({ ok: true, code: 0, timedOut: false });
+  expect(JSON.parse(good.out)).toEqual([]);
+  // Two waits of a second each for pipes a grandchild holds, on a busy CI machine.
+}, 15_000);
+
+test("a command's output line loses colors, tokens and URL credentials, and is capped", () => {
+  const printed = "progress\n\x1b[31mfatal: unable to access 'https://me:ghp_abc123@github.com/o/r/'\x1b[0m\n\n";
+  expect(outputLine(printed)).toBe("fatal: unable to access 'https://github.com/o/r/'");
+  expect(outputLine("token github_pat_XYZ leaked")).toBe("token [redacted] leaked");
+  expect(outputLine("a\nb\nc", { lines: 2 })).toBe("b; c");
+  expect(outputLine("x".repeat(500))).toHaveLength(300);
 });

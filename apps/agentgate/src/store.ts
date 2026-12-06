@@ -13,7 +13,6 @@ import {
   type Topic,
 } from "@agentgate/protocol";
 import { getErrorMessage, isRecord, nonEmpty, typedKeys } from "hanzio";
-export { SKILL_ID, safePath } from "@agentgate/protocol";
 import { OAuthClientInformationSchema, OAuthTokensSchema } from "@modelcontextprotocol/core";
 import { Database } from "bun:sqlite";
 import { chmodSync, existsSync, mkdirSync, statfsSync } from "node:fs";
@@ -21,6 +20,7 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { z } from "zod";
 import { defineLocal } from "./local-state.ts";
+import { sha256Hex } from "./runtime.ts";
 
 /** Running from a git checkout keeps state in its gitignored `.agentgate` on a port derived from its path,
  * so dev daemons, tests and agents never touch the live install. Compiled binaries have no checkout.
@@ -64,16 +64,33 @@ export function sqliteDetail(e: unknown, file: string) {
   return `${getErrorMessage(e)} (${code}; ${free(dirname(file))}, ${free(tmpdir())})`;
 }
 
-/** `sync` for a timer: the daemon exits on an uncaught exception, so a locked or full database must not escape it. */
-export const timerSync = (s: Store, label: string, sync: () => void) => () => {
-  try {
-    sync();
-  } catch (e) {
-    console.error(
-      `${label}: sync failed: ${sqliteDetail(e, s.db.filename) ?? (e instanceof Error ? e.name : "failed")}`,
-    );
-  }
-};
+/** `sync` after each of `delays`, the series restarted by every `soon()`: events prompt bounded retries, and a periodic
+ * pass repairs what they miss. The daemon exits on an uncaught exception, so a locked or full database is logged by
+ * name instead of escaping the timer. */
+export function syncSoon(s: Store, label: string, sync: () => void, delays: number[]) {
+  let timers: ReturnType<typeof setTimeout>[] = [];
+  const run = () => {
+    try {
+      sync();
+    } catch (e) {
+      console.error(
+        `${label}: sync failed: ${sqliteDetail(e, s.db.filename) ?? (e instanceof Error ? e.name : "failed")}`,
+      );
+    }
+  };
+  const close = () => timers.forEach(clearTimeout);
+  return {
+    soon() {
+      close();
+      timers = delays.map((ms) => {
+        const t = setTimeout(run, ms);
+        t.unref?.();
+        return t;
+      });
+    },
+    close,
+  };
+}
 
 const id = z.string().min(1).max(512);
 const timestamp = z.number().int().nonnegative();
@@ -186,11 +203,66 @@ export const schemas = {
   }),
 };
 
-/** Record kinds the software factory wrote before it was removed. Older peers and backups may still carry them: sync
- * and import skip them, and a store drops its own when it opens. */
+/** Record kinds the software factory wrote before it was removed. The relay and older backups may still carry them:
+ * relay reads and backup imports skip them, and a store drops its own when it opens (RETIRED). */
 const RETIRED_KINDS = ["secret", "factoryFolder"];
 export const isRetired = (record: unknown) =>
   isRecord(record) && typeof record.kind === "string" && RETIRED_KINDS.includes(record.kind);
+const factorySkill = (r: { kind: string; data: unknown }) =>
+  r.kind === "skill" && isRecord(r.data) && typeof r.data.source === "string" && r.data.source.startsWith("factory:");
+
+/** Every table and index, created on open when missing. Only `records` syncs; the rest is node-local. */
+const SCHEMA = [
+  `create table if not exists records (
+    kind text not null, id text not null, rev integer not null, node text not null,
+    updated_at integer not null, deleted integer not null default 0, data text not null,
+    seq integer not null, primary key (kind, id))`,
+  "create index if not exists records_seq on records(seq)",
+  "create table if not exists local_seq (value integer not null)",
+  "create table if not exists peers (node text primary key, url text, token text, cursor integer default 0, last_seen integer)",
+  // Hourly token totals per model, node-local and never trimmed: a year is a few thousand rows.
+  "create table if not exists token_usage (hour integer not null, provider text not null, model text not null, input integer not null, output integer not null, cache_read integer not null, cache_write integer not null, primary key (hour, provider, model))",
+  // Cursor's own usage history per account, replaced window by window when it is read again (llm/cursor.ts).
+  "create table if not exists cursor_tokens (account text not null, hour integer not null, model text not null, input integer not null, output integer not null, cache_read integer not null, cache_write integer not null, primary key (account, hour, model))",
+  // Antigravity's usage per conversation file, replaced whenever the file changes (llm/token-history.ts).
+  "create table if not exists antigravity_tokens (file text not null, hour integer not null, model text not null, input integer not null, output integer not null, cache_read integer not null, cache_write integer not null, primary key (file, hour, model))",
+  // The rows of every `tokens` record, an index for reads that the records refill (llm/telemetry.ts).
+  "create table if not exists token_records (record text not null, node text not null, hour integer not null, provider text not null, model text not null, account text not null, input integer not null, output integer not null, cache_read integer not null, cache_write integer not null, primary key (hour, record, provider, model, account)) without rowid",
+  "create index if not exists token_records_record on token_records(record)",
+  // Cursor's few rows are read apart from the rest, to count each account's hour once.
+  "create index if not exists token_records_cursor on token_records(hour) where provider = 'cursor'",
+  // Node-local settings that are never synced (node name, admin token, pairing code, active account).
+  "create table if not exists local (key text primary key, value text)",
+  // Thread handoff jobs this node drives or receives (handoff/jobs.ts).
+  "create table if not exists handoffs (id text not null, role text not null, thread text not null, target text not null, step text not null, state text not null, error text, created_at integer not null, updated_at integer not null, primary key (role, id))",
+  // Proxied requests and their attempts, trimmed by `logRetention` (llm/telemetry.ts).
+  "create table if not exists proxy_requests (seq integer primary key autoincrement, id text unique not null, at integer not null, provider text not null, account text not null, model text not null, outcome text not null, failure text, bytes integer not null, data text not null)",
+  "create table if not exists proxy_attempts (id text primary key, request_id text not null, number integer not null, bytes integer not null, data text not null)",
+  "create index if not exists proxy_requests_time on proxy_requests(at)",
+  "create index if not exists proxy_attempts_request on proxy_attempts(request_id)",
+  // The relay's read counters per group, and at most one unacknowledged chunk per group: its exact request body,
+  // resent byte for byte (relay.ts).
+  "create table if not exists relay_counters (grp text not null, generation text not null, node text not null, key text not null, counter integer not null, primary key (grp, generation, node, key))",
+  "create table if not exists relay_pending (grp text primary key, generation text not null, checkpoint integer not null, body text not null)",
+];
+
+/** What older versions kept, dropped on every open. Idempotent and not a migration, so an older agentgate still opens
+ * the store. An entry can go once every install has run it. */
+const RETIRED = [
+  "drop table if exists request_log",
+  ...["factory_items", "factory_runs", "factory_events", "factory_writebacks", "session_usage"].map(
+    (table) => `drop table if exists ${table}`,
+  ),
+  `delete from records where kind in (${RETIRED_KINDS.map((k) => `'${k}'`).join(", ")})`,
+  "delete from local where key in ('factoryFolder', 't3:knownRepos', 'tokens:antigravityPublished') or key like 'factory:%'",
+];
+
+/** Sync features this daemon understands. Every supported node runs 12 or later, so only the later ones are gated:
+ * 13 every Infisical CLI profile in the `infisical` login (logins.ts), 14 `shellVar` records (shell-vars.ts), 15 the
+ * `vercel` and `gcloud` logins (logins.ts), `setupScript` on project records (t3-scripts.ts), 16 held logins: the
+ * `vercel` login with its refresh token and holder, and `login` refresh requests (credentials.ts), 17 Codex sessions in
+ * thread handoffs (handoff/session.ts). A feature waits until every node reports its protocol. Never reuse a number. */
+export const NODE_PROTOCOL = 17;
 
 /** The nodes whose daemon does not advertise `protocol` yet, the gate before writing a field or record kind they would
  * drop or stall on. A node record without one comes from a daemon older than protocols. */
@@ -199,6 +271,13 @@ export function nodesBelow(s: Store, protocol: number) {
     .list("node")
     .filter((n) => (n.protocol ?? 0) < protocol)
     .map((n) => n.id);
+}
+
+/** GitHub owner/repo names are case-insensitive: a clone of `geysier/Gey-Mono` is the stored `Geysier/gey-mono`. */
+export function canonicalProject(s: Store, project: string): string {
+  if (project === "*" || s.get("project", project)) return project;
+  const lower = project.toLowerCase();
+  return s.list("project").find((p) => p.id.toLowerCase() === lower)?.id ?? project;
 }
 
 /** Throws "Update agentgate on <nodes> first: older versions <what>" while any node is below `protocol`. */
@@ -217,7 +296,7 @@ export type Credential = Stored<Data<"credential">>;
 export type Usage = Stored<Data<"usage">>;
 export type McpInstance = Stored<Data<"mcp">>;
 export type Project = Stored<Data<"project">>;
-export type Settings = Stored<Data<"setting">>;
+type Settings = Stored<Data<"setting">>;
 export type McpCredential = Stored<Data<"mcpCredential">>;
 export type Skill = Stored<Data<"skill">>;
 /** What `get` and `list` return. Later reads share the value, so it is read-only: copy it before changing it. */
@@ -230,7 +309,7 @@ export type Stored<T> = T extends readonly (infer U)[]
  * and the JSON it is sent as. */
 export const sent = <T>(value: Stored<T>) => value as T;
 
-export const recordSchema = z.object({
+const recordSchema = z.object({
   kind: z.enum(nonEmpty(typedKeys(schemas))),
   id,
   rev: z.number().int().nonnegative(),
@@ -288,43 +367,14 @@ export class Store {
     if (path !== ":memory:") chmodSync(path, 0o600);
     this.db.run("pragma journal_mode = wal");
     this.db.run("pragma busy_timeout = 5000");
-    this.db.run(`create table if not exists records (
-      kind text not null, id text not null, rev integer not null, node text not null,
-      updated_at integer not null, deleted integer not null default 0, data text not null,
-      seq integer not null, primary key (kind, id))`);
-    this.db.run("create index if not exists records_seq on records(seq)");
-    this.db.run("create table if not exists local_seq (value integer not null)");
-    this.db
-      .transaction(() => {
-        if (!this.db.query("select 1 from local_seq").get()) this.db.run("insert into local_seq values (0)");
-      })
-      .immediate();
-    this.db.run(
-      "create table if not exists peers (node text primary key, url text, token text, cursor integer default 0, last_seen integer)",
-    );
-    this.db.run(
-      "create table if not exists request_log (at integer, provider text, account text, model text, status integer, ms integer, note text)",
-    );
-    // Hourly token totals per model, node-local and never trimmed: a year is a few thousand rows.
-    this.db.run(
-      "create table if not exists token_usage (hour integer not null, provider text not null, model text not null, input integer not null, output integer not null, cache_read integer not null, cache_write integer not null, primary key (hour, provider, model))",
-    );
-    // Cursor's own usage history per account, replaced window by window when it is read again (llm/cursor.ts).
-    this.db.run(
-      "create table if not exists cursor_tokens (account text not null, hour integer not null, model text not null, input integer not null, output integer not null, cache_read integer not null, cache_write integer not null, primary key (account, hour, model))",
-    );
-    // Antigravity's usage per conversation file, replaced whenever the file changes (llm/token-history.ts).
-    this.db.run(
-      "create table if not exists antigravity_tokens (file text not null, hour integer not null, model text not null, input integer not null, output integer not null, cache_read integer not null, cache_write integer not null, primary key (file, hour, model))",
-    );
-    // Node-local settings that are never synced (node name, admin token, pairing code, active account).
-    this.db.run("create table if not exists local (key text primary key, value text)");
-    // Thread handoff jobs this node drives or receives (handoff/jobs.ts). Node-local, never synced.
-    this.db.run(
-      "create table if not exists handoffs (id text not null, role text not null, thread text not null, target text not null, step text not null, state text not null, error text, created_at integer not null, updated_at integer not null, primary key (role, id))",
-    );
-    this.migrate();
-    this.dropFactory();
+    this.transaction(() => {
+      const version = this.db.query<{ user_version: number }, []>("pragma user_version").get()!.user_version;
+      // An agentgate refuses a store above the version it knows, so this stays 2 until older versions cannot read it.
+      if (version > 2) throw new Error("database was created by a newer agentgate version");
+      for (const sql of [...SCHEMA, ...RETIRED]) this.db.run(sql);
+      if (!this.db.query("select 1 from local_seq").get()) this.db.run("insert into local_seq values (0)");
+      if (version < 2) this.db.run("pragma user_version = 2");
+    });
   }
 
   transaction<T>(fn: () => T): T {
@@ -334,53 +384,6 @@ export class Store {
   close() {
     this.closed = true;
     this.db.close();
-  }
-
-  /** What the software factory kept before it was removed. Not a migration, so an older agentgate still opens the store. */
-  private dropFactory() {
-    this.transaction(() => {
-      for (const table of ["factory_items", "factory_runs", "factory_events", "factory_writebacks", "session_usage"]) {
-        this.db.run(`drop table if exists ${table}`);
-      }
-      this.db.run(`delete from records where kind in (${RETIRED_KINDS.map((k) => `'${k}'`).join(", ")})`);
-      this.db.run("delete from local where key = 'factoryFolder' or key like 'factory:%'");
-    });
-  }
-
-  private migrate() {
-    this.transaction(() => {
-      const version = this.db.query<{ user_version: number }, []>("pragma user_version").get()!.user_version;
-      if (version > 2) throw new Error("database was created by a newer agentgate version");
-      if (version === 0) {
-        for (const row of this.db.query<Rec, []>("select * from records where kind = 'mcp' and deleted = 0").all()) {
-          const inst = parseData("mcp", row.id, JSON.parse(row.data));
-          if (inst.oauth) {
-            this.put("mcpCredential", inst.id, { ...inst.oauth, instanceId: inst.id, holder: row.node });
-            const { oauth, ...config } = inst;
-            this.put("mcp", inst.id, config);
-          }
-        }
-        this.db.run("pragma user_version = 1");
-      }
-      if (version < 2) {
-        this.db.run(
-          "create table if not exists proxy_requests (seq integer primary key autoincrement, id text unique not null, at integer not null, provider text not null, account text not null, model text not null, outcome text not null, failure text, bytes integer not null, data text not null)",
-        );
-        this.db.run(
-          "create table if not exists proxy_attempts (id text primary key, request_id text not null, number integer not null, bytes integer not null, data text not null)",
-        );
-        this.db.run("create index if not exists proxy_requests_time on proxy_requests(at)");
-        this.db.run("create index if not exists proxy_attempts_request on proxy_attempts(request_id)");
-        // Re-publish existing relay records in the versioned encrypted payload format.
-        for (const [key] of this.localPrefixed("relay:")) {
-          if (key.endsWith(":pushed") || key === "relay:pushed") this.setLocal(key, undefined);
-        }
-        if (this.db.query("select name from sqlite_master where type='table' and name='relay_pending'").get()) {
-          this.db.run("delete from relay_pending");
-        }
-        this.db.run("pragma user_version = 2");
-      }
-    });
   }
 
   /** Kept, since every write reads it. `init` renames the node through `setLocal`, which drops it, or from the CLI
@@ -594,12 +597,9 @@ export class Store {
             this.record(r.kind, r.id)!.data,
             this.nextSeq(),
           ]);
-          this.log(
+          this.event(
             r.kind === "credential" ? "oauth" : r.kind === "login" ? r.id : "mcp",
             r.id,
-            "",
-            0,
-            0,
             `kept newer tokens over ${r.node}'s copy`,
           );
           return false;
@@ -639,25 +639,10 @@ export class Store {
     });
   }
 
-  /** A request, or with a note an event (a token refresh, a refused login, an MCP connect failure), which also goes to
-   * the daemon's log, since no client shows request_log. Notes never carry secrets. */
-  log(provider: string, account: string, model: string, status: number, ms: number, note = "") {
-    this.db.run("insert into request_log values (?, ?, ?, ?, ?, ?, ?)", [
-      this.now(),
-      provider,
-      account,
-      model,
-      status,
-      ms,
-      note,
-    ]);
-    if (note) console.error(`${provider}${account ? ` ${account}` : ""}: ${note}`);
-  }
-
-  trimLog() {
-    this.db.run("delete from request_log where rowid <= (select max(rowid) from request_log) - ?", [
-      this.settings().logRetention,
-    ]);
+  /** An event for the daemon's log (a token refresh, a refused login, an MCP connect failure), as
+   * `<source> <subject>: <note>`. Notes never carry secrets. */
+  event(source: string, subject: string, note: string) {
+    console.error(`${source}${subject ? ` ${subject}` : ""}: ${note}`);
   }
 }
 
@@ -670,7 +655,7 @@ export function refreshHash(kind: Kind, data: unknown): string | undefined {
       : kind === "mcpCredential"
         ? d?.tokens?.refresh_token
         : "";
-  return typeof token === "string" && token ? new Bun.CryptoHasher("sha256").update(token).digest("hex") : undefined;
+  return typeof token === "string" && token ? sha256Hex(token) : undefined;
 }
 
 /** The topics whose views show records of `kind`. */
@@ -765,7 +750,8 @@ export function importBackup(s: Store, input: unknown) {
       records: z
         .array(z.object({ kind: z.string(), id, data: z.unknown() }))
         .max(100000)
-        .transform((rs) => rs.filter((r) => !isRetired(r)))
+        // The software factory's records and the skills it installed from its folder, which nothing updates now.
+        .transform((rs) => rs.filter((r) => !isRetired(r) && !factorySkill(r)))
         .pipe(z.array(z.object({ kind: recordSchema.shape.kind, id, data: z.unknown() }))),
     })
     .parse(input);

@@ -1,25 +1,22 @@
-import { Client, StreamableHTTPClientTransport, type CallToolResult } from "@modelcontextprotocol/client";
+import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
-import { exponentialBackoff } from "hanzio";
 import { z } from "zod";
-import { fetchHeaders, readBody } from "../runtime.ts";
+import { parseRemote } from "../git.ts";
+import { fetchHeaders, runProcess, readJson } from "../runtime.ts";
 import { LOCAL_URL, schemas, type McpInstance } from "../store.ts";
 import {
   SHIM_CLIENT_NAME,
   StdioTransport,
   VERSION,
+  callTool,
   connect,
+  connectionKey,
   mergeInstructions,
   mergedServer,
-  parseRemote,
+  retryDelay,
   type Source,
 } from "./gateway.ts";
 import { mcpFetch } from "./oauth.ts";
-
-/** A per-session server that failed to start is tried again after 5 s, doubling up to 5 minutes while its
- * configuration stays the same: each try may run npx or uvx. */
-const retryDelay = (failures: number) =>
-  exponentialBackoff(failures, { baseMs: 5_000, maxMs: 5 * 60_000, jitter: false });
 
 /** The daemon answered 404 for this session: it forgot the session (idle sweep or restart) before running the request. */
 class SessionLost extends Error {}
@@ -28,16 +25,12 @@ export const DAEMON_DOWN =
   "agentgate daemon is not running on this machine (run `agentgate service start`). Tools reconnect automatically when the daemon becomes available.";
 
 /** AGENTGATE_PROJECT, else the git origin as owner/repo, else only the `*` defaults apply. */
-function detectProject(cwd: string, env = process.env): string {
+async function detectProject(cwd: string, env = process.env): Promise<string> {
   if (env.AGENTGATE_PROJECT) return env.AGENTGATE_PROJECT;
   // Claude Desktop starts MCP servers with a reduced PATH.
   const git = Bun.which("git", { PATH: env.PATH ?? "" }) ?? (process.platform === "darwin" ? "/usr/bin/git" : "git");
-  try {
-    const r = Bun.spawnSync([git, "remote", "get-url", "origin"], { cwd, stderr: "ignore" });
-    return (r.exitCode === 0 && parseRemote(r.stdout.toString())) || "*";
-  } catch {
-    return "*";
-  }
+  const r = await runProcess([git, "remote", "get-url", "origin"], { cwd, timeoutMs: 5000 }).catch(() => undefined);
+  return (r?.ok && parseRemote(r.out)) || "*";
 }
 
 /** The shim: an MCP client toward the local daemon, an MCP server toward Claude Code, Codex, or Cursor. */
@@ -49,7 +42,7 @@ export async function buildShim(
 ) {
   // The handshake and session reads fail fast, so a hung daemon costs the session its tools, not its start.
   const handshake = options.handshakeMs ?? 5000;
-  const project = detectProject(cwd, env);
+  const project = await detectProject(cwd, env);
   const q = `project=${encodeURIComponent(project)}`;
   // Too late for this session's skills (agents read them before starting MCP servers), but it lets the
   // daemon link project skills into this repo's worktrees ahead of the next session.
@@ -100,9 +93,7 @@ export async function buildShim(
     const config = z
       .array(z.object({ alias: z.string(), instance: schemas.mcp }))
       .max(256)
-      .parse(
-        JSON.parse(new TextDecoder().decode(await readBody(res.body, 4 * 1024 * 1024, AbortSignal.timeout(5000)))),
-      );
+      .parse(await readJson(res.body, 4 * 1024 * 1024, AbortSignal.timeout(5000)));
     if (closed) return;
     const names = new Set(config.map((v) => v.alias));
     for (const alias of failed.keys()) if (!names.has(alias)) failed.delete(alias);
@@ -113,10 +104,15 @@ export async function buildShim(
       }
     await Promise.all(
       config.map(async ({ alias, instance }) => {
-        const serialized = JSON.stringify(instance);
+        // As in the gateway, a new label, tool filter or result limit keeps the running server. A per-session server
+        // has no login of its own.
+        const key = connectionKey(instance, false);
         const prev = children.get(alias);
-        if (prev?.config === serialized) return;
-        const last = failed.get(alias)?.config === serialized ? failed.get(alias) : undefined;
+        if (prev?.config === key) {
+          prev.instance = instance;
+          return;
+        }
+        const last = failed.get(alias)?.config === key ? failed.get(alias) : undefined;
         if (last && Date.now() < last.retryAt) return;
         children.delete(alias);
         await prev?.client.close().catch(() => {});
@@ -127,13 +123,14 @@ export async function buildShim(
             return;
           }
           failed.delete(alias);
-          children.set(alias, { config: serialized, instance, client });
+          children.set(alias, { config: key, instance, client });
           client.onclose = () => {
             if (children.get(alias)?.client === client) children.delete(alias);
           };
         } catch (e) {
+          // Tried again after 5 s, doubling, while its configuration stays the same: each try may run npx or uvx.
           const failures = (last?.failures ?? 0) + 1;
-          failed.set(alias, { config: serialized, failures, retryAt: Date.now() + retryDelay(failures) });
+          failed.set(alias, { config: key, failures, retryAt: Date.now() + retryDelay(failures, 5_000) });
           console.error(`agentgate: ${alias}: ${e}`);
         }
       }),
@@ -183,21 +180,19 @@ export async function buildShim(
     }));
   };
   await ensure().catch(() => {});
-  const call = (client: Client, ...[params, callOptions]: Parameters<NonNullable<Source["invoke"]>>) =>
-    client.request({ method: "tools/call", params }, callOptions) as Promise<CallToolResult>;
   const toDaemon = (client: Client): Source => ({
     alias: "",
     client,
     // A call the daemon refused for a forgotten session never ran, so it goes once more on a new session.
     invoke: async (params, callOptions) => {
       try {
-        return await call(client, params, callOptions);
+        return await callTool(client, params, callOptions);
       } catch (e) {
         if (!(e instanceof SessionLost)) throw e;
         invalidate(client);
         await ensure();
         if (!daemon) throw e;
-        return call(daemon, params, callOptions);
+        return callTool(daemon, params, callOptions);
       }
     },
   });
@@ -247,7 +242,7 @@ export async function buildShim(
       children.clear();
       daemon = undefined;
     })());
-  return { project, server, close };
+  return { server, close };
 }
 
 export async function runShim(daemonUrl = LOCAL_URL) {

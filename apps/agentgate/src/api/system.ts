@@ -1,30 +1,27 @@
 import { statSync } from "node:fs";
 import { join } from "node:path";
-import { API_VERSION, providerSchema, settingsPatchSchema, type Status } from "@agentgate/protocol";
+import { API_VERSION, providerSchema, type Status } from "@agentgate/protocol";
 import { Hono } from "hono";
-import { z } from "zod";
 import packageInfo from "../../../../package.json";
 import { filesErrors } from "../checkout-files.ts";
 import { localClaudeLogin } from "../claude-local.ts";
-import { patchSettings, revision } from "../configuration.ts";
-import { refreshFailure } from "../credentials.ts";
+import { revision } from "../configuration.ts";
 import type { Ctx, Env } from "../daemon.ts";
 import { jsonInput as json } from "../http.ts";
 import { lag } from "../lag.ts";
 import { accountStatus, unknownQuota } from "../llm/pool.ts";
 import { providerCapabilities, providerLogins, providers } from "../llm/providers.ts";
 import { listLogins } from "../logins.ts";
-import { serverHealth } from "../mcp/gateway.ts";
-import { usesGcloud } from "../mcp/google.ts";
 import { shellVarsStatus } from "../shell-vars.ts";
-import { readableEndpoint } from "../mcp/templates.ts";
+import { serverStatus } from "../ops/servers.ts";
 import { relayStatus, via } from "../relay.ts";
 import { agentsMdPath } from "../skill-links.ts";
 import { skillRepoSummaries, skillSummaries } from "../skills.ts";
 import { exportBackup, importBackup, sent, type Data } from "../store.ts";
 import { lastSeen } from "../sync.ts";
 import { nodeUpdate } from "../update.ts";
-import { input, local } from "./http.ts";
+import { plainMessage } from "../ops/registry.ts";
+import { local, shown } from "./http.ts";
 import { shownProject } from "./projects.ts";
 
 const detectedSource = { claude: "~/.claude", codex: "~/.codex", cursor: "~/.cursor" };
@@ -76,7 +73,7 @@ function cachedRepoSkills(skills: Ctx["skills"], path: string, now: number): str
   return found;
 }
 
-/** Status, the change feed, settings and backups. */
+/** Status, the change feed and backups. Settings changes are a control operation (ops/system.ts). */
 export function system(ctx: Ctx) {
   const { s } = ctx;
   const app = new Hono<Env>();
@@ -102,24 +99,7 @@ export function system(ctx: Ctx) {
       accounts: s.list("account").map((a) => accountStatus(s, a)),
       localClaudeLogin: claudeLogin,
       detected: detectedLogins(s, !!claudeLogin),
-      servers: s.list("mcp").map((i) => {
-        const health = serverHealth(s, i.id);
-        const cred = s.get("mcpCredential", i.id);
-        return {
-          id: i.id,
-          label: i.label,
-          template: i.template,
-          transport: i.transport,
-          mode: i.mode,
-          endpoint: readableEndpoint(i.url),
-          loggedIn: !!cred?.tokens,
-          needsLogin: !!cred?.needsLogin || !!health?.needsLogin,
-          gcloud: usesGcloud(i) || undefined,
-          available: health?.ok,
-          checkedAt: health?.at,
-          refreshError: refreshFailure(s, "mcpCredential", i.id) ? "Token refresh failed" : undefined,
-        };
-      }),
+      servers: s.list("mcp").map((i) => serverStatus(s, i)),
       projects: s.list("project").map((p) => shownProject(ctx, p)),
       skills: skillSummaries(s),
       skillConflicts: ctx.skills.conflicts(),
@@ -150,13 +130,6 @@ export function system(ctx: Ctx) {
     };
     return c.json(status);
   });
-  app.patch("/settings", async (c) => {
-    const f = z
-      .object({ revision: z.string().length(64).optional(), patch: settingsPatchSchema })
-      .strict()
-      .parse(await json(c.req.raw));
-    return c.json(patchSettings(s, f.patch, f.revision));
-  });
   app.get("/backup", (c) => {
     local(c.env.listener);
     return c.json(exportBackup(s, c.req.query("secrets") === "true"));
@@ -164,7 +137,7 @@ export function system(ctx: Ctx) {
   app.post("/backup", async (c) => {
     local(c.env.listener);
     const backup = await json(c.req.raw);
-    return c.json({ restored: input(() => importBackup(s, backup)) });
+    return c.json({ restored: await shown(() => importBackup(s, backup), plainMessage) });
   });
   return app;
 }

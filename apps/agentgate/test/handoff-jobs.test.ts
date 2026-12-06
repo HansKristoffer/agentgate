@@ -1,11 +1,14 @@
-import { afterAll, afterEach, expect, test } from "bun:test";
+import { afterAll, afterEach, expect, onTestFinished, test } from "bun:test";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { Hono } from "hono";
+import { z } from "zod";
 import { repos, sh, tmp, removeTmp } from "./fixtures/git.ts";
+import { addPeer } from "./fixtures/store.ts";
+import { until } from "./fixtures/until.ts";
 import { fakeT3, type FakeThread } from "./fixtures/t3.ts";
 import { t3StateDir, timeline } from "./fixtures/t3-state.ts";
-import { Handoffs } from "../src/handoff/jobs.ts";
+import { Handoffs, peerCall } from "../src/handoff/jobs.ts";
 import { handoffRoutes } from "../src/handoff/routes.ts";
 import { CONTINUE, abort, cloneProject, restartTasks, type Manifest } from "../src/handoff/destination.ts";
 import { createBundle, snapshot } from "../src/handoff/code.ts";
@@ -23,7 +26,7 @@ import {
   sidebarOrder,
 } from "../src/handoff/threads.ts";
 import { handoffSource } from "../src/handoff/tools.ts";
-import { Store } from "../src/store.ts";
+import { NODE_PROTOCOL, Store } from "../src/store.ts";
 import { peerRoutes } from "../src/sync.ts";
 import { handoffTargets, type NodeThreads } from "@agentgate/protocol";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
@@ -34,9 +37,8 @@ import { memoryRelay, serveRelay } from "../../relay/test/memory.ts";
 import { createRelay, deriveKeys, joinRelay, parseInvite, syncAll } from "../src/relay.ts";
 import { NodeChannel } from "../src/channel.ts";
 import { relayedRoutes } from "../src/handoff/routes.ts";
-import { NODE_PROTOCOL } from "../src/remote.ts";
-import { checkoutFile } from "../src/handoff/destination.ts";
-import { parseRemote } from "../src/mcp/gateway.ts";
+import { handoffFile } from "../src/handoff/destination.ts";
+import { parseRemote } from "../src/git.ts";
 import { keyForProject, writeStore } from "../src/checkout-files.ts";
 
 afterAll(removeTmp);
@@ -47,17 +49,6 @@ afterEach(async () => {
 });
 
 const SID = "7d1f0c2e-9a7b-4c51-8e3d-2b6f4a9c0e11";
-
-/** Gives up before bun's 5 second test timeout, so a stuck wait fails with what it was waiting for. */
-async function until<T>(fn: () => T | undefined | false, what: string | (() => string), ms = 4_000): Promise<T> {
-  const deadline = Date.now() + ms;
-  for (;;) {
-    const value = fn();
-    if (value) return value;
-    if (Date.now() > deadline) throw new Error(`timed out waiting for ${typeof what === "string" ? what : what()}`);
-    await Bun.sleep(20);
-  }
-}
 
 /**
  * One node: a store, a fake T3 Code with a project for its checkout, a Claude home, and its peer listener. `peer`
@@ -101,7 +92,7 @@ async function node(
     },
     (checkouts) => registered.push(...checkouts.map((c) => c.path)),
   );
-  const routes = new Hono().route("/peer", peerRoutes(s, () => {}).route("/", handoffRoutes(h)));
+  const routes = new Hono().route("/peer", peerRoutes(s).route("/", handoffRoutes(h)));
   const next = async (req: Request) => routes.fetch(req);
   const server = Bun.serve({ port: 0, fetch: (req) => (options.peer ? options.peer(req, next) : next(req)) });
   cleanup.push(async () => {
@@ -125,17 +116,30 @@ async function node(
 }
 type Node = Awaited<ReturnType<typeof node>>;
 
+/** A node's handoffs with only a store: no T3 Code, peers or listener. */
+function bare(name: string) {
+  const s = new Store(":memory:");
+  s.setLocal("node", name);
+  const h = new Handoffs(s, {
+    claudeDir: tmp(),
+    codexDir: tmp(),
+    worktreesDir: tmp(),
+    cloneDir: tmp(),
+    tempDir: tmp(),
+  });
+  cleanup.push(async () => {
+    await h.close();
+    s.close();
+  });
+  return { s, h };
+}
+
 function pair(...nodes: Node[]) {
   for (const n of nodes)
     for (const m of nodes) {
       n.s.put("node", m.name, { id: m.name, alwaysOn: m.server, protocol: NODE_PROTOCOL });
       if (n !== m)
-        n.s.db.run("insert into peers values (?, ?, ?, 0, ?)", [
-          m.name,
-          m.url,
-          [n.name, m.name].sort().join("-") + "-token-0123456789abcdef",
-          Date.now(),
-        ]);
+        addPeer(n.s, m.name, m.url, [n.name, m.name].sort().join("-") + "-token-0123456789abcdef", Date.now());
     }
 }
 
@@ -191,12 +195,6 @@ test("a working thread moves to the server with its session and code, continues 
   // Started through the agent's own MCP tool, which returns before the job ends.
   const tools = await handoffSource(a.h);
   cleanup.push(() => tools.client.close());
-  expect((await tools.client.listTools()).tools.map((t) => t.name)).toEqual([
-    "agents_md_read",
-    "agents_md_write",
-    "handoff_targets",
-    "handoff_thread",
-  ]);
   const listed = await tools.client.callTool({ name: "handoff_targets", arguments: {} });
   expect(JSON.parse((listed.content as { text: string }[])[0]!.text)).toEqual([
     { node: "b", server: true, available: true },
@@ -528,9 +526,9 @@ test("gitignored files the thread changed travel with it; the store's other file
 });
 
 test("handed-off checkout files are plain paths inside the checkout", () => {
-  expect(checkoutFile("checkout-files/apps/expo-app/.env")).toBe(true);
+  expect(handoffFile("checkout-files/apps/expo-app/.env")).toBe(true);
   for (const path of ["checkout-files/../x", "checkout-files//x", "checkout-files/.git/config", "checkout-files/"])
-    expect(checkoutFile(path)).toBe(false);
+    expect(handoffFile(path)).toBe(false);
 });
 
 test("a repository the destination clones runs its setup script from t3.json", async () => {
@@ -629,29 +627,6 @@ test("queued messages move with the thread and queue again behind the continued 
   );
   expect(queued.map((c) => c.text)).toEqual(["use the new API", "then add tests"]);
   expect(source.state.warnings).toContain("1 attachment on queued messages stayed on a");
-});
-
-test("a failure on the destination before import aborts and leaves the source as it was", async () => {
-  const r = repos("a", "b");
-  const a = await node("a", r.a),
-    b = await node("b", r.b, { server: true });
-  pair(a, b);
-  writeFileSync(join(r.a, "notes.txt"), "uncommitted\n");
-  session(a, r.a, ["hello"]);
-  const thread = a.t3.addThread({ projectId: a.project.id, sessionId: SID, branch: "main" });
-  // B's T3 Code settings name a Claude home its import does not read, so the import finds nothing.
-  b.t3.threads.clear();
-  b.t3.homePath = tmp();
-
-  const { handoffId } = await requestHandoff(a.h, { threadId: thread.id, to: "b" });
-  const job = await done(a, handoffId);
-  expect(job.step).toBe("failed");
-  expect(job.error).toContain("import on b: T3 Code on b did not import the session");
-  expect(a.t3.threads.get(thread.id)!.archivedAt).toBeNull();
-  expect(readFileSync(join(r.a, "notes.txt"), "utf8")).toBe("uncommitted\n");
-  expect(existsSync(a.h.dir(handoffId))).toBe(false);
-  expect((await done(b, handoffId, "destination")).step).toBe("failed");
-  expect(existsSync(b.h.dir(handoffId))).toBe(false);
 });
 
 test("a lost answer to start never leaves the thread on both machines: the source waits for the destination", async () => {
@@ -771,25 +746,32 @@ const requeued = (n: Node) =>
     .filter((c) => c.type === "message.dispatch" && (c.dispatchMode as { type: string }).type === "queue_after_active")
     .map((c) => c.text);
 
-test("a handoff that fails before the import queues the user's queued messages again on the source, once", async () => {
+test("a failure on the destination before import aborts, leaves the source as it was and queues its queued messages again, once", async () => {
   const r = repos("a", "b");
   const a = await node("a", r.a),
     b = await node("b", r.b, { server: true });
   pair(a, b);
+  writeFileSync(join(r.a, "notes.txt"), "uncommitted\n");
   session(a, r.a, ["hello"]);
   const thread = queuedThread(a);
-  // B's import finds nothing (see above), so B fails and A aborts.
-  b.t3.threads.clear();
+  // B's T3 Code settings name a Claude home its import does not read, so the import finds nothing.
   b.t3.homePath = tmp();
 
   const { handoffId } = await requestHandoff(a.h, { threadId: thread.id, to: "b" });
-  expect((await done(a, handoffId)).step).toBe("failed");
+  const job = await done(a, handoffId);
+  expect(job.step).toBe("failed");
+  expect(job.error).toContain("import on b: T3 Code on b did not import the session");
+  expect(a.t3.threads.get(thread.id)!.archivedAt).toBeNull();
+  expect(readFileSync(join(r.a, "notes.txt"), "utf8")).toBe("uncommitted\n");
+  expect(existsSync(a.h.dir(handoffId))).toBe(false);
+  expect((await done(b, handoffId, "destination")).step).toBe("failed");
+  expect(existsSync(b.h.dir(handoffId))).toBe(false);
   await until(() => requeued(a).length === 2, "queued again");
   expect(requeued(a)).toEqual(["use the new API", "then add tests"]);
   expect(requeued(b)).toEqual([]);
-  // A later tick never brings the failed job back to queue them twice.
+  // A later tick never brings the failed job back to queue them twice; closing waits for every step loop.
   a.h.tick();
-  await Bun.sleep(100);
+  await a.h.close();
   expect(requeued(a)).toHaveLength(2);
 });
 
@@ -839,8 +821,8 @@ test("a handoff whose destination is gone can be given up without taking the thr
   expect(result.aborted).toBe(false);
   expect(result.message).toContain("b, which may already have the thread");
   expect(a.h.load("source", handoffId)!.step).toBe("failed");
-  await Bun.sleep(100);
-  // B may have queued them behind the continued turn: A does not queue them as well.
+  // B may have queued them behind the continued turn: A does not queue them as well, once its step loop has ended.
+  await a.h.close();
   expect(requeued(a)).toEqual([]);
 });
 
@@ -892,8 +874,13 @@ test("a setup script past its deadline is stopped with what it started, and the 
 test("a daemon stopped during setup runs it again on restart before the agent goes on", async () => {
   const r = repos("a", "b");
   const log = join(r.root, "setup.log");
+  // The first run is still going when the daemon stops; the run after the restart finishes at once.
+  const marker = join(r.root, "setup.once");
   const a = await node("a", r.a),
-    b = await node("b", r.b, { server: true, setup: `echo started >> ${log}; sleep 2; echo finished >> ${log}` });
+    b = await node("b", r.b, {
+      server: true,
+      setup: `echo started >> ${log}; [ -e ${marker} ] || { touch ${marker}; sleep 30; }; echo finished >> ${log}`,
+    });
   pair(a, b);
   const wtA = join(r.root, "wt-a");
   sh(r.a, "worktree", "add", wtA, "-b", "feature", "main");
@@ -908,7 +895,7 @@ test("a daemon stopped during setup runs it again on restart before the agent go
 
   const { handoffId } = await requestHandoff(a.h, { threadId: thread.id, to: "b" });
   // The script must have begun before the stop; on a busy machine the job reaches continue before its shell runs.
-  await until(() => b.h.load("destination", handoffId)?.step === "continue" && existsSync(log), "B running setup");
+  await until(() => b.h.load("destination", handoffId)?.step === "continue" && existsSync(marker), "B running setup");
   await b.h.close(); // the daemon stops; its setup with it
   const restarted = new Handoffs(b.s, b.h.options);
   cleanup.push(() => restarted.close());
@@ -953,12 +940,12 @@ test("a server's T3 Code is connected from the main machine: the pairing link go
 
   // The link shows the server's LAN address, as T3 Code does; b redeems it with its own T3 Code over loopback.
   const link = `http://192.168.1.20:${new URL(b.t3.url).port}/pair#token=${b.t3.pairingToken()}`;
-  expect(await connectNode(a.h, "b", { pairingUrl: link })).toMatchObject({ connected: true });
+  expect(await connectNode(a.s, "b", { pairingUrl: link })).toMatchObject({ connected: true });
   expect(t3State(b.s)).toMatchObject({ connected: true, url: b.t3.url });
   expect(a.s.local("t3:url")).toBe(a.t3.url); // a's own connection is untouched
 
-  await expect(connectNode(a.h, "b", { pairingUrl: link })).rejects.toThrow("single-use");
-  await disconnectNode(a.h, "b");
+  await expect(connectNode(a.s, "b", { pairingUrl: link })).rejects.toThrow("single-use");
+  await disconnectNode(a.s, "b");
   expect(t3State(b.s).connected).toBe(false);
 });
 
@@ -1043,15 +1030,7 @@ test("target selection: the first available server by node id, here, or a node; 
     { node: "srv-c", server: true, available: true },
     { node: "srv-d", server: true, available: true },
   ]);
-  const s = new Store(":memory:");
-  s.setLocal("node", "laptop");
-  const h = new Handoffs(s, {
-    claudeDir: tmp(),
-    codexDir: tmp(),
-    worktreesDir: tmp(),
-    cloneDir: tmp(),
-    tempDir: tmp(),
-  });
+  const { h } = bare("laptop");
   expect(await resolveTarget(h, "laptop", "server", views)).toBe("srv-c");
   // A server's own thread goes to another server.
   expect(await resolveTarget(h, "srv-c", "server", views)).toBe("srv-d");
@@ -1067,14 +1046,7 @@ test("target selection: the first available server by node id, here, or a node; 
 });
 
 test("each step a handoff takes marks threads changed; activity and writes after a failure do not", () => {
-  const s = new Store(":memory:");
-  const h = new Handoffs(s, {
-    claudeDir: tmp(),
-    codexDir: tmp(),
-    worktreesDir: tmp(),
-    cloneDir: tmp(),
-    tempDir: tmp(),
-  });
+  const { s, h } = bare("b");
   const bumps: string[] = [];
   s.onChange = (topic) => bumps.push(topic);
   const job = h.create({
@@ -1129,13 +1101,13 @@ test("the handoff tools reach local sessions once T3 Code is connected, never a 
   });
   expect(stale.isError).toBe(true);
   saveProject(a.s, "@grok", { mcp: {} });
-  const { response } = await gateway.handleRemote(
+  const { body } = await gateway.handleRemote(
     "@grok",
     JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
     {},
     new AbortController().signal,
   );
-  expect(JSON.stringify(await response.json())).not.toContain("handoff");
+  expect(body).not.toContain("handoff");
   expect(() => saveProject(a.s, "o/r", { mcp: { agentgate: "x" } })).toThrow("reserved");
   disconnectT3(a.s);
   expect(await tools()).toEqual(agentsMd);
@@ -1229,19 +1201,7 @@ test("apply run again after a restart mid-restore moves the code here instead of
   writeFileSync(join(r.a, "notes.txt"), "uncommitted\n");
   const headSha = sh(r.a, "rev-parse", "HEAD");
   const snap = await snapshot(r.a, "h1", headSha);
-  const s = new Store(":memory:");
-  s.setLocal("node", "b");
-  const h = new Handoffs(s, {
-    claudeDir: tmp(),
-    codexDir: tmp(),
-    worktreesDir: tmp(),
-    cloneDir: tmp(),
-    tempDir: tmp(),
-  });
-  cleanup.push(async () => {
-    await h.close();
-    s.close();
-  });
+  const { h } = bare("b");
   const bundle = join(h.dir("h1"), "files", "bundle");
   mkdirSync(dirname(bundle), { recursive: true });
   expect(await createBundle(r.a, "h1", snap.sha, bundle)).toBe(true);
@@ -1283,15 +1243,7 @@ test("apply run again after a restart mid-restore moves the code here instead of
 });
 
 test("the tick reads only unfinished handoffs, and finished ones are trimmed after 30 days", () => {
-  const s = new Store(":memory:");
-  s.setLocal("node", "b");
-  const h = new Handoffs(s, {
-    claudeDir: tmp(),
-    codexDir: tmp(),
-    worktreesDir: tmp(),
-    cloneDir: tmp(),
-    tempDir: tmp(),
-  });
+  const { s, h } = bare("b");
   const start = Date.now();
   let now = start;
   s.now = () => now;
@@ -1318,6 +1270,8 @@ test("the tick reads only unfinished handoffs, and finished ones are trimmed aft
   });
 
   now += 11 * 60_000;
+  // Listings of recent jobs leave it out without parsing it either.
+  expect(h.list("source", now - 60_000)).toEqual([]);
   h.tick();
   expect(h.load("destination", "waiting")).toMatchObject({
     step: "failed",
@@ -1331,15 +1285,7 @@ test("the tick reads only unfinished handoffs, and finished ones are trimmed aft
 });
 
 test("a job another version wrote, at a step or with a state this one does not know, fails with the reason instead of waiting", () => {
-  const s = new Store(":memory:");
-  s.setLocal("node", "a");
-  const h = new Handoffs(s, {
-    claudeDir: tmp(),
-    codexDir: tmp(),
-    worktreesDir: tmp(),
-    cloneDir: tmp(),
-    tempDir: tmp(),
-  });
+  const { s, h } = bare("a");
   const insert = (id: string, step: string, state: unknown) =>
     s.db.run("insert into handoffs values (?, 'source', 't', 'b', ?, ?, null, 0, 0)", [
       id,
@@ -1461,4 +1407,22 @@ test("requestHandoff with an explicit node and target skips unrelated peers, and
   aDown = true;
   const fallback = await handoffJob(b.h, started.handoffId, "a");
   expect(fallback).toMatchObject({ id: started.handoffId, role: "destination", status: "done", from: "a", to: "b" });
+});
+
+test("a machine that stops in the middle of its answer is named, not reported as a bare timeout", async () => {
+  // Headers, then a body that never ends.
+  const server = Bun.serve({
+    port: 0,
+    fetch: () => new Response(new ReadableStream({ start: (c) => c.enqueue(new TextEncoder().encode("{")) })),
+  });
+  const s = new Store(":memory:");
+  onTestFinished(() => {
+    s.close();
+    void server.stop(true);
+  });
+  s.setLocal("node", "a");
+  addPeer(s, "slow", `http://127.0.0.1:${server.port}`);
+  await expect(peerCall(s, "slow", "/threads", z.unknown(), { timeout: 200 })).rejects.toThrow(
+    "slow did not finish answering in time",
+  );
 });

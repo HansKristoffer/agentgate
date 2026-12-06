@@ -1,15 +1,25 @@
 import { useMemo, useState } from "react";
 import { Bot, Boxes, FileKey, FolderGit2, FolderOpen, Globe, Pencil, Plus, Sparkles } from "lucide-react";
 import { open } from "@tauri-apps/plugin-dialog";
-import {
-  definitionSize,
-  isVirtual,
-  LARGE_TOOL_DEFINITION,
-  type PublicProject,
-  type ToolPreview,
-} from "@agentgate/protocol";
+import { definitionSize, isVirtual, type PublicProject, type ToolPreview } from "@agentgate/protocol";
 import { Button, Input, TextField } from "@heroui/react";
-import { Badge, Choice, Empty, Field, Modal, Panel, HeaderActions, RowMenu, Segmented } from "../components/ui.tsx";
+import {
+  Badge,
+  Choice,
+  Empty,
+  Field,
+  FormModal,
+  Modal,
+  NoMatches,
+  Panel,
+  HeaderActions,
+  RowMenu,
+  SearchField,
+  Segmented,
+  Tags,
+  ToolName,
+  useSearch,
+} from "../components/ui.tsx";
 import { ProjectForm, type Editing } from "../components/ProjectForm.tsx";
 import { EnvFileEditor } from "../components/EnvFileEditor.tsx";
 import type { ViewProps } from "../types.ts";
@@ -26,18 +36,15 @@ export function Projects(props: ViewProps) {
   const [edit, setEdit] = useState<Editing>();
   const [repos, setRepos] = useState<{ repo: string; path: string }[]>();
   const [dir, setDir] = useState("~/Documents/GitHub");
-  const [query, setQuery] = useState("");
-  const [filter, setFilter] = useState("");
   // Adding a repository project: type owner/repo, or find it among this machine's checkouts.
   const [find, setFind] = useState(false);
   const [picked, setPicked] = useState("");
-  const needle = query.trim().toLowerCase();
-  const shown = (repos ?? []).filter((r) => `${r.repo} ${r.path}`.toLowerCase().includes(needle));
+  const found = useSearch(repos ?? [], (r) => `${r.repo} ${r.path}`);
   const scan = (folder: string) =>
     perform(async () => {
       const result = await control(connection, "project scan", { dir: folder });
       setRepos(result.repos);
-      setQuery("");
+      found.setQuery("");
     });
   const [tools, setTools] = useState<ToolPreview[]>();
   /** The repository whose Infisical profile is being chosen. */
@@ -75,10 +82,7 @@ export function Projects(props: ViewProps) {
   const defaults = data.projects.find((p) => p.id === "*");
   const repositories = data.projects.filter((p) => p.id !== "*" && !isVirtual(p.id));
   const virtualProjects = data.projects.filter((p) => isVirtual(p.id));
-  const filterNeedle = filter.trim().toLowerCase();
-  const shownRepos = filterNeedle
-    ? repositories.filter((p) => p.id.toLowerCase().includes(filterNeedle))
-    : repositories;
+  const search = useSearch(repositories, (p) => p.id);
   const serverNames = useMemo(() => new Map(data.servers.map((s) => [s.id, s.label ?? s.id])), [data.servers]);
   const serverName = (id: string) => serverNames.get(id) ?? id;
   /** Links a repository's own skills between .claude/skills and .agents/skills, so Claude and Codex both see them.
@@ -118,12 +122,15 @@ export function Projects(props: ViewProps) {
       >
         {repositories.length > 6 && (
           <div className="item">
-            <TextField aria-label="Search repositories" value={filter} onChange={setFilter} className="field grow">
-              <Input type="search" placeholder={`Search ${repositories.length} repositories`} />
-            </TextField>
+            <SearchField
+              search={search}
+              label="Search repositories"
+              placeholder={`Search ${repositories.length} repositories`}
+              className="field grow"
+            />
           </div>
         )}
-        {!filterNeedle && (
+        {!search.query.trim() && (
           <div className="item">
             <div className="machine-icon">
               <Globe size={16} />
@@ -144,7 +151,7 @@ export function Projects(props: ViewProps) {
             </Button>
           </div>
         )}
-        {shownRepos.map((p) => (
+        {search.shown.map((p) => (
           <div className="item" key={p.id}>
             <div className="machine-icon">
               <FolderGit2 size={16} />
@@ -180,21 +187,20 @@ export function Projects(props: ViewProps) {
                 { label: "Env files", onAction: () => setFiles(p.id) },
                 // Only once Infisical shares its profiles; a single default profile leaves nothing to choose.
                 !!infisical?.profiles?.length && { label: "Infisical profile", onAction: () => setInfisicalFor(p.id) },
-                !isVirtual(p.id) && { label: "Setup command", onAction: () => setSetupFor(p) },
+                { label: "Setup command", onAction: () => setSetupFor(p) },
                 mirrorItem(p.id),
                 {
                   label: "Delete",
                   danger: true,
-                  onAction: async () => {
-                    if (await confirmDelete(p.id))
-                      void perform(() => control(connection, "project rm", { id: p.id }), "Project removed");
-                  },
+                  onAction: confirmDelete(p.id, () =>
+                    perform(() => control(connection, "project rm", { id: p.id }), "Project removed"),
+                  ),
                 },
               ]}
             />
           </div>
         ))}
-        {filterNeedle && !shownRepos.length && <Empty>Nothing matches "{filter}".</Empty>}
+        <NoMatches search={search} />
         {!repositories.length && (
           <Empty>
             <FolderGit2 size={22} />
@@ -239,13 +245,9 @@ export function Projects(props: ViewProps) {
                     {
                       label: "Delete",
                       danger: true,
-                      onAction: async () => {
-                        if (await confirmDelete(p.id))
-                          void perform(
-                            () => control(connection, "project rm", { id: p.id }),
-                            "Virtual project removed",
-                          );
-                      },
+                      onAction: confirmDelete(p.id, () =>
+                        perform(() => control(connection, "project rm", { id: p.id }), "Virtual project removed"),
+                      ),
                     },
                   ]}
                 />
@@ -321,14 +323,16 @@ export function Projects(props: ViewProps) {
                 </Button>
               </form>
               {repos && repos.length > 0 && (
-                <TextField aria-label="Search repositories" value={query} onChange={setQuery} className="field">
-                  <Input type="search" placeholder={`Search ${repos.length} repositories`} />
-                </TextField>
+                <SearchField
+                  search={found}
+                  label="Search repositories"
+                  placeholder={`Search ${repos.length} repositories`}
+                />
               )}
               {repos && (
                 <div className="tool-list">
-                  {shown.length ? (
-                    shown.map((repo) => {
+                  {found.shown.length ? (
+                    found.shown.map((repo) => {
                       const added = data.projects.some((p) => p.id === repo.repo);
                       return (
                         <div className="row" key={repo.path}>
@@ -352,7 +356,9 @@ export function Projects(props: ViewProps) {
                     })
                   ) : (
                     <Empty>
-                      {repos.length ? `No repositories match "${query}".` : "No repositories found in this folder."}
+                      {repos.length
+                        ? `No repositories match "${found.query}".`
+                        : "No repositories found in this folder."}
                     </Empty>
                   )}
                 </div>
@@ -471,70 +477,57 @@ export function Projects(props: ViewProps) {
         </Modal>
       )}
       {infisicalFor && (
-        <Modal title={`Infisical profile for ${infisicalFor}`} close={() => setInfisicalFor(undefined)}>
+        <FormModal
+          title={`Infisical profile for ${infisicalFor}`}
+          close={() => setInfisicalFor(undefined)}
+          submit={(f) => {
+            const profile = field(f, "profile") || null;
+            const project = infisicalFor;
+            setInfisicalFor(undefined);
+            void perform(
+              () => control(connection, "project infisical", { project, profile }),
+              profile ? `${project} uses ${profile} on every machine` : `${project} uses the default profile again`,
+            );
+          }}
+        >
           <p className="muted">
             Every machine's checkouts and worktrees of this repository use the profile, so infisical there needs no
             --profile. A checkout you bound yourself with infisical profile bind keeps its own.
           </p>
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              const profile = field(new FormData(e.currentTarget), "profile") || null;
-              const project = infisicalFor;
-              setInfisicalFor(undefined);
-              void perform(
-                () => control(connection, "project infisical", { project, profile }),
-                profile ? `${project} uses ${profile} on every machine` : `${project} uses the default profile again`,
-              );
-            }}
-          >
-            <Choice
-              label="Profile"
-              name="profile"
-              defaultSelectedKey={infisicalProfile(infisicalFor) ?? ""}
-              options={[
-                { id: "", label: "Default (the Infisical CLI's own)" },
-                ...(infisical?.profiles ?? []).map((p) => ({
-                  id: p.name,
-                  label: p.organization ? `${p.name} · ${p.organization}` : p.name,
-                })),
-              ]}
-            />
-            <Button type="submit" size="sm">
-              Save
-            </Button>
-          </form>
-        </Modal>
+          <Choice
+            label="Profile"
+            name="profile"
+            defaultSelectedKey={infisicalProfile(infisicalFor) ?? ""}
+            options={[
+              { id: "", label: "Default (the Infisical CLI's own)" },
+              ...(infisical?.profiles ?? []).map((p) => ({
+                id: p.name,
+                label: p.organization ? `${p.name} · ${p.organization}` : p.name,
+              })),
+            ]}
+          />
+        </FormModal>
       )}
       {setupFor && (
-        <Modal title={`Setup command for ${setupFor.id}`} close={() => setSetupFor(undefined)}>
+        <FormModal
+          title={`Setup command for ${setupFor.id}`}
+          close={() => setSetupFor(undefined)}
+          submit={(f) => {
+            const command = field(f, "command") || null;
+            const project = setupFor.id;
+            setSetupFor(undefined);
+            void perform(
+              () => control(connection, "project setup", { project, command }),
+              command ? `New worktrees of ${project} run ${command}` : `${project} has no setup command`,
+            );
+          }}
+        >
           <p className="muted">
             T3 Code runs it in each new worktree of this repository on every machine, instead of its default project
             script. Leave it empty to use T3 Code's own scripts again.
           </p>
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              const command = field(new FormData(e.currentTarget), "command") || null;
-              const project = setupFor.id;
-              setSetupFor(undefined);
-              void perform(
-                () => control(connection, "project setup", { project, command }),
-                command ? `New worktrees of ${project} run ${command}` : `${project} has no setup command`,
-              );
-            }}
-          >
-            <Field
-              label="Command"
-              name="command"
-              placeholder="pnpm install"
-              defaultValue={setupFor.setupScript ?? ""}
-            />
-            <Button type="submit" size="sm">
-              Save
-            </Button>
-          </form>
-        </Modal>
+          <Field label="Command" name="command" placeholder="pnpm install" defaultValue={setupFor.setupScript ?? ""} />
+        </FormModal>
       )}
       {tools && (
         <Modal title="Tools visible to this project" size="lg" close={() => setTools(undefined)}>
@@ -543,10 +536,7 @@ export function Projects(props: ViewProps) {
             {tools.length ? (
               tools.map((t) => (
                 <div key={t.name}>
-                  <code>{t.name}</code>
-                  {(t.chars ?? 0) > LARGE_TOOL_DEFINITION && (
-                    <Badge tone="warning">{definitionSize(t.chars!)} definition</Badge>
-                  )}
+                  <ToolName tool={t} />
                   <p>{t.error ?? t.description}</p>
                 </div>
               ))
@@ -588,21 +578,13 @@ function Uses({
   return (
     <div className="uses">
       {mcp.length > 0 && (
-        <span title="MCP servers">
-          <Boxes size={13} aria-label="MCP servers" />
-          {mcp.map(([alias, id]) => (
-            <Badge key={alias}>{alias === id ? servers(id) : `${servers(id)} as ${alias}`}</Badge>
-          ))}
-        </span>
+        <Tags
+          icon={Boxes}
+          title="MCP servers"
+          tags={mcp.map(([alias, id]) => (alias === id ? servers(id) : `${servers(id)} as ${alias}`))}
+        />
       )}
-      {skills.length > 0 && (
-        <span title="Skills">
-          <Sparkles size={13} aria-label="Skills" />
-          {skills.map((id) => (
-            <Badge key={id}>{id}</Badge>
-          ))}
-        </span>
-      )}
+      {skills.length > 0 && <Tags icon={Sparkles} title="Skills" tags={skills} />}
     </div>
   );
 }

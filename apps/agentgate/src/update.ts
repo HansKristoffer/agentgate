@@ -1,4 +1,4 @@
-import { chmodSync, readFileSync, realpathSync, renameSync, rmSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { nodeUpdateSchema, type NodeUpdate } from "@agentgate/protocol";
@@ -6,7 +6,8 @@ import { z } from "zod";
 import packageInfo from "../../../package.json";
 import { PeerError, peerCall } from "./handoff/jobs.ts";
 import { defineLocal } from "./local-state.ts";
-import { killGroup } from "./runtime.ts";
+import { atomicWrite } from "./files.ts";
+import { runProcess, sha256Hex } from "./runtime.ts";
 import { isServiceProcess, serviceRuns } from "./service.ts";
 import { routeHere, selfCommand } from "./setup.ts";
 import { CONFIG_DIR, liveOnly, type Store } from "./store.ts";
@@ -45,19 +46,12 @@ export async function installLatest(target: string, current = packageInfo.versio
     .map((line) => line.split(/\s+/))
     .find(([, name]) => name === asset)?.[0];
   if (expected?.length !== 64) throw new UpdateError(`${tag} has no checksum for ${asset}`);
-  if (new Bun.CryptoHasher("sha256").update(binary).digest("hex") !== expected) {
+  if (sha256Hex(binary) !== expected) {
     throw new UpdateError("checksum verification failed; nothing was changed");
   }
 
   // Rename over the old file: the running daemon keeps its copy until it restarts.
-  const temp = join(dirname(target), `.agentgate-update.${crypto.randomUUID()}`);
-  try {
-    await Bun.write(temp, binary);
-    chmodSync(temp, 0o755);
-    renameSync(temp, target);
-  } finally {
-    rmSync(temp, { force: true });
-  }
+  atomicWrite(target, binary, 0o755);
   return tag.replace(/^v/, "");
 }
 
@@ -84,10 +78,6 @@ export async function updateSelf() {
   return { target, version, restart: !!version && serviceRuns(target) };
 }
 
-/** Exits the daemon after the reply is out; launchd (KeepAlive) and systemd (Restart=always) start the new binary.
- * A seam so tests do not stop the test runner. */
-export const restart = { soon: () => void setTimeout(() => process.kill(process.pid, "SIGTERM"), 1000) };
-
 /** Update the node this daemon runs on, from the API or a paired node. `version` is absent when it was current.
  * Past the checkout guard it throws only an UpdateError, whose message a paired node shows as is. */
 export async function updateHere(s: Store) {
@@ -101,9 +91,10 @@ export async function updateHere(s: Store) {
     console.warn(`update failed: ${e instanceof Error ? e.name : "unknown error"}`);
     throw new UpdateError("the update could not be downloaded or installed; run agentgate update on this node");
   }
-  // Exiting a daemon the service manager did not start would leave it down.
+  // Exiting a daemon the service manager did not start would leave it down. Otherwise exit once the reply is out;
+  // launchd (KeepAlive) and systemd (Restart=always) start the new binary.
   const restarting = result.restart && isServiceProcess();
-  if (restarting) restart.soon();
+  if (restarting) setTimeout(() => process.kill(process.pid, "SIGTERM"), 1000);
   return { node: s.nodeId, version: result.version, restarting };
 }
 
@@ -111,24 +102,16 @@ export async function updateHere(s: Store) {
  * coding-tool setup being local-only: routing your own server is something you set up from your laptop. */
 export async function routeNode(s: Store, node: string, on: boolean): Promise<Awaited<ReturnType<typeof routeHere>>> {
   if (node === s.nodeId) return routeHere(s, on);
-  try {
-    return await peerCall(s, node, "/setup/primary", { json: { on } });
-  } catch (e) {
-    if (e instanceof PeerError && e.status === 404) {
-      throw new Error(
-        `${node} runs an agentgate too old to switch from here; run agentgate setup --primary on ${node}`,
-      );
-    }
-    throw e;
-  }
+  return peerCall(s, node, "/setup/primary", z.object({ node: z.string(), message: z.string() }), { json: { on } });
 }
 
 /** Update any node: this one, or a paired one over the peer channel.
  * ponytail: the download runs inside the call, so a link slower than ~1 MB/s times out; make it a job if that bites. */
-export async function updateNode(s: Store, node: string): Promise<Awaited<ReturnType<typeof updateHere>>> {
+export async function updateNode(s: Store, node: string) {
   if (node === s.nodeId) return updateHere(s);
   try {
-    return await peerCall(s, node, "/update", { method: "POST", timeout: 90_000 });
+    const answer = z.object({ node: z.string(), version: z.string().optional(), restarting: z.boolean() });
+    return await peerCall(s, node, "/update", answer, { method: "POST", timeout: 90_000 });
   } catch (e) {
     if (e instanceof PeerError && e.status === 404) {
       throw new UpdateError(`${node} runs an agentgate too old to update from here; run agentgate update on ${node}`);
@@ -245,13 +228,7 @@ const globalPath = () =>
  * its own group, which goes at the deadline. A seam for tests. */
 export const pathCopyHost = {
   async install(command: string[]) {
-    const child = Bun.spawn(command, {
-      stdio: ["ignore", "ignore", "ignore"],
-      env: { ...process.env, PATH: globalPath() },
-      detached: true,
-    });
-    const timer = setTimeout(() => killGroup(child), 3 * 60_000);
-    return (await child.exited.finally(() => clearTimeout(timer))) === 0;
+    return (await runProcess(command, { env: { PATH: globalPath() }, detached: true, timeoutMs: 3 * 60_000 })).ok;
   },
 };
 

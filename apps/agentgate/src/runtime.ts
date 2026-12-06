@@ -1,5 +1,5 @@
 import { setTimeout as delay } from "node:timers/promises";
-import { anySignal, exponentialBackoff } from "hanzio";
+import { anySignal } from "hanzio";
 
 export const MAX_BODY = 16 * 1024 * 1024;
 // Model requests resend the whole conversation, screenshots included, so they get far more room than control traffic.
@@ -47,6 +47,45 @@ export async function readBody(
   }
 }
 
+/** A body as text, capped and read under `signal`. */
+export async function readText(body: ReadableStream<Uint8Array> | null, maxBytes: number, signal?: AbortSignal) {
+  return new TextDecoder().decode(await readBody(body, maxBytes, signal));
+}
+/** A body parsed as JSON, capped and read under `signal`. */
+export async function readJson(
+  body: ReadableStream<Uint8Array> | null,
+  maxBytes: number,
+  signal?: AbortSignal,
+): Promise<unknown> {
+  return JSON.parse(await readText(body, maxBytes, signal));
+}
+
+/**
+ * JSON from an endpoint that answers 2xx with it. `timeoutMs` covers the headers and the body together; without it the
+ * caller's `signal` bounds the whole call (several pages share one), and headers still get 30 s. The body is capped,
+ * and a refused response is cancelled unread and thrown as `refused(status)`, so its text (which may echo a token)
+ * never reaches an error. Network errors pass through unwrapped for the caller to word.
+ */
+export async function fetchJson(
+  url: string,
+  refused: (status: number) => string,
+  {
+    signal,
+    timeoutMs,
+    maxBytes = 256 * 1024,
+    ...init
+  }: Omit<RequestInit, "signal"> & { signal?: AbortSignal; timeoutMs?: number; maxBytes?: number } = {},
+): Promise<unknown> {
+  // One clock for the whole call, started before the request: fetchHeaders' own timer bounds the headers, this the body.
+  const deadline = timeoutMs === undefined ? signal : anySignal(signal, AbortSignal.timeout(timeoutMs));
+  const res = await fetchHeaders(url, { ...init, signal }, timeoutMs);
+  if (!res.ok) {
+    await res.body?.cancel();
+    throw new Error(refused(res.status));
+  }
+  return readJson(res.body, maxBytes, deadline);
+}
+
 /** Stop waiting for headers while allowing an established response stream to continue. */
 export async function fetchHeaders(
   url: string | URL | Request,
@@ -64,7 +103,7 @@ export async function fetchHeaders(
 }
 
 /** Backpressure and a per-chunk deadline, with cancellation propagated to the upstream. */
-export interface StreamHooks {
+interface StreamHooks {
   chunk?: (bytes: Uint8Array) => void;
   end?: (reason: "eof" | "idle-timeout" | "upstream-error" | "cancelled") => void;
 }
@@ -162,6 +201,130 @@ export function killGroup(child: { pid: number; kill(signal?: number | NodeJS.Si
   }
 }
 
+/** A finished child process. `ok` is false after a deadline kill even when the process itself exited 0. */
+interface ProcessResult {
+  ok: boolean;
+  code: number | null;
+  out: string;
+  err: string;
+  timedOut: boolean;
+}
+/** More output on one stream than `maxOutput` allows; the caller words it. */
+export class OutputTooLarge extends Error {
+  constructor(readonly stream: "stdout" | "stderr") {
+    super(`the command's ${stream} exceeds its limit`);
+  }
+}
+
+export interface ProcessOptions {
+  /** Every caller picks its own deadline: a Keychain read, a clone and an installer need very different ones. */
+  timeoutMs: number;
+  cwd?: string;
+  /** Merged over this process's environment. */
+  env?: Record<string, string>;
+  /** stdin; without it stdin is closed, never inherited. Secrets go here rather than in argv. */
+  input?: string | Uint8Array;
+  /** Aborting kills the process and rejects with the signal's reason. */
+  signal?: AbortSignal;
+  /** The most bytes each of stdout and stderr may hold; past it the process is killed and the run rejects with
+   * `OutputTooLarge`. No cap without it. */
+  maxOutput?: number;
+  /** Its own process group, so a deadline or abort also kills what it started (git's ssh, npm's children). Only for
+   * processes without the terminal: a detached child cannot read it and never sees the user's Ctrl-C. */
+  detached?: boolean;
+}
+
+/** Runs a command to completion and returns its raw output. The process must already be found: `Bun.spawn` throws for
+ * a missing one. This function's own errors never carry argv, input or output. */
+export async function runProcess(argv: string[], o: ProcessOptions): Promise<ProcessResult> {
+  o.signal?.throwIfAborted();
+  const child = Bun.spawn(argv, {
+    cwd: o.cwd,
+    env: o.env && { ...process.env, ...o.env },
+    stdin: typeof o.input === "string" ? new TextEncoder().encode(o.input) : (o.input ?? "ignore"),
+    stdout: "pipe",
+    stderr: "pipe",
+    detached: o.detached,
+  });
+  let failure: unknown;
+  let timedOut = false;
+  let grace: ReturnType<typeof setTimeout> | undefined;
+  let giveUp!: () => void;
+  const gaveUp = new Promise<undefined>((resolve) => (giveUp = () => resolve(undefined)));
+  const kill = () => {
+    if (grace) return;
+    if (o.detached) killGroup(child);
+    else child.kill("SIGKILL");
+    // A helper that left the group can hold the pipes open forever: stop waiting for them a second after the kill.
+    grace = setTimeout(giveUp, 1000);
+  };
+  const timer = setTimeout(() => {
+    timedOut = true;
+    kill();
+  }, o.timeoutMs);
+  const abort = () => {
+    failure ??= o.signal!.reason;
+    kill();
+  };
+  o.signal?.addEventListener("abort", abort, { once: true });
+  const readers = [child.stdout.getReader(), child.stderr.getReader()] as const;
+  const read = async (reader: (typeof readers)[number], stream: OutputTooLarge["stream"]) => {
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) return Buffer.concat(chunks).toString();
+      size += value.byteLength;
+      if (o.maxOutput !== undefined && size > o.maxOutput) {
+        failure ??= new OutputTooLarge(stream);
+        kill();
+        return "";
+      }
+      chunks.push(value);
+    }
+  };
+  try {
+    const finished = await Promise.race([
+      Promise.all([read(readers[0], "stdout"), read(readers[1], "stderr"), child.exited]),
+      gaveUp,
+    ]);
+    if (failure !== undefined) throw failure;
+    const [out, err, code] = finished ?? ["", "", null];
+    return { ok: code === 0 && !timedOut, code, out, err, timedOut };
+  } finally {
+    clearTimeout(timer);
+    clearTimeout(grace);
+    o.signal?.removeEventListener("abort", abort);
+    for (const reader of readers) void reader.cancel().catch(() => {});
+  }
+}
+
+/** A macOS Keychain password, trimmed, or undefined when there is none or `security` gives no answer in time. */
+export async function keychainPassword(service: string, o: { account?: string; timeoutMs: number }) {
+  const account = o.account === undefined ? [] : ["-a", o.account];
+  const r = await runProcess(["security", "find-generic-password", "-s", service, ...account, "-w"], {
+    timeoutMs: o.timeoutMs,
+  }).catch(() => undefined);
+  return r?.ok ? r.out.trim() : undefined;
+}
+
+/** The last lines of a command's output, fit for an error message: ANSI escapes removed, lines trimmed and blank ones
+ * dropped, joined with "; ", anything shaped like a GitHub token or a URL's credentials taken out, then capped. */
+export function outputLine(text: string, { cap = 300, lines = 1 } = {}) {
+  return text
+    .replace(/\x1b\[[0-9;]*[A-Za-z]/g, "")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .slice(-lines)
+    .join("; ")
+    .replace(/\b(?:gh[a-z]_|github_pat_)\w+/g, "[redacted]")
+    .replace(/:\/\/[^/\s@]*@/g, "://")
+    .slice(0, cap);
+}
+
+export const sha256Hex = (data: string | Uint8Array) => new Bun.CryptoHasher("sha256").update(data).digest("hex");
+
 export function serialTask(task: () => Promise<unknown>): () => Promise<void> {
   let running: Promise<void> | undefined;
   let again = false;
@@ -185,31 +348,4 @@ export function serialTask(task: () => Promise<unknown>): () => Promise<void> {
     })();
     return running;
   };
-}
-
-/** Per key, when the next try may start after failures in a row: `baseMs`, doubling up to `maxMs`. */
-export class Backoff {
-  private tries = new Map<string, { failures: number; retryAt: number }>();
-
-  constructor(
-    private clock: { now(): number },
-    private options: { baseMs: number; maxMs: number },
-  ) {}
-
-  /** Whether the key may be tried now. */
-  due(key: string): boolean {
-    return (this.tries.get(key)?.retryAt ?? 0) <= this.clock.now();
-  }
-
-  /** One more failure in a row, or the `failures` a caller counts itself; returns when the next try may start. */
-  failed(key: string, failures = (this.tries.get(key)?.failures ?? 0) + 1): number {
-    const retryAt = this.clock.now() + exponentialBackoff(failures, { ...this.options, jitter: false });
-    this.tries.set(key, { failures, retryAt });
-    return retryAt;
-  }
-
-  /** Forgets the key's failures; true when it had any, so the caller can say it works again. */
-  ok(key: string): boolean {
-    return this.tries.delete(key);
-  }
 }

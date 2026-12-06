@@ -1,10 +1,9 @@
-import { copyFileSync, existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
-import { atomicWrite } from "../files.ts";
+import { atomicWrite, backupOriginal, readText } from "../files.ts";
 import type { Store } from "../store.ts";
-import { fileText, googleEmail, host, realHome } from "./host.ts";
+import { browserLogin, googleEmail, host, realHome } from "./host.ts";
 import { defineLogin } from "./kind.ts";
 
 /**
@@ -42,7 +41,7 @@ export function localAdc(s?: Store) {
   let own: string | undefined;
   try {
     realHome("Reading gcloud's login");
-    own = fileText(adcFile());
+    own = readText(adcFile());
   } catch {
     // a dev daemon on the real home
   }
@@ -75,7 +74,7 @@ export async function googleToken(c: z.infer<typeof adcSchema>) {
 
 export const gcloud = defineLogin("gcloud", {
   async read(s) {
-    const credentials = fileText(adcFile());
+    const credentials = readText(adcFile());
     const login = adc(credentials);
     if (!credentials || !login) {
       return "gcloud has no application-default login (gcloud auth application-default login)";
@@ -87,8 +86,8 @@ export const gcloud = defineLogin("gcloud", {
   },
   apply(l) {
     const file = adcFile();
-    if (fileText(file) === l.credentials) return;
-    if (existsSync(file) && !existsSync(`${file}.before-agentgate`)) copyFileSync(file, `${file}.before-agentgate`);
+    if (readText(file) === l.credentials) return;
+    backupOriginal(file);
     atomicWrite(file, l.credentials);
   },
   async check(l) {
@@ -105,26 +104,11 @@ export const gcloud = defineLogin("gcloud", {
    * gcloud opens the browser on macOS, and `url` gets the address. */
   async signIn(_s, o) {
     realHome("Signing in to Google Cloud");
-    let printed = "";
-    let report = o.url;
-    const login = await host.gcloud(["auth", "application-default", "login"], {
-      terminal: o.terminal,
-      signal: o.signal,
-      timeout: 11 * 60_000,
-      stderr: (text) => {
-        const url = (printed += text).match(/(https:\/\/accounts\.google\.com\/\S+)\s/)?.[1];
-        if (url && report) {
-          report(url);
-          report = undefined;
-        }
-      },
+    // gcloud's errors name the step that failed, never a token.
+    await browserLogin("gcloud", ["auth", "application-default", "login"], o, {
+      address: /https:\/\/accounts\.google\.com\/\S+(?=\s)/,
+      missing: "install the Google Cloud CLI (gcloud) to sign in",
     });
-    if (!login) throw new Error("install the Google Cloud CLI (gcloud) to sign in");
-    if (!login.ok) {
-      // gcloud's errors name the step that failed, never a token.
-      const last = printed.trim().split("\n").at(-1)?.trim().slice(0, 200);
-      throw new Error(last ? `the gcloud login did not finish: ${last}` : "the gcloud login did not finish");
-    }
     return undefined;
   },
 });

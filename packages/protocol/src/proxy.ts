@@ -5,7 +5,7 @@ export const providerSchema = z.enum(["claude", "codex", "cursor"]);
 export type Provider = z.infer<typeof providerSchema>;
 /** Who used tokens: a pool provider, or Antigravity, whose usage agentgate only reads from its conversations. */
 export const tokenProviderSchema = z.enum([...providerSchema.options, "antigravity"]);
-export type TokenProvider = z.infer<typeof tokenProviderSchema>;
+type TokenProvider = z.infer<typeof tokenProviderSchema>;
 
 export const modelIdSchema = z
   .string()
@@ -133,7 +133,6 @@ export const capabilitiesSchema = z.object({
   session: z.boolean(),
   probe: z.boolean(),
 });
-export type ProviderCapabilities = z.infer<typeof capabilitiesSchema>;
 const requestOutcomeSchema = z.enum(["pending", "success", "failed", "interrupted", "cancelled"]);
 const proxyRequestSchema = z.object({
   id: z.string(),
@@ -167,6 +166,25 @@ const proxyAttemptSchema = z.object({
   failure: failureSchema.optional(),
 });
 export type ProxyAttempt = z.infer<typeof proxyAttemptSchema>;
+/** `GET /requests`' query: the Activity view's filters and page. */
+export const requestFilterSchema = z
+  .object({
+    provider: providerSchema.optional(),
+    account: z.string().max(512).optional(),
+    model: modelIdSchema.optional(),
+    outcome: requestOutcomeSchema.optional(),
+    failure: failureSchema.optional(),
+    search: z.string().max(128).optional(),
+    since: z.coerce.number().int().nonnegative().optional(),
+    until: z.coerce.number().int().nonnegative().optional(),
+    cursor: z
+      .string()
+      .regex(/^\d{1,16}$/)
+      .optional(),
+    limit: z.coerce.number().int().min(1).max(100).optional(),
+  })
+  .strict();
+export type RequestFilter = z.infer<typeof requestFilterSchema>;
 export interface RequestPage {
   requests: ProxyRequest[];
   nextCursor?: string;
@@ -226,6 +244,9 @@ export interface Verification {
   node: string;
   checks: { credential: Check; quota: Check; models: Check; probe?: Check };
 }
+/** What `POST /accounts/batch` runs on each account it names. */
+export const batchActionSchema = z.enum(["quota", "verify", "refresh", "models", "reset-cooldown"]);
+export type BatchAction = z.infer<typeof batchActionSchema>;
 export interface BatchResult {
   id: string;
   ok: boolean;
@@ -241,8 +262,10 @@ export const modelSnapshotSchema = z.object({
   at: z.number(),
   models: z.array(modelIdSchema).max(1000),
 });
+/** A write refused because what it was based on changed meanwhile, or because it clashes with what is there: a 409 with
+ * its message. */
 export class ConfigurationConflict extends Error {
-  constructor() {
-    super("Configuration changed. Reload or reapply your draft.");
+  constructor(message = "Configuration changed. Reload or reapply your draft.") {
+    super(message);
   }
 }

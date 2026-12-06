@@ -4,8 +4,8 @@ import { atomicWrite } from "../files.ts";
 import { basename, join } from "node:path";
 import { handoffTimingSchema, safePath, type HandoffJob } from "@agentgate/protocol";
 import { z } from "zod";
-import { parseRemote } from "../mcp/gateway.ts";
-import { killGroup, sleep } from "../runtime.ts";
+import { originOf, parseRemote } from "../git.ts";
+import { killGroup, sleep, outputLine } from "../runtime.ts";
 import {
   addWorktree,
   dropRef,
@@ -15,21 +15,24 @@ import {
   git,
   manifestsChanged,
   moveToSource,
-  run,
   worktrees,
 } from "./code.ts";
 import { defaultHome, sessionNote, timed, type DestJob, type DestStep, type Handoffs } from "./jobs.ts";
+import { SAFE_ID, SESSION_DRIVERS, safeRelative, sessionProviders, type SessionDriver } from "./session.ts";
 import {
-  SAFE_ID,
-  isSessionDriver,
-  safeRelative,
-  sessionProvider,
-  sessionProviders,
-  type SessionDriver,
-} from "./session.ts";
-import { T3Error, TERMINAL, dispatch, projection, providerInstance, t3Client, t3State, type Call } from "./t3.ts";
+  T3Error,
+  TERMINAL,
+  dispatch,
+  projection,
+  providerInstance,
+  sendMessage,
+  t3Client,
+  t3State,
+  type Call,
+} from "./t3.ts";
 import { HistoryError, appendToThread, sessionMessages, t3Database } from "./history.ts";
 import { checkoutKey, fillCheckout, placeEdit, rememberCheckout } from "../checkout-files.ts";
+import { cloneTarget, createT3Project } from "./projects.ts";
 
 /** The steps on the receiving machine (B). `prepare` (find or clone the repository, make the worktree) overlaps with
  * A stopping and packing; after `start`: apply the code (and start setup on the arrived code) → place the session →
@@ -52,7 +55,7 @@ export const manifestSchema = prepareSchema
     source: z.string().min(1).max(512),
     sourceThreadId: z.string().min(1).max(512),
     sessionId: z.string().regex(SAFE_ID),
-    driver: z.string().min(1).max(64),
+    driver: z.enum(SESSION_DRIVERS),
     title: z.string().min(1).max(1000),
     modelSelection: z.record(z.string(), z.unknown()),
     runtimeMode: z.string().min(1).max(64),
@@ -79,8 +82,9 @@ type Prepare = z.infer<typeof prepareSchema>;
 
 /** A gitignored file from the source checkout, such as `.env.local` (checkout-files.ts). */
 const CHECKOUT_FILES = "checkout-files/";
-export const checkoutFile = (path: string) =>
-  path.startsWith(CHECKOUT_FILES) && safePath(path.slice(CHECKOUT_FILES.length));
+const checkoutFile = (path: string) => path.startsWith(CHECKOUT_FILES) && safePath(path.slice(CHECKOUT_FILES.length));
+/** The files a handoff carries: the code bundle, the session's files and checkout files. */
+export const handoffFile = (path: string) => path === "bundle" || path.startsWith("session/") || checkoutFile(path);
 
 /** The checkout file paths a manifest carries, relative to the checkout. */
 const carried = (m: Manifest) =>
@@ -122,8 +126,6 @@ const begun = z.object({
   needsSetup: z.boolean().optional(),
   /** The setup script finished (or there was none to wait for); a restart runs an unfinished one again. */
   setupDone: z.boolean().optional(),
-  /** Kept optional for in-flight rows written by older daemons. */
-  readied: z.boolean().optional(),
   /** Recorded before sending, so a restart never sends a message twice. */
   continued: z.boolean().optional(),
   /** How many queued messages were sent, counted before each. */
@@ -256,9 +258,11 @@ export function start(h: Handoffs, id: string, source: string, manifest: Manifes
 
   if (job.step === "prepare" || job.step === "prepared") {
     for (const f of manifest.files) {
-      const session = f.path.startsWith("session/");
-      if (!session && f.path !== "bundle" && !checkoutFile(f.path)) throw new T3Error(`unexpected file ${f.path}`);
-      if (session && !sessionProvider(manifest.driver)?.accepts(manifest.sessionId, f.path.slice(8)))
+      if (!handoffFile(f.path)) throw new T3Error(`unexpected file ${f.path}`);
+      if (
+        f.path.startsWith("session/") &&
+        !sessionProviders[manifest.driver].accepts(manifest.sessionId, f.path.slice(8))
+      )
         throw new T3Error(`unexpected session file ${f.path}`);
       const path = join(h.dir(id), "files", f.path);
       if (!existsSync(path) || Bun.file(path).size !== f.size) throw new T3Error(`${f.path} has not fully arrived`);
@@ -363,48 +367,32 @@ async function doPrepare(h: Handoffs, job: DestJob<"prepare">) {
 /** This node's T3 project for the repository, matched by `owner/repo` of its origin. */
 async function findProject(h: Handoffs, remoteUrl: string) {
   if (!parseRemote(remoteUrl)) return undefined;
-  for (const project of (await t3Client(h.s).shell()).projects) {
-    if (existsSync(project.workspaceRoot) && (await sameRepo(project.workspaceRoot, remoteUrl))) return project;
-  }
-  return undefined;
+  const { projects } = await t3Client(h.s).shell();
+  const same = await Promise.all(
+    projects.map((p) => existsSync(p.workspaceRoot) && sameRepo(p.workspaceRoot, remoteUrl)),
+  );
+  return projects.find((_, i) => same[i]);
 }
 
 /** Whether the checkout at `dir` has `remoteUrl`'s repository as its origin. */
 async function sameRepo(dir: string, remoteUrl: string) {
   const want = parseRemote(remoteUrl)?.toLowerCase();
-  const origin = (await run(dir, ["config", "--get", "remote.origin.url"])).out;
-  return !!want && parseRemote(origin)?.toLowerCase() === want;
+  return !!want && parseRemote(await originOf(dir))?.toLowerCase() === want;
 }
 
 /** Clone the repository with this node's own git credentials and make it a T3 project. A clone an earlier attempt
  * finished is used again; one cut short (a stop, a crash) lives under a temporary name and is replaced. */
 export async function cloneProject(h: Handoffs, remoteUrl: string) {
   const repo = repoName(remoteUrl);
-  mkdirSync(h.options.cloneDir, { recursive: true });
-  let dir = join(h.options.cloneDir, repo);
-  for (let n = 2; existsSync(dir); n++) {
-    if (await sameRepo(dir, remoteUrl)) break;
-    dir = join(h.options.cloneDir, `${repo}-${n}`);
-  }
+  const dir = await cloneTarget(h, repo, (d) => sameRepo(d, remoteUrl));
   if (!existsSync(dir)) {
     const partial = join(h.options.cloneDir, `.${basename(dir)}.cloning`);
     rmSync(partial, { recursive: true, force: true });
     await git(h.options.cloneDir, ["clone", remoteUrl, partial], undefined, { signal: h.signal });
     renameSync(partial, dir);
   }
-
-  const create = {
-    type: "project.create",
-    commandId: crypto.randomUUID(),
-    projectId: crypto.randomUUID(),
-    title: repo,
-    workspaceRoot: dir,
-  };
-  const project = z
-    .object({ id: z.string() })
-    .passthrough()
-    .parse(await t3Client(h.s).rpc((call) => call("projects.mutate", create)));
-  return { projectId: project.id, main: dir, setupCommand: repoSetupCommand(dir) };
+  const projectId = await createT3Project(t3Client(h.s), repo, dir);
+  return { projectId, main: dir, setupCommand: repoSetupCommand(dir) };
 }
 
 /** A new T3 project has no scripts of its own: the setup script of a fresh clone is the one the repository shares in
@@ -482,7 +470,7 @@ function startSetup(h: Handoffs, id: string, command: string | undefined, main: 
         // Done when the script exits: something it left running in the background may hold stderr open for good.
         const err = await Promise.race([stderr, sleep(1000).then(() => "")]);
         if (code !== 0) {
-          const last = err.trim().split("\n").at(-1)?.slice(0, 300);
+          const last = outputLine(err);
           notes.warnings.push(`Setup in ${cwd} failed (exit ${code})${last ? `: ${last}` : ""}`);
         }
       } catch (e) {
@@ -624,12 +612,8 @@ async function place(h: Handoffs, job: DestJob<"place">) {
   const st = job.state;
   const m = st.manifest;
   await timed(h.s, st.timings, "place", async () => {
-    const driver = m.driver;
-    if (!isSessionDriver(driver)) throw new T3Error(`${driver} sessions cannot be placed here`);
-    const provider = sessionProviders[driver];
-
     const { home } = await t3Client(h.s).rpc(async (call) => {
-      const found = await instance(h, call, st, driver);
+      const found = await instance(h, call, st, m.driver);
       st.threadId ??= await knownThread(h, call, found.importId, m.sessionId);
       return found;
     });
@@ -639,7 +623,7 @@ async function place(h: Handoffs, job: DestJob<"place">) {
     const from = join(h.dir(job.id), "files", "session");
     const files = m.files.filter((f) => f.path.startsWith("session/")).map((f) => f.path.slice(8));
     // T3 imports from the main checkout; the session resumes in the checkout the thread runs in.
-    await provider.place(home, m.sessionId, from, files, {
+    await sessionProviders[m.driver].place(home, m.sessionId, from, files, {
       cwd: st.cwd,
       oldPaths: m.oldPaths,
       ...(st.imported && { importCwd: st.main }),
@@ -700,7 +684,7 @@ async function importThread(h: Handoffs, job: DestJob<"import">) {
     }),
   );
 
-  if (st.imported) await sessionProvider(m.driver)?.afterImport(st.claudeHome, m.sessionId, st.cwd, st.main);
+  if (st.imported) await sessionProviders[m.driver].afterImport(st.claudeHome, m.sessionId, st.cwd, st.main);
   h.advance(job, "continue");
 }
 
@@ -778,7 +762,7 @@ async function carryOn(h: Handoffs, job: DestJob<"continue">) {
           if (i < (st.requeued ?? 0)) continue;
           st.requeued = i + 1;
           h.save(job);
-          await send(call, st.threadId, text, "queue_after_active");
+          await sendMessage(call, st.threadId, text, "queue_after_active");
         }
       }),
     );
@@ -805,26 +789,6 @@ async function fillFiles(h: Handoffs, job: DestJob<"apply" | "continue">, cwd: s
   h.save(job);
 }
 
-export async function send(
-  call: Call,
-  threadId: string,
-  text: string,
-  mode: "start_immediately" | "queue_after_active",
-) {
-  const messageId = crypto.randomUUID();
-  await dispatch(call, {
-    type: "message.dispatch",
-    threadId,
-    messageId,
-    text,
-    attachments: [],
-    dispatchMode: { type: mode },
-    createdBy: "user",
-    creationSource: "web",
-  });
-  return messageId;
-}
-
 async function turnOrRetry(h: Handoffs, call: Call, threadId: string, text: string): Promise<string> {
   const first = await turn(h, call, threadId, text);
   if (first !== "failed") return first;
@@ -833,7 +797,7 @@ async function turnOrRetry(h: Handoffs, call: Call, threadId: string, text: stri
 }
 
 async function turn(h: Handoffs, call: Call, threadId: string, text: string): Promise<string> {
-  const messageId = await send(call, threadId, text, "start_immediately");
+  const messageId = await sendMessage(call, threadId, text, "start_immediately");
   const deadline = h.s.now() + FIRST_TURN;
   for (;;) {
     const r = (await projection(call, threadId)).runs.find((candidate) => candidate.userMessageId === messageId);

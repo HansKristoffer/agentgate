@@ -1,11 +1,11 @@
 import { Hono } from "hono";
-import { recordFromKeys, trimTrailingSlash } from "hanzio";
+import { trimTrailingSlash } from "hanzio";
 import { safeEqual } from "hanzio/crypto";
 import { z } from "zod";
-import { PEER_TOPICS, type Changes, type PeerTopic } from "./changes.ts";
+import type { Changes } from "./changes.ts";
 import { defineLocal } from "./local-state.ts";
-import { MAX_BODY, fetchHeaders, readBody } from "./runtime.ts";
-import { isRetired, parseEnvelope, PORT, type Rec, type Store } from "./store.ts";
+import { MAX_BODY, fetchHeaders, readBody, runProcess, readJson, fetchJson } from "./runtime.ts";
+import { parseEnvelope, PORT, type Store } from "./store.ts";
 
 export const PULL_INTERVAL = 15_000;
 // 4: byte-bounded pages with explicit continuation, plus validated skill bundles.
@@ -32,7 +32,6 @@ const joinInput = z.object({
   url: peerUrl,
   protocol: z.literal(SYNC_PROTOCOL),
 });
-const retiredSeq = z.object({ seq: z.number().int().nonnegative() });
 const batchSchema = z.object({
   protocol: z.literal(SYNC_PROTOCOL),
   records: z.array(z.unknown()).max(100000),
@@ -83,19 +82,13 @@ export async function join(s: Store, url: string, code: string, selfUrl: string)
   url = trimTrailingSlash(url);
   peerUrl.parse(url);
   peerUrl.parse(selfUrl);
-  const res = await fetchHeaders(`${url}/peer/join`, {
+  const response = await fetchJson(`${url}/peer/join`, (status) => `join failed: ${status}`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ code, node: s.nodeId, url: selfUrl, protocol: SYNC_PROTOCOL }),
-    signal: AbortSignal.timeout(10_000),
+    timeoutMs: 10_000,
+    maxBytes: 1024 * 1024,
   });
-  if (!res.ok) {
-    await res.body?.cancel();
-    throw new Error(`join failed: ${res.status}`);
-  }
-  const response = JSON.parse(
-    new TextDecoder().decode(await readBody(res.body, 1024 * 1024, AbortSignal.timeout(10_000))),
-  );
   const { node, token } = z
     .object({ node: z.string().min(1), token: z.string().min(32), protocol: z.literal(SYNC_PROTOCOL) })
     .parse(response);
@@ -179,22 +172,15 @@ async function doPull(s: Store, requested: Peer): Promise<number> {
   for (let page = 0; page < 16; page++) {
     const p = peers(s).find((peer) => peer.node === requested.node);
     if (!p || p.token !== requested.token || p.url !== requested.url) return total;
-    const res = await fetchHeaders(`${p.url}/peer/changes?since=${p.cursor}`, {
-      headers: { authorization: `Bearer ${p.token}` },
-      signal,
-    });
-    if (!res.ok) {
-      await res.body?.cancel();
-      throw new Error(`pull ${p.node}: ${res.status}`);
-    }
     const body = batchSchema.parse(
-      JSON.parse(new TextDecoder().decode(await readBody(res.body, 16 * 1024 * 1024, signal))),
+      await fetchJson(`${p.url}/peer/changes?since=${p.cursor}`, (status) => `pull ${p.node}: ${status}`, {
+        headers: { authorization: `Bearer ${p.token}` },
+        signal,
+        maxBytes: 16 * 1024 * 1024,
+      }),
     );
-    // Only the envelope here: `merge` parses a record's data once it knows the record wins. A kind the factory wrote
-    // (an older peer still sends them) keeps its place in the sequence but is never merged.
-    const records: (Rec | { seq: number; retired: true })[] = body.records.map((r) =>
-      isRetired(r) ? { seq: retiredSeq.parse(r).seq, retired: true } : parseEnvelope(r),
-    );
+    // Only the envelope here: `merge` parses a record's data once it knows the record wins.
+    const records = body.records.map(parseEnvelope);
     // Records must climb from the cursor to the page's seq, and a page that says more must end on that seq.
     const outOfOrder = records.some(
       (r, index) => r.seq === undefined || r.seq > body.seq || r.seq <= (index ? records[index - 1]!.seq! : p.cursor),
@@ -210,7 +196,6 @@ async function doPull(s: Store, requested: Peer): Promise<number> {
       }
       let taken = 0;
       for (const r of records) {
-        if ("retired" in r) continue;
         try {
           if (s.merge(r)) taken++;
         } catch {
@@ -275,19 +260,14 @@ export function poke(s: Store) {
 const TOPICS_WAIT = 25_000;
 const topicsAnswer = z.object({
   token: z.string().max(200),
-  versions: z.object(recordFromKeys(PEER_TOPICS, () => z.number())),
+  versions: z.object({ threads: z.number() }),
 });
 
 /** While an app waits on this daemon's `/api/changes`, one long-poll to each peer seen in the last minute turns a
  * change to that peer's threads into a local one, so the app shows it within a second. With no app open
  * nothing runs; after the last app leaves, each poll ends with its peer's next answer. Relay-only machines have no
  * such feed; the app's slower poll covers them. */
-export function followPeers(
-  s: Store,
-  changes: Changes,
-  signal: AbortSignal,
-  onMove: (node: string, topic: PeerTopic) => void,
-) {
+export function followPeers(s: Store, changes: Changes, signal: AbortSignal, onMove: (node: string) => void) {
   const running = new Set<string>();
   const retryAt = new Map<string, number>();
   // Each peer's last answer, kept between runs, so a change made while no app waited still shows when one returns.
@@ -307,22 +287,13 @@ export function followPeers(
           { headers: { authorization: `Bearer ${p.token}` }, signal: deadline },
           TOPICS_WAIT + 10_000,
         );
-        if (res.status === 404) {
-          // A release without the feed: ask again later, in case it updated.
-          await res.body?.cancel();
-          retryAt.set(node, s.now() + 10 * 60_000);
-          return;
-        }
         if (!res.ok) {
           await res.body?.cancel();
           throw new Error(`topics ${node}: ${res.status}`);
         }
-        const body = await readBody(res.body, 64 * 1024, deadline);
-        const next = topicsAnswer.parse(JSON.parse(new TextDecoder().decode(body)));
+        const next = topicsAnswer.parse(await readJson(res.body, 64 * 1024, deadline));
         if (last) {
-          for (const topic of PEER_TOPICS) {
-            if (next.versions[topic] !== last.versions[topic]) onMove(node, topic);
-          }
+          if (next.versions.threads !== last.versions.threads) onMove(node);
         }
         known.set(node, next);
       }
@@ -343,11 +314,7 @@ export function followPeers(
 }
 
 /** Routes served on the tailnet listener. `changes` serves `/topics`, which daemons follow with followPeers. */
-export function peerRoutes(
-  s: Store,
-  onPoke: (p: Peer) => void = (p) => pullPeer(s, p).catch(() => {}),
-  changes?: Changes,
-) {
+export function peerRoutes(s: Store, changes?: Changes) {
   const app = new Hono<{ Variables: { peer: Peer } }>();
 
   app.post("/join", async (c) => {
@@ -424,7 +391,7 @@ export function peerRoutes(
   }
 
   app.post("/poke", (c) => {
-    onPoke(c.get("peer"));
+    void pullPeer(s, c.get("peer")).catch(() => {});
     return c.json({ ok: true });
   });
 
@@ -441,16 +408,9 @@ export function unpair(s: Store, node: string) {
 export async function tailscale(): Promise<{ ip: string; url: string } | undefined> {
   const bin = Bun.which("tailscale") ?? "/Applications/Tailscale.app/Contents/MacOS/Tailscale";
   try {
-    const child = Bun.spawn([bin, "status", "--json"], { stdout: "pipe", stderr: "ignore" });
-    const timeout = setTimeout(() => child.kill(), 5000);
-    let out;
-    try {
-      const text = await new Response(child.stdout).text();
-      if ((await child.exited) !== 0) return undefined;
-      out = JSON.parse(text);
-    } finally {
-      clearTimeout(timeout);
-    }
+    const r = await runProcess([bin, "status", "--json"], { timeoutMs: 5000 });
+    if (!r.ok) return undefined;
+    const out = JSON.parse(r.out);
     const ip = (out.Self?.TailscaleIPs as string[] | undefined)?.find((a) => a.includes("."));
     if (!ip) return undefined;
     const host = (out.Self?.DNSName as string | undefined)?.replace(/\.$/, "") || ip;

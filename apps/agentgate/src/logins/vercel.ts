@@ -2,8 +2,8 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
 import { tokenRequest } from "../credentials.ts";
-import { atomicWrite } from "../files.ts";
-import { fileText, host } from "./host.ts";
+import { readJson, writeJson } from "../files.ts";
+import { host } from "./host.ts";
 import { defineLogin, type Login } from "./kind.ts";
 
 /**
@@ -34,20 +34,9 @@ const vercelAuth = z
       .optional(),
   })
   .passthrough();
-function vercelLogin() {
-  try {
-    return vercelAuth.parse(JSON.parse(fileText(join(vercelDir(), "auth.json")) ?? "null"));
-  } catch {
-    return undefined;
-  }
-}
-function vercelKeyring() {
-  try {
-    return JSON.parse(fileText(join(vercelDir(), "config.json")) ?? "{}").credStorage === "keyring";
-  } catch {
-    return false;
-  }
-}
+const vercelLogin = () => readJson(join(vercelDir(), "auth.json"), vercelAuth);
+const vercelKeyring = () =>
+  readJson(join(vercelDir(), "config.json"), z.looseObject({ credStorage: z.unknown() }))?.credStorage === "keyring";
 const VERCEL_KEYRING =
   'the Vercel CLI keeps its login in the system keyring; set "credStorage": "file" in its config.json, then vercel login';
 /** The Vercel CLI's OAuth client (`VERCEL_CLI_CLIENT_ID` in CLI 68), a public client, and the token endpoint
@@ -63,7 +52,7 @@ function writeAuth(l: Login<"vercel">) {
     token: l.token,
     ...(l.expiresAt && { expiresAt: Math.floor(l.expiresAt / 1000) }),
   };
-  atomicWrite(join(vercelDir(), "auth.json"), JSON.stringify(auth, null, 2));
+  writeJson(join(vercelDir(), "auth.json"), auth);
 }
 
 export const vercel = defineLogin("vercel", {

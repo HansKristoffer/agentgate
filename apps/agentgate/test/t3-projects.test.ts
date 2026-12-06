@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { repos, sh, tmp, removeTmp } from "./fixtures/git.ts";
 import { fakeT3 } from "./fixtures/t3.ts";
 import { realpathSync } from "node:fs";
+import { parseRemote } from "../src/git.ts";
 import { Handoffs } from "../src/handoff/jobs.ts";
 import { syncT3Projects } from "../src/handoff/projects.ts";
 import { connectT3, disconnectT3, host as t3Host, publishT3, t3State } from "../src/handoff/t3.ts";
@@ -53,7 +54,7 @@ const carry = (from: Store, to: Store) => {
 
 test("a project added in one machine's T3 Code is cloned into the other's, once", async () => {
   const r = repos("a");
-  const repo = r.url.match(/github\.com\/(.+)\.git$/)![1]!;
+  const repo = parseRemote(r.url)!;
   const a = await node("a"),
     b = await node("b");
   a.t3.addProject(r.a).title = "My repo";
@@ -164,7 +165,7 @@ test("a machine whose checkouts use SSH clones over SSH", async () => {
 
 test("a machine that already has a checkout of the repository gets a project for it instead of a clone", async () => {
   const r = repos("a", "b");
-  const repo = r.url.match(/github\.com\/(.+)\.git$/)![1]!;
+  const repo = parseRemote(r.url)!;
   const a = await node("a"),
     b = await node("b");
   a.t3.addProject(r.a);
@@ -179,7 +180,7 @@ test("a machine that already has a checkout of the repository gets a project for
 
 test("a round with no new T3 project starts no git process and writes nothing, and a new one is still registered", async () => {
   const r = repos("a", "b");
-  const repo = r.url.match(/github\.com\/(.+)\.git$/)![1]!;
+  const repo = parseRemote(r.url)!;
   const a = await node("a");
   a.t3.addProject(r.a);
   await syncT3Projects(a.h);
@@ -198,7 +199,7 @@ test("a round with no new T3 project starts no git process and writes nothing, a
 
 test("nothing moves with the setting off, but T3 Code's checkouts still get their repo's skills", async () => {
   const r = repos("a");
-  const repo = r.url.match(/github\.com\/(.+)\.git$/)![1]!;
+  const repo = parseRemote(r.url)!;
   const a = await node("a");
   a.s.put("setting", "settings", { ...a.s.settings(), t3ProjectSync: false });
   a.t3.addProject(r.a);
@@ -209,7 +210,7 @@ test("nothing moves with the setting off, but T3 Code's checkouts still get thei
 
 test("a repository's setup command becomes its T3 projects' setup script, and removing it restores T3's defaults", async () => {
   const r = repos("a", "b");
-  const repo = r.url.match(/github\.com\/(.+)\.git$/)![1]!;
+  const repo = parseRemote(r.url)!;
   const a = await node("a");
   const defaults = [
     { id: "bun-install", name: "bun install", command: "bun install", icon: "build", runOnWorktreeCreate: true },

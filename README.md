@@ -46,7 +46,7 @@ agentgate login codex --label personal
 
 The first `service install` points the Claude Code, Codex and Cursor you already use at agentgate, so they use the pool with nothing to set in T3 Code (see [your own Claude Code and Codex](#your-own-claude-code-and-codex)). Add `--no-routing` to leave them as they are; undo it any time with `agentgate setup --primary off`. `agentgate status` shows which of them use agentgate.
 
-You can do every setup step with the CLI. To use the native app, build it with `bun run build:desktop` and open **Agentgate.app**. It connects to `http://127.0.0.1:7878` by default. On a fresh machine, **Set up this machine** installs the bundled CLI in `~/.config/agentgate/bin`, initializes the store, starts a launchd service, and routes your Claude Code, Codex and Cursor the same way. Add that folder to your shell PATH to use the CLI. Closing or removing the app leaves that service and its CLI running.
+You can do every setup step with the CLI. To use the native app (macOS 13 or later), download the DMG from the [latest release](https://github.com/HansKristoffer/agentgate/releases/latest) and open **Agentgate.app**; it updates itself. It connects to `http://127.0.0.1:7878` by default. On a fresh machine, **Set up this machine** installs the bundled CLI in `~/.config/agentgate/bin`, initializes the store, starts a launchd service, and routes your Claude Code, Codex and Cursor the same way. Add that folder to your shell PATH to use the CLI. Closing or removing the app leaves that service and its CLI running.
 
 The app has Overview, Accounts, MCP servers, Skills, Projects, Machines, T3 Code, Activity, and Settings screens. Overview lists anything that needs you, such as an account or MCP server to sign in to again, and the sidebar marks the screen where you fix it; `agentgate status` prints the same list. **Settings → Coding tools** routes your own Claude Code and Codex or undoes it, and can generate [separate folders for T3 Code](#or-separate-folders-for-t3-code) instead. The app's service and coding-tool controls apply only to its configured local daemon. Remote setup and services use the CLI on that machine. The one exception is routing: Machines shows whether each machine's own Claude Code and Codex go through agentgate, and its row menu turns that on or off there.
 
@@ -98,7 +98,7 @@ Each Linux machine can show its own health: CPU, load, memory, disk, time spent 
 
 T3 Code's default Claude and Codex instances run your own Claude Code and Codex, which the first `agentgate service install` routes through agentgate, so there is nothing to set in T3 Code. One instance per provider covers every account; the daemon switches eligible accounts when quota is exhausted. Account-specific continuations require their original account; if it is unavailable, the client receives an explicit restart error. In the app's **Accounts** screen, click an account's pin to prefer it for its provider. The pin applies to the next request in every routed session and syncs to paired machines; while the pinned account has no room, the pool falls back to another one. Click the pin again to go back to automatic. The CLI equivalent is `agentgate accounts pin <id>` / `agentgate accounts unpin <id>`.
 
-**Cursor** accounts can be added too (`agentgate login cursor`, or **Add account** in the app). Agentgate keeps their logins, shows each account's monthly plan usage, counts their tokens in the overview chart (read from Cursor's usage history every 15 minutes), and syncs the accounts to paired machines. Agent runs are pooled like Claude and Codex: set `CURSOR_API_BASE_URL` to `http://127.0.0.1:<port>/cursor` (the address `agentgate status` prints, with `/cursor` on the end). Other Cursor calls keep the CLI's own login. A machine on an older agentgate stops syncing once a Cursor account exists, until it is updated.
+**Cursor** accounts can be added too (`agentgate login cursor`, or **Add account** in the app). Agentgate keeps their logins, shows each account's monthly plan usage, counts their tokens in the overview chart (read from Cursor's usage history every 15 minutes), and syncs the accounts to paired machines. Agent runs are pooled like Claude and Codex: set `CURSOR_API_BASE_URL` to `http://127.0.0.1:<port>/cursor` (the address `agentgate status` prints, with `/cursor` on the end). Other Cursor calls keep the CLI's own login.
 
 **Antigravity** isn't pooled: its models are Google's. The overview chart still counts its tokens, read every five minutes from the conversations the Antigravity CLI (`agy`) and the Antigravity app keep in `~/.gemini`, and shared with your other machines once they all run this version. Conversations from the app's first version are encrypted, so they are read through the app while it is open.
 
@@ -140,7 +140,7 @@ What to expect:
 - If the other machine's checkout has its own changes or commits, it keeps them and the handoff reports a warning. Your uncommitted changes then stay where they were.
 - If the other machine has its own version of a gitignored file the thread brings, such as a plan edited there, that version goes to a `git stash` there and the handoff reports a warning.
 - The first time a thread arrives on a machine, T3 Code fails the first message sent to it there. agentgate sends that message for you, asking the agent to reply "Ready", and sends it again when it fails, so your own first message works. A thread that was working then gets "Continue where you left off.", and messages you had queued are queued again behind it, in order. Background tasks such as a command watching a PR are stopped on the machine the thread leaves, and the agent is told which ones were running so it can start them again. Later trips to the same machine reuse the thread and skip this.
-- A thread that comes back to a machine shows the messages it got on your other machines in the meantime. T3 Code cannot add them to a thread itself, so agentgate writes them into T3 Code's own database, which T3 Code does not support. If T3 Code misbehaves after a handoff, turn this off with `agentgate t3 history off` or **Show messages from other machines** on the T3 Code page: the thread then shows only what happened on that machine, and the agent still has the whole conversation. Threads that left a machine before this release come back without them.
+- A thread that comes back to a machine shows the messages it got on your other machines in the meantime. T3 Code cannot add them to a thread itself, so agentgate writes them into T3 Code's own database, which T3 Code does not support. If T3 Code misbehaves after a handoff, turn this off with `agentgate t3 history off` or **Show messages from other machines** on the T3 Code page: the thread then shows only what happened on that machine, and the agent still has the whole conversation.
 - The first time a thread arrives on a machine, T3 Code's import also picks up other recent Claude Code or Codex sessions run in that project's main checkout, so threads that ran there can show up twice. Threads in worktrees are not affected, and later trips skip the import.
 - A handoff that fails before the other machine has the thread leaves it where it was, and your queued messages are queued there again. One left waiting for a machine that went away can be cancelled with **Cancel** under **Recent handoffs** or `agentgate handoffs cancel <id>`. If that machine cannot be reached, it may already have the thread: check it before you carry on where you are.
 - Through the relay, a handoff can move up to 512 MiB of code and session; the relay sees only encrypted data, its size and timing. Pair over Tailscale for larger repositories.
@@ -186,7 +186,7 @@ agentgate mcp limit railway 10000 [--tool get-logs]                   # cut long
 agentgate mcp defaults railway get-logs '{"limit": 30}'               # arguments a call gets unless the agent passes them
 ```
 
-A tool result longer than 20,000 characters is cut there, with a note telling the agent to ask for less. `agentgate mcp test <name>` lists a server's tools with these settings (it asks the running daemon, over the connection sessions use), `agentgate project tools <owner/repo>` lists every tool that repo's sessions see with the size of their definitions (agents load a tool's whole definition before calling it, so the large ones are named), and `agentgate service logs` shows one line per tool call with its server, tool, time and result size.
+A tool result longer than 20,000 characters is cut there, with a note telling the agent to ask for less. A tool call fails after five minutes without progress, or 30 minutes in all, and a call whose outcome is uncertain, such as one cut off by a daemon restart, is never replayed. `agentgate mcp test <name>` lists a server's tools with these settings (it asks the running daemon, over the connection sessions use), `agentgate project tools <owner/repo>` lists every tool that repo's sessions see with the size of their definitions (agents load a tool's whole definition before calling it, so the large ones are named), and `agentgate service logs` shows one line per tool call with its server, tool, time and result size.
 
 ## Skills per repo
 
@@ -252,7 +252,7 @@ agentgate project files rm .env.local
 
 In the app, choose **Env files** in a repository's menu on the Projects page to see its files, create one by entering its variables (or paste `NAME=value` lines), add one from a checkout on that machine, edit one's variables or text, or stop syncing one; a repository's row lists its files and says when they are not syncing. Run `add` again to save a newer version; the newest save of each file wins. A file created or edited in the app or with `set` also reaches that machine's checkouts, and every worktree of them, that have no copy yet or still hold the previous version; a checkout with its own changes to the file keeps them. A checkout agentgate creates, through a handoff or a clone, gets the files, and so does every checkout and worktree of a repository the machine knows, such as a worktree T3 Code just made: buncargo's `files pull` where the repository uses buncargo, otherwise each file that is missing, never replacing one that is there. A file you delete in a worktree stays deleted there. A handoff also carries the thread's own changes to those files. Files buncargo marks as machine-only stay on their machine.
 
-Only github.com repositories sync, and all of a repository's files together can be about 700 KiB. Every machine must run agentgate 0.20.0 or later, because older versions drop the files when they save a project: until then none are saved, and the app and `project files ls` name the machine to update. The files sync like MCP secrets: end-to-end encrypted through the relay, and stored unencrypted in each machine's `agentgate.db`. `agentgate export --no-secrets` leaves them out.
+Only github.com repositories sync, and all of a repository's files together can be about 700 KiB. The files sync like MCP secrets: end-to-end encrypted through the relay, and stored unencrypted in each machine's `agentgate.db`. `agentgate export --no-secrets` leaves them out.
 
 An env file only reaches tools that read it. For a token a tool reads from your shell, such as one `.npmrc` uses for `pnpm install`, use a shell variable instead.
 
@@ -273,7 +273,7 @@ Every machine keeps the variables in `shell-env.sh` in its agentgate home, and o
 
 ## Your MCP servers and skills in Grok
 
-Assistants such as Grok only accept an MCP server URL and an `Authorization` header. A **virtual project** gives them one: in Projects, choose **New virtual project**, pick its MCP servers and skills, then **Create endpoint for Grok** and copy the URL and `Authorization` value into Grok. One of your machines (an always-on server by default) answers through the relay. Grok also gets `skills__list` and `skills__read` tools, so it can find a skill and follow its SKILL.md.
+Assistants such as Grok only accept an MCP server URL and an `Authorization` header. A **virtual project** gives them one: in Projects, choose **New virtual project**, pick its MCP servers and skills, then **Create endpoint** and copy the URL and `Authorization` value into Grok. One of your machines (an always-on server by default) answers through the relay. Grok also gets `skills__list` and `skills__read` tools, so it can find a skill and follow its SKILL.md.
 
 ```sh
 agentgate project set @grok linear=linear posthog=posthog-lullu
@@ -306,75 +306,4 @@ bun test
 bun run typecheck
 ```
 
-Running from a git checkout keeps its state in the checkout's gitignored `.agentgate` on a port derived from the checkout path, so it never touches your installed agentgate. It also refuses to install the service or change `~/.claude`, `~/.codex` and Claude Desktop. Set `AGENTGATE_HOME` and `AGENTGATE_PORT` to choose a state folder and port yourself. Contributors and coding agents should read [AGENTS.md](AGENTS.md).
-
-## Monorepo
-
-| Workspace                                   | Role                                                                                               |
-| ------------------------------------------- | -------------------------------------------------------------------------------------------------- |
-| `apps/agentgate` (`@agentgate/daemon`)      | Bun daemon, standalone CLI, provider proxies, SQLite, sync, and MCP gateway                        |
-| `apps/desktop` (`@agentgate/desktop`)       | Tauri 2 shell with React/Vite, system appearance, translucent sidebar, and remembered window state |
-| `apps/site` (`@agentgate/site`)             | Static Astro landing page for Cloudflare Pages                                                     |
-| `apps/relay` (`@agentgate/relay`)           | Cloudflare Worker and Durable Objects for the encrypted sync relay                                 |
-| `packages/protocol` (`@agentgate/protocol`) | Shared control API types and configuration schemas                                                 |
-
-The app uses Tauri commands to send HTTP requests from Rust. It has no browser HTTP fallback, server-rendered pages, cookies, or CORS management access. The daemon's `/api/*` management endpoints reject browser Origin/Fetch Metadata headers; remote requests require the node's admin bearer token. Status omits credentials, header values, command environments, and URL credentials/query strings. `/oauth/callback` is a small text response for MCP sign-in, including CLI sign-in. Provider and MCP traffic remains loopback-only. Backup export/restore and login-directory import require a local connection.
-
-`bun run build` builds the four standalone CLI binaries. `bun run build:desktop` builds a macOS `.app` and `.dmg` and bundles a compiled daemon for the requested Tauri target. Use `bun run --filter @agentgate/desktop tauri build --target universal-apple-darwin` for the universal build releases ship, after `rustup target add x86_64-apple-darwin aarch64-apple-darwin`. The service executable is copied outside the app bundle before installing it or generating coding-tool settings.
-
-## Landing page
-
-`apps/site` is a static Astro page. It reads the latest GitHub release at build time to link the DMG, so rebuild it after a release. In Cloudflare Pages, keep the repository root as the root directory, set the build command to `bun run build:site` and the output directory to `apps/site/dist`. Set `GITHUB_TOKEN` in the build environment if the release lookup hits GitHub's rate limit. To upload from your machine instead: `bun run --filter @agentgate/site deploy`.
-
-## Reliability
-
-See [running agentgate](docs/operations/running.md) for backup, upgrade, and live distribution checks. Account and MCP OAuth refreshes share holder coordination and a local cross-process lease. Running MCP shims reconnect after daemon restarts and update per-session mappings; tool calls with uncertain outcomes are never automatically replayed.
-
-Nodes use **sync protocol 5** (update every paired machine together) and the app checks **management API version 5** when connecting. Deletion history is retained so offline machines cannot resurrect old configuration.
-
-`export --no-secrets` (or a backup with **Include credentials** off) produces an inventory: it omits logins, OAuth client secrets, and arbitrary MCP URLs, headers, commands/arguments, environment, fields, and secrets. Restored inventory transports need configuration again. Full exports contain working credentials and transport configuration.
-
-`setup` preserves unrelated Claude/Codex settings and first-run backups. Generated shims/services include `AGENTGATE_HOME` and `AGENTGATE_PORT`; rerun setup and reinstall the service if you change either value or move the binary. An unsuccessful temporary CLI login/import keeps its folder for recovery instead of deleting the only credential copy.
-
-The proxy bounds model request bodies to 128 MiB, waits at most 30 seconds for upstream headers, and cancels a response stream after five minutes without data. MCP tool calls allow five minutes without progress, with a 30-minute total limit. Status reports expired logins, refresh failures, sync errors, and quota headers that could not be recognized.
-
-Network partitions can still cause separate machines to compete for a rotating upstream token. Reconnect and sync the newer credential first; if the provider revoked it, log in again. Live subscription traffic, T3 provider sessions, physical Tailscale failover, and installed service reboot/logout behavior remain release checks.
-
-## Development checks
-
-Use Bun 1.4.4 and the committed lockfile:
-
-```sh
-bun install --frozen-lockfile
-bun fmt --no-script --check .
-bun run typecheck
-bun test
-bun run build
-bun run build:frontend
-bun scripts/desktop-prepare.ts         # prepares the bundled daemon for Rust checks
-bun run check:native
-cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
-bun run build:desktop
-bun scripts/smoke.ts dist/agentgate-darwin-arm64 # use your host target
-bun scripts/codex-smoke.ts                    # optional: installed Codex CLI, fake upstream
-```
-
-Builds produce four macOS/Linux binaries and `dist/SHA256SUMS`. Releases use [release-please](https://github.com/googleapis/release-please): conventional commits on `main` (`feat:`, `fix:`) keep a release PR open with the next version and changelog, and merging it publishes the binaries to npm (`@hanskristoffer/agentpool` plus one `agentpool-<os>-<cpu>` package per binary, via `scripts/npm.ts`; npm trusted publishing is configured for each generated package) and to a GitHub release. The installer verifies the checksum from the same resolved release before replacing an installed binary. CI runs tests and compiled CLI checks on macOS and Linux, typechecking and frontend builds on Linux, and Rust checks and app packaging on macOS when a change touches the app's native side. Releases also attach a universal macOS DMG, signed with a Developer ID certificate and notarized (`.github/workflows/build-macos.yml`; run it by hand with a tag to rebuild one). It needs these repository secrets:
-
-| Secret                               | Value                                                                                        |
-| ------------------------------------ | -------------------------------------------------------------------------------------------- |
-| `APPLE_CERTIFICATE`                  | base64 of the Developer ID Application `.p12`, including the G2 intermediate                 |
-| `APPLE_CERTIFICATE_PASSWORD`         | its password                                                                                 |
-| `APPLE_SIGNING_IDENTITY`             | `Developer ID Application: Name (TEAMID)`                                                    |
-| `APPLE_TEAM_ID`                      | ten-character team id                                                                        |
-| `APPLE_API_KEY`                      | App Store Connect API key id                                                                 |
-| `APPLE_API_ISSUER`                   | its issuer id                                                                                |
-| `APPLE_API_KEY_CONTENT`              | contents of the `.p8`                                                                        |
-| `TAURI_SIGNING_PRIVATE_KEY`          | contents of the updater key from `bun run --filter @agentgate/desktop tauri signer generate` |
-| `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | its password                                                                                 |
-
-The release also carries a signed app archive and `latest.json`. Installed apps check that on launch and every four hours and offer a restart to update; the public key in `tauri.conf.json` rejects anything not signed with the updater key. Keep that key: without it, installed copies can never update again. On launch, an updated app also replaces the daemon copy the service runs when it differs from the bundled one, then restarts the service.
-
-The bundled daemon is signed with the app's `Entitlements.plist`. It holds only `allow-jit`: under the hardened runtime, a compiled Bun binary without it falls back to the JavaScript interpreter and runs about 50 times slower. The release job signs the standalone macOS CLI binaries with the same certificate, without the hardened runtime. macOS ties privacy grants such as access to `~/Documents` to that signature, so they survive `agentgate update`; an ad-hoc signed binary would ask again after every update.
-
-See [release and recovery instructions](docs/operations/releasing.md).
+Running from a git checkout keeps its state in the checkout's gitignored `.agentgate` on a port derived from the checkout path, so it never touches your installed agentgate. It also refuses to install the service or change `~/.claude`, `~/.codex` and Claude Desktop. Set `AGENTGATE_HOME` and `AGENTGATE_PORT` to choose a state folder and port yourself. Contributors and coding agents should read [AGENTS.md](AGENTS.md). Releases, signing and the landing page are covered in [releasing agentgate](docs/operations/releasing.md).

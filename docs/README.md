@@ -11,7 +11,7 @@ Start with the [README](../README.md).
 
 - [Backups, upgrades and distribution checks](./operations/running.md)
 - [The relay: trust model, limits and self-hosting](./operations/relay.md)
-- [Releasing](./operations/releasing.md)
+- [Releasing, signing and the landing page](./operations/releasing.md)
 
 ## Working on agentgate
 

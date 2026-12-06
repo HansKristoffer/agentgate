@@ -1,14 +1,10 @@
 import {
-  closeSync,
   existsSync,
-  fsyncSync,
   lstatSync,
   mkdirSync,
-  openSync,
   readdirSync,
   readFileSync,
   realpathSync,
-  renameSync,
   rmSync,
   watch,
   writeFileSync,
@@ -22,9 +18,9 @@ import { RELAY_LIMITS } from "@agentgate/protocol/relay";
 import { z } from "zod";
 import { worktrees } from "./handoff/code.ts";
 import { defineLocal } from "./local-state.ts";
-import { canonicalProject } from "./mcp/gateway.ts";
-import { CONFIG_DIR, DEV, nodesBelow, sqliteDetail, timerSync, type Store, type Stored } from "./store.ts";
-import { killGroup } from "./runtime.ts";
+import { CONFIG_DIR, DEV, canonicalProject, sqliteDetail, syncSoon, type Store, type Stored } from "./store.ts";
+import { atomicWrite } from "./files.ts";
+import { runProcess, sha256Hex } from "./runtime.ts";
 import { checkoutTrees, registeredCheckouts } from "./skill-links.ts";
 
 /** Checkout files (docs/internals/checkout-files.md): buncargo's per-machine file store of a repository's gitignored
@@ -33,20 +29,16 @@ import { checkoutTrees, registeredCheckouts } from "./skill-links.ts";
 
 /** A checkout's dev daemon keeps its own store under its own HOME, which buncargo then runs with. */
 export const FILES_ROOT = join(DEV ? join(CONFIG_DIR, "home") : homedir(), ".buncargo", "files");
-/** The node protocol that keeps `files` and `fileList` on project records (see NODE_PROTOCOL in remote.ts). */
-export const FILES_PROTOCOL = 6;
 const KEY = /^[a-z0-9.-]+(\/[a-z0-9._-]+)+$/;
 const LOCK_STALE = 30_000;
 /** The most one env file may hold, as `files add` and `files set` refuse more. */
 const MAX_FILE_BYTES = 1024 * 1024;
 
-const sha256 = (data: Uint8Array | string) => new Bun.CryptoHasher("sha256").update(data).digest("hex");
 const iso = (ms: number) => new Date(ms).toISOString();
 
 async function git(cwd: string, ...args: string[]) {
-  const child = Bun.spawn(["git", ...args], { cwd, stdout: "pipe", stderr: "ignore", stdin: "ignore" });
-  const [out, code] = await Promise.all([new Response(child.stdout).text(), child.exited]);
-  return code === 0 ? out.trim() : undefined;
+  const r = await runProcess(["git", ...args], { cwd, timeoutMs: 10_000 });
+  return r.ok ? r.out.trim() : undefined;
 }
 
 /** The store key of a remote URL: `host/path`, lowercase, without user, port or `.git`; undefined when it is not one. */
@@ -69,12 +61,12 @@ export async function checkoutKey(cwd: string): Promise<string> {
   const origin = repoKey((await git(cwd, "remote", "get-url", "origin")) ?? "");
   if (origin) return origin;
   const common = (await git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir")) ?? "";
-  return `local/${sha256(realpathSync(common)).slice(0, 16)}`;
+  return `local/${sha256Hex(realpathSync(common)).slice(0, 16)}`;
 }
 
 /** Projects are GitHub `owner/repo`; only github.com stores sync. */
 // ponytail: other hosts stay on their machine; carry the host on the project when a non-GitHub repo needs it.
-export function projectForKey(s: Store, key: string): string | undefined {
+function projectForKey(s: Store, key: string): string | undefined {
   const m = key.match(/^github\.com\/([^/]+\/[^/]+)$/);
   return m && projectIdSchema.safeParse(m[1]).success ? canonicalProject(s, m[1]!) : undefined;
 }
@@ -120,7 +112,7 @@ export function readStore(dir: string) {
       continue;
     }
     const data = regularFile(join(dir, "data", path));
-    if (!data || sha256(data) !== hash) {
+    if (!data || sha256Hex(data) !== hash) {
       pending = true;
       continue;
     }
@@ -168,25 +160,6 @@ function stale(lock: string, now: number) {
   }
 }
 
-/** Temp file and rename in the same directory, as the contract writes. */
-function replace(file: string, data: Uint8Array | string) {
-  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-  const temp = `${file}.${crypto.randomUUID()}.tmp`;
-  const fd = openSync(temp, "wx", 0o600);
-  try {
-    writeFileSync(fd, data);
-    fsyncSync(fd);
-  } finally {
-    closeSync(fd);
-  }
-  try {
-    renameSync(temp, file);
-  } catch (e) {
-    rmSync(temp, { force: true });
-    throw e;
-  }
-}
-
 /** Write and remove files under the lock: data first, then the manifest, then removed data files. Other entries, machine
  * ones included, stay as they are. */
 export function writeStore(
@@ -207,11 +180,11 @@ export function writeStore(
 
     for (const f of put) {
       if (!safePath(f.path)) throw new Error(`unsafe checkout file path ${f.path}`);
-      replace(join(dir, "data", f.path), f.data);
-      manifest.files[f.path] = { sha256: sha256(f.data), updatedAt: f.updatedAt, machine: false };
+      atomicWrite(join(dir, "data", f.path), f.data);
+      manifest.files[f.path] = { sha256: sha256Hex(f.data), updatedAt: f.updatedAt, machine: false };
     }
     for (const path of remove) delete manifest.files[path];
-    replace(join(dir, "manifest.json"), JSON.stringify(manifest, null, 2) + "\n");
+    atomicWrite(join(dir, "manifest.json"), JSON.stringify(manifest, null, 2) + "\n");
     for (const path of remove) {
       if (safePath(path)) rmSync(join(dir, "data", path), { force: true });
     }
@@ -221,7 +194,7 @@ export function writeStore(
 }
 
 const time = (f: CheckoutFile) => Date.parse(f.updatedAt);
-const digest = (f: CheckoutFile) => (f.deleted ? "" : sha256(Buffer.from(f.data ?? "", "base64")));
+const digest = (f: CheckoutFile) => (f.deleted ? "" : sha256Hex(Buffer.from(f.data ?? "", "base64")));
 const same = (a: readonly CheckoutFile[], b: readonly CheckoutFile[]) => {
   const plain = (fs: readonly CheckoutFile[]) =>
     JSON.stringify(
@@ -241,8 +214,8 @@ function mergeFiles(a: readonly CheckoutFile[], b: readonly CheckoutFile[]): Che
   return sortBy([...out.values()], "path");
 }
 
-/** Whether a project record, where the files make it largest, still fits one relay entry of the 1 MiB older relays and
- * daemons take, so the files reach every machine. */
+/** Whether a project record, where the files make it largest, still fits one relay entry of the 1 MiB older relays
+ * take, so the files reach every machine. */
 function fitsRelay(s: Store, project: Stored<z.input<typeof projectSchema>>) {
   const record = {
     kind: "project",
@@ -257,32 +230,12 @@ function fitsRelay(s: Store, project: Stored<z.input<typeof projectSchema>>) {
   return Buffer.byteLength(JSON.stringify({ protocol: 999, record })) + NONCE_AND_TAG <= RELAY_LIMITS.legacyBlobBytes;
 }
 
-/** Why `files` and `fileList` cannot be written yet: a node whose daemon would drop them when it saves a project.
- * FILES_PROTOCOL arrived in 0.20.0, so nodes on 0.20.0 or later keep them. */
-function oldNodesError(s: Store) {
-  const old = nodesBelow(s, FILES_PROTOCOL);
-  return old.length
-    ? `Update agentgate on ${old.join(", ")} to 0.20.0 or later: older versions drop env files when they save a project, so none are saved until then`
-    : undefined;
-}
-
 // Shown in `/status` as `fileErrors`.
 const errorsLocal = defineLocal("checkoutFiles:errors", z.record(z.string(), z.string()), { topic: "status" });
-const storedErrors = (s: Store) => errorsLocal.get(s) ?? {};
-/** Why each project's env files are not syncing. An old node blocks every project with files, whether or not a pass
- * has had something to send since. */
-export function filesErrors(s: Store): Record<string, string> {
-  const errors = storedErrors(s);
-  const old = oldNodesError(s);
-  if (old) {
-    for (const p of s.list("project")) {
-      if (p.files?.length || p.fileList?.length) errors[p.id] ??= old;
-    }
-  }
-  return errors;
-}
+/** Why each project's env files are not syncing. */
+export const filesErrors = (s: Store): Record<string, string> => errorsLocal.get(s) ?? {};
 function report(s: Store, project: string, message: string | undefined) {
-  const errors = storedErrors(s);
+  const errors = filesErrors(s);
   if (errors[project] === message) return;
   if (message) {
     errors[project] = message;
@@ -363,8 +316,7 @@ export function reconcile(s: Store, root: string, key: string): boolean {
   let error: string | undefined;
   if (merged.length && !same(merged, remote)) {
     const next = { ...(record ?? projectSchema.parse({ id: project })), files: merged };
-    error = oldNodesError(s);
-    if (!error && !fitsRelay(s, next)) {
+    if (!fitsRelay(s, next)) {
       error = "the files are larger than one synced record can carry (about 700 KiB in all); they stay on this machine";
     }
     if (!error) dbWrite(s, `saving ${project}'s project record`, () => s.put("project", project, next));
@@ -399,26 +351,19 @@ function storeKeys(root: string): string[] {
  * periodic pass repairs what events miss. */
 export class CheckoutFiles {
   private watcher?: FSWatcher;
-  private timers: ReturnType<typeof setTimeout>[] = [];
+  private retries: ReturnType<typeof syncSoon>;
   private closed = false;
 
   /** `root` null turns the store off (in-memory stores, tests). */
   constructor(
     private s: Store,
     readonly root: string | null = FILES_ROOT,
-  ) {}
+  ) {
+    this.retries = syncSoon(s, "checkout files", () => this.sync(), [100, 1000, 5000]);
+  }
 
   soon() {
-    if (this.closed || !this.root) return;
-    for (const t of this.timers) clearTimeout(t);
-    this.timers = [100, 1000, 5000].map((ms) => {
-      const t = setTimeout(
-        timerSync(this.s, "checkout files", () => this.sync()),
-        ms,
-      );
-      t.unref?.();
-      return t;
-    });
+    if (!this.closed && this.root) this.retries.soon();
   }
 
   sync() {
@@ -500,9 +445,10 @@ export class CheckoutFiles {
   /** Also stops every buncargo still running, whoever started it, so none outlives the daemon. */
   close() {
     this.closed = true;
-    for (const t of this.timers) clearTimeout(t);
+    this.retries.close();
     this.watcher?.close();
-    for (const child of runningBuncargo) killGroup(child);
+    stopBuncargo.abort(new Error("the daemon is stopping"));
+    stopBuncargo = new AbortController();
   }
 }
 
@@ -527,29 +473,23 @@ function buncargoBin(cwd: string): string | undefined {
 /** A checkout that uses buncargo: `dev.config.ts` and buncargo installed. Buncargo then owns its checkout files. */
 const usesBuncargo = (cwd: string) => existsSync(join(cwd, "dev.config.ts")) && !!buncargoBin(cwd);
 
-const runningBuncargo = new Set<Bun.Subprocess>();
+/** Aborted by `CheckoutFiles.close`, which stops every buncargo still running, whoever started it. */
+let stopBuncargo = new AbortController();
 
 /** The checkout's buncargo, with the HOME whose store `root` is. Never reports output: it may hold values. It can start
  * children of its own, so it runs in its own process group, which `CheckoutFiles.close` stops. */
 async function buncargo(root: string, cwd: string, args: string[]): Promise<string> {
   const bin = buncargoBin(cwd);
   if (!bin) throw new Error("buncargo is not installed in this checkout");
-  const child = Bun.spawn(["bun", bin, ...args], {
+  const r = await runProcess(["bun", bin, ...args], {
     cwd,
-    stdin: "ignore",
-    stdout: "pipe",
-    stderr: "ignore",
     detached: true,
-    env: { ...process.env, HOME: dirname(dirname(root)) },
+    timeoutMs: 120_000,
+    signal: stopBuncargo.signal,
+    env: { HOME: dirname(dirname(root)) },
   });
-  runningBuncargo.add(child);
-  const timer = setTimeout(() => killGroup(child), 120_000);
-  const [out, code] = await Promise.all([new Response(child.stdout).text(), child.exited]).finally(() => {
-    clearTimeout(timer);
-    runningBuncargo.delete(child);
-  });
-  if (code !== 0) throw new Error(`buncargo ${args.slice(0, 2).join(" ")} failed (exit ${code})`);
-  return out;
+  if (!r.ok) throw new Error(`buncargo ${args.slice(0, 2).join(" ")} failed (exit ${r.code})`);
+  return r.out;
 }
 
 /** The store's files into a checkout: buncargo's pull where the checkout uses it, else each missing file (of `only`,
@@ -604,7 +544,7 @@ export async function localEdits(root: string, cwd: string, listed: readonly str
   return listed.filter((path) => {
     const data = safePath(path) ? regularFile(join(cwd, path)) : undefined;
     const entry = store.files.get(path);
-    return data && !entry?.machine && entry?.sha256 !== sha256(data);
+    return data && !entry?.machine && entry?.sha256 !== sha256Hex(data);
   });
 }
 
@@ -623,7 +563,7 @@ export function placeEdit(root: string | undefined, key: string, cwd: string, pa
   if (st) {
     const current = readFileSync(target);
     if (current.equals(data)) return true;
-    const editedHere = !root || readStore(join(root, key)).files.get(path)?.sha256 !== sha256(current);
+    const editedHere = !root || readStore(join(root, key)).files.get(path)?.sha256 !== sha256Hex(current);
     if (editedHere) return false;
   }
   mkdirSync(dirname(target), { recursive: true });
@@ -642,8 +582,6 @@ export async function checkoutProject(s: Store, top: string) {
 /** Save files from a checkout into the store (now, as a deliberate save) and keep them on the project's file list. */
 export async function addFiles(s: Store, root: string, top: string, paths: string[]) {
   const { key, project } = await checkoutProject(s, top);
-  const old = oldNodesError(s);
-  if (old) throw new Error(old);
 
   const put = paths.map((path) => {
     if (!safePath(path)) throw new Error(`${path} is not a plain path inside the checkout`);
@@ -710,7 +648,7 @@ export function fileContent(s: Store, root: string, project: string, path: strin
   try {
     return {
       content: new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(f?.data ?? new Uint8Array()),
-      sha256: f?.sha256 ?? sha256(""),
+      sha256: f?.sha256 ?? sha256Hex(""),
     };
   } catch {
     throw new Error(`${path} is not text, so it cannot be edited here`);
@@ -755,11 +693,9 @@ export async function setFileContent(
   expected?: string,
 ) {
   const { project: id, key, f } = storeFile(s, root, project, path);
-  if (expected !== undefined && expected !== (f?.sha256 ?? sha256(""))) {
+  if (expected !== undefined && expected !== (f?.sha256 ?? sha256Hex(""))) {
     throw new Error(`${path} changed since you opened it; open it again to see the new version`);
   }
-  const old = oldNodesError(s);
-  if (old) throw new Error(old);
   const data = Buffer.from(content);
   if (data.byteLength > MAX_FILE_BYTES) throw new Error(`${path} is larger than 1 MiB`);
 

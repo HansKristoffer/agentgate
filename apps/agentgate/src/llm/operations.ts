@@ -1,14 +1,20 @@
-import { modelSnapshotSchema, type BatchResult, type Check, type Verification } from "@agentgate/protocol";
+import {
+  modelSnapshotSchema,
+  type BatchAction,
+  type BatchResult,
+  type Check,
+  type Verification,
+} from "@agentgate/protocol";
 import { getUniqueValues, pMap, raceAbort, typedKeys, typedSwitch } from "hanzio";
 import type { Credentials } from "../credentials.ts";
 import type { Store } from "../store.ts";
 import { revision } from "../configuration.ts";
 import { readBody } from "../runtime.ts";
-import { setAccount } from "../operations.ts";
+import { PLACEHOLDER_TOKEN } from "../setup.ts";
 import { resetCooldown } from "./policy.ts";
 import { proxy } from "./pool.ts";
 import { modelErrors, modelSnapshots } from "./routing.ts";
-import type { Quotas } from "./quota.ts";
+import { coalesce, unchanged, type Quotas } from "./quota.ts";
 import type { Provider, ProviderName } from "./provider.ts";
 import { streamObserver } from "./telemetry.ts";
 
@@ -23,13 +29,10 @@ export class ProxyOperations {
   ) {}
 
   discover(id: string, signal: AbortSignal): Promise<string[]> {
-    const existing = this.discovery.get(id);
-    if (existing) return raceAbort(existing, signal);
-    const task = (async () => {
+    return coalesce(this.discovery, id, signal, async () => {
       const a = this.s.get("account", id);
       if (!a) throw new Error("Account does not exist");
       const adapter = this.providers[a.provider];
-      if (!adapter.discoverModels) throw new Error("Model discovery is unsupported");
       const combined = AbortSignal.any([signal, AbortSignal.timeout(15000)]);
       const token = await raceAbort(this.creds.token(id), combined);
       const before = revision(this.s, "credential", id);
@@ -37,25 +40,16 @@ export class ProxyOperations {
         const models = getUniqueValues(await adapter.discoverModels(token, combined));
         combined.throwIfAborted();
         const snapshot = modelSnapshotSchema.parse({ at: this.s.now(), models });
-        if (this.s.closed || !this.s.get("account", id) || revision(this.s, "credential", id) !== before)
-          throw new Error("Account changed during discovery");
+        if (!unchanged(this.s, id, before)) throw new Error("Account changed during discovery");
         modelSnapshots.set(this.s, id, snapshot);
         modelErrors.set(this.s, id, undefined);
         return snapshot.models;
       } catch (error) {
-        if (
-          !this.s.closed &&
-          !signal.aborted &&
-          this.s.get("account", id) &&
-          revision(this.s, "credential", id) === before
-        )
+        if (!signal.aborted && unchanged(this.s, id, before))
           modelErrors.set(this.s, id, "Model discovery failed; previous results retained");
         throw error;
       }
-    })();
-    this.discovery.set(id, task);
-    void task.finally(() => this.discovery.delete(id)).catch(() => {});
-    return task;
+    });
   }
 
   async verify(
@@ -86,23 +80,14 @@ export class ProxyOperations {
     checks.credential = await checked(() => raceAbort(this.creds.token(id), signal), "Coordinated login is usable");
     const credentialRevision = revision(this.s, "credential", id);
     if (checks.credential.status === "ok") {
-      await Promise.all([
-        adapter.fetchQuota
-          ? checked(() => this.quotas.refresh(id, signal, true), "Read-only usage check passed").then((c) => {
-              checks.quota = c;
-            })
-          : undefined,
-        adapter.discoverModels
-          ? checked(() => this.discover(id, signal), "Model discovery passed").then((c) => {
-              checks.models = c;
-            })
-          : undefined,
+      [checks.quota, checks.models] = await Promise.all([
+        checked(() => this.quotas.refresh(id, signal, true), "Read-only usage check passed"),
+        checked(() => this.discover(id, signal), "Model discovery passed"),
       ]);
       if (options.probe) {
         const { probe } = adapter;
         const model = options.model;
-        if (!probe || !model)
-          checks.probe = { status: "unsupported", message: "Choose a model for the inference probe" };
+        if (!model) checks.probe = { status: "unsupported", message: "Choose a model for the inference probe" };
         else
           checks.probe = await checked(async () => {
             const probeSignal = AbortSignal.any([signal, AbortSignal.timeout(30000)]);
@@ -116,7 +101,8 @@ export class ProxyOperations {
                 headers: {
                   "content-type": "application/json",
                   "anthropic-version": "2023-06-01",
-                  authorization: "Bearer agentgate",
+                  // The placeholder clients send, so the pool serves the probe from the account, not as the client's own login.
+                  authorization: `Bearer ${PLACEHOLDER_TOKEN}`,
                 },
                 body: JSON.stringify(probe.body(model)),
               }),
@@ -131,27 +117,19 @@ export class ProxyOperations {
           }, "Inference probe reached the requested account");
       }
     }
-    if (this.s.closed || !this.s.get("account", id) || revision(this.s, "credential", id) !== credentialRevision)
+    if (!unchanged(this.s, id, credentialRevision))
       for (const key of typedKeys(checks))
         checks[key] = { status: "obsolete", message: "Account changed; verify again" };
     return { accountId: id, at: this.s.now(), node: this.s.nodeId, checks };
   }
 
-  async batch(
-    ids: string[],
-    action: "quota" | "verify" | "enable" | "disable" | "refresh" | "models" | "reset-cooldown",
-    signal: AbortSignal,
-  ): Promise<BatchResult[]> {
+  async batch(ids: string[], action: BatchAction, signal: AbortSignal): Promise<BatchResult[]> {
     return pMap(
       getUniqueValues(ids),
       async (id) => {
         try {
           signal.throwIfAborted();
           if (!this.s.get("account", id)) throw new Error("Account does not exist");
-          const toggle = (enabled: boolean) => {
-            setAccount(this.s, id, { enabled });
-            return { enabled };
-          };
           const result: unknown = await typedSwitch(action, {
             quota: () => this.quotas.refresh(id, signal, true),
             verify: () => this.verify(id, signal),
@@ -164,8 +142,6 @@ export class ProxyOperations {
               resetCooldown(this.s, id);
               return { reset: true };
             },
-            enable: () => toggle(true),
-            disable: () => toggle(false),
           });
           const verification = action === "verify" ? (result as Verification) : undefined;
           return {

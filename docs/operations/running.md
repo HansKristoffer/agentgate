@@ -2,21 +2,15 @@
 
 The daemon owns the local SQLite store, subscription pool, MCP gateway and peer sync. Tauri is an optional client of the JSON control API. Every paired machine can continue independently; Tailscale or the encrypted relay carries peer traffic.
 
-Account and MCP OAuth refreshes use holder coordination and a local cross-process lease. During a network partition, separate machines can still compete for a rotating provider token. Reconnect peers and sync the newer credential first; sign in again if the provider invalidated it. This is not a consensus protocol.
+## Backups and upgrades
 
-Back up before upgrading and upgrade paired nodes together. Management API 4 and sync protocol 5 reject incompatible app/daemon and peer versions. New backups use format 4; current Agentgate can also restore formats 1-3. Relay records use a versioned encrypted payload; upgrade every node, then reconcile if incompatible entries were skipped. Re-run `agentgate setup --primary` (and `agentgate setup`, if T3 Code uses its folders) and reinstall the user service after changing the home, port or binary location. The service executable is kept outside the desktop bundle so closing or updating the app does not remove the daemon.
+Back up before upgrading, and upgrade paired nodes together: a daemon refuses a peer or app on an incompatible version. Relay records use a versioned encrypted payload; upgrade every node, then run `agentgate relay reconcile` if incompatible entries were skipped. Re-run `agentgate setup --primary` (and `agentgate setup`, if T3 Code uses its folders) and reinstall the user service after changing `AGENTGATE_HOME`, `AGENTGATE_PORT` or the binary's location; the generated settings and service carry all three. Agentgate restores backups from every earlier release.
 
-A backup exported without secrets is a configuration inventory, not a working credential backup. Restore transports and logins separately; use a private full backup to restore working credentials. Deleted-record history is kept for safe offline peer catch-up.
+A full backup contains working credentials and transport configuration; keep it private. `export --no-secrets` (or a backup with **Include credentials** off) is a configuration inventory: it omits logins, OAuth client secrets, env files, shell variables, and MCP URLs, headers, commands, arguments, environment and fields. Restored inventory transports and logins need configuring again. Skill sources and script contents are part of either backup.
 
-Skill sync uses byte-bounded pages so initial pairing and offline catch-up can exceed 16 MiB. Each page commits independently; an interrupted pull resumes at the last committed cursor. Skill records and project assignments remain subject to the store's existing last-writer-wins replica policy.
+The app/API restore limit is 16 MiB of serialized JSON, and exported backups can exceed it. For larger inventories, restore on the daemon's machine with `agentgate import-backup /absolute/path/backup.json`; the CLI validates the full backup before committing it.
 
-Local skill reconciliation runs independently every 30 seconds, with event-driven retries for worktree creation. Publication failures restore the previous disk copy; interrupted swaps are recovered on restart. The two-rename directory swap has a brief availability gap during successful updates. Skills → **Skills need attention** reports filesystem/watch errors and case-variant project IDs that require consolidation. Managed skill links are kept out of Git status, and mirroring repository-owned skills is an explicit local opt-in.
-
-The app/API restore limit is 16 MiB of serialized JSON. For larger inventories, restore on the daemon's machine with `agentgate import-backup /absolute/path/backup.json`; the CLI validates the full backup before committing it. Exported backups can exceed the app restore limit. Protect skill sources and script contents as part of the backup.
-
-Only pool accounts you own and use them within the provider's applicable terms. Automated fixture checks do not establish provider permission or support for every live CLI version.
-
-Proxy routing, account policies, verification, request diagnostics, and upgrade behavior are described in [the proxy guide](../user/proxy.md).
+During a network partition, separate machines can still compete for a rotating provider token. Reconnect peers so the newer credential syncs first; sign in again if the provider invalidated it.
 
 ## Thread handoff
 
@@ -24,4 +18,9 @@ Each daemon talks only to the T3 Code server on its own machine, over loopback, 
 
 ## Distribution checks
 
-CI covers fake provider traffic, OAuth state validation, replica/store invariants, MCP reconnects, frontend builds and standalone binary smoke tests on macOS/Linux, plus native Rust checks and app packaging on macOS. Before relying on a new provider or service-install change, also check real provider login/traffic, T3 sessions, two physical machines over Tailscale, and installed launchd/systemd behavior after logout/reboot.
+CI exercises fake upstreams, not provider acceptance. Before relying on a new provider, proxy or service-install change, also check by hand:
+
+- real provider logins and traffic with current Claude Code and Codex clients: quota failover, long streams, cancellation and concurrent sessions (`bun scripts/codex-smoke.ts` runs the installed `codex` against a fake upstream);
+- T3 Code sessions and the native app, including remote management;
+- two physical machines over Tailscale;
+- the installed launchd and systemd services after logout and reboot.

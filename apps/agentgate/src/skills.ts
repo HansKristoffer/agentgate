@@ -1,5 +1,5 @@
 import {
-  SkillConflict,
+  ConfigurationConflict,
   decodedSize,
   projectIdSchema,
   skillSchema,
@@ -8,12 +8,11 @@ import {
   type SkillRepoSummary,
   type SkillSummary,
 } from "@agentgate/protocol";
-import { getErrorMessage, getUniqueValues, sumBy } from "hanzio";
+import { exponentialBackoff, getErrorMessage, getUniqueValues, sumBy } from "hanzio";
 import { z } from "zod";
-import { Backoff } from "./runtime.ts";
+import { sha256Hex } from "./runtime.ts";
 import { defineLocal } from "./local-state.ts";
 import { UserError } from "./ops/registry.ts";
-import { canonicalProject } from "./mcp/gateway.ts";
 import {
   description,
   fetchRepo,
@@ -25,10 +24,14 @@ import {
   type RepoFetcher,
   type SkillFetcher,
 } from "./skill-import.ts";
-import type { Skill, Store, Stored } from "./store.ts";
+import { canonicalProject, type Skill, type Store, type Stored } from "./store.ts";
 
 export { SkillLinks } from "./skill-links.ts";
-export { description, readSkill, fetchSkills, searchSkills, repoUrl, type FetchedSkill } from "./skill-import.ts";
+export { description, readSkill, searchSkills, repoUrl, type FetchedSkill } from "./skill-import.ts";
+
+/** A skill write refused because the skill changed since it was read (409). */
+const changedMeanwhile = () =>
+  new ConfigurationConflict("This skill changed while you were working. Refresh and try again.");
 
 export const skillRevision = (s: Store, id: string) => {
   const record = s.record("skill", id);
@@ -72,12 +75,11 @@ export function skillPreview(
   };
 }
 
-const contentHash = (files: Skill["files"]) =>
-  new Bun.CryptoHasher("sha256").update(JSON.stringify(files)).digest("hex");
+const contentHash = (files: Skill["files"]) => sha256Hex(JSON.stringify(files));
 
 const summaryCache = new WeakMap<Store, { key: string; list: SkillSummary[] }>();
 
-/** JSON metadata only; legacy bundles are measured without decoding all contents. Cached per store until any skill
+/** JSON metadata only, never the files. Cached per store until any skill
  * record changes (`seq` or row count), since `/status` and repo summaries both call this on every refresh. */
 export function skillSummaries(s: Store): SkillSummary[] {
   const stamp = s.db
@@ -100,9 +102,7 @@ export function skillSummaries(s: Store): SkillSummary[] {
       `select r.id, json_extract(r.data, '$.description') as description,
     json_extract(r.data, '$.source') as source, json_extract(r.data, '$.hash') as hash,
     json_extract(r.data, '$.contentHash') as contentHash, json_extract(r.data, '$.updatedAt') as updatedAt,
-    coalesce(json_extract(r.data, '$.size'), (select sum(length(json_extract(f.value, '$.data')) / 4 * 3
-      - case when json_extract(f.value, '$.data') like '%==' then 2 when json_extract(f.value, '$.data') like '%=' then 1 else 0 end)
-      from json_each(r.data, '$.files') f)) as size
+    json_extract(r.data, '$.size') as size
     from records r where kind = 'skill' and deleted = 0 order by id`,
     )
     .all()
@@ -163,7 +163,7 @@ export function installSkills(
       .map((f) => {
         const prev = s.get("skill", f.id);
         if (prev && prev.source !== source) {
-          throw new SkillConflict(
+          throw new ConfigurationConflict(
             `a skill named ${f.id} already exists${prev.source ? ` from ${prev.source}` : ""}; remove it first`,
           );
         }
@@ -184,11 +184,11 @@ export function installSkills(
 /** null creates a new skill; a revision replaces an existing one; omitted is for internal callers. */
 export function writeSkillMd(s: Store, id: string, text: string, expectedRevision?: string | null) {
   return s.transaction(() => {
-    if (expectedRevision !== undefined && skillRevision(s, id) !== expectedRevision) throw new SkillConflict();
+    if (expectedRevision !== undefined && skillRevision(s, id) !== expectedRevision) throw changedMeanwhile();
     const prev = s.get("skill", id);
     // It follows its source, which would overwrite any edit on the next update.
     if (prev?.source) {
-      throw new SkillConflict(`${id} comes from ${prev.source} and updates from it, so it can't be edited`);
+      throw new ConfigurationConflict(`${id} comes from ${prev.source} and updates from it, so it can't be edited`);
     }
     if (!text.trim()) throw new UserError("SKILL.md is empty");
     description(text, id);
@@ -212,7 +212,9 @@ export function deleteSkill(s: Store, id: string) {
     const source = s.get("skill", id)?.source;
     // The next sync would bring it back.
     if (source && repoProjects(s, source).length) {
-      throw new SkillConflict(`${id} comes from ${source}. Unlink it from its projects, or disconnect the repository.`);
+      throw new ConfigurationConflict(
+        `${id} comes from ${source}. Unlink it from its projects, or disconnect the repository.`,
+      );
     }
     removeSkill(s, id);
   });
@@ -247,18 +249,28 @@ export function changeSkillProjects(s: Store, id: string, change: ProjectChange)
   });
 }
 
-const updates = new WeakMap<Store, Map<string, Promise<boolean>>>();
+/** One run per store and key at a time: a caller that arrives while one runs shares its result. */
+function singleFlight<T>() {
+  const all = new WeakMap<Store, Map<string, Promise<T>>>();
+  return (s: Store, key: string, run: () => Promise<T>): Promise<T> => {
+    let flights = all.get(s);
+    if (!flights) all.set(s, (flights = new Map()));
+    const hit = flights.get(key);
+    if (hit) return hit;
+    const work = run().finally(() => flights.delete(key));
+    flights.set(key, work);
+    return work;
+  };
+}
+
+const updateFlight = singleFlight<boolean>();
 export function updateSkill(
   s: Store,
   id: string,
   fetch: SkillFetcher = fetchSkills,
   signal?: AbortSignal,
 ): Promise<boolean> {
-  const flights = updates.get(s) ?? new Map<string, Promise<boolean>>();
-  updates.set(s, flights);
-  const hit = flights.get(id);
-  if (hit) return hit;
-  const work = (async () => {
+  return updateFlight(s, id, async () => {
     const { skill, revision } = s.transaction(() => ({ skill: s.get("skill", id), revision: skillRevision(s, id) }));
     if (!skill) throw new UserError(`no skill ${id}`);
     if (!skill.source) throw new UserError(`${id} was written by hand; edit it instead`);
@@ -267,7 +279,7 @@ export function updateSkill(
     if (!fresh) throw new UserError(`${skill.source} no longer has ${id}`);
     signal?.throwIfAborted();
     return s.transaction(() => {
-      if (skillRevision(s, id) !== revision) throw new SkillConflict();
+      if (skillRevision(s, id) !== revision) throw changedMeanwhile();
       const before = s.seq();
       putSkill(s, {
         ...skill,
@@ -278,24 +290,19 @@ export function updateSkill(
       });
       return s.seq() !== before;
     });
-  })().finally(() => flights.delete(id));
-  flights.set(id, work);
-  return work;
+  });
 }
 
 /** Background syncs of failing skill sources wait longer after each failure, and log a failure once until it changes or
  * clears, so a missing repository or a slow network does not fill the log. In memory: a restart logs it once more. */
 export class SkillBackoff {
-  // 10 minutes, doubling up to 6 hours.
-  private tries: Backoff;
+  private tries = new Map<string, { failures: number; retryAt: number }>();
   private errors = new Map<string, string>();
 
-  constructor(s: Store) {
-    this.tries = new Backoff(s, { baseMs: 10 * 60_000, maxMs: 6 * 3_600_000 });
-  }
+  constructor(private s: Store) {}
 
   due(key: string) {
-    return this.tries.due(key);
+    return (this.tries.get(key)?.retryAt ?? 0) <= this.s.now();
   }
 
   /** `error` undefined records a success. */
@@ -303,10 +310,13 @@ export class SkillBackoff {
     const prev = this.errors.get(key);
     if (error === undefined) {
       this.errors.delete(key);
-      if (this.tries.ok(key)) console.log(`skills: ${key}: works again`);
+      if (this.tries.delete(key)) console.log(`skills: ${key}: works again`);
       return;
     }
-    this.tries.failed(key);
+    const failures = (this.tries.get(key)?.failures ?? 0) + 1;
+    // 10 minutes, doubling up to 6 hours.
+    const wait = exponentialBackoff(failures, { baseMs: 10 * 60_000, maxMs: 6 * 3_600_000, jitter: false });
+    this.tries.set(key, { failures, retryAt: this.s.now() + wait });
     this.errors.set(key, error);
     if (prev !== error) console.error(`skills: ${key}: ${error}`);
   }
@@ -493,7 +503,7 @@ export async function takeRepoSkill(
   return url;
 }
 
-const repoFlights = new WeakMap<Store, Map<string, Promise<boolean>>>();
+const repoFlight = singleFlight<boolean>();
 /** Refetches only when HEAD moved, a skill it installed went missing or a skipped name is free. Resolves whether anything
  * changed. */
 export function syncSkillRepo(
@@ -503,11 +513,7 @@ export function syncSkillRepo(
   signal?: AbortSignal,
 ): Promise<boolean> {
   const url = repoUrl(input);
-  const flights = repoFlights.get(s) ?? new Map<string, Promise<boolean>>();
-  repoFlights.set(s, flights);
-  const hit = flights.get(url);
-  if (hit) return hit;
-  const work = (async () => {
+  return repoFlight(s, url, async () => {
     if (!repoProjects(s, url).length) throw new UserError(`${url} is not connected`);
     const state = repoState(s, url);
     const present = repoSkills(s, url);
@@ -529,9 +535,7 @@ export function syncSkillRepo(
       if (repoProjects(s, url).length) repoStates.set(s, url, { ...state, error: getErrorMessage(error) });
       throw error;
     }
-  })().finally(() => flights.delete(url));
-  flights.set(url, work);
-  return work;
+  });
 }
 
 /** The background sync; a failure stays on the repository's summary, where the app and `skills repos` show it. */

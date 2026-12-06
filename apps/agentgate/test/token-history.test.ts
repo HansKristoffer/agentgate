@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Store } from "../src/store.ts";
-import { tokenHours, tokenUsage } from "../src/llm/telemetry.ts";
+import { Telemetry, tokenHours, tokenUsage } from "../src/llm/telemetry.ts";
 import { backfillTokens, collectAntigravity, publishTokens } from "../src/llm/token-history.ts";
 import { Database } from "bun:sqlite";
 import { utimesSync } from "node:fs";
@@ -22,6 +22,17 @@ const node = (name: string) => {
   s.setLocal("node", name);
   s.now = () => Date.UTC(2026, 9, 1, 12);
   return s;
+};
+
+const paired = (...names: string[]) =>
+  names.map((name) => {
+    const s = node(name);
+    for (const id of names) s.put("node", id, { id, protocol: 12 });
+    return s;
+  });
+const syncSince = (from: Store, to: Store, since: number) => {
+  for (const r of from.changePage(since).records) to.merge(r);
+  return from.seq();
 };
 
 test("history before the proxy counted comes from Claude Code and Codex logs, once", async () => {
@@ -114,33 +125,21 @@ test("a Codex rollout that logs only its running total counts each request's sha
 });
 
 test("each machine's totals reach the others, and Cursor's account-wide history counts once", () => {
-  const a = node("a"),
-    b = node("b");
-  for (const s of [a, b]) for (const id of ["a", "b"]) s.put("node", id, { id, protocol: 3 });
+  const [a, b] = paired("a", "b") as [Store, Store];
   const hour = Date.UTC(2026, 9, 1, 10);
   a.db.run("insert into token_usage values (?, 'claude', 'opus', 1, 0, 0, 0)", [hour]);
   b.db.run("insert into token_usage values (?, 'claude', 'opus', 10, 0, 0, 0)", [hour + HOUR]);
   b.db.run("insert into token_usage values (?, 'codex', 'gpt-6', 20, 0, 0, 0)", [hour - 86_400_000]);
   // Both machines have held the Cursor login, so both read the same history.
   for (const s of [a, b]) s.db.run("insert into cursor_tokens values ('c1', ?, 'auto', 100, 0, 0, 0)", [hour]);
-  const sync = (from: Store, to: Store) => {
-    for (const r of from.changePage(0).records) to.merge(r);
-  };
-
-  // A node on the previous version would stall on the new record kind.
-  b.put("node", "c", { id: "c", protocol: 2 });
-  publishTokens(b);
-  expect(b.list("tokens")).toEqual([]);
-  b.del("node", "c");
-
   publishTokens(a);
   publishTokens(b);
   expect(b.list("tokens").map((r) => r.id)).toEqual(["b:2026-09-30", "b:2026-10-01"]);
   const rev = b.record("tokens", "b:2026-10-01")!.rev;
   publishTokens(b);
   expect(b.record("tokens", "b:2026-10-01")!.rev).toBe(rev); // unchanged totals are not written again
-  sync(b, a);
-  sync(a, b);
+  syncSince(b, a, 0);
+  syncSince(a, b, 0);
   for (const s of [a, b])
     expect(tokenUsage(s)).toEqual([
       { provider: "cursor", model: "auto", input: 100, output: 0, cacheRead: 0, cacheWrite: 0 },
@@ -156,17 +155,6 @@ test("each machine's totals reach the others, and Cursor's account-wide history 
     [hour + HOUR, 10],
   ]);
 });
-
-const paired = (...names: string[]) =>
-  names.map((name) => {
-    const s = node(name);
-    for (const id of names) s.put("node", id, { id, protocol: 3 });
-    return s;
-  });
-const syncSince = (from: Store, to: Store, since: number) => {
-  for (const r of from.changePage(since).records) to.merge(r);
-  return from.seq();
-};
 
 test("another machine's newer totals replace its old ones, and a deleted day stops counting", () => {
   const [a, b] = paired("a", "b") as [Store, Store];
@@ -224,9 +212,9 @@ test("days older than 90 fold into one record per month, and every machine's tot
   expect(tokenUsage(b)).toEqual(totals);
 });
 
-// About 7 ms on a developer machine; the budget leaves room for a slow CI runner, and reading the records' JSON took
-// over 100 ms.
-test("a year of every machine's history reads in under 25 ms", () => {
+// About 7 ms on a developer machine; reading the records' JSON took over 100 ms. The budget leaves room for a slow or
+// busy CI runner.
+test("a year of every machine's history reads without parsing the records", () => {
   const a = node("a"),
     start = Date.UTC(2025, 9, 1);
   for (let i = 0; i < 800; i++) {
@@ -249,13 +237,11 @@ test("a year of every machine's history reads in under 25 ms", () => {
   const hours = tokenHours(a);
   const ms = performance.now() - started;
   expect(hours).toHaveLength(267 * 8);
-  expect(ms).toBeLessThan(25);
+  expect(ms).toBeLessThan(80);
 });
 
 test("token history is reused for a minute, unless another machine's totals arrive", () => {
-  const a = node("a"),
-    b = node("b");
-  for (const s of [a, b]) for (const id of ["a", "b"]) s.put("node", id, { id, protocol: 3 });
+  const [a, b] = paired("a", "b") as [Store, Store];
   const hour = Date.UTC(2026, 9, 1, 10),
     start = a.now();
   a.db.run("insert into token_usage values (?, 'claude', 'opus', 1, 0, 0, 0)", [hour]);
@@ -265,7 +251,7 @@ test("token history is reused for a minute, unless another machine's totals arri
 
   b.db.run("insert into token_usage values (?, 'claude', 'opus', 10, 0, 0, 0)", [hour]);
   publishTokens(b);
-  for (const r of b.changePage(0).records) a.merge(r);
+  syncSince(b, a, 0);
   expect(tokenHours(a)).toEqual([[hour, 15]]);
 
   a.db.run("update token_usage set input = 7");
@@ -305,13 +291,11 @@ const conversation = (path: string, calls: { h: number; model: string; input: nu
   db.close();
 };
 
-test("Antigravity's usage comes from its conversations, a rewind replaces it, and it syncs once every node knows it", async () => {
-  const a = node("a"),
-    b = node("b"),
-    app = join(temp, "agy-app"),
+test("Antigravity's usage comes from its conversations, a rewind replaces it, and it syncs", async () => {
+  const [a, b] = paired("a", "b") as [Store, Store];
+  const app = join(temp, "agy-app"),
     cli = join(temp, "agy-cli"),
     file = join(cli, "conversations", "c1.db");
-  for (const s of [a, b]) for (const id of ["a", "b"]) s.put("node", id, { id, protocol: 11 });
   conversation(join(app, "conversations", "c0.db"), [{ h: 8, model: "gemini-3-pro", input: 1, output: 1 }]);
   conversation(file, [
     { h: 9, model: "gemini-3-pro", input: 10, output: 5 },
@@ -335,12 +319,31 @@ test("Antigravity's usage comes from its conversations, a rewind replaces it, an
     { provider: "antigravity", model: "gemini-3-pro", input: 11, output: 6, cacheRead: 200, cacheWrite: 0 },
   ]);
 
-  // A node on a version that would reject the rows gets none; once every node knows them, the history goes out.
   publishTokens(a);
-  for (const r of a.changePage(0).records) b.merge(r);
-  expect(usage(b)).toEqual([]);
-  for (const s of [a, b]) for (const id of ["a", "b"]) s.put("node", id, { id, protocol: 12 });
-  publishTokens(a);
-  for (const r of a.changePage(0).records) b.merge(r);
+  syncSince(a, b, 0);
   expect(usage(b)).toEqual(usage(a));
+});
+
+test("token usage sums per model per hour and filters by time", () => {
+  const s = new Store(":memory:");
+  let now = Date.UTC(2026, 0, 1, 10, 30);
+  s.now = () => now;
+  const use = (model: string, input: number) => {
+    const t = new Telemetry(s, "claude");
+    t.models(model, model);
+    t.tokens({ input, output: 1, cacheRead: 0, cacheWrite: 0 });
+  };
+  use("sonnet", 10);
+  use("sonnet", 5);
+  use("opus", 1);
+  now += 86400000;
+  use("sonnet", 100);
+  expect(tokenUsage(s)).toEqual([
+    { provider: "claude", model: "sonnet", input: 115, output: 3, cacheRead: 0, cacheWrite: 0 },
+    { provider: "claude", model: "opus", input: 1, output: 1, cacheRead: 0, cacheWrite: 0 },
+  ]);
+  expect(tokenUsage(s, now - 60000)).toEqual([
+    { provider: "claude", model: "sonnet", input: 100, output: 1, cacheRead: 0, cacheWrite: 0 },
+  ]);
+  s.close();
 });

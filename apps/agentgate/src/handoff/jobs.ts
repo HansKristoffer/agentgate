@@ -3,8 +3,12 @@ import { createCache, startTimer } from "hanzio";
 import { join } from "node:path";
 import { z } from "zod";
 import type { HandoffJob, HandoffTiming } from "@agentgate/protocol";
-import { fetchHeaders, killGroup, readBody, serialTask } from "../runtime.ts";
-import type { Store } from "../store.ts";
+import { BodyTooLarge, fetchHeaders, killGroup, serialTask, readText } from "../runtime.ts";
+import { homedir } from "node:os";
+import { CONFIG_DIR, DEV, type Store } from "../store.ts";
+import { defineLocal } from "../local-state.ts";
+import { PRIMARY_CLAUDE_DIR, PRIMARY_CODEX_DIR } from "../setup.ts";
+import { FILES_ROOT } from "../checkout-files.ts";
 import { peers } from "../sync.ts";
 import { relayInvite, via } from "../relay.ts";
 import { relayCall } from "../channel.ts";
@@ -17,7 +21,6 @@ import type { SessionDriver } from "./session.ts";
  * step they reached. Steps are idempotent. The source drives; the destination answers peer requests. */
 
 type Role = "source" | "destination";
-export type Timing = HandoffTiming;
 
 /** A job's state is parsed on load with its step's schema (`sourceSteps`, `destinationSteps`), so each step sees as
  * required what the steps before it filled in. */
@@ -63,6 +66,29 @@ export interface HandoffOptions {
   pollMs?: number;
   setupTimeoutMs?: number;
   retryPauseMs?: number;
+}
+
+/** Where handoffs put new worktrees and clones on this machine, as `t3 dirs` sets them. Stored raw, so folders set
+ * before the key was typed still read. */
+export const handoffDirs = defineLocal("handoff:", z.string());
+
+/** This node's handoff folders, the configured ones read on each use. A checkout's dev daemon keeps its worktrees and
+ * clones in its own state. The worktree folder also serves health and the worktree watcher. */
+export function handoffOptions(s: Store): HandoffOptions {
+  const home = DEV ? CONFIG_DIR : homedir();
+  return {
+    claudeDir: PRIMARY_CLAUDE_DIR,
+    codexDir: PRIMARY_CODEX_DIR,
+    get worktreesDir() {
+      return handoffDirs.get(s, "worktreesDir") ?? join(home, DEV ? "worktrees" : ".t3/worktrees");
+    },
+    get cloneDir() {
+      return handoffDirs.get(s, "cloneDir") ?? join(home, DEV ? "clones" : "Documents/GitHub");
+    },
+    tempDir: join(CONFIG_DIR, "handoffs"),
+    t3StateDir: DEV ? undefined : join(process.env.T3CODE_HOME || join(homedir(), ".t3"), "userdata"),
+    filesRoot: FILES_ROOT,
+  };
 }
 
 /** Where sessions of `driver`'s T3 provider instances live when T3 names no home for them. */
@@ -112,24 +138,15 @@ export async function peerCall<S extends z.ZodType>(
   node: string,
   path: string,
   schema: S,
-  init?: PeerInit,
-): Promise<z.output<S>>;
-/** @deprecated Unchecked answer, kept for update.ts; pass a schema instead. */
-export async function peerCall<T>(s: Store, node: string, path: string, init?: PeerInit): Promise<T>;
-export async function peerCall(
-  s: Store,
-  node: string,
-  path: string,
-  schemaOrInit?: z.ZodType | PeerInit,
-  maybeInit: PeerInit = {},
-): Promise<unknown> {
-  const [schema, init] =
-    schemaOrInit instanceof z.ZodType ? [schemaOrInit, maybeInit] : [undefined, schemaOrInit ?? {}];
+  init: PeerInit = {},
+): Promise<z.output<S>> {
   const timeout = init.timeout ?? 30_000;
   const method = init.method ?? (init.json === undefined && !init.body ? "GET" : "POST");
   const type = init.json !== undefined ? "application/json" : init.body ? "application/gzip" : undefined;
   const body = init.json !== undefined ? new TextEncoder().encode(JSON.stringify(init.json)) : init.body;
   const p = peers(s).find((peer) => peer.node === node);
+  // One deadline for the headers and the body. A relayed answer is already in memory.
+  const deadline = p ? AbortSignal.timeout(timeout) : undefined;
   let res: Response;
   if (p) {
     res = await fetchHeaders(
@@ -137,7 +154,7 @@ export async function peerCall(
       {
         method,
         body,
-        signal: AbortSignal.timeout(timeout),
+        signal: deadline,
         headers: { authorization: `Bearer ${p.token}`, ...(type && { "content-type": type }) },
       },
       timeout,
@@ -148,7 +165,12 @@ export async function peerCall(
     res = await relayCall(s, node, path, { method, body, type, timeout });
   } else throw new Error(`${node} is not paired with ${s.nodeId} over Tailscale or a relay`);
 
-  const text = new TextDecoder().decode(await readBody(res.body, 16 * 1024 * 1024, AbortSignal.timeout(timeout)));
+  // An answer cut off by the deadline or too large is worded here, so the caller sees which machine failed.
+  const text = await readText(res.body, 16 * 1024 * 1024, deadline).catch((e) => {
+    throw new Error(
+      e instanceof BodyTooLarge ? `${node} answered too much` : `${node} did not finish answering in time`,
+    );
+  });
   let data: Record<string, unknown> = {};
   try {
     data = JSON.parse(text);
@@ -159,7 +181,6 @@ export async function peerCall(
     const message = typeof data.error === "string" ? data.error : `${node} answered ${res.status}`;
     throw new PeerError(res.status, message, data);
   }
-  if (!schema) return data;
   const answer = schema.safeParse(data);
   if (answer.success) return answer.data;
   throw new Error(
@@ -167,11 +188,13 @@ export async function peerCall(
   );
 }
 
-const firstIssue = (error: z.ZodError) => {
+/** The first problem zod found, by its field. */
+export function firstIssue(error: z.ZodError) {
   const issue = error.issues[0];
-  const at = issue?.path.join(".");
-  return `${at ? `${at}: ` : ""}${issue?.message ?? "invalid"}`;
-};
+  if (!issue) return "invalid";
+  const field = [...issue.path, ...(issue.code === "unrecognized_keys" ? [issue.keys[0]!] : [])].join(".");
+  return `${field ? `${field}: ` : ""}${issue.message}`;
+}
 
 type Row = {
   id: string;
@@ -192,9 +215,12 @@ export class Handoffs {
    * caller has the job id. */
   starting = new Set<string>();
   /** Setup scripts started on this node, per job, with their outcome; the destination waits for them before continuing the agent. */
-  setups = new Map<string, Promise<{ warnings: string[]; timings: Timing[] }>>();
+  setups = new Map<string, Promise<{ warnings: string[]; timings: HandoffTiming[] }>>();
   /** Their processes, stopped on close: a restart runs an unfinished setup again. */
   setupProcesses = new Set<{ pid: number; kill(signal?: number | NodeJS.Signals): void }>();
+  /** Bytes each destination job holds on disk, kept up by its chunks (routes.ts). Counted from disk once per daemon
+   * run, and shared by the Tailscale and relay routes, which one handoff may switch between. */
+  readonly received = new Map<string, number>();
   /** Short-lived listing cache: T3's provider instances and environment, and other nodes' views. */
   cache = createCache({ now: () => this.s.now() });
   private stop = new AbortController();
@@ -275,13 +301,24 @@ export class Handoffs {
     return row ? (this.read(row) as JobOf<R>) : undefined;
   }
 
-  list<R extends Role = Role>(role?: R): JobOf<R>[] {
+  /** The newest jobs, of `role` when given. With `since`, only unfinished ones and those that finished after it: a
+   * finished row can hold thousands of file entries, which a frequent listing should not parse. */
+  list<R extends Role = Role>(role?: R, since?: number): JobOf<R>[] {
     const rows = this.s.db
-      .query<Row, [string | null]>(
-        "select * from handoffs where ?1 is null or role = ?1 order by created_at desc limit 200",
+      .query<Row, [string | null, number | null]>(
+        `select * from handoffs where (?1 is null or role = ?1)
+           and (?2 is null or step not in ('done', 'failed') or updated_at > ?2)
+         order by created_at desc limit 200`,
       )
-      .all(role ?? null);
+      .all(role ?? null, since ?? null);
     return rows.map((r) => this.read(r) as JobOf<R>);
+  }
+
+  /** Whether a handoff of `thread` from this node is under way: before `finish`, which only archives it here. */
+  handingOff(thread: string) {
+    return !!this.s.db
+      .query("select 1 from handoffs where role = 'source' and thread = ? and step not in ('finish', 'done', 'failed')")
+      .get(thread);
   }
 
   // Jobs are shown with the threads, so every write the user can see marks `threads` changed; `touch` does not.
@@ -417,7 +454,7 @@ export class Handoffs {
 }
 
 /** Record how long a step took, for finding the next thing to make faster. */
-export async function timed<T>(s: Store, timings: Timing[], step: string, fn: () => Promise<T>): Promise<T> {
+export async function timed<T>(s: Store, timings: HandoffTiming[], step: string, fn: () => Promise<T>): Promise<T> {
   const elapsed = startTimer();
   const result = await fn();
   timings.push({ step, node: s.nodeId, ms: Math.round(elapsed()) });

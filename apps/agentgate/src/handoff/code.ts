@@ -1,7 +1,8 @@
 import { copyFileSync, existsSync, lstatSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
-import { killGroup } from "../runtime.ts";
+import { originOf } from "../git.ts";
+import { runProcess, outputLine } from "../runtime.ts";
 
 /** The code that travels with a thread: local commits plus a snapshot commit of uncommitted, untracked and ignored
  * files, as a git bundle sent between daemons. Nothing is pushed to `origin`; the source's branch, index and files stay
@@ -25,33 +26,17 @@ const GIT_TIMEOUT = 10 * 60_000;
  * bundle). Never pass it to a step that rewrites the checkout, such as `restore` or `stash`. */
 type RunOptions = { input?: string; signal?: AbortSignal };
 
-export async function run(cwd: string, args: string[], env: Record<string, string> = {}, opts: RunOptions = {}) {
-  const { input, signal } = opts;
-  const child = Bun.spawn(["git", ...args], {
+function run(cwd: string, args: string[], env: Record<string, string> = {}, opts: RunOptions = {}) {
+  return runProcess(["git", ...args], {
     cwd,
-    stdout: "pipe",
-    stderr: "pipe",
-    stdin: input === undefined ? "ignore" : new TextEncoder().encode(input),
-    // Its own process group, so killGroup also stops the helpers git starts.
+    input: opts.input,
+    signal: opts.signal,
+    timeoutMs: GIT_TIMEOUT,
+    // Its own process group, so the deadline also stops the helpers git starts.
     detached: true,
     // Never wait on a credential prompt nobody can answer.
-    env: { ...process.env, GIT_TERMINAL_PROMPT: "0", ...env },
+    env: { GIT_TERMINAL_PROMPT: "0", ...env },
   });
-  const kill = () => killGroup(child);
-  const timer = setTimeout(kill, GIT_TIMEOUT);
-  if (signal?.aborted) kill();
-  else signal?.addEventListener("abort", kill);
-  try {
-    const [out, err, code] = await Promise.all([
-      new Response(child.stdout).text(),
-      new Response(child.stderr).text(),
-      child.exited,
-    ]);
-    return { ok: code === 0, out: out.trim(), err: err.trim() };
-  } finally {
-    clearTimeout(timer);
-    signal?.removeEventListener("abort", kill);
-  }
 }
 
 export async function git(
@@ -61,13 +46,14 @@ export async function git(
   opts?: RunOptions,
 ): Promise<string> {
   const r = await run(cwd, args, env, opts);
-  if (!r.ok) throw new Error(`git ${args[0]} failed: ${r.err.split("\n").at(-1) || "unknown error"}`);
-  return r.out;
+  if (r.timedOut) throw new Error(`git ${args[0]} did not finish in time`);
+  if (!r.ok) throw new Error(`git ${args[0]} failed: ${outputLine(r.err) || "unknown error"}`);
+  return r.out.trim();
 }
 
 const maybe = async (cwd: string, args: string[], env?: Record<string, string>) => {
   const r = await run(cwd, args, env);
-  return r.ok ? r.out : undefined;
+  return r.ok ? r.out.trim() : undefined;
 };
 const hasCommit = async (cwd: string, sha: string) => (await run(cwd, ["cat-file", "-e", `${sha}^{commit}`])).ok;
 
@@ -78,7 +64,7 @@ const ref = (id: string) => `refs/agentgate/handoff/${id}`;
 export async function describe(cwd: string) {
   const headSha = await git(cwd, ["rev-parse", "HEAD"]);
   const branch = await git(cwd, ["rev-parse", "--abbrev-ref", "HEAD"]);
-  const origin = await maybe(cwd, ["config", "--get", "remote.origin.url"]);
+  const origin = await originOf(cwd);
   if (!origin) throw new Error("the repository has no origin remote, so the other machine cannot find or clone it");
   const unpushed = (await git(cwd, ["rev-list", "--reverse", "HEAD", "--not", "--remotes=origin"]))
     .split("\n")

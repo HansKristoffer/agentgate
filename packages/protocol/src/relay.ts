@@ -33,14 +33,14 @@ export const relayNode = z
   .max(512)
   .regex(/^[^\u0000-\u001f\u007f]+$/);
 /** base64url HMAC-SHA256 without padding. */
-export const relayKey = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
+const relayKey = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
 /** A sealed blob at least one nonce and one tag long, and at most `RELAY_LIMITS.blobBytes` decoded. */
 const relayBlob = z
   .string()
   .min(b64urlLength(12 + 16))
   .max(b64urlLength(RELAY_LIMITS.blobBytes))
   .regex(/^[A-Za-z0-9_-]+$/);
-export const pusherSeq = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
+const pusherSeq = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
 const seq = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 
 const relayEnvelope = z.object({ key: relayKey, pusherSeq, blob: relayBlob }).strict();
@@ -86,7 +86,6 @@ export const errorResponse = z.object({
   resetRequired: z.boolean().optional(),
   generation: relayGeneration.optional(),
 });
-export type RelayError = z.infer<typeof errorResponse>;
 
 /** Page invariants every client checks before committing a cursor. */
 export function checkPage(page: ChangesResponse, since: number): string | undefined {

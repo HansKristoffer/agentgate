@@ -3,7 +3,7 @@
 export type EnvRow = { id: number; key: string; value: string; exported?: boolean; text?: string; raw?: boolean };
 
 const VARIABLE = /^\s*(export\s+)?([A-Za-z_][A-Za-z0-9_.]*)\s*=\s*(.*)$/;
-export const ENV_KEY = /^[A-Za-z_][A-Za-z0-9_.]*$/;
+const ENV_KEY = /^[A-Za-z_][A-Za-z0-9_.]*$/;
 let nextId = 0;
 export const emptyRow = (): EnvRow => ({ id: nextId++, key: "", value: "" });
 
@@ -47,13 +47,13 @@ export function withRows(rows: readonly EnvRow[], added: EnvRow[]): EnvRow[] {
   return [...rows.slice(0, at), ...added, ...rows.slice(at)];
 }
 
-/** Why the rows cannot be saved: a nameless value, a malformed name, or a name used twice. */
-export function envProblem(rows: readonly EnvRow[]): string | undefined {
+/** Why the rows cannot be saved: a nameless value, a name `names` does not allow, or a name used twice. */
+export function envProblem(rows: readonly EnvRow[], names = ENV_KEY): string | undefined {
   const seen = new Set<string>();
   for (const r of rows) {
     if (r.raw || (!r.key && !r.value)) continue;
     if (!r.key) return "Give every value a name";
-    if (!ENV_KEY.test(r.key)) return `${r.key} is not a variable name: use letters, digits and underscores`;
+    if (!names.test(r.key)) return `${r.key} is not a variable name: use letters, digits and underscores`;
     if (seen.has(r.key)) return `${r.key} is set twice`;
     seen.add(r.key);
   }
@@ -61,7 +61,7 @@ export function envProblem(rows: readonly EnvRow[]): string | undefined {
 }
 
 /** A value as a shell reads it: without one pair of surrounding quotes. */
-export const literalValue = (value: string) => value.match(/^(["'])(.*)\1$/)?.[2] ?? value;
+const literalValue = (value: string) => value.match(/^(["'])(.*)\1$/)?.[2] ?? value;
 
 /** Variables pasted as `KEY=value` lines, or undefined when the text is a single plain value. `literal` takes
  * surrounding quotes off each value. */

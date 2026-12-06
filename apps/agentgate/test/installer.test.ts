@@ -3,77 +3,68 @@ import { chmodSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, w
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-test("installer verifies checksums and preserves the installed binary after corrupt downloads", () => {
+const asset = `agentgate-${process.platform === "darwin" ? "darwin" : "linux"}-${process.arch === "arm64" ? "arm64" : "x64"}`;
+const sha256 = (text: string) => new Bun.CryptoHasher("sha256").update(text).digest("hex");
+
+/** install.sh in a scratch folder, with a fake curl that answers the latest release with `binary` and `sums`. */
+function installer() {
   const dir = mkdtempSync(join(tmpdir(), "agentgate-installer-")),
     commands = join(dir, "commands"),
     dest = join(dir, "bin");
   mkdirSync(commands);
   mkdirSync(dest);
-  const curl = join(commands, "curl");
+  // A shell script, not a Bun one: install.sh calls curl three times per run.
   writeFileSync(
-    curl,
-    `#!${process.execPath}\nconst args=Bun.argv.slice(2);const url=args.at(-1);if(url.endsWith('/latest'))process.stdout.write('https://github.com/test/agentgate/releases/tag/v-test');else{const file=args[args.indexOf('-o')+1];if(url.endsWith('/SHA256SUMS')){const asset='agentgate-'+(process.platform==='darwin'?'darwin':'linux')+'-'+(process.arch==='arm64'?'arm64':'x64');const hash=process.env.CORRUPT?'0'.repeat(64):new Bun.CryptoHasher('sha256').update('new-binary').digest('hex');await Bun.write(file,hash+'  '+asset+'\\n');}else await Bun.write(file,'new-binary');}\n`,
+    join(commands, "curl"),
+    `#!/bin/sh
+for arg; do url=$arg; done
+case "$url" in
+  */latest) printf 'https://github.com/test/agentgate/releases/tag/v-test' ;;
+  *) while [ "$1" != -o ]; do shift; done; case "$url" in */SHA256SUMS) cp "${dir}/sums" "$2" ;; *) cp "${dir}/binary" "$2" ;; esac ;;
+esac
+`,
   );
-  chmodSync(curl, 0o700);
-  const run = (corrupt: boolean) =>
-    Bun.spawnSync(["sh", join(import.meta.dir, "..", "..", "..", "install.sh")], {
-      env: {
-        ...process.env,
-        PATH: `${commands}:${process.env.PATH}`,
-        AGENTGATE_REPO: "test/agentgate",
-        AGENTGATE_BIN_DIR: dest,
-        CORRUPT: corrupt ? "yes" : "",
-      },
+  chmodSync(join(commands, "curl"), 0o700);
+  const release = (binary: string, sum = sha256(binary)) => {
+    writeFileSync(join(dir, "binary"), binary);
+    writeFileSync(join(dir, "sums"), `${sum}  ${asset}\n`);
+  };
+  const run = (args: string[] = [], env: Record<string, string> = {}) =>
+    Bun.spawnSync(["sh", join(import.meta.dir, "..", "..", "..", "install.sh"), ...args], {
+      env: { ...process.env, PATH: `${commands}:${process.env.PATH}`, AGENTGATE_BIN_DIR: dest, ...env },
       stdout: "pipe",
       stderr: "pipe",
-    });
+    }).exitCode;
+  return { dir, dest, release, run, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
+}
+
+test("installer verifies checksums and preserves the installed binary after corrupt downloads", () => {
+  const { dest, release, run, cleanup } = installer();
   try {
-    expect(run(false).exitCode).toBe(0);
+    release("new-binary");
+    expect(run([], { AGENTGATE_REPO: "test/agentgate" })).toBe(0);
     expect(readFileSync(join(dest, "agentgate"), "utf8")).toBe("new-binary");
     writeFileSync(join(dest, "agentgate"), "previous-binary");
-    expect(run(true).exitCode).not.toBe(0);
+    release("new-binary", "0".repeat(64));
+    expect(run([], { AGENTGATE_REPO: "test/agentgate" })).not.toBe(0);
     expect(readFileSync(join(dest, "agentgate"), "utf8")).toBe("previous-binary");
     expect(readdirSync(dest)).toEqual(["agentgate"]);
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    cleanup();
   }
 });
 
 test("installer with join arguments initializes, joins and starts the service", () => {
-  const dir = mkdtempSync(join(tmpdir(), "agentgate-installer-")),
-    commands = join(dir, "commands"),
-    dest = join(dir, "bin"),
-    log = join(dir, "calls");
-  mkdirSync(commands);
-  mkdirSync(dest);
-  const binary = `#!/bin/sh\necho "$*" >> ${log}\n`,
-    asset = `agentgate-${process.platform === "darwin" ? "darwin" : "linux"}-${process.arch === "arm64" ? "arm64" : "x64"}`;
-  writeFileSync(join(dir, "binary"), binary);
-  writeFileSync(join(dir, "sums"), `${new Bun.CryptoHasher("sha256").update(binary).digest("hex")}  ${asset}\n`);
-  const curl = join(commands, "curl");
-  writeFileSync(
-    curl,
-    `#!${process.execPath}\nconst args=Bun.argv.slice(2);const url=args.at(-1);if(url.endsWith('/latest'))process.stdout.write('https://github.com/test/agentgate/releases/tag/v-test');else await Bun.write(args[args.indexOf('-o')+1],Bun.file(${JSON.stringify(dir)}+(url.endsWith('/SHA256SUMS')?'/sums':'/binary')));\n`,
-  );
-  chmodSync(curl, 0o700);
+  const { dir, release, run, cleanup } = installer();
+  const log = join(dir, "calls");
   try {
-    const install = (name?: string) =>
-      Bun.spawnSync(["sh", join(import.meta.dir, "..", "..", "..", "install.sh"), "join", "agr1.invite"], {
-        env: {
-          ...process.env,
-          PATH: `${commands}:${process.env.PATH}`,
-          AGENTGATE_BIN_DIR: dest,
-          AGENTGATE_NAME: name ?? "",
-        },
-        stdout: "pipe",
-        stderr: "pipe",
-      }).exitCode;
-    expect(install()).toBe(0);
+    release(`#!/bin/sh\necho "$*" >> ${log}\n`);
+    expect(run(["join", "agr1.invite"], { AGENTGATE_NAME: "" })).toBe(0);
     expect(readFileSync(log, "utf8")).toBe("init\njoin agr1.invite\nservice install\n");
     rmSync(log);
-    expect(install("mac-mini")).toBe(0);
+    expect(run(["join", "agr1.invite"], { AGENTGATE_NAME: "mac-mini" })).toBe(0);
     expect(readFileSync(log, "utf8")).toStartWith("init --name mac-mini\njoin agr1.invite\n");
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    cleanup();
   }
 });

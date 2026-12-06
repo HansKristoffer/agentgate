@@ -8,7 +8,7 @@ import {
   type OAuthTokens,
 } from "@modelcontextprotocol/client";
 import { z } from "zod";
-import { safeJsonParse, typedSwitch, typedSwitchGroup } from "hanzio";
+import { safeJsonParse } from "hanzio";
 import { InvalidGrant, NeedsLogin, canRefresh, reclaimHolder, refreshOwned, tokenHash } from "../credentials.ts";
 import { defineLocal } from "../local-state.ts";
 import { fetchHeaders, Unavailable } from "../runtime.ts";
@@ -24,7 +24,7 @@ export const CALL_LIMIT = 30 * 60_000;
 /** How long an upstream may take to send response headers. A server answering in JSON sends them only when the tool
  * is done, so a call (POST) may take as long as a tool call may run; failing it earlier reports a tool that did run as
  * failed, and agents then run it again. */
-export const headerWait = (method: string | undefined, others: number) =>
+const headerWait = (method: string | undefined, others: number) =>
   method === "POST" ? CALL_LIMIT : method === "DELETE" ? 2000 : others;
 /** A request to an MCP server with `headerWait`'s deadline, except the notification stream (GET): Bun.serve sends an
  * SSE response's headers with its first event, which may come hours later, and the stream lives until its transport
@@ -56,30 +56,33 @@ export function expireLogins(s: Store, replaced?: string) {
   }
 }
 
-/** The SDK handles discovery and PKCE; ownership and persistence are controlled here. */
+/** The SDK handles discovery and PKCE; ownership and persistence are controlled here. Nothing is written to the store:
+ * what the SDK saves is staged on top of `snapshot`, and the caller stores it once the flow succeeded. */
 class InstanceAuth implements OAuthClientProvider {
   authUrl?: URL;
   staged: Partial<McpCredential> = {};
   private stateValue?: string;
+  private interactive: boolean;
+  private verifier?: string;
+  private discovery?: OAuthDiscoveryState;
 
   constructor(
     private s: Store,
     private id: string,
-    private interactive = false,
-    private deferred = false,
-    private verifier?: string,
-    private snapshot?: McpCredential,
-    private discovery?: OAuthDiscoveryState,
-  ) {}
+    private snapshot: McpCredential,
+    options: { interactive?: boolean; verifier?: string; discovery?: OAuthDiscoveryState } = {},
+  ) {
+    this.interactive = options.interactive ?? false;
+    this.verifier = options.verifier;
+    this.discovery = options.discovery;
+  }
   private credential() {
-    const c = this.snapshot ?? this.s.get("mcpCredential", this.id);
-    if (!c || !this.s.get("mcp", this.id)) throw new NeedsLogin(`${this.id}: needs a login`);
-    return { ...c, ...this.staged };
+    if (!this.s.get("mcp", this.id)) throw new NeedsLogin(`${this.id}: needs a login`);
+    return { ...this.snapshot, ...this.staged };
   }
 
   private update(patch: Partial<McpCredential>) {
-    if (this.deferred) this.staged = { ...this.staged, ...patch };
-    else this.s.put("mcpCredential", this.id, { ...this.credential(), ...patch });
+    this.staged = { ...this.staged, ...patch };
   }
 
   get redirectUrl() {
@@ -99,7 +102,7 @@ class InstanceAuth implements OAuthClientProvider {
   /** The SDK starts a new login when a refresh fails for any reason, a network error or a 5xx included. Only a login
    * without a refresh token needs one; a refused refresh token arrives as invalidateCredentials. */
   private noLogin(): never {
-    if (this.deferred && this.credential().tokens?.refresh_token) throw new Error(`${this.id}: token refresh failed`);
+    if (this.credential().tokens?.refresh_token) throw new Error(`${this.id}: token refresh failed`);
     throw new NeedsLogin(`${this.id}: needs a login`);
   }
 
@@ -170,15 +173,10 @@ class InstanceAuth implements OAuthClientProvider {
     this.discovery = state;
   }
 
+  /** A refused token fails the refresh (credentials.ts decides what that means); a refused client is dropped. */
   invalidateCredentials(scope: "all" | "client" | "tokens" | "verifier" | "discovery") {
-    if (this.deferred && (scope === "all" || scope === "tokens"))
-      throw new InvalidGrant("MCP refresh token is no longer valid");
-    typedSwitch(scope, {
-      all: () => this.update({ client: undefined, tokens: undefined, needsLogin: true }),
-      client: () => this.update({ client: undefined }),
-      tokens: () => this.update({ tokens: undefined, needsLogin: true }),
-      ...typedSwitchGroup(scope, ["verifier", "discovery"], () => {}),
-    });
+    if (scope === "all" || scope === "tokens") throw new InvalidGrant("MCP refresh token is no longer valid");
+    if (scope === "client") this.update({ client: undefined });
   }
 }
 
@@ -201,7 +199,7 @@ export async function refreshMcp(s: Store, id: string, force = false): Promise<M
       const inst = s.get("mcp", id);
       const url = inst && resolve(inst).url;
       if (!url) throw new NeedsLogin(id);
-      const provider = new InstanceAuth(s, id, false, true, undefined, c);
+      const provider = new InstanceAuth(s, id, c);
       const signal = AbortSignal.timeout(30_000);
       const result = await auth(provider, {
         serverUrl: url,
@@ -246,13 +244,13 @@ export async function startLogin(s: Store, id: string, callbackUrl: string): Pro
   // client id would fail every later login the same way. Nothing is stored until the login finishes: an abandoned
   // browser login must not sign the server out on every machine.
   const fresh = { instanceId: id, redirectUri: callbackUrl, holder: s.nodeId, loginId: crypto.randomUUID() };
-  const provider = new InstanceAuth(s, id, true, true, undefined, fresh);
+  const provider = new InstanceAuth(s, id, fresh, { interactive: true });
   const signal = AbortSignal.timeout(30_000);
   const result = await auth(provider, {
     serverUrl: resolve(inst).url!,
     fetchFn: (url, init) => fetchHeaders(url, { ...init, signal }),
   }).catch((e) => {
-    s.log("mcp", id, "", 0, 0, `sign-in failed: ${errorName(e)}`);
+    s.event("mcp", id, `sign-in failed: ${errorName(e)}`);
     throw new Error(signInFailure(id, e));
   });
   return result === "REDIRECT" ? provider.authUrl : undefined;
@@ -296,7 +294,11 @@ export async function finishLogin(s: Store, state: string, code: string, iss?: s
     holder: s.nodeId,
     loginId: pending.loginId,
   };
-  const provider = new InstanceAuth(s, pending.id, true, true, pending.verifier, fresh, pending.discovery);
+  const provider = new InstanceAuth(s, pending.id, fresh, {
+    interactive: true,
+    verifier: pending.verifier,
+    discovery: pending.discovery,
+  });
   const signal = AbortSignal.timeout(30_000);
   const result = await auth(provider, {
     serverUrl: resolve(inst).url!,

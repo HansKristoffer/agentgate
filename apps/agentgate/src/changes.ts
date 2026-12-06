@@ -2,11 +2,6 @@ import { TOPICS, type Topic } from "@agentgate/protocol";
 import { recordFromKeys } from "hanzio";
 import { topicsOf, type Kind, type Store } from "./store.ts";
 
-/** The topics paired machines follow from each other (`/peer/topics`), so an app on one machine shows the threads of
- * the others as they change. */
-export const PEER_TOPICS = ["threads"] as const;
-export type PeerTopic = (typeof PEER_TOPICS)[number];
-
 interface Waiter {
   token: () => string;
   after: string | undefined;
@@ -20,8 +15,9 @@ export class Changes {
   /** Random per start, so a client holding a token from before a restart sees everything as changed. */
   private readonly bootId = crypto.randomUUID().slice(0, 8);
   private readonly versions = recordFromKeys(TOPICS, () => 0);
-  /** This machine's own changes: one heard from a peer and served on to it would bounce between the two forever. */
-  private readonly own = recordFromKeys(PEER_TOPICS, () => 0);
+  /** This machine's own thread changes, which paired machines follow (`/peer/topics`) so an app on one shows the
+   * threads of the others. Only its own: one heard from a peer and served on to it would bounce between the two forever. */
+  private ownThreads = 0;
   private readonly waiters = new Set<Waiter>();
   private apps = 0;
   /** Called each time an app starts waiting on `/api/changes`: the peer feed runs only while one does. */
@@ -49,13 +45,13 @@ export class Changes {
 
   /** Marks a topic changed. Bumps in one tick wake waiters once (queueMicrotask). */
   bump(topic: Topic) {
-    if (topic === "threads") this.own[topic]++;
+    if (topic === "threads") this.ownThreads++;
     this.move(topic);
   }
 
   /** A paired machine's threads changed, which this machine's app shows too. */
-  bumpFromPeer(topic: PeerTopic) {
-    this.move(topic);
+  bumpFromPeer() {
+    this.move("threads");
   }
 
   /** Token = `${bootId}.${sum of versions}`; versions per topic. */
@@ -66,7 +62,7 @@ export class Changes {
 
   /** What `/peer/topics` serves: this machine's own thread changes. */
   peerSnapshot() {
-    return { token: `${this.bootId}.${this.own.threads}`, versions: { ...this.own } };
+    return { token: `${this.bootId}.${this.ownThreads}`, versions: { threads: this.ownThreads } };
   }
 
   /** An app waits: resolves when the token differs from `after`, after `ms`, or when the signal aborts. No polling. */

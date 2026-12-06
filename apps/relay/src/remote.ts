@@ -1,8 +1,9 @@
-import { REMOTE_LIMITS, endpointUpdate, remoteResponseFrame, sha256Hex } from "@agentgate/protocol/remote";
-import { safeEqual } from "hanzio/crypto";
+import { REMOTE_LIMITS, endpointUpdate, remoteResponseFrame, rpcError as rpcBody } from "@agentgate/protocol/remote";
+import { safeEqual, sha256Hex } from "hanzio/crypto";
 import { relayNode } from "@agentgate/protocol/relay";
 import type { EndpointOp } from "./app.ts";
 import { readBounded } from "./body.ts";
+import { Forwarder, json } from "./forward.ts";
 import { Window, type Config, type Reply } from "./group.ts";
 
 /**
@@ -28,13 +29,6 @@ interface Meta {
   lastActive: number;
   admitted: number;
 }
-type Fail = (status: number, message: string, headers?: Record<string, string>) => Response;
-interface Pending {
-  ws: WebSocket;
-  resolve: (r: Response) => void;
-  timer: ReturnType<typeof setTimeout>;
-  fail: Fail;
-}
 interface Attachment {
   node: string;
   since: number;
@@ -44,17 +38,16 @@ interface Attachment {
 const PENDING_MS = 10 * 60_000;
 /** A node socket sending more frames than this in a minute is closed. */
 const SOCKET_MESSAGES_PER_MINUTE = 1200;
-const json = (status: number, body: unknown, headers: Record<string, string> = {}) =>
-  new Response(JSON.stringify(body), {
-    status,
-    headers: { "content-type": "application/json", "cache-control": "no-store", ...headers },
-  });
-const rpcError: Fail = (status, message, headers = {}) =>
-  json(status, { jsonrpc: "2.0", error: { code: -32000, message }, id: null }, headers);
+const rpcError = (status: number, message: string, headers: Record<string, string> = {}) =>
+  json(status, rpcBody(-32000, message), headers);
 const bearer = (req: Request) => req.headers.get("authorization")?.match(/^Bearer ([A-Za-z0-9_-]{43})$/)?.[1];
 
 export class EndpointCore {
-  private pending = new Map<string, Pending>();
+  private calls = new Forwarder<WebSocket>(REMOTE_LIMITS.timeoutMs, {
+    timeout: () => rpcError(504, "the serving machine did not answer in time"),
+    cancelled: () => rpcError(499, "client closed the request"),
+    offline: () => rpcError(502, "the serving machine disconnected"),
+  });
   private requests = new Window();
   private failures = new Window();
   private socketRates = new WeakMap<WebSocket, Window>();
@@ -200,32 +193,32 @@ export class EndpointCore {
     return new Response(null, { status: 101, webSocket: client });
   }
 
-  private admit(fail: Fail): Meta | Response {
+  private admit(): Meta | Response {
     const m = this.meta();
-    if (!m?.admitted) return fail(404, "no such endpoint");
+    if (!m?.admitted) return rpcError(404, "no such endpoint");
     const limited = this.requests.hit(this.deps.limits.requestsPerMinute, Date.now());
-    if (limited) return fail(429, "too many requests", { "retry-after": String(limited) });
+    if (limited) return rpcError(429, "too many requests", { "retry-after": String(limited) });
     return m;
   }
 
   /** The socket to forward on. Checked before the body is read. */
-  private open(m: Meta, fail: Fail): WebSocket | Response {
-    if (!m.enabled) return fail(403, "this endpoint is disabled");
+  private open(m: Meta): WebSocket | Response {
+    if (!m.enabled) return rpcError(403, "this endpoint is disabled");
     const ws = this.socket();
-    if (!ws) return fail(503, "the machine serving this endpoint is offline", { "retry-after": "30" });
-    if ([...this.pending.values()].filter((p) => p.ws === ws).length >= REMOTE_LIMITS.inFlight)
-      return fail(503, "too many requests in flight", { "retry-after": "1" });
+    if (!ws) return rpcError(503, "the machine serving this endpoint is offline", { "retry-after": "30" });
+    if (this.calls.inFlight(ws) >= REMOTE_LIMITS.inFlight)
+      return rpcError(503, "too many requests in flight", { "retry-after": "1" });
     return ws;
   }
 
   private async mcp(req: Request): Promise<Response> {
-    const m = this.admit(rpcError);
+    const m = this.admit();
     if (m instanceof Response) return m;
     // Authenticate before reading the body.
     const secret = bearer(req);
     if (!secret || !safeEqual(m.secretHash, await sha256Hex(secret)))
       return this.unauthorized(rpcError(401, "unauthorized"));
-    const ws = this.open(m, rpcError);
+    const ws = this.open(m);
     if (ws instanceof Response) return ws;
     const bytes = await readBounded(req, REMOTE_LIMITS.requestBytes);
     if (!bytes) return rpcError(413, "request too large");
@@ -234,49 +227,10 @@ export class EndpointCore {
     const headers: Record<string, string> = {};
     const version = req.headers.get("mcp-protocol-version");
     if (version) headers["mcp-protocol-version"] = version.slice(0, 64);
-    return this.forward(req, ws, rpcError, { headers, body });
-  }
-
-  private forward(
-    req: Request,
-    ws: WebSocket,
-    fail: Fail,
-    frame: { headers: Record<string, string>; body: string },
-  ): Promise<Response> {
     const now = Date.now();
-    const id = crypto.randomUUID();
-    const response = new Promise<Response>((resolve) => {
-      // No replay after a timeout or a dropped socket: the node may already have run a tool call.
-      const timer = setTimeout(
-        () => this.settle(id, fail(504, "the serving machine did not answer in time")),
-        REMOTE_LIMITS.timeoutMs,
-      );
-      this.pending.set(id, { ws, resolve, timer, fail });
-    });
-    req.signal.addEventListener("abort", () => {
-      if (!this.pending.has(id)) return;
-      try {
-        ws.send(JSON.stringify({ t: "cancel", id }));
-      } catch {
-        // The socket is already gone; its close fails the call.
-      }
-      this.settle(id, fail(499, "client closed the request"));
-    });
-    try {
-      ws.send(JSON.stringify({ t: "req", id, ...frame }));
-    } catch {
-      this.settle(id, fail(502, "the serving machine disconnected"));
-    }
+    const response = this.calls.forward(req, ws, { headers, body });
     this.touch(now);
     return response;
-  }
-
-  private settle(id: string, res: Response) {
-    const p = this.pending.get(id);
-    if (!p) return;
-    clearTimeout(p.timer);
-    this.pending.delete(id);
-    p.resolve(res);
   }
 
   webSocketMessage(ws: WebSocket, message: string | ArrayBuffer) {
@@ -291,25 +245,18 @@ export class EndpointCore {
     } catch {
       return ws.close(1008, "invalid frame");
     }
-    const p = this.pending.get(frame.id);
-    if (!p || p.ws !== ws) return; // late, cancelled, or sent on another socket
+    if (!this.calls.awaits(frame.id, ws)) return;
     const headers: Record<string, string> = { "cache-control": "no-store" };
     if (frame.headers["content-type"]) headers["content-type"] = frame.headers["content-type"];
     if (frame.retry) headers["retry-after"] = "1";
-    this.settle(frame.id, new Response(frame.body || null, { status: frame.status, headers }));
+    this.calls.settle(frame.id, new Response(frame.body || null, { status: frame.status, headers }));
   }
 
   webSocketClose(ws: WebSocket) {
-    this.failSocket(ws);
+    this.calls.fail(ws);
   }
   webSocketError(ws: WebSocket) {
-    this.failSocket(ws);
-  }
-
-  private failSocket(ws: WebSocket) {
-    for (const [id, p] of this.pending) {
-      if (p.ws === ws) this.settle(id, p.fail(502, "the serving machine disconnected"));
-    }
+    this.calls.fail(ws);
   }
 
   /** Retention counts from the last request or connection; a connected node keeps its endpoint alive. */
@@ -332,7 +279,7 @@ export class EndpointCore {
 
   private async destroy(key: string) {
     for (const ws of this.ctx.getWebSockets()) ws.close(4001, "endpoint deleted");
-    for (const [id, p] of this.pending) this.settle(id, p.fail(404, "no such endpoint"));
+    this.calls.fail(undefined, () => rpcError(404, "no such endpoint"));
     await this.deps.admission.release(`e:${key}`);
     await this.ctx.storage.deleteAlarm();
     await this.ctx.storage.deleteAll();

@@ -88,7 +88,6 @@ test("a Codex rollout shows each typed message once, and the items Codex added w
     { role: "assistant", text: "Again.", createdAt: "2026-10-14T21:46:04.000Z" },
     { role: "user", text: "once", createdAt: NOW },
   ]);
-  await expect(sessionMessages(text, 1, NOW, "antigravity")).rejects.toThrow(HistoryError);
 });
 
 test("messages are appended after the thread's last item, as T3 Code's import writes them, once per key", async () => {

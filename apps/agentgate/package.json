@@ -7,8 +7,7 @@
   },
   "scripts": {
     "start": "bun src/cli.ts serve",
-    "typecheck": "bun check",
-    "test": "bun test"
+    "typecheck": "bun check"
   },
   "dependencies": {
     "@agentgate/protocol": "workspace:*",

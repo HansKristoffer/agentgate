@@ -1,13 +1,15 @@
 import { useEffect, useState } from "react";
 import { isTruthy } from "hanzio";
-import { Copy, Globe, KeyRound, Monitor, Network, Plus } from "lucide-react";
+import { Globe, KeyRound, Monitor, Network, Plus } from "lucide-react";
 import { Button, Spinner, toast } from "@heroui/react";
 import { isSignInLogin, LOGIN_KINDS, outdatedNodes, sharedLoginIds, type SharedLogin } from "@agentgate/protocol";
-import { confirmDialog } from "@hanskristoffer/taurio/runtime";
 import {
+  ActionButton,
   Badge,
+  CopyButton,
   Disclosure,
   Field,
+  FormModal,
   Modal,
   Panel,
   HeaderActions,
@@ -16,11 +18,11 @@ import {
   usePending,
 } from "../components/ui.tsx";
 import type { ViewProps } from "../types.ts";
-import { control, request, signInStarted, signInTo } from "../api.ts";
+import { control, signInStarted, signInTo } from "../api.ts";
 import { useDaemon } from "../useDaemon.ts";
 import { MachineHealth } from "./MachineHealth.tsx";
 import { ShellVariables } from "./ShellVariables.tsx";
-import { field, relative } from "./utils.ts";
+import { askFirst, field, relative } from "./utils.ts";
 
 type Method = "tailnet" | "relay";
 /** `known`: the machines there were when the command was shown, so the one that joins can be told apart. */
@@ -92,17 +94,14 @@ export function Nodes({ data, connection, perform, local }: ViewProps) {
       setShown({ command: result.command, method, known: data.nodes.map((n) => n.id) });
       for (const note of result.notes) toast(note);
     });
-  const leaveRelay = async (wipe: boolean) => {
-    if (
-      await confirmDialog(
-        wipe
-          ? "Stop using the relay on this machine and delete the group from the relay? Other machines in the group stop syncing through it."
-          : "Stop using the relay on this machine? Other machines keep their copies and can keep using the group.",
-        { destructive: true, okLabel: wipe ? "Leave and delete" : "Leave relay" },
-      )
-    )
-      void perform(() => control(connection, "relay leave", wipe ? { wipe } : {}), "Left the relay");
-  };
+  const leaveRelay = (wipe: boolean) =>
+    askFirst(
+      wipe
+        ? "Stop using the relay on this machine and delete the group from the relay? Other machines in the group stop syncing through it."
+        : "Stop using the relay on this machine? Other machines keep their copies and can keep using the group.",
+      { destructive: true, okLabel: wipe ? "Leave and delete" : "Leave relay" },
+      () => perform(() => control(connection, "relay leave", wipe ? { wipe } : {}), "Left the relay"),
+    );
   const relayState =
     relay &&
     [
@@ -135,6 +134,7 @@ export function Nodes({ data, connection, perform, local }: ViewProps) {
       <Panel foot="Each machine serves its own agents and keeps working offline. Always-on machines refresh tokens while your laptop is away.">
         {data.nodes.map((n) => {
           const viaRelay = !!n.via?.includes("relay");
+          const routed = !!(n.routing?.claude && n.routing.codex);
           const secondary = [
             n.syncError ?? (n.id === data.node ? undefined : `Last seen ${relative(n.lastSeen)}`),
             n.routing && routingText(n.routing),
@@ -205,22 +205,14 @@ export function Nodes({ data, connection, perform, local }: ViewProps) {
                       ),
                   },
                   (n.online || n.id === data.node) && {
-                    label:
-                      n.routing?.claude && n.routing.codex
-                        ? "Stop routing Claude Code and Codex"
-                        : "Route Claude Code and Codex",
-                    onAction: async () => {
-                      const on = !(n.routing?.claude && n.routing.codex);
-                      if (
-                        await confirmDialog(
-                          on
-                            ? `Route ${n.id}'s own Claude Code and Codex through Agentgate? This changes ~/.claude and ~/.codex on ${n.id}; you can undo it here.`
-                            : `Stop routing ${n.id}'s Claude Code and Codex? They go back to the logins they had before, and stop if they had none.`,
-                          { okLabel: on ? "Route" : "Stop routing" },
-                        )
-                      )
-                        route(n.id, on);
-                    },
+                    label: routed ? "Stop routing Claude Code and Codex" : "Route Claude Code and Codex",
+                    onAction: askFirst(
+                      routed
+                        ? `Stop routing ${n.id}'s Claude Code and Codex? They go back to the logins they had before, and stop if they had none.`
+                        : `Route ${n.id}'s own Claude Code and Codex through Agentgate? This changes ~/.claude and ~/.codex on ${n.id}; you can undo it here.`,
+                      { okLabel: routed ? "Stop routing" : "Route" },
+                      () => route(n.id, !routed),
+                    ),
                   },
                   // Removing a machine can hand out a new relay secret and endpoint URLs, so only the daemon's own
                   // machine does it.
@@ -228,28 +220,23 @@ export function Nodes({ data, connection, perform, local }: ViewProps) {
                     local && {
                       label: viaRelay ? "Remove" : "Unpair",
                       danger: true,
-                      onAction: async () => {
-                        const endpoints = data.projects.some((p) => p.remote)
-                          ? ` Virtual projects get new URLs and secrets, because ${n.id} knows the current ones; update them in Grok.`
-                          : "";
-                        const message =
-                          (viaRelay
-                            ? `Remove ${n.id}? The relay secret changes: every other relay machine must join again with the new command. Also remove ${n.id}'s Tailscale pairing on every machine you keep, because a new relay secret cannot revoke those links.`
-                            : `Unpair ${n.id}? It will stop syncing with this node.`) + endpoints;
-                        if (
-                          await confirmDialog(message, {
-                            destructive: true,
-                            okLabel: viaRelay ? "Remove and rotate" : "Unpair",
-                          })
-                        )
-                          void perform(
+                      onAction: askFirst(
+                        (viaRelay
+                          ? `Remove ${n.id}? The relay secret changes: every other relay machine must join again with the new command. Also remove ${n.id}'s Tailscale pairing on every machine you keep, because a new relay secret cannot revoke those links.`
+                          : `Unpair ${n.id}? It will stop syncing with this node.`) +
+                          (data.projects.some((p) => p.remote)
+                            ? ` Virtual projects get new URLs and secrets, because ${n.id} knows the current ones; update them in Grok.`
+                            : ""),
+                        { destructive: true, okLabel: viaRelay ? "Remove and rotate" : "Unpair" },
+                        () =>
+                          perform(
                             async () => {
                               const { rotated } = await control(connection, "unpair", { node: n.id });
                               if (rotated) setShown({ command: rotated.command, method: "relay", rotated: true });
                             },
                             viaRelay ? undefined : "Machine unpaired",
-                          );
-                      },
+                          ),
+                      ),
                     },
                 ]}
               />
@@ -265,15 +252,14 @@ export function Nodes({ data, connection, perform, local }: ViewProps) {
           detail={`${relay.hosted ? "Agentgate relay" : relay.url || "No active group"} · end-to-end encrypted`}
           action={
             relay.url && (
-              <Button
+              <ActionButton
                 size="sm"
                 variant="tertiary"
-                isPending={pending.has("Relay reconciled")}
+                pendingKey="Relay reconciled"
                 onPress={() => void perform(() => control(connection, "relay reconcile", {}), "Relay reconciled")}
               >
-                {pending.has("Relay reconciled") && <Spinner size="sm" color="current" />}
                 Reconcile now
-              </Button>
+              </ActionButton>
             )
           }
         >
@@ -318,30 +304,27 @@ export function Nodes({ data, connection, perform, local }: ViewProps) {
                 local &&
                   !!relay.url && {
                     label: "Rotate relay secret",
-                    onAction: async () => {
-                      if (
-                        await confirmDialog(
-                          "Move to a new relay secret? Every other relay machine must join again with the new command.",
-                          { destructive: true, okLabel: "Rotate" },
-                        )
-                      )
-                        void perform(async () => {
+                    onAction: askFirst(
+                      "Move to a new relay secret? Every other relay machine must join again with the new command.",
+                      { destructive: true, okLabel: "Rotate" },
+                      () =>
+                        perform(async () => {
                           const r = await control(connection, "relay rotate", {});
                           setShown({ command: r.command, method: "relay", rotated: true });
-                        });
-                    },
+                        }),
+                    ),
                   },
                 local &&
                   !!relay.url && {
                     label: "Leave relay",
                     danger: true,
-                    onAction: () => void leaveRelay(false),
+                    onAction: leaveRelay(false),
                   },
                 local &&
                   !!relay.url && {
                     label: "Leave and delete the group",
                     danger: true,
-                    onAction: () => void leaveRelay(true),
+                    onAction: leaveRelay(true),
                   },
               ]}
             />
@@ -431,14 +414,9 @@ export function Nodes({ data, connection, perform, local }: ViewProps) {
               Waiting for the other machine to join
             </p>
           )}
-          <Button
-            size="sm"
-            variant="tertiary"
-            onPress={() => void perform(() => navigator.clipboard.writeText(shown.command), "Pairing command copied")}
-          >
-            <Copy size={15} />
+          <CopyButton text={shown.command} done="Pairing command copied">
             Copy command
-          </Button>
+          </CopyButton>
           <p className="note">
             {shown.method === "relay"
               ? "This invite does not expire. Anyone who has it can read every account and MCP login: share it privately. If it leaks, remove and re-add machines to change the secret."
@@ -447,29 +425,25 @@ export function Nodes({ data, connection, perform, local }: ViewProps) {
         </Modal>
       )}
       {joinOpen && (
-        <Modal title="Join another machine" close={() => setJoinOpen(false)}>
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              const f = new FormData(e.currentTarget);
-              void perform(async () => {
-                await control(connection, "join", { command: field(f, "command") });
-                setJoinOpen(false);
-              }, "Machine paired");
-            }}
-          >
-            <Field
-              label="Pairing command"
-              name="command"
-              isRequired
-              multiline
-              placeholder="The command from Pair a machine on the other machine"
-            />
-            <Button type="submit" size="sm">
-              Join machine
-            </Button>
-          </form>
-        </Modal>
+        <FormModal
+          title="Join another machine"
+          close={() => setJoinOpen(false)}
+          button="Join machine"
+          submit={(f) =>
+            void perform(async () => {
+              await control(connection, "join", { command: field(f, "command") });
+              setJoinOpen(false);
+            }, "Machine paired")
+          }
+        >
+          <Field
+            label="Pairing command"
+            name="command"
+            isRequired
+            multiline
+            placeholder="The command from Pair a machine on the other machine"
+          />
+        </FormModal>
       )}
     </>
   );
@@ -542,28 +516,20 @@ function HandoffFolders({ data, connection, perform }: ViewProps) {
         </div>
       </div>
       {editing && (
-        <Modal title={`Handoff folders on ${data.node}`} close={() => setEditing(false)}>
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              const f = new FormData(e.currentTarget);
-              void perform(async () => {
-                await control(connection, "t3 dirs", {
-                  worktrees: field(f, "worktrees"),
-                  clones: field(f, "clones"),
-                });
-                await dirsRead.reload();
-                setEditing(false);
-              }, "Handoff folders saved");
-            }}
-          >
-            <Field label="Worktrees" name="worktrees" defaultValue={dirs.worktreesDir} isRequired />
-            <Field label="Clones" name="clones" defaultValue={dirs.cloneDir} isRequired />
-            <Button type="submit" size="sm">
-              Save
-            </Button>
-          </form>
-        </Modal>
+        <FormModal
+          title={`Handoff folders on ${data.node}`}
+          close={() => setEditing(false)}
+          submit={(f) =>
+            void perform(async () => {
+              await control(connection, "t3 dirs", { worktrees: field(f, "worktrees"), clones: field(f, "clones") });
+              await dirsRead.reload();
+              setEditing(false);
+            }, "Handoff folders saved")
+          }
+        >
+          <Field label="Worktrees" name="worktrees" defaultValue={dirs.worktreesDir} isRequired />
+          <Field label="Clones" name="clones" defaultValue={dirs.cloneDir} isRequired />
+        </FormModal>
       )}
     </Panel>
   );
@@ -573,12 +539,7 @@ function HandoffFolders({ data, connection, perform }: ViewProps) {
 function SharedLogins({ data, connection, perform, local }: ViewProps) {
   const share = (id: SharedLogin["id"]) =>
     void perform(async () => {
-      const { results } = await request<{ results: { account?: string; skipped?: string }[] }>(
-        connection,
-        "/logins/share",
-        "POST",
-        { id },
-      );
+      const { results } = await control(connection, "logins share", { id });
       for (const r of results) {
         const account = r.account ? ` ${r.account}` : "";
         toast(r.skipped ? `Not shared: ${r.skipped}` : `Shared${account}; every machine signs in with it`);
@@ -679,17 +640,12 @@ function SharedLogins({ data, connection, perform, local }: ViewProps) {
                   {
                     label: "Stop sharing",
                     danger: true,
-                    onAction: async () => {
-                      const confirmed = await confirmDialog(
-                        `Stop sharing the ${name} login? Machines already signed in stay signed in.`,
-                        { destructive: true, okLabel: "Stop sharing" },
-                      );
-                      if (confirmed)
-                        void perform(
-                          () => request(connection, `/logins/${id}`, "DELETE"),
-                          `${name} login no longer shared`,
-                        );
-                    },
+                    onAction: askFirst(
+                      `Stop sharing the ${name} login? Machines already signed in stay signed in.`,
+                      { destructive: true, okLabel: "Stop sharing" },
+                      () =>
+                        perform(() => control(connection, "logins forget", { id }), `${name} login no longer shared`),
+                    ),
                   },
                 ]}
               />
@@ -756,17 +712,15 @@ function InfisicalProfiles({
                 profiles.length > 1 && {
                   label: "Remove profile",
                   danger: true,
-                  onAction: async () => {
-                    const confirmed = await confirmDialog(
-                      `Remove the Infisical profile ${p.name} from every machine? Its session is signed out, and you can add it again with Add sign-in.`,
-                      { destructive: true, okLabel: "Remove" },
-                    );
-                    if (confirmed)
-                      void perform(
-                        () => request(connection, `/logins/infisical/profiles/${encodeURIComponent(p.name)}`, "DELETE"),
+                  onAction: askFirst(
+                    `Remove the Infisical profile ${p.name} from every machine? Its session is signed out, and you can add it again with Add sign-in.`,
+                    { destructive: true, okLabel: "Remove" },
+                    () =>
+                      perform(
+                        () => control(connection, "logins remove", { profile: p.name }),
                         `Removed ${p.name} from every machine`,
-                      );
-                  },
+                      ),
+                  ),
                 },
               ]}
             />
@@ -783,31 +737,27 @@ function InfisicalProfiles({
         </Button>
       </div>
       {adding && (
-        <Modal title="Add an Infisical sign-in" close={() => setAdding(false)}>
+        <FormModal
+          title="Add an Infisical sign-in"
+          close={() => setAdding(false)}
+          button="Sign in"
+          submit={(f) => {
+            setAdding(false);
+            void signIn({ profile: field(f, "profile"), add: true });
+          }}
+        >
           <p className="muted">
             Pick the account and organization in your browser. Bind a repository to the profile with infisical profile
             bind in its checkout, and every machine's checkouts of it use the profile.
           </p>
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              const profile = field(new FormData(e.currentTarget), "profile");
-              setAdding(false);
-              void signIn({ profile, add: true });
-            }}
-          >
-            <Field
-              label="Profile name"
-              name="profile"
-              isRequired
-              placeholder="work"
-              description="Letters, digits and @ . _ + -, starting with a letter or digit"
-            />
-            <Button type="submit" size="sm">
-              Sign in
-            </Button>
-          </form>
-        </Modal>
+          <Field
+            label="Profile name"
+            name="profile"
+            isRequired
+            placeholder="work"
+            description="Letters, digits and @ . _ + -, starting with a letter or digit"
+          />
+        </FormModal>
       )}
     </>
   );
@@ -847,57 +797,49 @@ function InfisicalIdentity({ data, connection, perform, local }: ViewProps) {
             {
               label: "Remove from every machine",
               danger: true,
-              onAction: async () => {
-                if (
-                  await confirmDialog("Remove the Infisical machine identity from every machine?", {
-                    destructive: true,
-                    okLabel: "Remove",
-                  })
-                )
-                  void perform(
-                    () => request(connection, "/logins/infisical-identity", "DELETE"),
+              onAction: askFirst(
+                "Remove the Infisical machine identity from every machine?",
+                { destructive: true, okLabel: "Remove" },
+                () =>
+                  perform(
+                    () => control(connection, "logins forget", { id: "infisical-identity" }),
                     "Infisical machine identity removed",
-                  );
-              },
+                  ),
+              ),
             },
           ]}
         />
       )}
       {open && (
-        <Modal title="Infisical machine identity" close={() => setOpen(false)}>
+        <FormModal
+          title="Infisical machine identity"
+          close={() => setOpen(false)}
+          submit={(f) => {
+            const siteUrl = field(f, "siteUrl");
+            void perform(async () => {
+              await control(connection, "logins identity", {
+                clientId: field(f, "clientId"),
+                clientSecret: field(f, "clientSecret"),
+                ...(siteUrl && { siteUrl }),
+              });
+              setOpen(false);
+            }, "Infisical machine identity set on every machine");
+          }}
+        >
           <p className="muted">
             Create a machine identity with Universal Auth in Infisical (Organization → Access Control → Identities) and
             give it access to your projects. agentgate checks it with Infisical, then writes it to
             ~/.infisical/universal-auth.json on every machine.
           </p>
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              const f = new FormData(e.currentTarget);
-              const siteUrl = field(f, "siteUrl");
-              void perform(async () => {
-                await request(connection, "/logins/infisical-identity", "PUT", {
-                  clientId: field(f, "clientId"),
-                  clientSecret: field(f, "clientSecret"),
-                  ...(siteUrl && { siteUrl }),
-                });
-                setOpen(false);
-              }, "Infisical machine identity set on every machine");
-            }}
-          >
-            <Field label="Client ID" name="clientId" isRequired />
-            <Field label="Client secret" name="clientSecret" type="password" isRequired />
-            <Field
-              label="Infisical URL"
-              name="siteUrl"
-              description="Leave empty for the instance the Infisical CLI here uses"
-              placeholder="https://eu.infisical.com"
-            />
-            <Button type="submit" size="sm">
-              Save
-            </Button>
-          </form>
-        </Modal>
+          <Field label="Client ID" name="clientId" isRequired />
+          <Field label="Client secret" name="clientSecret" type="password" isRequired />
+          <Field
+            label="Infisical URL"
+            name="siteUrl"
+            description="Leave empty for the instance the Infisical CLI here uses"
+            placeholder="https://eu.infisical.com"
+          />
+        </FormModal>
       )}
     </div>
   );

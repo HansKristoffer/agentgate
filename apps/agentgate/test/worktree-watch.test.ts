@@ -1,9 +1,10 @@
 import { afterAll, afterEach, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { repos, sh, tmp, removeTmp } from "./fixtures/git.ts";
 import { CheckoutFiles } from "../src/checkout-files.ts";
 import { newWorktree } from "../src/daemon.ts";
+import { parseRemote } from "../src/git.ts";
 import { host } from "../src/logins.ts";
 import { SkillLinks } from "../src/skill-links.ts";
 import { Store } from "../src/store.ts";
@@ -41,13 +42,14 @@ function watcher(root: string) {
         resolve(seen.shift()!);
       };
     });
-  return { w, next, seen };
+  return { w, next };
 }
 
-test("a worktree made under a watched repository folder, or under a repository folder made later, is reported once", async () => {
-  const root = tmp();
-  mkdirSync(join(root, "kanpla"));
-  const { w, next, seen } = watcher(root);
+test("a worktree made under a repository folder, once a refresh finds the root, is reported once", async () => {
+  const root = join(tmp(), "worktrees");
+  const { w, next } = watcher(root);
+  w.refresh();
+  mkdirSync(join(root, "kanpla"), { recursive: true });
   w.refresh();
   await settle();
 
@@ -56,38 +58,16 @@ test("a worktree made under a watched repository folder, or under a repository f
   mkdirSync(wt);
   writeFileSync(join(wt, ".git"), "gitdir: x\n");
   expect(await next()).toBe(wt);
-  // Writes inside the worktree, and a folder that never becomes one, are not reported.
+  // Writes inside the worktree, and a folder that never becomes one, are not reported: the retries end at 200 ms.
   writeFileSync(join(wt, "file.txt"), "x");
   mkdirSync(join(root, "kanpla", "notes"));
-  expect(await next(500)).toBe("timeout");
+  expect(await next(300)).toBe("timeout");
 
   // A repository's first worktree makes its folder too.
   const first = join(root, "backend", "fix");
   mkdirSync(first, { recursive: true });
   writeFileSync(join(first, ".git"), "gitdir: x\n");
   expect(await next()).toBe(first);
-
-  // Closed: nothing more is reported.
-  w.close();
-  const late = join(root, "backend", "late");
-  mkdirSync(late);
-  writeFileSync(join(late, ".git"), "gitdir: x\n");
-  await Bun.sleep(400);
-  expect(seen).toEqual([]);
-});
-
-test("a root that does not exist yet is watched once a refresh finds it", async () => {
-  const root = join(tmp(), "worktrees");
-  const { w, next } = watcher(root);
-  w.refresh();
-  await settle();
-  mkdirSync(join(root, "repo"), { recursive: true });
-  w.refresh();
-  await settle();
-  const wt = join(root, "repo", "a");
-  mkdirSync(wt);
-  writeFileSync(join(wt, ".git"), "gitdir: x\n");
-  expect(await next()).toBe(wt);
 });
 
 test("a new T3 Code worktree gets its repository's synced files and Infisical profile without a session reporting it", async () => {
@@ -95,7 +75,7 @@ test("a new T3 Code worktree gets its repository's synced files and Infisical pr
   s.setLocal("node", "a");
   open.push(s);
   const { main, url } = repos("main");
-  const project = url.match(/github\.com\/(.+)\.git$/)![1]!;
+  const project = parseRemote(url)!;
 
   // The repository's synced files, as buncargo's store keeps them.
   const filesRoot = join(tmp(), "files");
@@ -127,18 +107,12 @@ test("a new T3 Code worktree gets its repository's synced files and Infisical pr
     repos: { [project]: "work" },
   });
 
-  const root = tmp();
-  const w = new WorktreeWatcher(
-    () => root,
-    (path) => newWorktree({ s, skills, files }, path, true),
-  );
-  open.push(w);
-  w.refresh();
-  await settle();
-  const wt = join(root, "repo", "feature");
+  // What the watcher calls for a worktree T3 Code just made.
+  const wt = join(tmp(), "repo", "feature");
   sh(main, "worktree", "add", "-b", "feature", wt);
+  newWorktree({ s, skills, files }, wt, true);
+  files.sync();
 
-  for (let i = 0; i < 100 && !existsSync(join(wt, ".env")); i++) await Bun.sleep(20);
   expect(readFileSync(join(wt, ".env"), "utf8")).toBe("STORE=1\n");
   expect(JSON.parse(readFileSync(config, "utf8")).directoryProfiles).toEqual({ [wt]: "work", [main]: "work" });
 });

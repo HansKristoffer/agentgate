@@ -3,7 +3,7 @@ import { isSignInLogin, LOGIN_KINDS, type SignInLoginId } from "./logins.ts";
 
 export type Page = "accounts" | "servers" | "skills" | "projects" | "nodes" | "t3";
 /** `signIn`: signing in to this login again, from the daemon's own machine, fixes it. */
-export type Problem = { key: string; page: Page; title: string; detail?: string; signIn?: SignInLoginId };
+type Problem = { key: string; page: Page; title: string; detail?: string; signIn?: SignInLoginId };
 
 /** The daemon's `state`, or for a daemon too old to send one, the derivation the app used before it did. */
 export const accountState = (a: AccountStatus): AccountState =>

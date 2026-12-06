@@ -3,6 +3,8 @@ import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } 
 import { hostname } from "node:os";
 import { join } from "node:path";
 import { sh, tmp, removeTmp } from "./fixtures/git.ts";
+import { copyRecords } from "./fixtures/store.ts";
+import { until } from "./fixtures/until.ts";
 import {
   CheckoutFiles,
   StoreBusy,
@@ -59,19 +61,16 @@ const files = (n: { s: Store; root: string }) => {
   watchers.push(f);
   return f;
 };
-function node(name: string, protocol = 6) {
+function node(name: string) {
   const s = new Store(":memory:");
   s.setLocal("node", name);
   stores.push(s);
-  return { s, root: join(tmp(), ".buncargo", "files"), protocol };
+  return { s, root: join(tmp(), ".buncargo", "files") };
 }
 /** Every node knows every node, as paired machines do. */
 function pair(...nodes: ReturnType<typeof node>[]) {
-  for (const n of nodes) for (const m of nodes) n.s.put("node", m.s.nodeId, { id: m.s.nodeId, protocol: m.protocol });
+  for (const n of nodes) for (const m of nodes) n.s.put("node", m.s.nodeId, { id: m.s.nodeId });
 }
-const copy = (from: Store, to: Store) => {
-  for (const r of from.changePage(0).records) to.merge(r);
-};
 
 const KEY = "github.com/bliss-budget/budget-app";
 
@@ -165,7 +164,7 @@ test("stores sync through the project record, without machine files or machine-b
   expect(record.files!.map((f) => f.path)).toEqual([".env.local", "apps/expo-app/.env"]);
   expect(a.s.list("project")).toHaveLength(1);
 
-  copy(a.s, b.s);
+  copyRecords(a.s, b.s);
   files(b).sync();
   expect(contents(join(b.root, KEY))).toEqual({ ".env.local": "TOKEN=1\n", "apps/expo-app/.env": "EXPO=1\n" });
   expect(readStore(join(b.root, KEY)).files.get(".env.local")!.updatedAt).toBe("2026-10-01T00:00:00.000Z");
@@ -181,7 +180,7 @@ test("stores sync through the project record, without machine files or machine-b
     ["apps/expo-app/.env"],
   );
   reconcile(a.s, a.root, KEY);
-  copy(a.s, b.s);
+  copyRecords(a.s, b.s);
   reconcile(b.s, b.root, KEY);
   expect(contents(join(b.root, KEY))).toEqual({ ".env.local": "TOKEN=2\n", ".env.server": "(machine)" });
 });
@@ -195,7 +194,7 @@ test("concurrent edits on two machines: each file goes to its newer save, and a 
     "old.env": { data: "O\n", updatedAt: "2026-10-01T00:00:00.000Z" },
   });
   reconcile(a.s, a.root, KEY);
-  copy(a.s, b.s);
+  copyRecords(a.s, b.s);
   reconcile(b.s, b.root, KEY);
 
   // Offline from each other: A deletes old.env, B saves a newer .env and a new file.
@@ -212,9 +211,9 @@ test("concurrent edits on two machines: each file goes to its newer save, and a 
   reconcile(b.s, b.root, KEY);
   // B's record wins the record-level merge on A (it has more edits); A's deletion is still kept.
   b.s.put("project", "bliss-budget/budget-app", b.s.get("project", "bliss-budget/budget-app")!);
-  copy(b.s, a.s);
+  copyRecords(b.s, a.s);
   reconcile(a.s, a.root, KEY);
-  copy(a.s, b.s);
+  copyRecords(a.s, b.s);
   reconcile(b.s, b.root, KEY);
   const want = { ".env": "V=2\n", "b.env": "B\n" };
   expect(contents(join(a.root, KEY))).toEqual(want);
@@ -256,10 +255,8 @@ test("a sync that throws in the debounce timer is logged by name, and the daemon
   }
 });
 
-test("a store in a format this agentgate does not know is left alone, and old nodes hold the record back", () => {
+test("a store in a format this agentgate does not know is left alone", () => {
   const a = node("a");
-  const old = node("old", 5);
-  pair(a, old);
   fixtureStore(join(a.root, KEY), { ".env": { data: "V=1\n", updatedAt: "2026-10-01T00:00:00.000Z" } }, 2);
   const before = readFileSync(join(a.root, KEY, "manifest.json"), "utf8");
   a.s.put("project", "bliss-budget/budget-app", {
@@ -269,18 +266,6 @@ test("a store in a format this agentgate does not know is left alone, and old no
   reconcile(a.s, a.root, KEY);
   expect(readFileSync(join(a.root, KEY, "manifest.json"), "utf8")).toBe(before);
   expect(JSON.parse(a.s.local("checkoutFiles:errors")!)["bliss-budget/budget-app"]).toContain("newer format");
-
-  const c = node("c");
-  const other = node("other", 5);
-  pair(c, other);
-  fixtureStore(join(c.root, KEY), { ".env": { data: "V=1\n", updatedAt: "2026-10-01T00:00:00.000Z" } });
-  reconcile(c.s, c.root, KEY);
-  expect(c.s.get("project", "bliss-budget/budget-app")).toBeUndefined();
-  expect(JSON.parse(c.s.local("checkoutFiles:errors")!)["bliss-budget/budget-app"]).toContain(
-    "Update agentgate on other",
-  );
-  // Errors name files and machines, never their values.
-  expect(c.s.local("checkoutFiles:errors")).not.toContain("V=1");
 });
 
 test("a checkout without buncargo gets missing store files and keeps its own", async () => {
@@ -341,23 +326,26 @@ renameSync("pids.tmp", "pids");
 setInterval(() => {}, 1000);
 `,
   );
+  // A zombie counts as gone: without an init that reaps (a container), it stays in the process table.
   const alive = (pid: number) => {
-    try {
-      process.kill(pid, 0);
-      return true;
-    } catch {
-      return false;
-    }
+    const state = Bun.spawnSync(["ps", "-o", "stat=", "-p", String(pid)])
+      .stdout.toString()
+      .trim();
+    return state !== "" && !state.startsWith("Z");
   };
   const pull = fillCheckout(root, cwd, KEY);
+  const ended = pull.then(() => {
+    throw new Error("buncargo ended before it wrote its pids");
+  });
+  ended.catch(() => {}); // awaited below only until the pids arrive
   const pidsFile = join(cwd, "pids");
-  while (!existsSync(pidsFile)) await Bun.sleep(10);
+  await Promise.race([until(() => existsSync(pidsFile), "buncargo's pids"), ended]);
   const pids = readFileSync(pidsFile, "utf8").split(" ").map(Number);
   try {
     files(node("mac")).close();
-    await expect(pull).rejects.toThrow("buncargo files pull failed");
+    await expect(pull).rejects.toThrow("the daemon is stopping");
     // The orphaned child is gone once init reaps it, shortly after the kill.
-    while (pids.some(alive)) await Bun.sleep(10);
+    await until(() => !pids.some(alive), "buncargo and its child to exit");
   } finally {
     for (const pid of pids.filter(alive)) process.kill(pid, "SIGKILL");
   }
@@ -506,7 +494,7 @@ test("a SQLite write that fails says which write, which database and what the di
   const s = new Store(join(dir, "agentgate.db"));
   stores.push(s);
   s.setLocal("node", "a");
-  s.put("node", "a", { id: "a", protocol: 6 });
+  s.put("node", "a", { id: "a" });
   const root = join(tmp(), ".buncargo", "files");
   fixtureStore(join(root, KEY), { ".env": { data: "x".repeat(200_000), updatedAt: "2026-10-01T00:00:00.000Z" } });
   // SQLITE_FULL without a full disk, as a database at its page limit gives it.

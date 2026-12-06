@@ -5,22 +5,15 @@ description: Run and exercise agentgate's daemon, CLI and desktop app from this 
 
 # Test agentgate
 
-Everything here runs from the checkout. The checkout's code keeps its own state in the gitignored
-`.agentgate` folder on a port derived from the checkout path, and refuses to touch the machine's real
-service, `~/.claude`, `~/.codex` or Claude Desktop. Leave `AGENTGATE_HOME` and `AGENTGATE_PORT` unset
-so that stays true. Never run the installed `agentgate` binary or point anything at `~/.config/agentgate`.
+Everything here runs from the checkout against its own gitignored `.agentgate` state. AGENTS.md's
+"ways to hurt yourself" apply throughout: leave `AGENTGATE_HOME` and `AGENTGATE_PORT` unset, and never
+run the installed `agentgate` binary.
 
 ## Get realistic data
 
-With no dev daemon running, seed the checkout from a scrubbed copy of the live store:
-
-```sh
-bun run seed-dev-store            # --force replaces an existing dev store
-```
-
-Accounts arrive signed out, and MCP servers arrive without secrets. That is deliberate: the dev daemon
-must never refresh a real token. If a flow needs a working login, ask the developer before signing in
-with `bun run cli -- login claude --label dev-test`; never import a login from `~/.claude` or `~/.codex`.
+With no dev daemon running, run `bun run seed-dev-store` (AGENTS.md "Test data"). If a flow needs a
+working login, ask the developer before signing in with `bun run cli -- login claude --label dev-test`;
+never import a login from `~/.claude` or `~/.codex`.
 
 Without seeding, run `bun run cli -- init --name dev` for an empty node.
 
@@ -50,6 +43,5 @@ Capture the output that proves the behavior, then report it with the commands yo
 
 ## Stop
 
-Stop only what you started, by the PID or session you kept. Never `pkill` by name: the developer's live
-service and other worktrees' dev daemons match the same patterns. Leave `.agentgate` in place unless the
-developer asks you to reset it; it is gitignored.
+Stop only what you started, by the PID or session you kept. Leave `.agentgate` in place unless the
+developer asks you to reset it.

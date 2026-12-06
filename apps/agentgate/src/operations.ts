@@ -1,11 +1,13 @@
 import { validId } from "./mcp/templates.ts";
 import { getUniqueValues } from "hanzio";
-import type { Account, Credential, Project, Store } from "./store.ts";
+import { canonicalProject, type Account, type Credential, type Project, type Store } from "./store.ts";
 import { isVirtual, projectIdSchema } from "@agentgate/protocol";
 import { checkRevision } from "./configuration.ts";
-import { BUILTIN_ALIAS, canonicalProject } from "./mcp/gateway.ts";
+import { BUILTIN_ALIAS } from "./mcp/gateway.ts";
+import { forgetCredential } from "./credentials.ts";
 import { resetCooldown } from "./llm/policy.ts";
-import { resetRouting } from "./llm/routing.ts";
+import { quotaHealthState } from "./llm/quota.ts";
+import { modelErrors, modelSnapshots, resetRouting } from "./llm/routing.ts";
 
 /** Record changes with more than one caller: a control operation (ops/) and the daemon's own code, or two families.
  * A change only one operation makes lives with that operation. */
@@ -16,12 +18,20 @@ export function saveAccount(s: Store, account: Account, credential: Credential) 
     s.put("credential", account.id, credential);
     s.del("usage", account.id);
     s.del("refreshRequest", `credential:${account.id}`);
-    s.setLocal(`refreshError:credential:${account.id}`, undefined);
-    for (const key of ["models", "modelError", "quotaHealth"]) s.setLocal(`${key}:${account.id}`, undefined);
-    resetCooldown(s, account.id);
-    resetRouting(s, account.id);
+    forgetAccount(s, account.id);
     return account.id;
   });
+}
+
+/** Forgets this node's state about an account that signed in again: its failed refresh, model discovery and quota
+ * health, its cooldowns and session routing. `gone`: the account was deleted (`forgetCredential`). */
+export function forgetAccount(s: Store, id: string, gone = false) {
+  forgetCredential(s, "credential", id, gone);
+  modelSnapshots.set(s, id, undefined);
+  modelErrors.set(s, id, undefined);
+  quotaHealthState.set(s, id, undefined);
+  resetCooldown(s, id);
+  resetRouting(s, id);
 }
 
 export function setAccount(s: Store, id: string, patch: Partial<Account>) {

@@ -90,6 +90,7 @@ test("a backup from before the factory was removed restores without the factory'
       { kind: "account", id: "a", data: { id: "a", provider: "claude", label: "a" } },
       { kind: "secret", id: "GITHUB_TOKEN", data: { name: "GITHUB_TOKEN", value: "x" } },
       { kind: "factoryFolder", id: "folder", data: { files: {} } },
+      { kind: "skill", id: "factory-triage", data: { id: "factory-triage", source: "factory:folder" } },
     ],
   });
   expect(s.get("account", "a")).toBeDefined();
@@ -126,25 +127,32 @@ test("restore validates every record before applying and preserves sequence on f
   s.close();
 });
 
-test("legacy MCP tokens migrate separately once and full backups round trip", () => {
+test("an old backup's MCP tokens restore as their own credential, and full backups round trip", () => {
   const dir = mkdtempSync(join(tmpdir(), "agentgate-migrate-")),
     path = join(dir, "db");
   let s = new Store(path);
   s.setLocal("node", "n");
-  s.put("mcp", "m", {
-    id: "m",
-    template: "custom-http",
-    transport: "http",
-    url: "https://x/mcp",
-    oauth: { tokens: { access_token: "access", refresh_token: "refresh", token_type: "Bearer" } },
+  importBackup(s, {
+    agentgate: 1,
+    records: [
+      {
+        kind: "mcp",
+        id: "m",
+        data: {
+          id: "m",
+          template: "custom-http",
+          transport: "http",
+          url: "https://x/mcp",
+          oauth: { tokens: { access_token: "access", refresh_token: "refresh", token_type: "Bearer" } },
+        },
+      },
+    ],
   });
-  s.db.run("pragma user_version = 0");
-  s.close();
-  s = new Store(path);
   expect(s.get("mcp", "m")?.oauth).toBeUndefined();
   expect(s.get("mcpCredential", "m")?.holder).toBe("n");
   const seq = s.seq();
   s.close();
+  // Opening a store writes no records.
   s = new Store(path);
   expect(s.seq()).toBe(seq);
   const restored = new Store(":memory:");
@@ -243,19 +251,14 @@ test("record writes announce the topics that show them, and a merge that loses a
   s.close();
 });
 
-test("a merge parses a large record's data only when the record wins", () => {
+// A large record (a machine's token history) costs a parse; one that loses is never parsed.
+test("a merge parses a record's data only when the record wins", () => {
   const s = new Store(":memory:");
   s.setLocal("node", "n");
   const day = { id: "n:2026-11-11", node: "n" };
-  const rows = Array.from({ length: 10_000 }, (_, hour) => ({
-    hour,
-    provider: "claude" as const,
-    model: "opus",
-    input: 1,
-    output: 1,
-    cacheRead: 0,
-    cacheWrite: 0,
-  }));
+  const rows = [
+    { hour: 0, provider: "claude" as const, model: "opus", input: 1, output: 1, cacheRead: 0, cacheWrite: 0 },
+  ];
   s.put("tokens", day.id, { ...day, rows });
   s.put("tokens", day.id, { ...day, rows });
   const older = { ...s.record("tokens", day.id)!, rev: 1 };
@@ -283,8 +286,7 @@ test("a corrupt rotated-token row does not fail the merge of a credential", () =
   s.close();
 });
 
-test("a change answer from an older or newer daemon parses", () => {
-  expect(changesSchema.parse({ token: "1.0" })).toEqual({ token: "1.0" });
+test("a change answer from a newer daemon parses", () => {
   const newer = { token: "2.0", versions: { status: 1, someday: 3 } };
   expect(changesSchema.parse(newer)).toEqual(newer);
 });

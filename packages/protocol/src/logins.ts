@@ -11,8 +11,8 @@ interface LoginKind<Id extends string> {
   /** Read from this machine's own tool by `logins share`; otherwise entered, as the Infisical machine identity is. */
   shared: boolean;
   /** The node protocol every node must run before the record syncs, since older nodes reject it (NODE_PROTOCOL in
-   * apps/agentgate/src/remote.ts). */
-  since: number;
+   * apps/agentgate/src/store.ts). Absent for logins every supported node knows. */
+  since?: number;
   /** Signing in again in a browser on the daemon's own machine fixes it once it stops working. */
   signIn?: true;
   /** Its refresh token rotates, so one node, the record's `holder`, refreshes it for every machine and the others never
@@ -55,13 +55,11 @@ export const LOGIN_KINDS = defineLogins({
   github: {
     name: "GitHub",
     shared: true,
-    since: 4,
     record: loginRecord("github", { account: z.string().max(320), token: z.string().min(1).max(4096) }),
   },
   infisical: {
     name: "Infisical",
     shared: true,
-    since: 4,
     signIn: true,
     record: loginRecord("infisical", {
       /** The default profile's email, which names its keyring file in a config from before profiles. */
@@ -89,7 +87,6 @@ export const LOGIN_KINDS = defineLogins({
   "infisical-identity": {
     name: "Infisical machine identity",
     shared: false,
-    since: 5,
     /** An Infisical machine identity (Universal Auth); `account` is its client id. */
     record: loginRecord("infisical-identity", {
       account: z.string().max(512),
@@ -100,7 +97,6 @@ export const LOGIN_KINDS = defineLogins({
   opencode: {
     name: "OpenCode",
     shared: true,
-    since: 10,
     /** OpenCode's API keys (`opencode auth export`); `account` names their providers. */
     record: loginRecord("opencode", {
       account: z.string().max(320),
@@ -121,7 +117,6 @@ export const LOGIN_KINDS = defineLogins({
   antigravity: {
     name: "Antigravity",
     shared: true,
-    since: 12,
     /** The Antigravity CLI's (agy) Google OAuth refresh token; `account` is its Google account when known. */
     record: loginRecord("antigravity", {
       account: z.string().max(320),

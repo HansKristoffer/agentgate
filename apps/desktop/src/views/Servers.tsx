@@ -1,15 +1,8 @@
 import { useMemo, useState } from "react";
 import { ArrowRight, Boxes, Plus } from "lucide-react";
-import {
-  definitionSize,
-  LARGE_TOOL_DEFINITION,
-  slugify,
-  type Connection,
-  type Preset,
-  type ServerSummary,
-} from "@agentgate/protocol";
+import { definitionSize, slugify, type Connection, type Preset, type ServerSummary } from "@agentgate/protocol";
 import type { ControlOps } from "@agentgate/protocol/control";
-import { Button, Input, TextField, toast } from "@heroui/react";
+import { Button, toast } from "@heroui/react";
 import {
   Badge,
   Check,
@@ -17,13 +10,18 @@ import {
   Disclosure,
   Empty,
   Field,
+  FormModal,
   Modal,
+  NoMatches,
   Panel,
   HeaderActions,
   NumberInput,
   RowMenu,
+  SearchField,
+  ToolName,
   Working,
   usePending,
+  useSearch,
 } from "../components/ui.tsx";
 import { AssignProjects, ServerProjectChecks } from "../components/Assignments.tsx";
 import type { Perform, ViewProps } from "../types.ts";
@@ -43,7 +41,6 @@ export function Servers({ data, connection, perform }: ViewProps) {
   const [tools, setTools] = useState<ControlOps["mcp test"]["result"]>();
   const [rename, setRename] = useState<ServerSummary>();
   const [name, setName] = useState("");
-  const [query, setQuery] = useState("");
   /** The server whose projects are being chosen. */
   const [assign, setAssign] = useState<string>();
   const assigning = data.servers.find((s) => s.id === assign);
@@ -79,10 +76,7 @@ export function Servers({ data, connection, perform }: ViewProps) {
     }
     return map;
   }, [data.projects]);
-  const needle = query.trim().toLowerCase();
-  const shown = needle
-    ? data.servers.filter((s) => `${s.label ?? ""} ${s.id} ${s.endpoint}`.toLowerCase().includes(needle))
-    : data.servers;
+  const search = useSearch(data.servers, (s) => `${s.label ?? ""} ${s.id} ${s.endpoint}`);
   const selectedPreset = preset ? presets.find((p) => p.id === preset) : undefined;
   return (
     <>
@@ -103,9 +97,12 @@ export function Servers({ data, connection, perform }: ViewProps) {
       <Panel>
         {data.servers.length > 6 && (
           <div className="item">
-            <TextField aria-label="Search servers" value={query} onChange={setQuery} className="field grow">
-              <Input type="search" placeholder={`Search ${data.servers.length} servers`} />
-            </TextField>
+            <SearchField
+              search={search}
+              label="Search servers"
+              placeholder={`Search ${data.servers.length} servers`}
+              className="field grow"
+            />
           </div>
         )}
         {!data.servers.length && (
@@ -115,8 +112,8 @@ export function Servers({ data, connection, perform }: ViewProps) {
             <p>Use a hosted server, a preset, or a local command.</p>
           </Empty>
         )}
-        {needle && !shown.length && <Empty>Nothing matches "{query}".</Empty>}
-        {shown.map((server) => {
+        <NoMatches search={search} />
+        {search.shown.map((server) => {
           const used = projectNamesByServer.get(server.id) ?? [];
           const checked = server.checkedAt ? ` · checked ${ago(server.checkedAt)}` : "";
           const health =
@@ -190,10 +187,9 @@ export function Servers({ data, connection, perform }: ViewProps) {
                   {
                     label: "Delete",
                     danger: true,
-                    onAction: async () => {
-                      if (await confirmDelete(server.id))
-                        void perform(() => control(connection, "mcp rm", { id: server.id }), "Server deleted");
-                    },
+                    onAction: confirmDelete(server.id, () =>
+                      perform(() => control(connection, "mcp rm", { id: server.id }), "Server deleted"),
+                    ),
                   },
                 ]}
               />
@@ -202,100 +198,100 @@ export function Servers({ data, connection, perform }: ViewProps) {
         })}
       </Panel>
       {add && (
-        <Modal title="Connect an MCP server" close={() => setAdd(false)}>
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              const f = new FormData(e.currentTarget);
-              void perform(async () => {
-                // The daemon turns the name into the id and tool prefix, and connects to a hosted server right away.
-                const added = await control(connection, "mcp add", {
-                  name,
-                  target: preset || (mode === "http" ? field(f, "url") : undefined),
-                  command: !preset && mode === "stdio" ? field(f, "command") : undefined,
-                  perSession: f.get("perSession") === "on",
-                  headers: field(f, "headers"),
-                });
-                setAdd(false);
-                setAssign(added.id);
-                if (added.needsLogin && added.gcloud) {
-                  await signInTo(connection, "gcloud");
-                  toast(signInStarted("gcloud"));
-                } else if (added.needsLogin) {
-                  await startLogin(added.id);
-                  toast(SIGN_IN);
-                } else toast("Server added. Choose where to use it.");
-              });
-            }}
-          >
-            <Choice
-              label="Preset"
-              value={preset || custom}
-              onChange={(key) => {
-                const next = key === custom ? "" : String(key);
-                const prevLabel = selectedPreset?.label;
-                const nextPreset = presets.find((p) => p.id === next);
-                if (!name.trim() || name === prevLabel) setName(nextPreset?.label ?? "");
-                setPreset(next);
-              }}
-              options={[{ id: custom, label: "Custom server" }, ...presets]}
-            />
-            <Field
-              label="Name"
-              isRequired
-              value={name}
-              onChange={setName}
-              placeholder="e.g. PostHog Work"
-              description={
-                slugify(name)
-                  ? `Agents see its tools as ${slugify(name)}__…`
-                  : "Any name. Agents see a short tool prefix made from it."
-              }
-            />
-            {preset ? (
-              <p className="note">{selectedPreset?.note ?? selectedPreset?.url ?? "Runs a local MCP command."}</p>
-            ) : (
-              <>
-                <Choice
-                  label="Connection type"
-                  value={mode}
-                  onChange={(key) => setMode(String(key))}
-                  options={[
-                    { id: "http", label: "HTTP server" },
-                    { id: "stdio", label: "Local command" },
-                  ]}
-                />
-                {mode === "http" ? (
-                  <Field label="Server URL" name="url" type="url" isRequired placeholder="https://example.com/mcp" />
-                ) : (
-                  <>
-                    <Field
-                      label="Command"
-                      name="command"
-                      isRequired
-                      placeholder="npx -y @modelcontextprotocol/server-filesystem"
-                    />
-                    <Check name="perSession">Start separately in each session's worktree</Check>
-                  </>
-                )}
-              </>
-            )}
-            {(preset ? !!selectedPreset?.url : mode === "http") && (
-              <Disclosure summary="Extra headers" detail="Optional HTTP headers sent with every request">
-                <Field
-                  multiline
-                  label="Headers"
-                  name="headers"
-                  placeholder={"Authorization: Bearer …\nx-project-id: …"}
-                />
-              </Disclosure>
-            )}
-            <Button type="submit" size="sm">
+        <FormModal
+          title="Connect an MCP server"
+          close={() => setAdd(false)}
+          button={
+            <>
               Connect server
               <ArrowRight size={15} />
-            </Button>
-          </form>
-        </Modal>
+            </>
+          }
+          submit={(f) =>
+            void perform(async () => {
+              // The daemon turns the name into the id and tool prefix, and connects to a hosted server right away.
+              const added = await control(connection, "mcp add", {
+                name,
+                target: preset || (mode === "http" ? field(f, "url") : undefined),
+                command: !preset && mode === "stdio" ? field(f, "command") : undefined,
+                perSession: f.get("perSession") === "on",
+                headers: field(f, "headers"),
+              });
+              setAdd(false);
+              setAssign(added.id);
+              if (added.needsLogin && added.gcloud) {
+                await signInTo(connection, "gcloud");
+                toast(signInStarted("gcloud"));
+              } else if (added.needsLogin) {
+                await startLogin(added.id);
+                toast(SIGN_IN);
+              } else toast("Server added. Choose where to use it.");
+            })
+          }
+        >
+          <Choice
+            label="Preset"
+            value={preset || custom}
+            onChange={(key) => {
+              const next = key === custom ? "" : String(key);
+              const prevLabel = selectedPreset?.label;
+              const nextPreset = presets.find((p) => p.id === next);
+              if (!name.trim() || name === prevLabel) setName(nextPreset?.label ?? "");
+              setPreset(next);
+            }}
+            options={[{ id: custom, label: "Custom server" }, ...presets]}
+          />
+          <Field
+            label="Name"
+            isRequired
+            value={name}
+            onChange={setName}
+            placeholder="e.g. PostHog Work"
+            description={
+              slugify(name)
+                ? `Agents see its tools as ${slugify(name)}__…`
+                : "Any name. Agents see a short tool prefix made from it."
+            }
+          />
+          {preset ? (
+            <p className="note">{selectedPreset?.note ?? selectedPreset?.url ?? "Runs a local MCP command."}</p>
+          ) : (
+            <>
+              <Choice
+                label="Connection type"
+                value={mode}
+                onChange={(key) => setMode(String(key))}
+                options={[
+                  { id: "http", label: "HTTP server" },
+                  { id: "stdio", label: "Local command" },
+                ]}
+              />
+              {mode === "http" ? (
+                <Field label="Server URL" name="url" type="url" isRequired placeholder="https://example.com/mcp" />
+              ) : (
+                <>
+                  <Field
+                    label="Command"
+                    name="command"
+                    isRequired
+                    placeholder="npx -y @modelcontextprotocol/server-filesystem"
+                  />
+                  <Check name="perSession">Start separately in each session's worktree</Check>
+                </>
+              )}
+            </>
+          )}
+          {(preset ? !!selectedPreset?.url : mode === "http") && (
+            <Disclosure summary="Extra headers" detail="Optional HTTP headers sent with every request">
+              <Field
+                multiline
+                label="Headers"
+                name="headers"
+                placeholder={"Authorization: Bearer …\nx-project-id: …"}
+              />
+            </Disclosure>
+          )}
+        </FormModal>
       )}
       {tools && (
         <ToolSettings preview={tools} connection={connection} perform={perform} close={() => setTools(undefined)} />
@@ -315,40 +311,35 @@ export function Servers({ data, connection, perform }: ViewProps) {
         </AssignProjects>
       )}
       {rename && (
-        <Modal title="Rename server" close={() => setRename(undefined)}>
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              const f = new FormData(e.currentTarget);
-              const label = field(f, "label"),
-                prefix = field(f, "prefix");
-              void perform(async () => {
-                if (label !== (rename.label ?? rename.id))
-                  await control(connection, "mcp label", { id: rename.id, label });
-                if (prefix !== rename.id) await control(connection, "mcp rename", { id: rename.id, to: prefix });
-                setRename(undefined);
-              }, "Server renamed");
-            }}
-          >
-            <Field
-              label="Name"
-              name="label"
-              isRequired
-              defaultValue={rename.label ?? rename.id}
-              description="The name shown here."
-            />
-            <Field
-              label="Tool prefix"
-              name="prefix"
-              isRequired
-              defaultValue={rename.id}
-              description="Agents see its tools as prefix__…. Changing it changes it in every project that uses the server."
-            />
-            <Button type="submit" size="sm">
-              Save
-            </Button>
-          </form>
-        </Modal>
+        <FormModal
+          title="Rename server"
+          close={() => setRename(undefined)}
+          submit={(f) => {
+            const label = field(f, "label"),
+              prefix = field(f, "prefix");
+            void perform(async () => {
+              if (label !== (rename.label ?? rename.id))
+                await control(connection, "mcp label", { id: rename.id, label });
+              if (prefix !== rename.id) await control(connection, "mcp rename", { id: rename.id, to: prefix });
+              setRename(undefined);
+            }, "Server renamed");
+          }}
+        >
+          <Field
+            label="Name"
+            name="label"
+            isRequired
+            defaultValue={rename.label ?? rename.id}
+            description="The name shown here."
+          />
+          <Field
+            label="Tool prefix"
+            name="prefix"
+            isRequired
+            defaultValue={rename.id}
+            description="Agents see its tools as prefix__…. Changing it changes it in every project that uses the server."
+          />
+        </FormModal>
       )}
     </>
   );
@@ -381,7 +372,7 @@ function ToolSettings({
   close: () => void;
 }) {
   const id = tuning.id;
-  const [query, setQuery] = useState("");
+  const search = useSearch(tools, (t) => `${t.name} ${t.description ?? ""}`);
   const [offered, setOffered] = useState<Set<string>>(
     () =>
       new Set(
@@ -408,8 +399,6 @@ function ToolSettings({
   // A remote daemon from before definition sizes sends none.
   const measured = tools.some((t) => t.chars !== undefined);
   const offeredChars = tools.reduce((n, t) => n + (offered.has(t.name) ? (t.chars ?? 0) : 0), 0);
-  const needle = query.trim().toLowerCase();
-  const shown = needle ? tools.filter((t) => `${t.name} ${t.description ?? ""}`.toLowerCase().includes(needle)) : tools;
 
   const toggleTool = (name: string, on: boolean) =>
     setOffered((prev) => {
@@ -471,21 +460,16 @@ function ToolSettings({
           </div>
         </div>
         {tools.length > 8 && (
-          <TextField aria-label="Search tools" value={query} onChange={setQuery} className="field">
-            <Input type="search" placeholder={`Search ${tools.length} tools`} />
-          </TextField>
+          <SearchField search={search} label="Search tools" placeholder={`Search ${tools.length} tools`} />
         )}
         <div className="tool-list">
-          {shown.map((t) => {
+          {search.shown.map((t) => {
             const o = tuning.toolOptions?.[t.name];
             const hasOverride = o?.maxResultChars !== undefined || !!o?.defaults;
             return (
               <div key={t.name}>
                 <Check isSelected={offered.has(t.name)} onChange={(on) => toggleTool(t.name, on)}>
-                  <code>{t.name}</code>
-                  {(t.chars ?? 0) > LARGE_TOOL_DEFINITION && (
-                    <Badge tone="warning">{definitionSize(t.chars!)} definition</Badge>
-                  )}
+                  <ToolName tool={t} />
                 </Check>
                 {t.description && <p>{t.description}</p>}
                 <Disclosure summary="Limit and default arguments" defaultOpen={hasOverride}>
@@ -507,7 +491,7 @@ function ToolSettings({
               </div>
             );
           })}
-          {!shown.length && <Empty>Nothing matches "{query}".</Empty>}
+          {!search.shown.length && <Empty>Nothing matches "{search.query}".</Empty>}
         </div>
         <Choice
           label="Instructions to agents"
