@@ -24,7 +24,7 @@ export const CALL_LIMIT = 30 * 60_000;
 /** How long an upstream may take to send response headers. A server answering in JSON sends them only when the tool
  * is done, so a call (POST) may take as long as a tool call may run; failing it earlier reports a tool that did run as
  * failed, and agents then run it again. */
-export const headerWait = (method: string | undefined, others: number) =>
+const headerWait = (method: string | undefined, others: number) =>
   method === "POST" ? CALL_LIMIT : method === "DELETE" ? 2000 : others;
 /** A request to an MCP server with `headerWait`'s deadline, except the notification stream (GET): Bun.serve sends an
  * SSE response's headers with its first event, which may come hours later, and the stream lives until its transport

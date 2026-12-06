@@ -78,10 +78,6 @@ export async function updateSelf() {
   return { target, version, restart: !!version && serviceRuns(target) };
 }
 
-/** Exits the daemon after the reply is out; launchd (KeepAlive) and systemd (Restart=always) start the new binary.
- * A seam so tests do not stop the test runner. */
-export const restart = { soon: () => void setTimeout(() => process.kill(process.pid, "SIGTERM"), 1000) };
-
 /** Update the node this daemon runs on, from the API or a paired node. `version` is absent when it was current.
  * Past the checkout guard it throws only an UpdateError, whose message a paired node shows as is. */
 export async function updateHere(s: Store) {
@@ -95,9 +91,10 @@ export async function updateHere(s: Store) {
     console.warn(`update failed: ${e instanceof Error ? e.name : "unknown error"}`);
     throw new UpdateError("the update could not be downloaded or installed; run agentgate update on this node");
   }
-  // Exiting a daemon the service manager did not start would leave it down.
+  // Exiting a daemon the service manager did not start would leave it down. Otherwise exit once the reply is out;
+  // launchd (KeepAlive) and systemd (Restart=always) start the new binary.
   const restarting = result.restart && isServiceProcess();
-  if (restarting) restart.soon();
+  if (restarting) setTimeout(() => process.kill(process.pid, "SIGTERM"), 1000);
   return { node: s.nodeId, version: result.version, restarting };
 }
 

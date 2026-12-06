@@ -26,8 +26,8 @@ import { OutputTooLarge, runProcess, fetchJson, outputLine } from "./runtime.ts"
 import type { Data } from "./store.ts";
 import { expandHome } from "./files.ts";
 
-export const SKILLS_CLI_VERSION = "1.7.0";
-export const MAX_PACK = 24 * 1024 * 1024;
+const SKILLS_CLI_VERSION = "1.7.0";
+const MAX_PACK = 24 * 1024 * 1024;
 export interface FetchedSkill {
   id: string;
   description: string;

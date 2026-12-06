@@ -1,6 +1,6 @@
 import type { SkillHealth } from "@agentgate/protocol";
 import { getErrorMessage } from "hanzio";
-import { SKILL_MARKER as MARKER, isVirtual, projectIdSchema, statusSchema } from "@agentgate/protocol";
+import { SKILL_ID, SKILL_MARKER as MARKER, isVirtual, projectIdSchema, statusSchema } from "@agentgate/protocol";
 import {
   cpSync,
   existsSync,
@@ -33,7 +33,7 @@ import {
   T3_ANTIGRAVITY_DIR,
   t3AntigravityDirs,
 } from "./setup.ts";
-import { CONFIG_DIR, canonicalProject, liveOnly, SKILL_ID, syncSoon, type Rec, type Store } from "./store.ts";
+import { CONFIG_DIR, canonicalProject, liveOnly, syncSoon, type Rec, type Store } from "./store.ts";
 import { z } from "zod";
 import { defineLocal } from "./local-state.ts";
 import { UserError } from "./ops/registry.ts";
@@ -41,7 +41,7 @@ import { agentsMd, setAgentsMd } from "./agents-md.ts";
 import { atomicWrite } from "./files.ts";
 import { sha256Hex } from "./runtime.ts";
 
-export const SKILLS_DIR = join(CONFIG_DIR, "skills");
+const SKILLS_DIR = join(CONFIG_DIR, "skills");
 const EXCLUDE_HEADER = "# agentgate skills (symlinks into ~/.config/agentgate/skills)";
 const IGNORE_MARK = "# agentgate: links into this machine's ~/.config/agentgate/skills; never commit them";
 

@@ -23,7 +23,7 @@ import { liveOnly, requireNodeProtocol, type Store } from "./store.ts";
  */
 
 /** The node protocol that understands `shellVar` records (see NODE_PROTOCOL in store.ts). */
-export const SHELL_VARS_PROTOCOL = 14;
+const SHELL_VARS_PROTOCOL = 14;
 
 /** Names the system, the shells or agentgate set: sharing one would break the machines that read it. */
 const RESERVED = new Set([
@@ -78,7 +78,7 @@ export const host = {
 };
 
 /** The file of `export` lines, in the agentgate home whose store it is written from. */
-export const shellEnvFile = (s: Store) => join(dirname(s.db.filename), "shell-env.sh");
+const shellEnvFile = (s: Store) => join(dirname(s.db.filename), "shell-env.sh");
 
 const quote = (v: string) => `'${v.replaceAll("'", `'\\''`)}'`;
 
@@ -92,7 +92,7 @@ const exportLine = (name: string, value: string) =>
     : `export ${name}=${quote(value)}`;
 
 /** Every variable's name, the machine that last set it and when. Never the values. */
-export function listShellVars(s: Store): ShellVars["vars"] {
+function listShellVars(s: Store): ShellVars["vars"] {
   return s
     .list("shellVar")
     .map((v) => {

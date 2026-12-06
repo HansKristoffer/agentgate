@@ -63,7 +63,7 @@ export function parseModels(payload: unknown): string[] {
 }
 
 /** The model a Cursor request asked for: the probe's `modelName`, or the agent run's model details. */
-export function requestedModel(body: Record<string, unknown> | undefined): string | undefined {
+function requestedModel(body: Record<string, unknown> | undefined): string | undefined {
   if (!body) return undefined;
   return (
     text(body.modelName) ??
@@ -74,7 +74,7 @@ export function requestedModel(body: Record<string, unknown> | undefined): strin
 }
 
 /** Put a resolved alias back into the same field `requestedModel` read. */
-export function rewriteModel(body: Record<string, unknown>, model: string): Record<string, unknown> {
+function rewriteModel(body: Record<string, unknown>, model: string): Record<string, unknown> {
   if (text(body.modelName)) return { ...body, modelName: model };
   const details = record(body.modelDetails);
   if (details && text(details.modelId)) return { ...body, modelDetails: { ...details, modelId: model } };

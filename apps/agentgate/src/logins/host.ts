@@ -8,7 +8,7 @@ import type { SignInOptions } from "./kind.ts";
 
 /** The processes, files and services every login adapter reaches, and the seams tests replace. */
 
-export type CliOptions = {
+type CliOptions = {
   terminal?: boolean;
   timeout?: number;
   signal?: AbortSignal;

@@ -25,7 +25,7 @@ import { lastSeen, noteSyncRound, peers, pullAll, SYNC_PROTOCOL } from "./sync.t
 
 /** The hosted relay, used when neither --relay-url nor AGENTGATE_RELAY_URL is given. */
 export const DEFAULT_RELAY_URL: string = "https://agentgate-relay.hanskristoffer.dk";
-export function relayUrlDefault() {
+function relayUrlDefault() {
   return process.env.AGENTGATE_RELAY_URL || DEFAULT_RELAY_URL;
 }
 
@@ -60,7 +60,7 @@ export function checkRelayUrl(input: string): string {
   return trimTrailingSlash(u.toString());
 }
 
-export interface Invite {
+interface Invite {
   text: string;
   url: string;
   secret: Uint8Array<ArrayBuffer>;
@@ -129,7 +129,7 @@ export async function entryKey(keys: Keys, kind: string, id: string): Promise<st
   );
 }
 
-export interface Aad {
+interface Aad {
   groupId: string;
   generation: string;
   node: string;

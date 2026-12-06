@@ -73,7 +73,7 @@ export interface GroupRequest {
   query?: Record<string, string | undefined>;
 }
 
-export interface Admission {
+interface Admission {
   reserve(groupId: string, ipHash: string): Promise<Reply | undefined>;
   release(groupId: string): Promise<void>;
 }

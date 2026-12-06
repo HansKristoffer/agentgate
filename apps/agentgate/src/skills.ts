@@ -27,7 +27,7 @@ import {
 import { canonicalProject, type Skill, type Store, type Stored } from "./store.ts";
 
 export { SkillLinks } from "./skill-links.ts";
-export { description, readSkill, fetchSkills, searchSkills, repoUrl, type FetchedSkill } from "./skill-import.ts";
+export { description, readSkill, searchSkills, repoUrl, type FetchedSkill } from "./skill-import.ts";
 
 /** A skill write refused because the skill changed since it was read (409). */
 const changedMeanwhile = () =>

@@ -103,7 +103,7 @@ export async function fetchHeaders(
 }
 
 /** Backpressure and a per-chunk deadline, with cancellation propagated to the upstream. */
-export interface StreamHooks {
+interface StreamHooks {
   chunk?: (bytes: Uint8Array) => void;
   end?: (reason: "eof" | "idle-timeout" | "upstream-error" | "cancelled") => void;
 }
@@ -202,7 +202,7 @@ export function killGroup(child: { pid: number; kill(signal?: number | NodeJS.Si
 }
 
 /** A finished child process. `ok` is false after a deadline kill even when the process itself exited 0. */
-export interface ProcessResult {
+interface ProcessResult {
   ok: boolean;
   code: number | null;
   out: string;

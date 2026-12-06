@@ -6,7 +6,7 @@ export type Login<Id extends LoginId = LoginId> = Stored<LoginRecord<Id>>;
 
 /** Why a login in place on this machine does not work, asked of the service itself; nothing when it works or there is
  * no telling. `expired` names each Infisical profile that needs a new sign-in. Never holds a token. */
-export type Health = { problem?: string; expired?: Record<string, string> };
+type Health = { problem?: string; expired?: Record<string, string> };
 
 /** A browser sign-in on the daemon's own machine: in a `terminal`, or from the app, where `url` gets the address to
  * open once the tool prints it. `profile` and `add` pick an Infisical profile. */

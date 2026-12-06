@@ -9,7 +9,7 @@ import { canonicalProject, requireNodeProtocol, type Store } from "./store.ts";
  * repository. */
 
 /** The node protocol that keeps `setupScript` on project records (see NODE_PROTOCOL in store.ts). */
-export const SETUP_SCRIPT_PROTOCOL = 15;
+const SETUP_SCRIPT_PROTOCOL = 15;
 
 /** Set, or with no command remove, the setup command of `project` on every machine. */
 export function setSetupScript(s: Store, project: string, command: string | undefined) {

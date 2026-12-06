@@ -23,10 +23,10 @@ export const CODEX_DIR = join(CONFIG_DIR, "codex");
 export const PRIMARY_CLAUDE_DIR = join(homedir(), ".claude");
 export const PRIMARY_CODEX_DIR = process.env.CODEX_HOME ?? join(homedir(), ".codex");
 /** Cursor, the Cursor CLI, and T3's Cursor all read MCP servers from this file. */
-export const CURSOR_MCP_FILE = join(homedir(), ".cursor", "mcp.json");
+const CURSOR_MCP_FILE = join(homedir(), ".cursor", "mcp.json");
 /** The Antigravity CLI (agy) reads its global MCP servers, skills and rules (AGENTS.md) from this folder. */
 export const ANTIGRAVITY_DIR = join(homedir(), ".gemini", "config");
-export const ANTIGRAVITY_MCP_FILE = join(ANTIGRAVITY_DIR, "mcp_config.json");
+const ANTIGRAVITY_MCP_FILE = join(ANTIGRAVITY_DIR, "mcp_config.json");
 /** T3 Code keeps per-instance Antigravity configs under `<T3CODE_HOME>/userdata/providers/antigravity/<id>/config`. */
 export const T3_ANTIGRAVITY_DIR = join(
   process.env.T3CODE_HOME || join(homedir(), ".t3"),
@@ -263,7 +263,7 @@ export async function setup(paths = { claude: CLAUDE_DIR, codex: CODEX_DIR }): P
 }
 
 /** This machine's own coding tools, which `setup --primary` routes. */
-export type OwnDirs = {
+type OwnDirs = {
   claude: string;
   codex: string;
   cursor: string;

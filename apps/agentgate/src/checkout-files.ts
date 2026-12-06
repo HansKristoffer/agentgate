@@ -66,7 +66,7 @@ export async function checkoutKey(cwd: string): Promise<string> {
 
 /** Projects are GitHub `owner/repo`; only github.com stores sync. */
 // ponytail: other hosts stay on their machine; carry the host on the project when a non-GitHub repo needs it.
-export function projectForKey(s: Store, key: string): string | undefined {
+function projectForKey(s: Store, key: string): string | undefined {
   const m = key.match(/^github\.com\/([^/]+\/[^/]+)$/);
   return m && projectIdSchema.safeParse(m[1]).success ? canonicalProject(s, m[1]!) : undefined;
 }

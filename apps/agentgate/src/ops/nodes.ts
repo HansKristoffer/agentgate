@@ -18,6 +18,7 @@ import {
   relayInvite,
   relayStatus,
   rotateRelay,
+  serviceKey,
   setServiceKey,
   via,
 } from "../relay.ts";
@@ -96,7 +97,7 @@ controlOp({
         command: installAndJoin(args, named),
         args,
         notes: [
-          ...(process.env.AGENTGATE_RELAY_KEY || s.local("relay:serviceKey")
+          ...(serviceKey(s)
             ? ["This relay needs a service key: set AGENTGATE_RELAY_KEY on the other machine before joining."]
             : []),
           ...(pushError ? [`Upload not finished yet: ${pushError}. The daemon keeps retrying.`] : []),

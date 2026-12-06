@@ -20,7 +20,7 @@ export class NeedsLogin extends Error {}
  * with a rotating refresh token (a held login: Vercel's). */
 type OwnedKind = "credential" | "mcpCredential" | "login";
 /** A held login (LOGIN_KINDS) this machinery refreshes: one that carries its refresh token and holder. */
-export type HeldLogin = LoginRecord<HeldLoginId> & { refreshToken: string; holder: string };
+type HeldLogin = LoginRecord<HeldLoginId> & { refreshToken: string; holder: string };
 type OwnedOf<K extends OwnedKind> = K extends "login" ? HeldLogin : Data<K>;
 type Owned = OwnedOf<OwnedKind>;
 /** Whether a login record is held, as only those carry a refresh token. */

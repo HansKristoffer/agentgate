@@ -19,7 +19,7 @@ import { loginState, type LoginState } from "./state.ts";
  */
 
 /** The node protocol that understands every Infisical CLI profile (`sessions`) in the `infisical` login. */
-export const INFISICAL_PROFILES_PROTOCOL = 13;
+const INFISICAL_PROFILES_PROTOCOL = 13;
 const infisical = () => ({
   config: join(host.home, ".infisical", "infisical-config.json"),
   keyring: join(host.home, "infisical-keyring"),

@@ -133,7 +133,6 @@ export const capabilitiesSchema = z.object({
   session: z.boolean(),
   probe: z.boolean(),
 });
-export type ProviderCapabilities = z.infer<typeof capabilitiesSchema>;
 const requestOutcomeSchema = z.enum(["pending", "success", "failed", "interrupted", "cancelled"]);
 const proxyRequestSchema = z.object({
   id: z.string(),

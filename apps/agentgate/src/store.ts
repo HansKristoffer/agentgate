@@ -13,7 +13,6 @@ import {
   type Topic,
 } from "@agentgate/protocol";
 import { getErrorMessage, isRecord, nonEmpty, typedKeys } from "hanzio";
-export { SKILL_ID, safePath } from "@agentgate/protocol";
 import { OAuthClientInformationSchema, OAuthTokensSchema } from "@modelcontextprotocol/core";
 import { Database } from "bun:sqlite";
 import { chmodSync, existsSync, mkdirSync, statfsSync } from "node:fs";
@@ -297,7 +296,7 @@ export type Credential = Stored<Data<"credential">>;
 export type Usage = Stored<Data<"usage">>;
 export type McpInstance = Stored<Data<"mcp">>;
 export type Project = Stored<Data<"project">>;
-export type Settings = Stored<Data<"setting">>;
+type Settings = Stored<Data<"setting">>;
 export type McpCredential = Stored<Data<"mcpCredential">>;
 export type Skill = Stored<Data<"skill">>;
 /** What `get` and `list` return. Later reads share the value, so it is read-only: copy it before changing it. */
@@ -310,7 +309,7 @@ export type Stored<T> = T extends readonly (infer U)[]
  * and the JSON it is sent as. */
 export const sent = <T>(value: Stored<T>) => value as T;
 
-export const recordSchema = z.object({
+const recordSchema = z.object({
   kind: z.enum(nonEmpty(typedKeys(schemas))),
   id,
   rev: z.number().int().nonnegative(),

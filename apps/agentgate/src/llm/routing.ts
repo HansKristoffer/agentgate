@@ -121,7 +121,7 @@ export function eligibility(s: Store, account: Account, model?: string, exclude 
   return assess(s, account, model, exclude).reasons;
 }
 
-export function candidates(s: Store, provider: ProviderName, model?: string, exclude = new Set<string>()) {
+function candidates(s: Store, provider: ProviderName, model?: string, exclude = new Set<string>()) {
   return s.list("account").filter((a) => a.provider === provider && !eligibility(s, a, model, exclude).length);
 }
 

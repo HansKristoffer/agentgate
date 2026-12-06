@@ -166,12 +166,7 @@ export async function syncLogins(s: Store) {
  * a while before it expires or when another machine asked for it, an always-on node takes the holder role from one
  * that sleeps, and a refresh token the provider refused marks it as needing a login (credentials.ts).
  */
-export async function refreshLogin(
-  s: Store,
-  id: HeldLoginId,
-  force = false,
-  pull: () => Promise<unknown> = () => syncAll(s),
-) {
+async function refreshLogin(s: Store, id: HeldLoginId, force = false, pull: () => Promise<unknown> = () => syncAll(s)) {
   const l = s.get("login", id);
   if (!l || !isHeld(l) || l.needsLogin) return;
   const requested = s.get("refreshRequest", `login:${id}`)?.tokenHash === tokenHash(l);

@@ -12,7 +12,7 @@ import { loginState, setLoginState } from "./state.ts";
  * the one it was set on included, keeps it in ~/.infisical/universal-auth.json, which hanzio reads when its process has
  * no client credentials; forgetting it removes that file everywhere.
  */
-export const identityFile = () => join(host.home, ".infisical", "universal-auth.json");
+const identityFile = () => join(host.home, ".infisical", "universal-auth.json");
 
 export const identity = defineLogin("infisical-identity", {
   apply(l) {
