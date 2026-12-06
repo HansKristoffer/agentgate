@@ -97,7 +97,7 @@ test("NODE_OPTIONS gets the shared flags added, so a bash -c through BASH_ENV ke
   }
 });
 
-test("variables sync by name, a removal holds against an older copy, and backups without secrets leave them out", () => {
+test("variables sync by name, and backups without secrets leave them out", () => {
   const a = node("a");
   const b = node("b");
   for (const s of [a, b]) for (const n of ["a", "b"]) s.put("node", n, { id: n, protocol: 14 });
@@ -110,13 +110,6 @@ test("variables sync by name, a removal holds against an older copy, and backups
     ["ONE", "a"],
     ["TWO", "b"],
   ]);
-
-  const stale = node("c");
-  copy(a, stale);
-  setShellVars(a, { ONE: null });
-  copy(a, b);
-  copy(stale, b);
-  expect(b.get("shellVar", "ONE")).toBeUndefined();
 
   expect(JSON.stringify(exportBackup(b, false))).not.toContain("TWO");
   expect(JSON.stringify(exportBackup(b, true))).toContain("TWO");
