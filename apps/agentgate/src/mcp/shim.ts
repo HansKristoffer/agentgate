@@ -1,6 +1,5 @@
-import { Client, StreamableHTTPClientTransport, type CallToolResult } from "@modelcontextprotocol/client";
+import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
-import { exponentialBackoff } from "hanzio";
 import { z } from "zod";
 import { fetchHeaders, runProcess, readJson } from "../runtime.ts";
 import { LOCAL_URL, schemas, type McpInstance } from "../store.ts";
@@ -8,18 +7,16 @@ import {
   SHIM_CLIENT_NAME,
   StdioTransport,
   VERSION,
+  callTool,
   connect,
+  connectionKey,
   mergeInstructions,
   mergedServer,
   parseRemote,
+  retryDelay,
   type Source,
 } from "./gateway.ts";
 import { mcpFetch } from "./oauth.ts";
-
-/** A per-session server that failed to start is tried again after 5 s, doubling up to 5 minutes while its
- * configuration stays the same: each try may run npx or uvx. */
-const retryDelay = (failures: number) =>
-  exponentialBackoff(failures, { baseMs: 5_000, maxMs: 5 * 60_000, jitter: false });
 
 /** The daemon answered 404 for this session: it forgot the session (idle sweep or restart) before running the request. */
 class SessionLost extends Error {}
@@ -107,10 +104,15 @@ export async function buildShim(
       }
     await Promise.all(
       config.map(async ({ alias, instance }) => {
-        const serialized = JSON.stringify(instance);
+        // As in the gateway, a new label, tool filter or result limit keeps the running server. A per-session server
+        // has no login of its own.
+        const key = connectionKey(instance, false);
         const prev = children.get(alias);
-        if (prev?.config === serialized) return;
-        const last = failed.get(alias)?.config === serialized ? failed.get(alias) : undefined;
+        if (prev?.config === key) {
+          prev.instance = instance;
+          return;
+        }
+        const last = failed.get(alias)?.config === key ? failed.get(alias) : undefined;
         if (last && Date.now() < last.retryAt) return;
         children.delete(alias);
         await prev?.client.close().catch(() => {});
@@ -121,13 +123,14 @@ export async function buildShim(
             return;
           }
           failed.delete(alias);
-          children.set(alias, { config: serialized, instance, client });
+          children.set(alias, { config: key, instance, client });
           client.onclose = () => {
             if (children.get(alias)?.client === client) children.delete(alias);
           };
         } catch (e) {
+          // Tried again after 5 s, doubling, while its configuration stays the same: each try may run npx or uvx.
           const failures = (last?.failures ?? 0) + 1;
-          failed.set(alias, { config: serialized, failures, retryAt: Date.now() + retryDelay(failures) });
+          failed.set(alias, { config: key, failures, retryAt: Date.now() + retryDelay(failures, 5_000) });
           console.error(`agentgate: ${alias}: ${e}`);
         }
       }),
@@ -177,21 +180,19 @@ export async function buildShim(
     }));
   };
   await ensure().catch(() => {});
-  const call = (client: Client, ...[params, callOptions]: Parameters<NonNullable<Source["invoke"]>>) =>
-    client.request({ method: "tools/call", params }, callOptions) as Promise<CallToolResult>;
   const toDaemon = (client: Client): Source => ({
     alias: "",
     client,
     // A call the daemon refused for a forgotten session never ran, so it goes once more on a new session.
     invoke: async (params, callOptions) => {
       try {
-        return await call(client, params, callOptions);
+        return await callTool(client, params, callOptions);
       } catch (e) {
         if (!(e instanceof SessionLost)) throw e;
         invalidate(client);
         await ensure();
         if (!daemon) throw e;
-        return call(daemon, params, callOptions);
+        return callTool(daemon, params, callOptions);
       }
     },
   });

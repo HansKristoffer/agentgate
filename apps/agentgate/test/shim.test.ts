@@ -534,13 +534,18 @@ test("per-session children use each worktree, reconcile mappings, and forward ca
   const s = new Store(":memory:");
   s.setLocal("node", "test");
   const cwd = mkdtempSync(join(tmpdir(), "agentgate-child-"));
+  const starts = join(cwd, "starts");
+  const fixture = join(import.meta.dir, "fixtures", "mcp.ts");
   s.put(
     "mcp",
     "local",
     newInstance({
       id: "local",
       command: process.execPath,
-      args: [join(import.meta.dir, "fixtures", "mcp.ts")],
+      args: [
+        "-e",
+        `require("node:fs").appendFileSync(${JSON.stringify(starts)}, "x"); await import(${JSON.stringify(fixture)})`,
+      ],
       mode: "perSession",
     }),
   );
@@ -569,6 +574,11 @@ test("per-session children use each worktree, reconcile mappings, and forward ca
     expect(progress).toBe(true);
     for (let i = 0; i < 100 && !(await Bun.file(join(cwd, "cancelled")).exists()); i++) await Bun.sleep(10);
     expect(await Bun.file(join(cwd, "cancelled")).text()).toBe("yes");
+    // A new label or tool filter reaches the session without starting the server again.
+    s.put("mcp", "local", { ...s.get("mcp", "local")!, label: "Local", tools: ["cwd"] });
+    ctx.gateway.toolsChanged();
+    expect((await client.listTools()).tools.map((tool) => tool.name)).toEqual([...BUILTIN, "local__cwd"]);
+    expect(await Bun.file(starts).text()).toBe("x");
     s.put("project", "*", { id: "*", mcp: {} });
     ctx.gateway.toolsChanged();
     expect((await client.listTools()).tools.map((tool) => tool.name)).toEqual(BUILTIN);
