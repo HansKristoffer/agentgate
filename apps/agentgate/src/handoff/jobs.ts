@@ -17,7 +17,6 @@ import type { SessionDriver } from "./session.ts";
  * step they reached. Steps are idempotent. The source drives; the destination answers peer requests. */
 
 type Role = "source" | "destination";
-export type Timing = HandoffTiming;
 
 /** A job's state is parsed on load with its step's schema (`sourceSteps`, `destinationSteps`), so each step sees as
  * required what the steps before it filled in. */
@@ -112,19 +111,8 @@ export async function peerCall<S extends z.ZodType>(
   node: string,
   path: string,
   schema: S,
-  init?: PeerInit,
-): Promise<z.output<S>>;
-/** @deprecated Unchecked answer, kept for update.ts; pass a schema instead. */
-export async function peerCall<T>(s: Store, node: string, path: string, init?: PeerInit): Promise<T>;
-export async function peerCall(
-  s: Store,
-  node: string,
-  path: string,
-  schemaOrInit?: z.ZodType | PeerInit,
-  maybeInit: PeerInit = {},
-): Promise<unknown> {
-  const [schema, init] =
-    schemaOrInit instanceof z.ZodType ? [schemaOrInit, maybeInit] : [undefined, schemaOrInit ?? {}];
+  init: PeerInit = {},
+): Promise<z.output<S>> {
   const timeout = init.timeout ?? 30_000;
   const method = init.method ?? (init.json === undefined && !init.body ? "GET" : "POST");
   const type = init.json !== undefined ? "application/json" : init.body ? "application/gzip" : undefined;
@@ -161,7 +149,6 @@ export async function peerCall(
     const message = typeof data.error === "string" ? data.error : `${node} answered ${res.status}`;
     throw new PeerError(res.status, message, data);
   }
-  if (!schema) return data;
   const answer = schema.safeParse(data);
   if (answer.success) return answer.data;
   throw new Error(
@@ -194,7 +181,7 @@ export class Handoffs {
    * caller has the job id. */
   starting = new Set<string>();
   /** Setup scripts started on this node, per job, with their outcome; the destination waits for them before continuing the agent. */
-  setups = new Map<string, Promise<{ warnings: string[]; timings: Timing[] }>>();
+  setups = new Map<string, Promise<{ warnings: string[]; timings: HandoffTiming[] }>>();
   /** Their processes, stopped on close: a restart runs an unfinished setup again. */
   setupProcesses = new Set<{ pid: number; kill(signal?: number | NodeJS.Signals): void }>();
   /** Short-lived listing cache: T3's provider instances and environment, and other nodes' views. */
@@ -419,7 +406,7 @@ export class Handoffs {
 }
 
 /** Record how long a step took, for finding the next thing to make faster. */
-export async function timed<T>(s: Store, timings: Timing[], step: string, fn: () => Promise<T>): Promise<T> {
+export async function timed<T>(s: Store, timings: HandoffTiming[], step: string, fn: () => Promise<T>): Promise<T> {
   const elapsed = startTimer();
   const result = await fn();
   timings.push({ step, node: s.nodeId, ms: Math.round(elapsed()) });

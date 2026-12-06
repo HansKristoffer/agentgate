@@ -132,18 +132,19 @@ export async function startHandoff(h: Handoffs, threadId: string, target: string
   if (h.list("source").some((j) => j.thread === threadId && !["done", "failed", "finish"].includes(j.step)))
     throw new T3Error("a handoff of this thread is already running");
   const id = crypto.randomUUID();
-  const job = h.create({
+  const job: SourceJob<"resolve"> = {
     id,
     role: "source",
     thread: threadId,
     target,
     step: "resolve",
     state: { warnings: [], timings: [] },
-  });
+    createdAt: h.s.now(),
+    updatedAt: h.s.now(),
+  };
+  h.create(job);
   h.starting.add(id);
   try {
-    // A random id: a job already there would be another handoff's.
-    if (job.step !== "resolve") throw new T3Error(`handoff ${id} exists already`);
     await resolve(h, job);
   } catch (e) {
     h.fail(job, `resolve on ${h.s.nodeId}: ${getErrorMessage(e)}`);

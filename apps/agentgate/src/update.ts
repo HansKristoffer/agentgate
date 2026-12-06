@@ -105,15 +105,16 @@ export async function updateHere(s: Store) {
  * coding-tool setup being local-only: routing your own server is something you set up from your laptop. */
 export async function routeNode(s: Store, node: string, on: boolean): Promise<Awaited<ReturnType<typeof routeHere>>> {
   if (node === s.nodeId) return routeHere(s, on);
-  return peerCall(s, node, "/setup/primary", { json: { on } });
+  return peerCall(s, node, "/setup/primary", z.object({ node: z.string(), message: z.string() }), { json: { on } });
 }
 
 /** Update any node: this one, or a paired one over the peer channel.
  * ponytail: the download runs inside the call, so a link slower than ~1 MB/s times out; make it a job if that bites. */
-export async function updateNode(s: Store, node: string): Promise<Awaited<ReturnType<typeof updateHere>>> {
+export async function updateNode(s: Store, node: string) {
   if (node === s.nodeId) return updateHere(s);
   try {
-    return await peerCall(s, node, "/update", { method: "POST", timeout: 90_000 });
+    const answer = z.object({ node: z.string(), version: z.string().optional(), restarting: z.boolean() });
+    return await peerCall(s, node, "/update", answer, { method: "POST", timeout: 90_000 });
   } catch (e) {
     if (e instanceof PeerError && e.status === 404) {
       throw new UpdateError(`${node} runs an agentgate too old to update from here; run agentgate update on ${node}`);
