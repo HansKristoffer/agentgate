@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.55.1](https://github.com/HansKristoffer/agentgate/compare/v0.55.0...v0.55.1) (2026-12-06)
+
+
+### Bug Fixes
+
+* agentgate runs on less code, with one way to do each thing and one error policy ([#228](https://github.com/HansKristoffer/agentgate/issues/228)) ([65ed95d](https://github.com/HansKristoffer/agentgate/commit/65ed95d0999df15559ca7be43992052e983e3147))
+
 ## [0.55.0](https://github.com/HansKristoffer/agentgate/compare/v0.54.0...v0.55.0) (2026-12-03)
 
 
