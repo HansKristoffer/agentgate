@@ -5,7 +5,7 @@ import { type Credentials, NeedsLogin, refreshFailure } from "../credentials.ts"
 import { revision } from "../configuration.ts";
 import { defineLocal } from "../local-state.ts";
 import { BodyTooLarge, MAX_PROXY_BODY, fetchHeaders, readBody, sleep, streamBody, sha256Hex } from "../runtime.ts";
-import { sent, type Account, type Credential, type Data, type Store, type Usage } from "../store.ts";
+import { sent, type Account, type Credential, type Data, type Store } from "../store.ts";
 import { Budget, cool, cooldowns, retryAfterMs } from "./policy.ts";
 import { PLACEHOLDER_TOKEN } from "../setup.ts";
 import { classify, type Provider, type ProviderName } from "./provider.ts";
@@ -425,51 +425,6 @@ export async function proxy(
   }
 }
 
-function deriveAccountState(
-  nodeId: string,
-  account: Account,
-  c: Credential | undefined,
-  u: Usage | undefined,
-  refreshFailed: boolean,
-  isExhausted: boolean,
-  activeCooldowns: ReturnType<typeof cooldowns>,
-  now: number,
-): AccountState {
-  if (!c || c.needsLogin) return { kind: "needs-login" };
-  const expired = c.expiresAt <= now;
-  if (expired && c.holder !== nodeId) return { kind: "waiting-for-holder", holder: c.holder };
-  if (refreshFailed) return { kind: "refresh-failed" };
-  if (expired) return { kind: "refreshing" };
-  if (!account.enabled) return { kind: "disabled" };
-  if (isExhausted) {
-    const resets = relevant(u, undefined, now).flatMap((w) => (w.usedPct >= 100 && w.resetsAt ? [w.resetsAt] : []));
-    if (u?.exhaustedUntil && u.exhaustedUntil > now) resets.push(u.exhaustedUntil);
-    return { kind: "exhausted", until: resets.length ? Math.max(...resets) : undefined };
-  }
-  const benched = activeCooldowns
-    .filter((cooldown) => cooldown.scope === "account")
-    .sort((a, b) => b.retryAt - a.retryAt)[0];
-  if (benched) return { kind: "cooling", until: benched.retryAt, reason: benched.reason };
-  return { kind: "ready" };
-}
-
-/** The one reading of an account's flags that the app and the CLI label it by. A login this machine holds
- * refreshes itself on the next request, and a cooldown benches the account even while its quota has room. */
-export function accountState(s: Store, account: Account, now = s.now()): AccountState {
-  const c = s.get("credential", account.id);
-  const u = s.get("usage", account.id);
-  return deriveAccountState(
-    s.nodeId,
-    account,
-    c,
-    u,
-    !!refreshFailure(s, "credential", account.id),
-    exhausted(u, undefined, now),
-    cooldowns(s, account.id),
-    now,
-  );
-}
-
 export function accountStatus(s: Store, account: Account): AccountStatus & { state: AccountState } {
   const now = s.now();
   const u = s.get("usage", account.id);
@@ -477,8 +432,26 @@ export function accountStatus(s: Store, account: Account): AccountStatus & { sta
   const refreshFailed = !!refreshFailure(s, "credential", account.id);
   const isExhausted = exhausted(u, undefined, now);
   const activeCooldowns = cooldowns(s, account.id);
+  /** The one reading of the flags below that the app and the CLI label an account by. A login this machine holds
+   * refreshes itself on the next request, and a cooldown benches the account even while its quota has room. */
+  const state = ((): AccountState => {
+    if (!c || c.needsLogin) return { kind: "needs-login" };
+    const expired = c.expiresAt <= now;
+    if (expired && c.holder !== s.nodeId) return { kind: "waiting-for-holder", holder: c.holder };
+    if (refreshFailed) return { kind: "refresh-failed" };
+    if (expired) return { kind: "refreshing" };
+    if (!account.enabled) return { kind: "disabled" };
+    if (isExhausted) {
+      const resets = relevant(u, undefined, now).flatMap((w) => (w.usedPct >= 100 && w.resetsAt ? [w.resetsAt] : []));
+      if (u?.exhaustedUntil && u.exhaustedUntil > now) resets.push(u.exhaustedUntil);
+      return { kind: "exhausted", until: resets.length ? Math.max(...resets) : undefined };
+    }
+    const benched = activeCooldowns.filter((cd) => cd.scope === "account").sort((a, b) => b.retryAt - a.retryAt)[0];
+    if (benched) return { kind: "cooling", until: benched.retryAt, reason: benched.reason };
+    return { kind: "ready" };
+  })();
   return {
-    state: deriveAccountState(s.nodeId, account, c, u, refreshFailed, isExhausted, activeCooldowns, now),
+    state,
     account: sent<Data<"account">>(account),
     windows: (u?.windows ?? []).map((w) => ({
       ...normalizedWindow(w),
