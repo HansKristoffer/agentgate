@@ -4,6 +4,7 @@ import type { AccountStatus, Connection, DesktopLogin, DesktopStatus, Status } f
 import { request } from "../api.ts";
 import { Modal } from "../components/ui.tsx";
 import type { Perform, ViewProps } from "../types.ts";
+import { askFirst } from "./utils.ts";
 
 const DAY = 86_400_000;
 
@@ -81,19 +82,16 @@ export function desktopNote(desktop: DesktopStatus, l?: DesktopLogin) {
   return undefined;
 }
 
-export function forgetLogin(connection: Connection, perform: Perform, l: DesktopLogin) {
-  return async () => {
-    if (
-      await confirmDialog(`Forget the saved Claude Desktop login for ${nameOf(l)}? You can connect it again later.`, {
-        okLabel: "Forget",
-      })
-    )
-      void perform(
+export const forgetLogin = (connection: Connection, perform: Perform, l: DesktopLogin) =>
+  askFirst(
+    `Forget the saved Claude Desktop login for ${nameOf(l)}? You can connect it again later.`,
+    { okLabel: "Forget" },
+    () =>
+      perform(
         () => request(connection, `/desktop/logins/${encodeURIComponent(l.accountUuid)}`, "DELETE"),
         "Login forgotten",
-      );
-  };
-}
+      ),
+  );
 
 /** Sign-in progress and problems, shown above the accounts. */
 export function DesktopAlerts({

@@ -1,6 +1,7 @@
 import { createPortal } from "react-dom";
 import { isTruthy } from "hanzio";
-import { ChevronRight, Ellipsis } from "lucide-react";
+import { ChevronRight, Copy, Ellipsis, Monitor, type LucideIcon } from "lucide-react";
+import { messageOf } from "@hanskristoffer/taurio/runtime";
 import {
   createContext,
   useContext,
@@ -12,7 +13,7 @@ import {
   type ComponentProps,
   type ReactNode,
 } from "react";
-import type { Provider } from "@agentgate/protocol";
+import { definitionSize, LARGE_TOOL_DEFINITION, type Provider } from "@agentgate/protocol";
 import {
   Button,
   Spinner,
@@ -35,6 +36,7 @@ import {
   Tabs,
   TextArea,
   TextField,
+  toast,
 } from "@heroui/react";
 
 /** True while an action runs; blocks the controls of an open dialog, which is what started it. */
@@ -160,6 +162,99 @@ export function Badge({ children, good = false, tone }: { children: ReactNode; g
     </Chip>
   );
 }
+/** An account's problem (`accountProblem`): a failed refresh is the one that needs fixing now. */
+export function ProblemBadge({ problem }: { problem: string }) {
+  const tone = problem === "Refresh failed" ? "danger" : problem === "Disabled" ? "default" : "warning";
+  return <Badge tone={tone}>{problem}</Badge>;
+}
+/** Tags under one icon, like a project's servers or a skill's projects. */
+export function Tags({ icon: Icon, title, tags }: { icon: LucideIcon; title: string; tags: string[] }) {
+  return (
+    <span title={title}>
+      <Icon size={13} aria-label={title} />
+      {tags.map((tag, n) => (
+        <Badge key={n}>{tag}</Badge>
+      ))}
+    </span>
+  );
+}
+/** A tool's name, flagged when its definition alone is large. */
+export function ToolName({ tool }: { tool: { name: string; chars?: number } }) {
+  return (
+    <>
+      <code>{tool.name}</code>
+      {(tool.chars ?? 0) > LARGE_TOOL_DEFINITION && (
+        <Badge tone="warning">{definitionSize(tool.chars!)} definition</Badge>
+      )}
+    </>
+  );
+}
+/** Copies `text` and says `done`. Icon only, named by `label`, unless it has children; `subtle` shows only on the
+ * hover of an enclosing `group`. */
+export function CopyButton({
+  text,
+  done,
+  label,
+  subtle = false,
+  children,
+}: {
+  text: string;
+  done: string;
+  label?: string;
+  subtle?: boolean;
+  children?: ReactNode;
+}) {
+  return (
+    <Button
+      isIconOnly={!children}
+      size="sm"
+      variant={children ? "tertiary" : "ghost"}
+      aria-label={label}
+      className={
+        subtle
+          ? "-ml-1.5 size-5 min-w-0 rounded-md text-(--muted) opacity-0 group-hover:opacity-100 hover:text-(--foreground) focus-visible:opacity-100"
+          : undefined
+      }
+      onPress={() =>
+        void navigator.clipboard.writeText(text).then(
+          () => toast(done),
+          (e) => toast.danger(messageOf(e), { timeout: 0 }),
+        )
+      }
+    >
+      <Copy size={subtle ? 12 : 15} />
+      {children}
+    </Button>
+  );
+}
+
+/** A search box over a list longer than a screen: `shown` is what matches it. */
+export function useSearch<T>(items: readonly T[], text: (item: T) => string) {
+  const [query, setQuery] = useState("");
+  const needle = query.trim().toLowerCase();
+  const shown = needle ? items.filter((item) => text(item).toLowerCase().includes(needle)) : items;
+  return { query, setQuery, shown, nothing: !!needle && !shown.length };
+}
+export function SearchField({
+  search,
+  label,
+  placeholder,
+  className = "field",
+}: {
+  search: { query: string; setQuery: (query: string) => void };
+  label: string;
+  placeholder: string;
+  className?: string;
+}) {
+  return (
+    <TextField aria-label={label} value={search.query} onChange={search.setQuery} className={className}>
+      <Input type="search" placeholder={placeholder} />
+    </TextField>
+  );
+}
+export function NoMatches({ search }: { search: { query: string; nothing: boolean } }) {
+  return search.nothing && <Empty>Nothing matches "{search.query}".</Empty>;
+}
 /** A row's action that is under way, e.g. "Syncing". */
 export function Working({ children }: { children: ReactNode }) {
   return (
@@ -207,6 +302,66 @@ export function Modal({
         </HeroModal.Dialog>
       </HeroModal.Container>
     </HeroModal.Backdrop>
+  );
+}
+/** A dialog around one form: `submit` gets its fields, from a button named `button`. */
+export function FormModal({
+  title,
+  close,
+  size,
+  submit,
+  button = "Save",
+  children,
+}: {
+  title: string;
+  close: () => void;
+  size?: ComponentProps<typeof HeroModal.Container>["size"];
+  submit: (form: FormData) => void;
+  button?: ReactNode;
+  children: ReactNode;
+}) {
+  return (
+    <Modal title={title} close={close} size={size}>
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          submit(new FormData(e.currentTarget));
+        }}
+      >
+        {children}
+        <Button type="submit" size="sm">
+          {button}
+        </Button>
+      </form>
+    </Modal>
+  );
+}
+/** The header's choice between paired machines, this one marked. */
+export function MachineSelect({
+  label,
+  value,
+  onChange,
+  machines,
+  self,
+}: {
+  label: string;
+  value: string;
+  onChange: (machine: string) => void;
+  machines: string[];
+  self: string;
+}) {
+  return (
+    <label className="factory-select-wrap" aria-label={label}>
+      <Monitor size={14} className="muted" />
+      <select className="factory-select" value={value} onChange={(e) => onChange(e.target.value)}>
+        {machines.map((m) => (
+          <option key={m} value={m}>
+            {m}
+            {m === self ? " (this machine)" : ""}
+          </option>
+        ))}
+      </select>
+    </label>
   );
 }
 const Labelled = ({ label, description }: { label: ReactNode; description?: ReactNode }) => (

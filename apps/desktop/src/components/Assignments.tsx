@@ -1,8 +1,7 @@
 import { useState, type ReactNode } from "react";
-import { Button } from "@heroui/react";
 import { isVirtual, type Project, type ProjectChange, type ServerSummary, type Status } from "@agentgate/protocol";
 import { getUniqueValues } from "hanzio";
-import { Check, Modal } from "./ui.tsx";
+import { Check, FormModal } from "./ui.tsx";
 import { repoClashes } from "../skill-assignment.ts";
 
 function AssignmentChecks({
@@ -58,23 +57,18 @@ export function AssignProjects({
   children: ReactNode;
 }) {
   return (
-    <Modal title={title} close={close}>
-      <form
-        onSubmit={(e) => {
-          e.preventDefault();
-          const f = new FormData(e.currentTarget);
-          const now = f.getAll("project") as string[],
-            opened = f.getAll("project-opened") as string[];
-          save({ add: now.filter((p) => !opened.includes(p)), remove: opened.filter((p) => !now.includes(p)) }, now);
-        }}
-      >
-        {children}
-        <p className="note">{note}</p>
-        <Button type="submit" size="sm">
-          Save
-        </Button>
-      </form>
-    </Modal>
+    <FormModal
+      title={title}
+      close={close}
+      submit={(f) => {
+        const now = f.getAll("project") as string[],
+          opened = f.getAll("project-opened") as string[];
+        save({ add: now.filter((p) => !opened.includes(p)), remove: opened.filter((p) => !now.includes(p)) }, now);
+      }}
+    >
+      {children}
+      <p className="note">{note}</p>
+    </FormModal>
   );
 }
 

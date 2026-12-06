@@ -1,19 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { Button, Spinner } from "@heroui/react";
-import {
-  ArrowRight,
-  CheckCircle2,
-  GitPullRequest,
-  Layers,
-  Monitor,
-  Plus,
-  RefreshCw,
-  Search,
-  Sparkles,
-} from "lucide-react";
+import { ArrowRight, CheckCircle2, GitPullRequest, Layers, Plus, RefreshCw, Search, Sparkles } from "lucide-react";
 import type { ViewProps } from "../types.ts";
 import { factoryEmbedUrl, factoryHealth, factoryOrigin, openExternal, type FactoryHealth } from "../api.ts";
-import { Badge, HeaderActions, Panel } from "../components/ui.tsx";
+import { Badge, HeaderActions, MachineSelect, Panel } from "../components/ui.tsx";
 
 export type FactorySection = "board" | "dashboard" | "intake" | "done" | "settings";
 
@@ -287,17 +277,13 @@ export function Factory({
     <>
       {active && (
         <HeaderActions>
-          <label className="factory-select-wrap" aria-label="Factory machine">
-            <Monitor size={14} className="muted" />
-            <select className="factory-select" value={machine} onChange={(e) => selectMachine(e.target.value)}>
-              {machines.map((m) => (
-                <option key={m.id} value={m.id}>
-                  {m.id}
-                  {m.id === data.node ? " (this machine)" : ""}
-                </option>
-              ))}
-            </select>
-          </label>
+          <MachineSelect
+            label="Factory machine"
+            value={machine}
+            onChange={selectMachine}
+            machines={machines.map((m) => m.id)}
+            self={data.node}
+          />
           {ready && scope.repos.length > 1 && (
             <select
               className="factory-select"

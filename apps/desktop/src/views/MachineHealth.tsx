@@ -1,9 +1,9 @@
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type PointerEvent } from "react";
-import { ArrowLeft, Monitor } from "lucide-react";
+import { ArrowLeft } from "lucide-react";
 import { Spinner } from "@heroui/react";
 import type { HealthPoint, MachineHealth as Health } from "@agentgate/protocol";
 import { control } from "../api.ts";
-import { HeaderActions } from "../components/ui.tsx";
+import { HeaderActions, MachineSelect } from "../components/ui.tsx";
 import type { ViewProps } from "../types.ts";
 import { useDaemon } from "../useDaemon.ts";
 
@@ -522,17 +522,13 @@ export function MachineHealth({
   return (
     <div className="health">
       <HeaderActions>
-        <label className="factory-select-wrap" aria-label="Machine">
-          <Monitor size={14} className="muted" />
-          <select className="factory-select" value={node} onChange={(e) => onNode(e.target.value)}>
-            {data.nodes.map((n) => (
-              <option key={n.id} value={n.id}>
-                {n.id}
-                {n.id === data.node ? " (this machine)" : ""}
-              </option>
-            ))}
-          </select>
-        </label>
+        <MachineSelect
+          label="Machine"
+          value={node}
+          onChange={onNode}
+          machines={data.nodes.map((n) => n.id)}
+          self={data.node}
+        />
       </HeaderActions>
       <button type="button" className="health-back" onClick={onBack}>
         <ArrowLeft size={13} />

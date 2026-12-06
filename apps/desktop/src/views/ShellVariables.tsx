@@ -2,13 +2,12 @@ import { useState } from "react";
 import { Terminal } from "lucide-react";
 import { Button, toast } from "@heroui/react";
 import { SHELL_VAR_NAME } from "@agentgate/protocol";
-import { confirmDialog } from "@hanskristoffer/taurio/runtime";
 import { Badge, Modal, Panel, RowMenu } from "../components/ui.tsx";
 import { EnvRows, ShowValues } from "../components/EnvFileEditor.tsx";
 import { emptyRow, envProblem, type EnvRow } from "../components/env-file.ts";
 import type { ViewProps } from "../types.ts";
 import { control } from "../api.ts";
-import { ago } from "./utils.ts";
+import { ago, askFirst } from "./utils.ts";
 
 /** Shell variables every machine's shells and agent sessions get (shell-vars.ts in the daemon), and whether this
  * machine's shells read them. Values are edited only on the daemon's own machine, where they may be shown. */
@@ -90,15 +89,11 @@ export function ShellVariables({ data, connection, perform, local }: ViewProps) 
               {
                 label: "Remove from every machine",
                 danger: true,
-                onAction: async () => {
-                  if (
-                    await confirmDialog(`Remove ${v.name} from every machine?`, {
-                      destructive: true,
-                      okLabel: "Remove",
-                    })
-                  )
-                    void perform(() => control(connection, "env rm", { names: [v.name] }), `${v.name} removed`);
-                },
+                onAction: askFirst(
+                  `Remove ${v.name} from every machine?`,
+                  { destructive: true, okLabel: "Remove" },
+                  () => perform(() => control(connection, "env rm", { names: [v.name] }), `${v.name} removed`),
+                ),
               },
             ]}
           />

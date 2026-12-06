@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
 import { Alert, Button, toast } from "@heroui/react";
 import { isTruthy, typedSwitch, typedSwitchGroup } from "hanzio";
-import { ArrowLeft, ArrowRight, Copy, GitBranch, LoaderCircle, Monitor, SquareTerminal } from "lucide-react";
+import { ArrowLeft, ArrowRight, GitBranch, LoaderCircle, Monitor, SquareTerminal } from "lucide-react";
 import {
   firstServer,
   handoffCancelSchema,
@@ -16,6 +16,7 @@ import {
 import { problems } from "@agentgate/protocol/attention";
 import {
   Badge,
+  CopyButton,
   Disclosure,
   Empty,
   Field,
@@ -223,15 +224,7 @@ function MachinesDialog({
                 <small key={n}>{n}</small>
               ))}
             </span>
-            <Button
-              isIconOnly
-              size="sm"
-              variant="ghost"
-              aria-label="Copy pairing link"
-              onPress={() => void perform(() => navigator.clipboard.writeText(link.url), "Pairing link copied")}
-            >
-              <Copy size={15} />
-            </Button>
+            <CopyButton text={link.url} done="Pairing link copied" label="Copy pairing link" />
           </div>
         </Panel>
       )}

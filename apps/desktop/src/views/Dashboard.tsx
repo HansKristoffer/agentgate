@@ -1,6 +1,6 @@
 import { ArrowRight, Boxes, Monitor, TriangleAlert, Users } from "lucide-react";
 import { Button } from "@heroui/react";
-import { Badge, Empty, Panel, ProviderIcon, type BadgeTone } from "../components/ui.tsx";
+import { Badge, Empty, Panel, ProblemBadge, ProviderIcon } from "../components/ui.tsx";
 import { AccountQuota } from "../features/proxy/AccountQuota.tsx";
 import { TokenCalendar } from "../features/proxy/TokenCalendar.tsx";
 import { TokenUsage } from "../features/proxy/TokenUsage.tsx";
@@ -8,12 +8,6 @@ import type { ViewProps } from "../types.ts";
 import { signInStarted, signInTo } from "../api.ts";
 import { accountProblem, problems, type Page } from "@agentgate/protocol/attention";
 import { providerName, toolName } from "./utils.ts";
-
-function problemTone(problem: string): BadgeTone {
-  if (problem === "Refresh failed") return "danger";
-  if (problem === "Disabled") return "default";
-  return "warning";
-}
 
 export function Dashboard({
   data,
@@ -146,7 +140,7 @@ export function Dashboard({
                   </small>
                 </div>
                 {problem ? (
-                  <Badge tone={problemTone(problem)}>{problem}</Badge>
+                  <ProblemBadge problem={problem} />
                 ) : (
                   a.active && a.account.enabled && <Badge good>In {toolName(a.account.provider)}</Badge>
                 )}

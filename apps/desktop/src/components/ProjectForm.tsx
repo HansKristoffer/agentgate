@@ -2,8 +2,8 @@ import { useMemo, useState } from "react";
 import { Boxes, Sparkles } from "lucide-react";
 import { isVirtual, type Project, type Status } from "@agentgate/protocol";
 import type { ControlOps } from "@agentgate/protocol/control";
-import { Button, Input, TextField } from "@heroui/react";
-import { Check, Empty, Field, Segmented, Toggle } from "./ui.tsx";
+import { Button } from "@heroui/react";
+import { Check, Empty, Field, SearchField, Segmented, Toggle, useSearch } from "./ui.tsx";
 import { aliasOf } from "./Assignments.tsx";
 import { projectSkillChoices } from "../skill-assignment.ts";
 
@@ -43,7 +43,6 @@ export function ProjectForm({
     setInherit(latest.inheritDefaults);
   };
   const [tab, setTab] = useState<"servers" | "skills">("servers");
-  const [query, setQuery] = useState("");
   const global = data.projects.find((p) => p.id === "*");
   const globalServers = useMemo(
     () => new Set(repository ? Object.values(global?.mcp ?? {}) : []),
@@ -83,8 +82,7 @@ export function ProjectForm({
 
   const [rows, chosen, setChosen] =
     tab === "servers" ? ([serverRows, servers, setServers] as const) : ([skillRows, skills, setSkills] as const);
-  const needle = query.trim().toLowerCase();
-  const shown = rows.filter((r) => `${r.label} ${r.id}`.toLowerCase().includes(needle));
+  const search = useSearch(rows, (r) => `${r.label} ${r.id}`);
   const toggle = (id: string, on: boolean) =>
     setChosen((prev) => {
       const next = new Set(prev);
@@ -164,7 +162,7 @@ export function ProjectForm({
         value={tab}
         onChange={(id) => {
           setTab(id);
-          setQuery("");
+          search.setQuery("");
         }}
         options={[
           {
@@ -188,12 +186,14 @@ export function ProjectForm({
         ]}
       />
       {rows.length > 6 && (
-        <TextField aria-label="Search" value={query} onChange={setQuery} className="field">
-          <Input type="search" placeholder={`Search ${rows.length} ${tab === "servers" ? "servers" : "skills"}`} />
-        </TextField>
+        <SearchField
+          search={search}
+          label="Search"
+          placeholder={`Search ${rows.length} ${tab === "servers" ? "servers" : "skills"}`}
+        />
       )}
       <div className="rows picker">
-        {shown.map((r) => (
+        {search.shown.map((r) => (
           <Check className="item" key={r.id} isSelected={chosen.has(r.id)} onChange={(on) => toggle(r.id, on)}>
             {r.dot !== undefined && <span className={`dot ${r.dot}`} />}
             <span className="grow">
@@ -202,10 +202,10 @@ export function ProjectForm({
             </span>
           </Check>
         ))}
-        {!shown.length && (
+        {!search.shown.length && (
           <Empty>
-            {needle
-              ? `Nothing matches "${query}".`
+            {search.nothing
+              ? `Nothing matches "${search.query}".`
               : tab === "servers"
                 ? "Connect a server first."
                 : folded.length

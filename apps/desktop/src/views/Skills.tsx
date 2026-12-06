@@ -1,26 +1,31 @@
 import { useMemo, useState } from "react";
 import { truncate, typedSwitch } from "hanzio";
-import { ArrowRight, Copy, FileText, FolderGit2, Plus, Sparkles } from "lucide-react";
-import { confirmDialog } from "@hanskristoffer/taurio/runtime";
+import { ArrowRight, FileText, FolderGit2, Plus, Sparkles } from "lucide-react";
 import { slugify, type SkillPreview, type SkillSearchResult } from "@agentgate/protocol";
 import { Button, Input, TextField, toast } from "@heroui/react";
 import {
   Badge,
   Check,
+  CopyButton,
   Empty,
   Field,
+  FormModal,
   Modal,
+  NoMatches,
   Panel,
   HeaderActions,
   RowMenu,
+  SearchField,
   Segmented,
+  Tags,
   Working,
   usePending,
+  useSearch,
 } from "../components/ui.tsx";
 import { AssignProjects, ProjectChecks } from "../components/Assignments.tsx";
 import type { ViewProps } from "../types.ts";
 import { control, request } from "../api.ts";
-import { ago, field, idPath, confirmDelete } from "./utils.ts";
+import { ago, askFirst, field, idPath, confirmDelete } from "./utils.ts";
 
 const TEMPLATE = `---
 name: my-skill
@@ -37,10 +42,7 @@ function Where({ ids }: { ids: string[] }) {
   if (!ids.length) return <small>Not linked to any project yet</small>;
   return (
     <div className="uses">
-      <span title="Projects">
-        <FolderGit2 size={13} aria-label="Projects" />
-        {ids.includes("*") ? <Badge>Every session</Badge> : ids.map((id) => <Badge key={id}>{id}</Badge>)}
-      </span>
+      <Tags icon={FolderGit2} title="Projects" tags={ids.includes("*") ? ["Every session"] : ids} />
     </div>
   );
 }
@@ -76,11 +78,7 @@ export function Skills({ data, connection, perform }: ViewProps) {
   const [assign, setAssign] = useState<string>();
   const [repoAssign, setRepoAssign] = useState<string>();
   const assignedRepo = data.skillRepos.find((r) => r.url === repoAssign);
-  const [query, setQuery] = useState("");
-  const needle = query.trim().toLowerCase();
-  const shown = needle
-    ? data.skills.filter((k) => `${k.id} ${k.description}`.toLowerCase().includes(needle))
-    : data.skills;
+  const search = useSearch(data.skills, (k) => `${k.id} ${k.description}`);
   const usedByMap = useMemo(() => {
     const map = new Map<string, string[]>();
     for (const p of data.projects) {
@@ -150,17 +148,16 @@ export function Skills({ data, connection, perform }: ViewProps) {
     control(connection, "skills resolve", { path, use });
   const keepExisting = (path: string) =>
     void perform(() => resolveConflict(path, "keep"), "Kept. Agentgate leaves this skill alone on this machine.");
-  const useAgentgates = async (path: string) => {
-    const ok = await confirmDialog(
+  const useAgentgates = (path: string) =>
+    askFirst(
       `Move ${path} into Agentgate's skill-backups folder and link Agentgate's copy in its place?`,
       { okLabel: "Use Agentgate's" },
+      () =>
+        perform(async () => {
+          const { backup } = await resolveConflict(path, "agentgate");
+          toast(`Agentgate's copy is linked. The old one is in ${backup}`);
+        }),
     );
-    if (ok)
-      void perform(async () => {
-        const { backup } = await resolveConflict(path, "agentgate");
-        toast(`Agentgate's copy is linked. The old one is in ${backup}`);
-      });
-  };
   return (
     <>
       <HeaderActions>
@@ -206,7 +203,7 @@ export function Skills({ data, connection, perform }: ViewProps) {
               <Button size="sm" variant="tertiary" onPress={() => keepExisting(path)}>
                 Keep this one
               </Button>
-              <Button size="sm" onPress={() => useAgentgates(path)}>
+              <Button size="sm" onPress={useAgentgates(path)}>
                 Use Agentgate's
               </Button>
             </div>
@@ -221,7 +218,7 @@ export function Skills({ data, connection, perform }: ViewProps) {
                 <strong>{path}</strong>
                 <small>Agentgate's copy isn't linked here.</small>
               </span>
-              <Button size="sm" variant="tertiary" onPress={() => useAgentgates(path)}>
+              <Button size="sm" variant="tertiary" onPress={useAgentgates(path)}>
                 Use Agentgate's
               </Button>
             </div>
@@ -237,16 +234,7 @@ export function Skills({ data, connection, perform }: ViewProps) {
             <div className="grow">
               <div className="row group">
                 <strong>{agentsMdPath}</strong>
-                <Button
-                  isIconOnly
-                  size="sm"
-                  variant="ghost"
-                  aria-label="Copy path"
-                  className="-ml-1.5 size-5 min-w-0 rounded-md text-(--muted) opacity-0 group-hover:opacity-100 hover:text-(--foreground) focus-visible:opacity-100"
-                  onPress={() => void navigator.clipboard.writeText(agentsMdPath).then(() => toast("Copied the path"))}
-                >
-                  <Copy size={12} />
-                </Button>
+                <CopyButton subtle text={agentsMdPath} done="Copied the path" label="Copy path" />
               </div>
               <small>
                 {agentsMd.trim()
@@ -269,12 +257,15 @@ export function Skills({ data, connection, perform }: ViewProps) {
       >
         {data.skills.length > 6 && (
           <div className="item">
-            <TextField aria-label="Search skills" value={query} onChange={setQuery} className="field grow">
-              <Input type="search" placeholder={`Search ${data.skills.length} skills`} />
-            </TextField>
+            <SearchField
+              search={search}
+              label="Search skills"
+              placeholder={`Search ${data.skills.length} skills`}
+              className="field grow"
+            />
           </div>
         )}
-        {needle && !shown.length && <Empty>Nothing matches "{query}".</Empty>}
+        <NoMatches search={search} />
         {!data.skills.length && (
           <Empty>
             <Sparkles size={22} />
@@ -285,7 +276,7 @@ export function Skills({ data, connection, perform }: ViewProps) {
             </p>
           </Empty>
         )}
-        {shown.map((skill) => (
+        {search.shown.map((skill) => (
           <div className="item" key={skill.id}>
             <div className="machine-icon">
               <Sparkles size={16} />
@@ -294,16 +285,7 @@ export function Skills({ data, connection, perform }: ViewProps) {
               <div className="row group">
                 <strong>{skill.id}</strong>
                 {/* Sits right after the name in its own room, so nothing shifts or hides when it appears on hover. */}
-                <Button
-                  isIconOnly
-                  size="sm"
-                  variant="ghost"
-                  aria-label={`Copy ${skill.id}`}
-                  className="-ml-1.5 size-5 min-w-0 rounded-md text-(--muted) opacity-0 group-hover:opacity-100 hover:text-(--foreground) focus-visible:opacity-100"
-                  onPress={() => void navigator.clipboard.writeText(skill.id).then(() => toast(`Copied ${skill.id}`))}
-                >
-                  <Copy size={12} />
-                </Button>
+                <CopyButton subtle text={skill.id} done={`Copied ${skill.id}`} label={`Copy ${skill.id}`} />
                 {pending.has(`update:${skill.id}`) && <Working>Updating</Working>}
               </div>
               {skill.description && <small className="clamp-2">{skill.description}</small>}
@@ -341,10 +323,9 @@ export function Skills({ data, connection, perform }: ViewProps) {
                 !(skill.source && repoUrls.has(skill.source)) && {
                   label: "Delete",
                   danger: true,
-                  onAction: async () => {
-                    if (await confirmDelete(skill.id))
-                      void perform(() => control(connection, "skills rm", { id: skill.id }), "Skill deleted");
-                  },
+                  onAction: confirmDelete(skill.id, () =>
+                    perform(() => control(connection, "skills rm", { id: skill.id }), "Skill deleted"),
+                  ),
                 },
               ]}
             />
@@ -400,38 +381,34 @@ export function Skills({ data, connection, perform }: ViewProps) {
                         `sync:${repo.url}`,
                       ),
                   },
-                  ...repo.conflicts.map((id) => ({
-                    label: `Use this repo's ${id}`,
-                    onAction: async () => {
-                      const from = data.skills.find((k) => k.id === id)?.source;
-                      if (
-                        await confirmDialog(
-                          `Replace ${id}${from ? ` from ${repoName(from)}` : ""} with ${repoName(repo.url)}'s copy on every paired machine? It is then used where ${repoName(repo.url)} is.`,
-                          { okLabel: "Replace" },
-                        )
-                      )
-                        void perform(
-                          () => control(connection, "skills repo use", { url: repo.url, id }),
-                          `${id} now comes from ${repoName(repo.url)}`,
-                        );
-                    },
-                  })),
+                  ...repo.conflicts.map((id) => {
+                    const from = data.skills.find((k) => k.id === id)?.source;
+                    return {
+                      label: `Use this repo's ${id}`,
+                      onAction: askFirst(
+                        `Replace ${id}${from ? ` from ${repoName(from)}` : ""} with ${repoName(repo.url)}'s copy on every paired machine? It is then used where ${repoName(repo.url)} is.`,
+                        { okLabel: "Replace" },
+                        () =>
+                          perform(
+                            () => control(connection, "skills repo use", { url: repo.url, id }),
+                            `${id} now comes from ${repoName(repo.url)}`,
+                          ),
+                      ),
+                    };
+                  }),
                   { label: "Choose projects", onAction: () => setRepoAssign(repo.url) },
                   {
                     label: "Disconnect",
                     danger: true,
-                    onAction: async () => {
-                      if (
-                        await confirmDialog(
-                          `Disconnect ${repoName(repo.url)}? Its skills are removed from every paired machine.`,
-                          { destructive: true, okLabel: "Disconnect" },
-                        )
-                      )
-                        void perform(
+                    onAction: askFirst(
+                      `Disconnect ${repoName(repo.url)}? Its skills are removed from every paired machine.`,
+                      { destructive: true, okLabel: "Disconnect" },
+                      () =>
+                        perform(
                           () => control(connection, "skills repo rm", { url: repo.url }),
                           "Repository disconnected",
-                        );
-                    },
+                        ),
+                    ),
                   },
                 ]}
               />
@@ -570,71 +547,71 @@ export function Skills({ data, connection, perform }: ViewProps) {
         </AssignProjects>
       )}
       {preview && (
-        <Modal title={preview.source} close={() => setPreview(undefined)}>
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              const f = new FormData(e.currentTarget);
-              const ids = f.getAll("skill") as string[];
-              void perform(
-                async () => {
-                  if (!ids.length) throw new Error("Choose at least one skill");
-                  await control(connection, "skills add", {
-                    token: preview.token,
-                    ids,
-                    projects: f.getAll("project") as string[],
-                  });
-                  setPreview(undefined);
-                },
-                ids.length === 1 ? "Skill installed" : `${ids.length} skills installed`,
-              );
-            }}
-          >
-            <p className="note">
-              Skills can run scripts in your sessions and are copied to every paired machine. Install only sources you
-              trust.
-            </p>
-            <fieldset className="checklist">
-              <legend>Skills</legend>
-              <div className="rows">
-                {preview.skills.map((k) => (
-                  <Check
-                    className="item"
-                    key={k.id}
-                    name="skill"
-                    value={k.id}
-                    isDisabled={!!k.conflict}
-                    defaultSelected={!k.conflict && (preview.skills.length === 1 || !k.installed)}
-                  >
-                    <span className="grow">
-                      <span className="row">
-                        <strong>{k.id}</strong>
-                        {k.installed && <Badge>{k.conflict ?? "Installed · updates it"}</Badge>}
-                        {k.security &&
-                          Object.entries(k.security)
-                            .filter(([key]) => key !== "details")
-                            .map(([key, value]) => (
-                              <Badge key={key} good={/^(safe|low|0 alerts)$/i.test(value)}>
-                                {key}: {value}
-                              </Badge>
-                            ))}
-                      </span>
-                      {k.description && <small className="clamp-2">{k.description}</small>}
-                      <small>
-                        {k.files} {k.files === 1 ? "file" : "files"} · {size(k.size)}
-                      </small>
-                    </span>
-                  </Check>
-                ))}
-              </div>
-            </fieldset>
-            <ProjectChecks data={data} selected={[]} skills={preview.skills.map((k) => k.id)} />
-            <Button type="submit" size="sm">
+        <FormModal
+          title={preview.source}
+          close={() => setPreview(undefined)}
+          button={
+            <>
               <Plus size={15} />
               Install
-            </Button>
-          </form>
-        </Modal>
+            </>
+          }
+          submit={(f) => {
+            const ids = f.getAll("skill") as string[];
+            void perform(
+              async () => {
+                if (!ids.length) throw new Error("Choose at least one skill");
+                await control(connection, "skills add", {
+                  token: preview.token,
+                  ids,
+                  projects: f.getAll("project") as string[],
+                });
+                setPreview(undefined);
+              },
+              ids.length === 1 ? "Skill installed" : `${ids.length} skills installed`,
+            );
+          }}
+        >
+          <p className="note">
+            Skills can run scripts in your sessions and are copied to every paired machine. Install only sources you
+            trust.
+          </p>
+          <fieldset className="checklist">
+            <legend>Skills</legend>
+            <div className="rows">
+              {preview.skills.map((k) => (
+                <Check
+                  className="item"
+                  key={k.id}
+                  name="skill"
+                  value={k.id}
+                  isDisabled={!!k.conflict}
+                  defaultSelected={!k.conflict && (preview.skills.length === 1 || !k.installed)}
+                >
+                  <span className="grow">
+                    <span className="row">
+                      <strong>{k.id}</strong>
+                      {k.installed && <Badge>{k.conflict ?? "Installed · updates it"}</Badge>}
+                      {k.security &&
+                        Object.entries(k.security)
+                          .filter(([key]) => key !== "details")
+                          .map(([key, value]) => (
+                            <Badge key={key} good={/^(safe|low|0 alerts)$/i.test(value)}>
+                              {key}: {value}
+                            </Badge>
+                          ))}
+                    </span>
+                    {k.description && <small className="clamp-2">{k.description}</small>}
+                    <small>
+                      {k.files} {k.files === 1 ? "file" : "files"} · {size(k.size)}
+                    </small>
+                  </span>
+                </Check>
+              ))}
+            </div>
+          </fieldset>
+          <ProjectChecks data={data} selected={[]} skills={preview.skills.map((k) => k.id)} />
+        </FormModal>
       )}
       {assign && (
         <AssignProjects
@@ -660,30 +637,27 @@ export function Skills({ data, connection, perform }: ViewProps) {
         </Modal>
       )}
       {instructions && (
-        <Modal title="Edit AGENTS.md" size="lg" close={() => setInstructions(undefined)}>
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              const text = String(new FormData(e.currentTarget).get("text") ?? "");
-              void perform(async () => {
-                await control(connection, "agents-md set", { text, revision: instructions.revision });
-                setInstructions(undefined);
-              }, "AGENTS.md saved. New sessions on every machine use it.");
-            }}
-          >
-            <Field
-              multiline
-              className="field skill-md"
-              label="AGENTS.md"
-              name="text"
-              defaultValue={instructions.text}
-              description="Leave empty to remove it from every session."
-            />
-            <Button type="submit" size="sm">
-              Save
-            </Button>
-          </form>
-        </Modal>
+        <FormModal
+          title="Edit AGENTS.md"
+          size="lg"
+          close={() => setInstructions(undefined)}
+          submit={(f) => {
+            const text = String(f.get("text") ?? "");
+            void perform(async () => {
+              await control(connection, "agents-md set", { text, revision: instructions.revision });
+              setInstructions(undefined);
+            }, "AGENTS.md saved. New sessions on every machine use it.");
+          }}
+        >
+          <Field
+            multiline
+            className="field skill-md"
+            label="AGENTS.md"
+            name="text"
+            defaultValue={instructions.text}
+            description="Leave empty to remove it from every session."
+          />
+        </FormModal>
       )}
     </>
   );

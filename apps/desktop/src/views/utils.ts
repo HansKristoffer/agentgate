@@ -31,11 +31,13 @@ export const compactTime = (at: number, todayStart: number) =>
   at >= todayStart ? todayTimeFmt.format(at) : relativeFmt.format(at);
 export const fullTime = (at: number) => fullDateTimeFmt.format(at);
 
-export const confirmDelete = (name: string) =>
-  confirmDialog(`Delete ${name}? This removes it from every paired machine.`, {
-    destructive: true,
-    okLabel: "Delete",
-  });
+/** A menu action that runs `run` once the user confirms `message`. */
+export const askFirst =
+  (message: string, options: { okLabel: string; destructive?: boolean }, run: () => unknown) => async () => {
+    if (await confirmDialog(message, options)) void run();
+  };
+export const confirmDelete = (name: string, run: () => unknown) =>
+  askFirst(`Delete ${name}? This removes it from every paired machine.`, { destructive: true, okLabel: "Delete" }, run);
 export const ago = (at: number) => {
   const m = Math.round((Date.now() - at) / 60_000);
   return m < 1 ? "just now" : m < 60 ? `${m} min ago` : `${Math.round(m / 60)} h ago`;

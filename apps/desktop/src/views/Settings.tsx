@@ -1,12 +1,13 @@
 import { useState } from "react";
-import { Copy, Terminal } from "lucide-react";
+import { Terminal } from "lucide-react";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { Button } from "@heroui/react";
 import { confirmDialog } from "@hanskristoffer/taurio/runtime";
-import { Modal, Panel, Toggle } from "../components/ui.tsx";
+import { CopyButton, Modal, Panel, Toggle } from "../components/ui.tsx";
 import type { ViewProps } from "../types.ts";
 import { backupFile, localAction, restoreFile, type LocalAction } from "../api.ts";
 import { Diagnostics, PoolSettings } from "../features/proxy/PoolSettings.tsx";
+import { askFirst } from "./utils.ts";
 
 export function Settings({ data, connection, perform, local, desktop }: ViewProps) {
   const [output, setOutput] = useState("");
@@ -96,15 +97,11 @@ export function Settings({ data, connection, perform, local, desktop }: ViewProp
               <Button
                 size="sm"
                 variant="ghost"
-                onPress={async () => {
-                  if (
-                    await confirmDialog(
-                      "Stop Agentgate? Your agents cannot reach its providers or MCP servers until it starts again.",
-                      { destructive: true, okLabel: "Stop" },
-                    )
-                  )
-                    void action("stop");
-                }}
+                onPress={askFirst(
+                  "Stop Agentgate? Your agents cannot reach its providers or MCP servers until it starts again.",
+                  { destructive: true, okLabel: "Stop" },
+                  () => action("stop"),
+                )}
               >
                 Stop
               </Button>
@@ -184,14 +181,9 @@ export function Settings({ data, connection, perform, local, desktop }: ViewProp
       {output && (
         <Modal title="Agentgate output" close={() => setOutput("")}>
           <pre className="output">{output}</pre>
-          <Button
-            size="sm"
-            variant="tertiary"
-            onPress={() => void perform(() => navigator.clipboard.writeText(output), "Copied")}
-          >
-            <Copy size={15} />
+          <CopyButton text={output} done="Copied">
             Copy
-          </Button>
+          </CopyButton>
         </Modal>
       )}
     </>
