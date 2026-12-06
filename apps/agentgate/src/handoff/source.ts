@@ -19,7 +19,14 @@ import {
 } from "./jobs.ts";
 import { CHANNEL_CHUNK } from "../channel.ts";
 import { sessionLines } from "./history.ts";
-import { CODEX_PROTOCOL, isSessionDriver, realPath, sessionProvider, unmovable } from "./session.ts";
+import {
+  CODEX_PROTOCOL,
+  SESSION_DRIVERS,
+  realPath,
+  sessionProviders,
+  unmovable,
+  type SessionDriver,
+} from "./session.ts";
 import { ACTIVE, T3Error, dispatch, projection, providerInstance, t3Client } from "./t3.ts";
 import { QUEUED_MAX, peerStatusSchema, send as sendMessage, type Manifest } from "./destination.ts";
 import { localEdits, managedFiles } from "../checkout-files.ts";
@@ -37,7 +44,7 @@ const timings = z.array(handoffTimingSchema);
 const begun = z.object({
   title: z.string().optional(),
   sessionId: z.string().optional(),
-  driver: z.string().optional(),
+  driver: z.enum(SESSION_DRIVERS).optional(),
   /** Where the session lives: the home of the thread's provider (Claude Code or Codex), named before Codex moved. */
   claudeHome: z.string().optional(),
   projectTitle: z.string().optional(),
@@ -157,8 +164,8 @@ async function resolve(h: Handoffs, job: SourceJob<"resolve">) {
     if (t.archivedAt) throw new T3Error("the thread is archived");
 
     const native = p.providerThreads.find((pt) => pt.id === t.activeProviderThreadId);
-    const driver = native?.driver;
-    if (!isSessionDriver(driver)) throw new T3Error(unmovable(driver));
+    const driver = SESSION_DRIVERS.find((d) => d === native?.driver);
+    if (!driver) throw new T3Error(unmovable(native?.driver));
     if (driver === "codex" && nodesBelow(h.s, CODEX_PROTOCOL).includes(job.target))
       throw new T3Error(`update agentgate on ${job.target} to hand off Codex threads`);
     const sessionId = native?.nativeThreadRef?.strength === "strong" && native.nativeThreadRef.nativeId;
@@ -401,10 +408,10 @@ async function pack(h: Handoffs, job: SourceJob<"package">) {
 }
 
 /** The thread's session files, or why they cannot move. */
-function locate(driver: string, home: string, sessionId: string, cwd: string) {
+function locate(driver: SessionDriver, home: string, sessionId: string, cwd: string) {
   let located;
   try {
-    located = sessionProvider(driver)?.locate(home, sessionId, cwd);
+    located = sessionProviders[driver].locate(home, sessionId, cwd);
   } catch (e) {
     throw new T3Error(`the thread cannot be handed off: ${getErrorMessage(e)}`);
   }

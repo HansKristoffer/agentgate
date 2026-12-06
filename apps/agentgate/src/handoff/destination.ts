@@ -19,14 +19,7 @@ import {
   worktrees,
 } from "./code.ts";
 import { defaultHome, sessionNote, timed, type DestJob, type DestStep, type Handoffs } from "./jobs.ts";
-import {
-  SAFE_ID,
-  isSessionDriver,
-  safeRelative,
-  sessionProvider,
-  sessionProviders,
-  type SessionDriver,
-} from "./session.ts";
+import { SAFE_ID, SESSION_DRIVERS, safeRelative, sessionProviders, type SessionDriver } from "./session.ts";
 import { T3Error, TERMINAL, dispatch, projection, providerInstance, t3Client, t3State, type Call } from "./t3.ts";
 import { HistoryError, appendToThread, sessionMessages, t3Database } from "./history.ts";
 import { checkoutKey, fillCheckout, placeEdit, rememberCheckout } from "../checkout-files.ts";
@@ -53,7 +46,7 @@ export const manifestSchema = prepareSchema
     source: z.string().min(1).max(512),
     sourceThreadId: z.string().min(1).max(512),
     sessionId: z.string().regex(SAFE_ID),
-    driver: z.string().min(1).max(64),
+    driver: z.enum(SESSION_DRIVERS),
     title: z.string().min(1).max(1000),
     modelSelection: z.record(z.string(), z.unknown()),
     runtimeMode: z.string().min(1).max(64),
@@ -257,7 +250,7 @@ export function start(h: Handoffs, id: string, source: string, manifest: Manifes
     for (const f of manifest.files) {
       const session = f.path.startsWith("session/");
       if (!session && f.path !== "bundle" && !checkoutFile(f.path)) throw new T3Error(`unexpected file ${f.path}`);
-      if (session && !sessionProvider(manifest.driver)?.accepts(manifest.sessionId, f.path.slice(8)))
+      if (session && !sessionProviders[manifest.driver].accepts(manifest.sessionId, f.path.slice(8)))
         throw new T3Error(`unexpected session file ${f.path}`);
       const path = join(h.dir(id), "files", f.path);
       if (!existsSync(path) || Bun.file(path).size !== f.size) throw new T3Error(`${f.path} has not fully arrived`);
@@ -607,12 +600,8 @@ async function place(h: Handoffs, job: DestJob<"place">) {
   const st = job.state;
   const m = st.manifest;
   await timed(h.s, st.timings, "place", async () => {
-    const driver = m.driver;
-    if (!isSessionDriver(driver)) throw new T3Error(`${driver} sessions cannot be placed here`);
-    const provider = sessionProviders[driver];
-
     const { home } = await t3Client(h.s).rpc(async (call) => {
-      const found = await instance(h, call, st, driver);
+      const found = await instance(h, call, st, m.driver);
       st.threadId ??= await knownThread(h, call, found.importId, m.sessionId);
       return found;
     });
@@ -622,7 +611,7 @@ async function place(h: Handoffs, job: DestJob<"place">) {
     const from = join(h.dir(job.id), "files", "session");
     const files = m.files.filter((f) => f.path.startsWith("session/")).map((f) => f.path.slice(8));
     // T3 imports from the main checkout; the session resumes in the checkout the thread runs in.
-    await provider.place(home, m.sessionId, from, files, {
+    await sessionProviders[m.driver].place(home, m.sessionId, from, files, {
       cwd: st.cwd,
       oldPaths: m.oldPaths,
       ...(st.imported && { importCwd: st.main }),
@@ -683,7 +672,7 @@ async function importThread(h: Handoffs, job: DestJob<"import">) {
     }),
   );
 
-  if (st.imported) await sessionProvider(m.driver)?.afterImport(st.claudeHome, m.sessionId, st.cwd, st.main);
+  if (st.imported) await sessionProviders[m.driver].afterImport(st.claudeHome, m.sessionId, st.cwd, st.main);
   h.advance(job, "continue");
 }
 

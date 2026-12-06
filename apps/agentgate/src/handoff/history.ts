@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
 import { sleep } from "../runtime.ts";
-import { splitLines } from "./session.ts";
+import { splitLines, type SessionDriver } from "./session.ts";
 
 /** A thread that comes back to a machine reuses the T3 Code thread it had there, which lacks the messages it got
  * elsewhere. T3 Code cannot add history to an existing thread (its session import only creates threads), so these are
@@ -75,7 +75,7 @@ type Visible = { role: SessionMessage["role"]; body: string; at?: string | null 
 /** Reads a provider's transcript record by record into what T3's session import shows; `end` gives what is left. */
 type Reader = { record(json: unknown): Visible[]; end(): Visible[] };
 
-const readers: Record<string, () => Reader> = {
+const readers: Record<SessionDriver, () => Reader> = {
   claudeAgent: () => ({
     record(json) {
       const r = claudeRecord.safeParse(json).data;
@@ -153,10 +153,9 @@ export async function sessionMessages(
   file: Blob,
   from: number,
   now: string,
-  driver = "claudeAgent",
+  driver: SessionDriver = "claudeAgent",
 ): Promise<SessionMessage[] | undefined> {
-  const reader = readers[driver]?.();
-  if (!reader) throw new HistoryError(`${driver} sessions are not read here`);
+  const reader = readers[driver]();
   const messages: SessionMessage[] = [];
   const keep = (visible: Visible[]) => {
     for (const v of visible) {

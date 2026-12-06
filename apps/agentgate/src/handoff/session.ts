@@ -318,15 +318,9 @@ export const CODEX_PROTOCOL = 17;
 /** T3 Code's provider drivers whose sessions a handoff moves. */
 export const sessionProviders = { claudeAgent: claudeSessions, codex: codexSessions };
 export type SessionDriver = keyof typeof sessionProviders;
+export const SESSION_DRIVERS = Object.keys(sessionProviders) as [SessionDriver, ...SessionDriver[]];
 
-export const isSessionDriver = (driver: string | undefined): driver is SessionDriver =>
-  !!driver && Object.hasOwn(sessionProviders, driver);
-
-/** The session files of a thread on `driver`, or undefined for a driver a handoff cannot move. */
-export const sessionProvider = (driver: string): SessionProvider | undefined =>
-  isSessionDriver(driver) ? sessionProviders[driver] : undefined;
-
-/** Why a thread on a driver that cannot move (see `isSessionDriver`) cannot be handed off. */
+/** Why a thread on a driver that cannot move (not in `sessionProviders`) cannot be handed off. */
 export function unmovable(driver: string | undefined): string {
   if (driver === "antigravity")
     return "Antigravity threads cannot be handed off yet: T3 Code cannot import Antigravity sessions";

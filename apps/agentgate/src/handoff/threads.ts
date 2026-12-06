@@ -14,7 +14,8 @@ import {
 } from "@agentgate/protocol";
 import { getErrorMessage, getUniqueValues, isTruthy, partition } from "hanzio";
 import { lastSeen } from "../sync.ts";
-import { peerCall, transport, type Handoffs } from "./jobs.ts";
+import { defaultHome, peerCall, transport, type Handoffs } from "./jobs.ts";
+import { SESSION_DRIVERS } from "./session.ts";
 import { cancelHandoff, startHandoff } from "./source.ts";
 import { z } from "zod";
 import {
@@ -47,12 +48,9 @@ async function localThreads(h: Handoffs): Promise<ViewThread[]> {
   // The provider instances whose threads a handoff can move: Claude Code's and Codex's.
   const movableIds = () =>
     t3.rpc(async (call) =>
-      (
-        await Promise.all([
-          providerHomes(call, "claudeAgent", h.options.claudeDir),
-          providerHomes(call, "codex", h.options.codexDir),
-        ])
-      ).flatMap((homes) => homes.map(([id]) => id)),
+      (await Promise.all(SESSION_DRIVERS.map((d) => providerHomes(call, d, defaultHome(h.options, d))))).flatMap(
+        (homes) => homes.map(([id]) => id),
+      ),
     );
   // Without the environment id the threads are listed without links rather than not at all.
   const environment = h.cache
