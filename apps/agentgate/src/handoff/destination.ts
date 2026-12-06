@@ -30,6 +30,7 @@ import {
 import { T3Error, TERMINAL, dispatch, projection, providerInstance, t3Client, t3State, type Call } from "./t3.ts";
 import { HistoryError, appendToThread, sessionMessages, t3Database } from "./history.ts";
 import { checkoutKey, fillCheckout, placeEdit, rememberCheckout } from "../checkout-files.ts";
+import { cloneTarget, createT3Project } from "./projects.ts";
 
 /** The steps on the receiving machine (B). `prepare` (find or clone the repository, make the worktree) overlaps with
  * A stopping and packing; after `start`: apply the code (and start setup on the arrived code) → place the session →
@@ -361,10 +362,11 @@ async function doPrepare(h: Handoffs, job: DestJob<"prepare">) {
 /** This node's T3 project for the repository, matched by `owner/repo` of its origin. */
 async function findProject(h: Handoffs, remoteUrl: string) {
   if (!parseRemote(remoteUrl)) return undefined;
-  for (const project of (await t3Client(h.s).shell()).projects) {
-    if (existsSync(project.workspaceRoot) && (await sameRepo(project.workspaceRoot, remoteUrl))) return project;
-  }
-  return undefined;
+  const { projects } = await t3Client(h.s).shell();
+  const same = await Promise.all(
+    projects.map((p) => existsSync(p.workspaceRoot) && sameRepo(p.workspaceRoot, remoteUrl)),
+  );
+  return projects.find((_, i) => same[i]);
 }
 
 /** Whether the checkout at `dir` has `remoteUrl`'s repository as its origin. */
@@ -377,31 +379,15 @@ async function sameRepo(dir: string, remoteUrl: string) {
  * finished is used again; one cut short (a stop, a crash) lives under a temporary name and is replaced. */
 export async function cloneProject(h: Handoffs, remoteUrl: string) {
   const repo = repoName(remoteUrl);
-  mkdirSync(h.options.cloneDir, { recursive: true });
-  let dir = join(h.options.cloneDir, repo);
-  for (let n = 2; existsSync(dir); n++) {
-    if (await sameRepo(dir, remoteUrl)) break;
-    dir = join(h.options.cloneDir, `${repo}-${n}`);
-  }
+  const dir = await cloneTarget(h, repo, (d) => sameRepo(d, remoteUrl));
   if (!existsSync(dir)) {
     const partial = join(h.options.cloneDir, `.${basename(dir)}.cloning`);
     rmSync(partial, { recursive: true, force: true });
     await git(h.options.cloneDir, ["clone", remoteUrl, partial], undefined, { signal: h.signal });
     renameSync(partial, dir);
   }
-
-  const create = {
-    type: "project.create",
-    commandId: crypto.randomUUID(),
-    projectId: crypto.randomUUID(),
-    title: repo,
-    workspaceRoot: dir,
-  };
-  const project = z
-    .object({ id: z.string() })
-    .passthrough()
-    .parse(await t3Client(h.s).rpc((call) => call("projects.mutate", create)));
-  return { projectId: project.id, main: dir, setupCommand: repoSetupCommand(dir) };
+  const projectId = await createT3Project(t3Client(h.s), repo, dir);
+  return { projectId, main: dir, setupCommand: repoSetupCommand(dir) };
 }
 
 /** A new T3 project has no scripts of its own: the setup script of a fresh clone is the one the repository shares in

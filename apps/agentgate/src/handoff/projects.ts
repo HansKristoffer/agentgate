@@ -29,13 +29,37 @@ const SETUP = defineLocal("t3:setupScripts", z.literal(true));
 
 /** T3 projects on this node, with the GitHub `owner/repo` and origin URL of those whose checkout has one. */
 async function t3Projects(t3: T3) {
-  const out: { repo?: string; origin?: string; project: Awaited<ReturnType<T3["shell"]>>["projects"][number] }[] = [];
-  for (const project of (await t3.shell()).projects) {
-    const origin = await originOf(project.workspaceRoot);
-    const repo = github(origin) ? parseRemote(origin) : undefined;
-    out.push(repo && projectIdSchema.safeParse(repo).success ? { repo, origin, project } : { project });
+  const { projects } = await t3.shell();
+  return Promise.all(
+    projects.map(async (project): Promise<{ repo?: string; origin?: string; project: typeof project }> => {
+      const origin = await originOf(project.workspaceRoot);
+      const repo = github(origin) ? parseRemote(origin) : undefined;
+      return repo && projectIdSchema.safeParse(repo).success ? { repo, origin, project } : { project };
+    }),
+  );
+}
+
+/** Make the checkout at `workspaceRoot` a T3 project; its id. */
+export async function createT3Project(t3: T3, title: string, workspaceRoot: string) {
+  const command = {
+    type: "project.create",
+    commandId: crypto.randomUUID(),
+    projectId: crypto.randomUUID(),
+    title,
+    workspaceRoot,
+  };
+  const project = await t3.rpc((call) => call("projects.mutate", command));
+  return z.object({ id: z.string() }).passthrough().parse(project).id;
+}
+
+/** A folder in the clone folder for a clone of `name`: `name`, else `name-2`, `name-3`…, the first that is free or that
+ * `reuse` accepts. */
+export async function cloneTarget(h: Handoffs, name: string, reuse?: (dir: string) => Promise<boolean>) {
+  mkdirSync(h.options.cloneDir, { recursive: true });
+  for (let n = 1; ; n++) {
+    const dir = join(h.options.cloneDir, n === 1 ? name : `${name}-${n}`);
+    if (!existsSync(dir) || (await reuse?.(dir))) return dir;
   }
-  return out;
 }
 
 // ponytail: an SSH host alias (git@github-work:…) is not recognised; match on `gh` hosts if anyone uses one.
@@ -114,23 +138,12 @@ export async function syncT3Projects(h: Handoffs) {
       // The project T3 Code keeps for a clone this node started: without a checkout yet, it is running or failed.
       const started = clones[key] && all.find((a) => a.project.workspaceRoot === clones[key]);
       if (path) {
-        await t3.rpc((call) =>
-          call("projects.mutate", {
-            type: "project.create",
-            commandId: crypto.randomUUID(),
-            projectId: crypto.randomUUID(),
-            title: p.t3Title,
-            workspaceRoot: path,
-          }),
-        );
+        await createT3Project(t3, p.t3Title, path);
         remember(p.id);
       } else if (started) {
         if (started.repo) remember(p.id);
       } else if (!denied) {
-        const name = p.id.split("/")[1]!;
-        mkdirSync(h.options.cloneDir, { recursive: true });
-        let dir = join(h.options.cloneDir, name);
-        for (let n = 2; existsSync(dir); n++) dir = join(h.options.cloneDir, `${name}-${n}`);
+        const dir = await cloneTarget(h, p.id.split("/")[1]!);
         // T3 registers the project at once and clones in the background, showing progress in its sidebar.
         await t3.rpc((call) =>
           call("projectClone.start", {
