@@ -291,8 +291,7 @@ test("a corrupt rotated-token row does not fail the merge of a credential", () =
   s.close();
 });
 
-test("a change answer from an older or newer daemon parses", () => {
-  expect(changesSchema.parse({ token: "1.0" })).toEqual({ token: "1.0" });
+test("a change answer from a newer daemon parses", () => {
   const newer = { token: "2.0", versions: { status: 1, someday: 3 } };
   expect(changesSchema.parse(newer)).toEqual(newer);
 });

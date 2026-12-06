@@ -282,7 +282,7 @@ export function Accounts({ data, connection, perform, local, desktop }: ViewProp
                     <AccountQuota
                       account={a}
                       refreshing={pending.has(`quota:${a.account.id}`)}
-                      onRefresh={data.daemon?.providers[provider].quota ? () => refreshUsage(a.account.id) : undefined}
+                      onRefresh={data.daemon.providers[provider].quota ? () => refreshUsage(a.account.id) : undefined}
                     />
                     {localLoginFor(a) && claudeCodeSignIn}
                     {needsLogin(a) && (
@@ -310,7 +310,7 @@ export function Accounts({ data, connection, perform, local, desktop }: ViewProp
                       items={[
                         { label: "Edit", onAction: () => setEdit(a) },
                         // Verify, model discovery, login refresh, backoff reset and probes live in `agentgate accounts`.
-                        !!data.daemon?.providers[provider].quota && {
+                        !!data.daemon.providers[provider].quota && {
                           label: "Refresh usage",
                           onAction: () => refreshUsage(a.account.id),
                         },

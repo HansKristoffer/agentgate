@@ -183,7 +183,7 @@ export const run: Run = async (cmd, [sub], opts) => {
         );
       }
       console.log(`\ndaemon: ${up ? `running at ${LOCAL_URL}` : "not running (agentgate service start)"}`);
-      const lag = daemonStatus?.daemon?.lag;
+      const lag = daemonStatus?.daemon.lag;
       if (lag) console.log(`Event loop: worst ${lag.worstMs} ms, p99 ${lag.p99Ms} ms in the last minute`);
       return;
     }

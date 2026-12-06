@@ -1,7 +1,6 @@
 /// <reference types="bun" />
 // The app's tsconfig loads only the browser's types; this test runs under Bun.
 import { describe, expect, test } from "bun:test";
-import { TOPICS } from "@agentgate/protocol";
 import { moved } from "./useChanges.ts";
 import { reuse } from "./useDaemon.ts";
 
@@ -63,11 +62,6 @@ describe("reuse", () => {
 });
 
 describe("moved", () => {
-  test("a daemon without versions moves every topic", () => {
-    expect(moved(undefined, undefined)).toEqual([...TOPICS]);
-    expect(moved({ status: 1 }, undefined)).toEqual([...TOPICS]);
-  });
-
   test("only the topics whose counter changed move, and unknown topics are ignored", () => {
     const before = { status: 1, desktop: 1, threads: 1, activity: 1, someday: 1 };
     expect(moved(before, { ...before, threads: 2, someday: 2 })).toEqual(["threads"]);

@@ -11,3 +11,4 @@ import type { SkillOps } from "./control-skills.ts";
  * `controlOp` checks the ones named here against these types. Each family keeps its entries in its own file.
  */
 export interface ControlOps extends AccountOps, ServerOps, NodeOps, SkillOps, ProjectOps, EnvOps {}
+export type { ServerTuning } from "./control-servers.ts";

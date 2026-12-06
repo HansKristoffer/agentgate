@@ -1,7 +1,7 @@
 import { z } from "zod";
 
 /** One point of a machine's last hour, as the app's charts plot it. */
-export const healthPointSchema = z.object({
+const healthPointSchema = z.object({
   t: z.number(),
   cpu: z.number(),
   load_per_cpu: z.number(),

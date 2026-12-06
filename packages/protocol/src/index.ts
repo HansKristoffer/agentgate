@@ -137,9 +137,8 @@ export type Topic = (typeof TOPICS)[number];
 /** GET /api/changes: answers once the token differs from `after`, or after `wait` seconds (at most 25). */
 export const changesSchema = z.object({
   token: z.string(),
-  // Each topic's counter. Absent from older daemons: treat every topic as changed. A newer daemon may send topics
-  // this build does not know; keep them, ignore them.
-  versions: z.record(z.string(), z.number()).optional(),
+  // Each topic's counter. A newer daemon may send topics this build does not know; keep them, ignore them.
+  versions: z.record(z.string(), z.number()),
 });
 export const nodeSchema = z.object({
   id: z.string(),
@@ -191,35 +190,20 @@ export const settingsSchema = z.object({
   /** A thread that comes back to a machine gets the messages it had elsewhere written into T3 Code's own database. */
   t3HandoffHistory: z.boolean().default(true),
 });
-/** Remove defaults before making patches optional: omission must never reset a field. */
-export const accountPatchSchema = z
-  .object({
-    label: accountSchema.shape.label.optional(),
-    enabled: accountSchema.shape.enabled.removeDefault().optional(),
-    priority: accountSchema.shape.priority.removeDefault().optional(),
-    pinned: accountSchema.shape.pinned,
-    policy: accountSchema.shape.policy,
-  })
-  .strict();
-export const settingsPatchSchema = z
-  .object({
-    threshold: settingsSchema.shape.threshold.removeDefault().optional(),
-    whenExhausted: settingsSchema.shape.whenExhausted.removeDefault().optional(),
-    retryLimit: settingsSchema.shape.retryLimit.removeDefault().optional(),
-    logRetention: settingsSchema.shape.logRetention.removeDefault().optional(),
-    logRetentionBytes: settingsSchema.shape.logRetentionBytes.removeDefault().optional(),
-    strategy: settingsSchema.shape.strategy.removeDefault().optional(),
-    sessionAffinity: settingsSchema.shape.sessionAffinity.removeDefault().optional(),
-    affinityTtlMs: settingsSchema.shape.affinityTtlMs.removeDefault().optional(),
-    maxAccounts: settingsSchema.shape.maxAccounts.removeDefault().optional(),
-    bootstrapTimeoutMs: settingsSchema.shape.bootstrapTimeoutMs.removeDefault().optional(),
-    aliases: settingsSchema.shape.aliases.removeDefault().optional(),
-    codexQuotaPolling: settingsSchema.shape.codexQuotaPolling.removeDefault().optional(),
-    t3ProjectSync: settingsSchema.shape.t3ProjectSync.removeDefault().optional(),
-    t3HandoffHistory: settingsSchema.shape.t3HandoffHistory.removeDefault().optional(),
-  })
-  .strict();
-export type Account = z.infer<typeof accountSchema>;
+/** Every field of `schema` optional, with its default removed: omission must never reset a field. */
+function patchOf<T extends z.ZodRawShape>(schema: z.ZodObject<T>) {
+  const shape = Object.fromEntries(
+    Object.entries(schema.shape).map(([key, field]) => [
+      key,
+      z.optional(field instanceof z.ZodDefault ? field.unwrap() : field),
+    ]),
+  ) as { [K in keyof T]: z.ZodOptional<T[K] extends z.ZodDefault<infer Inner> ? Inner : T[K]> };
+  return z.object(shape).strict();
+}
+export const accountPatchSchema = patchOf(
+  accountSchema.pick({ label: true, enabled: true, priority: true, pinned: true, policy: true }),
+);
+export const settingsPatchSchema = patchOf(settingsSchema);
 export type Project = z.infer<typeof projectSchema>;
 export type Settings = z.infer<typeof settingsSchema>;
 /** Saved settings plus the revision produced by the same transaction. */
@@ -264,8 +248,8 @@ export const accountStatusSchema = z.object({
   waitingFor: z.string().optional(),
   expiresAt: z.number().optional(),
   refreshError: z.string().optional(),
-  /** Absent from older daemons, and a kind this version does not know reads as absent too. Read it through
-   * `accountState` (attention.ts), which falls back to the flags above. */
+  /** A kind this version does not know, from a newer daemon, reads as absent. Read it through `accountState`
+   * (attention.ts), which falls back to the flags above. */
   state: accountStateSchema.optional().catch(undefined),
 });
 export type AccountStatus = z.infer<typeof accountStatusSchema>;
@@ -377,7 +361,7 @@ export type SharedLogin = z.infer<typeof sharedLoginSchema>;
 /** A shell variable's name: what POSIX shells accept, which every machine exports. */
 export const SHELL_VAR_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 /** Shell variables shared with every machine (names only), and how this node's shells read them. */
-export const shellVarsSchema = z.object({
+const shellVarsSchema = z.object({
   vars: z.array(z.object({ name: z.string(), from: z.string(), updatedAt: z.number() })),
   setup: z.object({
     /** The file of `export` lines this node keeps up to date. */
@@ -508,13 +492,13 @@ export const statusSchema = z.object({
   /** Skill links this node skipped because something else already uses the name. */
   skillConflicts: z.array(z.string()),
   /** Clashes the user settled by keeping what was there; Agentgate's copy isn't linked at these paths. */
-  skillKept: z.array(z.string()).default([]),
+  skillKept: z.array(z.string()),
   /** Where this node keeps the global AGENTS.md; edits saved there sync to every machine. Absent on older daemons. */
   agentsMdPath: z.string().optional(),
-  skillRepos: z.array(skillRepoSummarySchema).default([]),
+  skillRepos: z.array(skillRepoSummarySchema),
   skillHealth: skillHealthSchema,
   /** Why a project's env files are not syncing from this node, by project id (checkout-files.ts). */
-  fileErrors: z.record(z.string(), z.string()).default({}),
+  fileErrors: z.record(z.string(), z.string()),
   /** Local checkouts that receive project skills on this node, with the skills the repository itself contains. */
   checkouts: z.array(
     z.object({ path: z.string(), project: z.string(), skills: z.array(z.string()), mirror: z.boolean() }),
@@ -532,18 +516,16 @@ export const statusSchema = z.object({
   relay: relayStatusSchema.optional(),
   unknownQuota: z.record(z.string(), z.string().optional()),
   settings: settingsSchema,
-  settingsRevision: z.string().optional(),
-  daemon: z
-    .object({
-      version: z.string(),
-      build: z.string(),
-      providers: z.object({ claude: capabilitiesSchema, codex: capabilitiesSchema, cursor: capabilitiesSchema }),
-      /** How late the daemon's event loop ran over the last minute (lag.ts). An older daemon leaves it out. */
-      lag: z.object({ worstMs: z.number(), p99Ms: z.number() }).optional(),
-    })
-    .optional(),
+  settingsRevision: z.string(),
+  daemon: z.object({
+    version: z.string(),
+    build: z.string(),
+    providers: z.object({ claude: capabilitiesSchema, codex: capabilitiesSchema, cursor: capabilitiesSchema }),
+    /** How late the daemon's event loop ran over the last minute (lag.ts). Absent when no probe runs. */
+    lag: z.object({ worstMs: z.number(), p99Ms: z.number() }).optional(),
+  }),
   /** GitHub and Infisical CLI logins shared with every machine, and whether this one is signed in. No tokens. */
-  logins: z.array(sharedLoginSchema).default([]),
+  logins: z.array(sharedLoginSchema),
   /** Absent on daemons from before shell variables. */
   shellVars: shellVarsSchema.optional(),
 });

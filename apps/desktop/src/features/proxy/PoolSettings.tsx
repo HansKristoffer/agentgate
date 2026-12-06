@@ -263,28 +263,20 @@ export function Diagnostics({ data, connection, perform }: Pick<ViewProps, "data
           </>
         )}
       </Disclosure>
-      <Disclosure
-        summary="Daemon capabilities"
-        detail={
-          daemon
-            ? `v${daemon.version} · ${daemon.build} · ${data.node}`
-            : "This daemon does not advertise optional capabilities"
-        }
-      >
-        {daemon &&
-          typedKeys(daemon.providers).map((provider) => (
-            <div className="item" key={provider}>
-              <ProviderIcon provider={provider} />
-              <strong className="grow">{providerName(provider)}</strong>
-              <div className="row wrap">
-                {Object.entries(daemon.providers[provider]).map(([name, supported]) => (
-                  <Badge key={name} good={supported}>
-                    {supported ? name : `${name} unsupported`}
-                  </Badge>
-                ))}
-              </div>
+      <Disclosure summary="Daemon capabilities" detail={`v${daemon.version} · ${daemon.build} · ${data.node}`}>
+        {typedKeys(daemon.providers).map((provider) => (
+          <div className="item" key={provider}>
+            <ProviderIcon provider={provider} />
+            <strong className="grow">{providerName(provider)}</strong>
+            <div className="row wrap">
+              {Object.entries(daemon.providers[provider]).map(([name, supported]) => (
+                <Badge key={name} good={supported}>
+                  {supported ? name : `${name} unsupported`}
+                </Badge>
+              ))}
             </div>
-          ))}
+          </div>
+        ))}
       </Disclosure>
     </Panel>
   );

@@ -5,7 +5,7 @@ export const providerSchema = z.enum(["claude", "codex", "cursor"]);
 export type Provider = z.infer<typeof providerSchema>;
 /** Who used tokens: a pool provider, or Antigravity, whose usage agentgate only reads from its conversations. */
 export const tokenProviderSchema = z.enum([...providerSchema.options, "antigravity"]);
-export type TokenProvider = z.infer<typeof tokenProviderSchema>;
+type TokenProvider = z.infer<typeof tokenProviderSchema>;
 
 export const modelIdSchema = z
   .string()

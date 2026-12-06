@@ -7,7 +7,7 @@ import {
   slugify,
   type ProjectChange,
 } from "@agentgate/protocol";
-import type { ControlOps } from "@agentgate/protocol/control";
+import type { ServerTuning } from "@agentgate/protocol/control";
 import { getUniqueValues } from "hanzio";
 import { z } from "zod";
 import type { Ctx } from "../daemon.ts";
@@ -221,8 +221,6 @@ export function renameInstance(s: Store, from: string, to: string) {
     forgetServer(s, from);
   });
 }
-
-type ServerTuning = ControlOps["mcp test"]["result"]["tuning"];
 
 const tuningOf = (inst: McpInstance): ServerTuning => {
   const { id, tools, instructions, maxResultChars, toolOptions } = sent<Data<"mcp">>(inst);

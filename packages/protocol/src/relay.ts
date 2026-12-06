@@ -86,7 +86,6 @@ export const errorResponse = z.object({
   resetRequired: z.boolean().optional(),
   generation: relayGeneration.optional(),
 });
-export type RelayError = z.infer<typeof errorResponse>;
 
 /** Page invariants every client checks before committing a cursor. */
 export function checkPage(page: ChangesResponse, since: number): string | undefined {
