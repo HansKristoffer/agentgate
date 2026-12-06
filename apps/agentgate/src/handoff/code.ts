@@ -26,7 +26,7 @@ const GIT_TIMEOUT = 10 * 60_000;
  * bundle). Never pass it to a step that rewrites the checkout, such as `restore` or `stash`. */
 type RunOptions = { input?: string; signal?: AbortSignal };
 
-export function run(cwd: string, args: string[], env: Record<string, string> = {}, opts: RunOptions = {}) {
+function run(cwd: string, args: string[], env: Record<string, string> = {}, opts: RunOptions = {}) {
   return runProcess(["git", ...args], {
     cwd,
     input: opts.input,
