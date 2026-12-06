@@ -238,7 +238,7 @@ const RETIRED = [
     (table) => `drop table if exists ${table}`,
   ),
   `delete from records where kind in (${RETIRED_KINDS.map((k) => `'${k}'`).join(", ")})`,
-  "delete from local where key = 'factoryFolder' or key like 'factory:%'",
+  "delete from local where key in ('factoryFolder', 'tokens:antigravityPublished') or key like 'factory:%'",
 ];
 
 /** The nodes whose daemon does not advertise `protocol` yet, the gate before writing a field or record kind they would

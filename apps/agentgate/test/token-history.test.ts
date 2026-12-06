@@ -116,7 +116,7 @@ test("a Codex rollout that logs only its running total counts each request's sha
 test("each machine's totals reach the others, and Cursor's account-wide history counts once", () => {
   const a = node("a"),
     b = node("b");
-  for (const s of [a, b]) for (const id of ["a", "b"]) s.put("node", id, { id, protocol: 3 });
+  for (const s of [a, b]) for (const id of ["a", "b"]) s.put("node", id, { id, protocol: 12 });
   const hour = Date.UTC(2026, 9, 1, 10);
   a.db.run("insert into token_usage values (?, 'claude', 'opus', 1, 0, 0, 0)", [hour]);
   b.db.run("insert into token_usage values (?, 'claude', 'opus', 10, 0, 0, 0)", [hour + HOUR]);
@@ -126,12 +126,6 @@ test("each machine's totals reach the others, and Cursor's account-wide history 
   const sync = (from: Store, to: Store) => {
     for (const r of from.changePage(0).records) to.merge(r);
   };
-
-  // A node on the previous version would stall on the new record kind.
-  b.put("node", "c", { id: "c", protocol: 2 });
-  publishTokens(b);
-  expect(b.list("tokens")).toEqual([]);
-  b.del("node", "c");
 
   publishTokens(a);
   publishTokens(b);
@@ -160,7 +154,7 @@ test("each machine's totals reach the others, and Cursor's account-wide history 
 const paired = (...names: string[]) =>
   names.map((name) => {
     const s = node(name);
-    for (const id of names) s.put("node", id, { id, protocol: 3 });
+    for (const id of names) s.put("node", id, { id, protocol: 12 });
     return s;
   });
 const syncSince = (from: Store, to: Store, since: number) => {
@@ -255,7 +249,7 @@ test("a year of every machine's history reads in under 25 ms", () => {
 test("token history is reused for a minute, unless another machine's totals arrive", () => {
   const a = node("a"),
     b = node("b");
-  for (const s of [a, b]) for (const id of ["a", "b"]) s.put("node", id, { id, protocol: 3 });
+  for (const s of [a, b]) for (const id of ["a", "b"]) s.put("node", id, { id, protocol: 12 });
   const hour = Date.UTC(2026, 9, 1, 10),
     start = a.now();
   a.db.run("insert into token_usage values (?, 'claude', 'opus', 1, 0, 0, 0)", [hour]);
@@ -305,13 +299,13 @@ const conversation = (path: string, calls: { h: number; model: string; input: nu
   db.close();
 };
 
-test("Antigravity's usage comes from its conversations, a rewind replaces it, and it syncs once every node knows it", async () => {
+test("Antigravity's usage comes from its conversations, a rewind replaces it, and it syncs", async () => {
   const a = node("a"),
     b = node("b"),
     app = join(temp, "agy-app"),
     cli = join(temp, "agy-cli"),
     file = join(cli, "conversations", "c1.db");
-  for (const s of [a, b]) for (const id of ["a", "b"]) s.put("node", id, { id, protocol: 11 });
+  for (const s of [a, b]) for (const id of ["a", "b"]) s.put("node", id, { id, protocol: 12 });
   conversation(join(app, "conversations", "c0.db"), [{ h: 8, model: "gemini-3-pro", input: 1, output: 1 }]);
   conversation(file, [
     { h: 9, model: "gemini-3-pro", input: 10, output: 5 },
@@ -335,11 +329,6 @@ test("Antigravity's usage comes from its conversations, a rewind replaces it, an
     { provider: "antigravity", model: "gemini-3-pro", input: 11, output: 6, cacheRead: 200, cacheWrite: 0 },
   ]);
 
-  // A node on a version that would reject the rows gets none; once every node knows them, the history goes out.
-  publishTokens(a);
-  for (const r of a.changePage(0).records) b.merge(r);
-  expect(usage(b)).toEqual([]);
-  for (const s of [a, b]) for (const id of ["a", "b"]) s.put("node", id, { id, protocol: 12 });
   publishTokens(a);
   for (const r of a.changePage(0).records) b.merge(r);
   expect(usage(b)).toEqual(usage(a));

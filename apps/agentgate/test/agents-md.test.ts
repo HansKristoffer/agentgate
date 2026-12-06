@@ -13,7 +13,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { agentsMd, setAgentsMd, AGENTS_MD_PROTOCOL } from "../src/agents-md.ts";
+import { agentsMd, setAgentsMd } from "../src/agents-md.ts";
 import { revision } from "../src/configuration.ts";
 import { antigravityMcp } from "../src/setup.ts";
 import { globalSkillDirs } from "../src/skill-links.ts";
@@ -95,22 +95,6 @@ test("a save in an editor goes to the store, and a newer text from another machi
   links.sync();
   expect(readFileSync(file, "utf8")).toBe("From the laptop.\n");
   expect(agentsMd(s)).toBe("From the laptop.\n");
-});
-
-test("an edit is not shared while an older machine would drop it, and is kept on disk until it can be", () => {
-  const { s, links, file } = setup();
-  links.sync();
-  s.put("node", "old", { id: "old", protocol: AGENTS_MD_PROTOCOL - 1 });
-  writeFileSync(file, "Mine.\n");
-  links.sync();
-  expect(agentsMd(s)).toBe("");
-  expect(readFileSync(file, "utf8")).toBe("Mine.\n");
-  expect(links.health().errors).toEqual([{ path: file, message: expect.stringContaining("Update agentgate on old") }]);
-
-  s.put("node", "old", { id: "old", protocol: AGENTS_MD_PROTOCOL });
-  links.sync();
-  expect(agentsMd(s)).toBe("Mine.\n");
-  expect(links.health().errors).toEqual([]);
 });
 
 test("a CLAUDE.md the user wrote is a clash, never replaced until they choose Agentgate's", () => {

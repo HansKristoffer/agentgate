@@ -37,7 +37,7 @@ function upstream(name: string) {
 function store() {
   const s = new Store(":memory:");
   s.setLocal("node", "mac");
-  s.put("node", "mac", { id: "mac", protocol: 2 });
+  s.put("node", "mac", { id: "mac", protocol: 12 });
   cleanup.push(() => s.close());
   return s;
 }
@@ -179,15 +179,13 @@ test("an endpoint uses this node's relay, and the service key goes to no other r
   expect(serviceKeyFor(s, "https://relay.self-hosted.example")).toBe("deploy-secret");
 });
 
-test("enabling waits for every node's version; status and backups never show endpoint keys", async () => {
+test("an always-on machine serves by default; status and backups never show endpoint keys", async () => {
   const s = store();
   saveProject(s, "@grok", {});
-  s.put("node", "old", { id: "old" });
-  expect(() => enableRemote(s, "@grok")).toThrow("Update agentgate on old");
-  s.put("node", "old", { id: "old", protocol: 2, alwaysOn: true });
+  s.put("node", "nas", { id: "nas", protocol: 12, alwaysOn: true });
   const { url, secret } = enableRemote(s, "@grok");
   expect(url).toMatch(/\/mcp\/[A-Za-z0-9_-]{22}$/);
-  expect(s.get("project", "@grok")!.remote!.servedBy).toBe("old"); // always-on nodes serve by default
+  expect(s.get("project", "@grok")!.remote!.servedBy).toBe("nas"); // always-on nodes serve by default
   expect(() => enableRemote(s, "o/r")).toThrow("virtual");
 
   const ctx = makeCtx(s),
@@ -209,7 +207,7 @@ test("enabling waits for every node's version; status and backups never show end
   expect(status).not.toContain(s.get("project", "@grok")!.remote!.token);
   expect(JSON.parse(status).projects.find((p: { id: string }) => p.id === "@grok").remote).toMatchObject({
     enabled: true,
-    servedBy: "old",
+    servedBy: "nas",
     url,
   });
   expect((await get("/api/projects/remote?id=@grok", "tailnet")).status).toBe(403);
@@ -217,7 +215,7 @@ test("enabling waits for every node's version; status and backups never show end
   expect(JSON.stringify(exportBackup(s, false))).not.toContain(secret);
 
   // Unpairing the serving machine gives a new URL served here.
-  const [moved] = regenerateAfterUnpair(s, "old");
+  const [moved] = regenerateAfterUnpair(s, "nas");
   expect(moved!.url).not.toBe(url);
   expect(s.get("project", "@grok")!.remote!.servedBy).toBe("mac");
   expect(JSON.parse(s.local("remote:delete")!)).toHaveLength(1);

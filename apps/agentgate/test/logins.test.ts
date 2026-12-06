@@ -32,7 +32,7 @@ afterAll(() => {
 const node = (name: string) => {
   const s = new Store(":memory:");
   s.setLocal("node", name);
-  for (const id of ["a", "b"]) s.put("node", id, { id, protocol: 4 });
+  for (const id of ["a", "b"]) s.put("node", id, { id, protocol: 12 });
   return s;
 };
 const sync = (from: Store, to: Store) => {
@@ -142,8 +142,8 @@ test("a machine without gh or Infisical shares nothing", async () => {
   expect(await shareLogins(a)).toEqual([
     { id: "github", skipped: "gh is not logged in to github.com (gh auth login)" },
     { id: "infisical", skipped: "the Infisical CLI is not logged in" },
-    { id: "opencode", skipped: "update agentgate on a, b first" },
-    { id: "antigravity", skipped: "update agentgate on a, b first" },
+    { id: "opencode", skipped: "OpenCode is not installed" },
+    { id: "antigravity", skipped: "the Antigravity CLI is not logged in (run agy and sign in)" },
     { id: "vercel", skipped: "update agentgate on a, b first" },
     { id: "gcloud", skipped: "update agentgate on a, b first" },
   ]);
@@ -599,13 +599,6 @@ test("a machine without gh reports it and signs in once gh is installed", async 
   expect(listLogins(b)[0]).toMatchObject({ signedIn: true, error: undefined });
 });
 
-test("sharing waits until every machine understands shared logins", async () => {
-  const a = node("a");
-  a.put("node", "old", { id: "old", protocol: 3 });
-  on(join(temp, "e")).token = "gho_x";
-  await expect(shareLogins(a)).rejects.toThrow("Update agentgate on old first");
-});
-
 test("an Infisical machine identity is checked, written on every machine, and removed everywhere when forgotten", async () => {
   const a = node("a"),
     b = node("b"),
@@ -621,8 +614,6 @@ test("an Infisical machine identity is checked, written on every machine, and re
   }) as unknown as typeof fetch;
   try {
     on(homeA);
-    await expect(setInfisicalIdentity(a, identity)).rejects.toThrow("Update agentgate on a, b first");
-    for (const s of [a, b]) for (const id of ["a", "b"]) s.put("node", id, { id, protocol: 5 });
     await expect(setInfisicalIdentity(a, { ...identity, clientSecret: "wrong" })).rejects.toThrow("did not accept");
     expect(a.list("login")).toEqual([]);
 

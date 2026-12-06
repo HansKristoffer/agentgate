@@ -22,7 +22,7 @@ import { sessionLines } from "./history.ts";
 import { CODEX_PROTOCOL, isSessionDriver, realPath, sessionProvider, unmovable } from "./session.ts";
 import { ACTIVE, T3Error, dispatch, projection, providerInstance, t3Client } from "./t3.ts";
 import { QUEUED_MAX, peerStatusSchema, send as sendMessage, type Manifest } from "./destination.ts";
-import { FILES_PROTOCOL, localEdits, managedFiles } from "../checkout-files.ts";
+import { localEdits, managedFiles } from "../checkout-files.ts";
 import { canonicalProject, parseRemote } from "../mcp/gateway.ts";
 import { handoffTimingSchema, type HandoffCancel } from "@agentgate/protocol";
 import { nodesBelow } from "../store.ts";
@@ -432,12 +432,6 @@ async function carriedFiles(h: Handoffs, job: SourceJob<"package">): Promise<str
     const repo = parseRemote(st.remoteUrl);
     const listed = repo ? (h.s.get("project", canonicalProject(h.s, repo))?.fileList ?? []) : [];
     const paths = await localEdits(root, st.cwd, listed);
-    if (paths.length && nodesBelow(h.s, FILES_PROTOCOL).includes(job.target)) {
-      st.warnings.push(
-        `Your changes to ${paths.join(", ")} stayed on ${h.s.nodeId}: update agentgate on ${job.target} to carry them`,
-      );
-      return [];
-    }
     return paths;
   } catch (e) {
     st.warnings.push(`Changes to gitignored files stayed on ${h.s.nodeId}: ${getErrorMessage(e)}`);

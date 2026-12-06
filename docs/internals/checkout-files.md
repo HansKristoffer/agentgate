@@ -14,8 +14,7 @@ Change both programs or neither. The fixture stores in `test/checkout-files.test
 ## Decisions
 
 - The store travels on the `project` record (`files`), not a record kind of its own, so older nodes keep syncing
-  ([overview](overview.md#versions-and-old-nodes)). Older daemons drop the field when they save a project, so no node
-  writes it until every node reports node protocol 6.
+  ([overview](overview.md#versions-and-old-nodes)).
 - Projects are GitHub `owner/repo`, so only `github.com/<owner>/<repo>` stores sync. Other hosts and `local/` stores stay
   on their machine.
 - Agentgate never runs buncargo for store sync: it works per machine, and buncargo exists only inside a repository, at

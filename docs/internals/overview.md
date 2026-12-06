@@ -75,8 +75,8 @@ Nodes upgrade independently, so a new field or kind must not break a node on the
 - Old nodes drop fields they do not know when they edit a record, and when they merge one, so they also
   pass the stripped copy on to other nodes. If losing a field matters, gate
   the feature: each daemon writes `protocol: NODE_PROTOCOL` into its own `node` record
-  (`daemon.ts`), and the feature refuses to enable until every node has it (`enableRemote` in
-  `remote.ts` is the example).
+  (`daemon.ts`), and the feature refuses to enable until every node has it (`setSetupScript` in
+  `t3-scripts.ts` is the example). Once every supported node has a protocol, its gate goes.
 - `SYNC_PROTOCOL` (`sync.ts`) rejects incompatible Tailscale peers, `API_VERSION`
   (`packages/protocol`) incompatible app and daemon pairs, and `RELAY_PROTOCOL` incompatible relay
   payloads. The sync version also travels inside the encrypted relay payload, so older nodes skip

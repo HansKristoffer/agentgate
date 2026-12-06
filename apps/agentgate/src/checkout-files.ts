@@ -19,7 +19,7 @@ import { z } from "zod";
 import { worktrees } from "./handoff/code.ts";
 import { defineLocal } from "./local-state.ts";
 import { canonicalProject } from "./mcp/gateway.ts";
-import { CONFIG_DIR, DEV, nodesBelow, sqliteDetail, timerSync, type Store, type Stored } from "./store.ts";
+import { CONFIG_DIR, DEV, sqliteDetail, timerSync, type Store, type Stored } from "./store.ts";
 import { atomicWrite } from "./files.ts";
 import { runProcess, sha256Hex } from "./runtime.ts";
 import { checkoutTrees, registeredCheckouts } from "./skill-links.ts";
@@ -30,8 +30,6 @@ import { checkoutTrees, registeredCheckouts } from "./skill-links.ts";
 
 /** A checkout's dev daemon keeps its own store under its own HOME, which buncargo then runs with. */
 export const FILES_ROOT = join(DEV ? join(CONFIG_DIR, "home") : homedir(), ".buncargo", "files");
-/** The node protocol that keeps `files` and `fileList` on project records (see NODE_PROTOCOL in remote.ts). */
-export const FILES_PROTOCOL = 6;
 const KEY = /^[a-z0-9.-]+(\/[a-z0-9._-]+)+$/;
 const LOCK_STALE = 30_000;
 /** The most one env file may hold, as `files add` and `files set` refuse more. */
@@ -217,8 +215,8 @@ function mergeFiles(a: readonly CheckoutFile[], b: readonly CheckoutFile[]): Che
   return sortBy([...out.values()], "path");
 }
 
-/** Whether a project record, where the files make it largest, still fits one relay entry of the 1 MiB older relays and
- * daemons take, so the files reach every machine. */
+/** Whether a project record, where the files make it largest, still fits one relay entry of the 1 MiB older relays
+ * take, so the files reach every machine. */
 function fitsRelay(s: Store, project: Stored<z.input<typeof projectSchema>>) {
   const record = {
     kind: "project",
@@ -233,32 +231,12 @@ function fitsRelay(s: Store, project: Stored<z.input<typeof projectSchema>>) {
   return Buffer.byteLength(JSON.stringify({ protocol: 999, record })) + NONCE_AND_TAG <= RELAY_LIMITS.legacyBlobBytes;
 }
 
-/** Why `files` and `fileList` cannot be written yet: a node whose daemon would drop them when it saves a project.
- * FILES_PROTOCOL arrived in 0.20.0, so nodes on 0.20.0 or later keep them. */
-function oldNodesError(s: Store) {
-  const old = nodesBelow(s, FILES_PROTOCOL);
-  return old.length
-    ? `Update agentgate on ${old.join(", ")} to 0.20.0 or later: older versions drop env files when they save a project, so none are saved until then`
-    : undefined;
-}
-
 // Shown in `/status` as `fileErrors`.
 const errorsLocal = defineLocal("checkoutFiles:errors", z.record(z.string(), z.string()), { topic: "status" });
-const storedErrors = (s: Store) => errorsLocal.get(s) ?? {};
-/** Why each project's env files are not syncing. An old node blocks every project with files, whether or not a pass
- * has had something to send since. */
-export function filesErrors(s: Store): Record<string, string> {
-  const errors = storedErrors(s);
-  const old = oldNodesError(s);
-  if (old) {
-    for (const p of s.list("project")) {
-      if (p.files?.length || p.fileList?.length) errors[p.id] ??= old;
-    }
-  }
-  return errors;
-}
+/** Why each project's env files are not syncing. */
+export const filesErrors = (s: Store): Record<string, string> => errorsLocal.get(s) ?? {};
 function report(s: Store, project: string, message: string | undefined) {
-  const errors = storedErrors(s);
+  const errors = filesErrors(s);
   if (errors[project] === message) return;
   if (message) {
     errors[project] = message;
@@ -339,8 +317,7 @@ export function reconcile(s: Store, root: string, key: string): boolean {
   let error: string | undefined;
   if (merged.length && !same(merged, remote)) {
     const next = { ...(record ?? projectSchema.parse({ id: project })), files: merged };
-    error = oldNodesError(s);
-    if (!error && !fitsRelay(s, next)) {
+    if (!fitsRelay(s, next)) {
       error = "the files are larger than one synced record can carry (about 700 KiB in all); they stay on this machine";
     }
     if (!error) dbWrite(s, `saving ${project}'s project record`, () => s.put("project", project, next));
@@ -613,8 +590,6 @@ export async function checkoutProject(s: Store, top: string) {
 /** Save files from a checkout into the store (now, as a deliberate save) and keep them on the project's file list. */
 export async function addFiles(s: Store, root: string, top: string, paths: string[]) {
   const { key, project } = await checkoutProject(s, top);
-  const old = oldNodesError(s);
-  if (old) throw new Error(old);
 
   const put = paths.map((path) => {
     if (!safePath(path)) throw new Error(`${path} is not a plain path inside the checkout`);
@@ -729,8 +704,6 @@ export async function setFileContent(
   if (expected !== undefined && expected !== (f?.sha256 ?? sha256Hex(""))) {
     throw new Error(`${path} changed since you opened it; open it again to see the new version`);
   }
-  const old = oldNodesError(s);
-  if (old) throw new Error(old);
   const data = Buffer.from(content);
   if (data.byteLength > MAX_FILE_BYTES) throw new Error(`${path} is larger than 1 MiB`);
 

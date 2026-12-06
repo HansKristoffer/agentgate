@@ -13,7 +13,7 @@ import {
 import { canRefresh, isHeld, reclaimHolder, refreshOwned, tokenHash } from "./credentials.ts";
 import { syncAll } from "./relay.ts";
 import { getErrorMessage } from "hanzio";
-import { nodesBelow, requireNodeProtocol, type Store } from "./store.ts";
+import { nodesBelow, type Store } from "./store.ts";
 import { antigravity } from "./logins/antigravity.ts";
 import { gcloud } from "./logins/gcloud.ts";
 import { github } from "./logins/github.ts";
@@ -38,9 +38,6 @@ export { host } from "./logins/host.ts";
 export { infisicalMcpEnv } from "./logins/identity.ts";
 export { bindCheckouts, bindInfisicalRepo, infisicalSite } from "./logins/infisical.ts";
 
-/** The node protocol that understands `login` records (see NODE_PROTOCOL in remote.ts). */
-export const LOGINS_PROTOCOL = 4;
-
 /** Each login's adapter. Adding a login to LOGIN_KINDS without one here does not compile. */
 const ADAPTERS = {
   github,
@@ -58,7 +55,8 @@ const hash = (l: Login) => sha256Hex(JSON.stringify(l));
 
 /** This machine's login, or why it has none to share. */
 async function read(s: Store, id: SharedLoginId): Promise<LoginRecord | string> {
-  const old = nodesBelow(s, LOGIN_KINDS[id].since);
+  const kind = LOGIN_KINDS[id];
+  const old = nodesBelow(s, "since" in kind ? kind.since : 0);
   if (old.length) return `update agentgate on ${old.join(", ")} first`;
   return ADAPTERS[id].read(s);
 }
@@ -66,7 +64,6 @@ async function read(s: Store, id: SharedLoginId): Promise<LoginRecord | string> 
 /** Share this machine's logins with every node. Logins this machine does not use are skipped, never shared. */
 export async function shareLogins(s: Store, only?: LoginId) {
   realHome("Sharing this machine's logins");
-  requireNodeProtocol(s, LOGINS_PROTOCOL, "can't sync this login");
   if (only && !isSharedLogin(only)) {
     throw new Error("set the Infisical machine identity with agentgate logins identity");
   }
@@ -91,7 +88,6 @@ export async function setInfisicalIdentity(
   input: { clientId: string; clientSecret: string; siteUrl: string },
 ) {
   realHome("Setting the Infisical machine identity");
-  requireNodeProtocol(s, LOGIN_KINDS["infisical-identity"].since, "can't sync this login");
   const siteUrl = new URL(input.siteUrl).origin;
   const res = await fetch(`${siteUrl}/api/v1/auth/universal-auth/login`, {
     method: "POST",

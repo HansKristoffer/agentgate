@@ -14,24 +14,19 @@ import type { Gateway } from "./mcp/gateway.ts";
 import { RelaySocket } from "./relay-socket.ts";
 import { checkRelayUrl, relayUrl, serviceKeyFor } from "./relay.ts";
 import { fetchHeaders, serialTask } from "./runtime.ts";
-import { nodesBelow, requireNodeProtocol, sent, type Data, type Project, type Store } from "./store.ts";
+import { sent, type Data, type Project, type Store } from "./store.ts";
 
 /**
  * Remote endpoints (docs/internals/remote-mcp.md): a virtual project's tools at a public relay URL for clients like
  * Grok. The serving node keeps a WebSocket open to the relay and answers each request from its gateway.
  */
 
-/** Sync features this daemon understands: 2 keeps remote endpoints intact, 3 knows `tokens` records (llm/token-history.ts),
- * 4 knows `login` records, 5 the Infisical machine identity login (logins.ts), 6 checkout files on project records
- * (checkout-files.ts), 7 the health dashboard setting on node records, since removed, 8 and 9 the software factory, since
- * removed, 10 the `opencode` login (logins.ts), 11 the global AGENTS.md on Global defaults (agents-md.ts), 12 the
- * `antigravity` login (logins.ts), 13 every Infisical CLI profile in the `infisical` login (logins.ts), 14 `shellVar`
- * records (shell-vars.ts), 15 the `vercel` and `gcloud` logins (logins.ts), `setupScript` on project records
- * (t3-scripts.ts), 16 held logins: the `vercel` login with its refresh token and holder, and `login` refresh requests
- * (credentials.ts), 17 Codex sessions in thread handoffs (handoff/session.ts). A feature waits until every node reports
- * its protocol. */
+/** Sync features this daemon understands. Every supported node runs 12 or later, so only the later ones are gated:
+ * 13 every Infisical CLI profile in the `infisical` login (logins.ts), 14 `shellVar` records (shell-vars.ts), 15 the
+ * `vercel` and `gcloud` logins (logins.ts), `setupScript` on project records (t3-scripts.ts), 16 held logins: the
+ * `vercel` login with its refresh token and holder, and `login` refresh requests (credentials.ts), 17 Codex sessions in
+ * thread handoffs (handoff/session.ts). A feature waits until every node reports its protocol. Never reuse a number. */
 export const NODE_PROTOCOL = 17;
-const REMOTE_PROTOCOL = 2;
 
 type Remote = NonNullable<Project["remote"]>;
 const fresh = (relay: string, servedBy: string, enabled: boolean): Remote => ({
@@ -53,14 +48,12 @@ function virtualProject(s: Store, id: string): Project {
 
 /** An always-on node is the natural host; otherwise this one. */
 function defaultServer(s: Store): string {
-  const old = nodesBelow(s, REMOTE_PROTOCOL);
-  return s.list("node").find((n) => n.alwaysOn && !old.includes(n.id))?.id ?? s.nodeId;
+  return s.list("node").find((n) => n.alwaysOn)?.id ?? s.nodeId;
 }
 
 export function enableRemote(s: Store, id: string, servedBy?: string): { url: string; secret: string } {
   return s.transaction(() => {
     const p = virtualProject(s, id);
-    requireNodeProtocol(s, REMOTE_PROTOCOL, "can't keep remote endpoints in sync");
     if (servedBy && !s.get("node", servedBy)) throw new Error(`no machine ${servedBy}`);
     const remote: Remote = p.remote
       ? { ...p.remote, enabled: true, servedBy: servedBy ?? p.remote.servedBy }

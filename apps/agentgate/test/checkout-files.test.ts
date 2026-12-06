@@ -59,15 +59,15 @@ const files = (n: { s: Store; root: string }) => {
   watchers.push(f);
   return f;
 };
-function node(name: string, protocol = 6) {
+function node(name: string) {
   const s = new Store(":memory:");
   s.setLocal("node", name);
   stores.push(s);
-  return { s, root: join(tmp(), ".buncargo", "files"), protocol };
+  return { s, root: join(tmp(), ".buncargo", "files") };
 }
 /** Every node knows every node, as paired machines do. */
 function pair(...nodes: ReturnType<typeof node>[]) {
-  for (const n of nodes) for (const m of nodes) n.s.put("node", m.s.nodeId, { id: m.s.nodeId, protocol: m.protocol });
+  for (const n of nodes) for (const m of nodes) n.s.put("node", m.s.nodeId, { id: m.s.nodeId });
 }
 const copy = (from: Store, to: Store) => {
   for (const r of from.changePage(0).records) to.merge(r);
@@ -256,10 +256,8 @@ test("a sync that throws in the debounce timer is logged by name, and the daemon
   }
 });
 
-test("a store in a format this agentgate does not know is left alone, and old nodes hold the record back", () => {
+test("a store in a format this agentgate does not know is left alone", () => {
   const a = node("a");
-  const old = node("old", 5);
-  pair(a, old);
   fixtureStore(join(a.root, KEY), { ".env": { data: "V=1\n", updatedAt: "2026-10-01T00:00:00.000Z" } }, 2);
   const before = readFileSync(join(a.root, KEY, "manifest.json"), "utf8");
   a.s.put("project", "bliss-budget/budget-app", {
@@ -269,18 +267,6 @@ test("a store in a format this agentgate does not know is left alone, and old no
   reconcile(a.s, a.root, KEY);
   expect(readFileSync(join(a.root, KEY, "manifest.json"), "utf8")).toBe(before);
   expect(JSON.parse(a.s.local("checkoutFiles:errors")!)["bliss-budget/budget-app"]).toContain("newer format");
-
-  const c = node("c");
-  const other = node("other", 5);
-  pair(c, other);
-  fixtureStore(join(c.root, KEY), { ".env": { data: "V=1\n", updatedAt: "2026-10-01T00:00:00.000Z" } });
-  reconcile(c.s, c.root, KEY);
-  expect(c.s.get("project", "bliss-budget/budget-app")).toBeUndefined();
-  expect(JSON.parse(c.s.local("checkoutFiles:errors")!)["bliss-budget/budget-app"]).toContain(
-    "Update agentgate on other",
-  );
-  // Errors name files and machines, never their values.
-  expect(c.s.local("checkoutFiles:errors")).not.toContain("V=1");
 });
 
 test("a checkout without buncargo gets missing store files and keeps its own", async () => {
@@ -506,7 +492,7 @@ test("a SQLite write that fails says which write, which database and what the di
   const s = new Store(join(dir, "agentgate.db"));
   stores.push(s);
   s.setLocal("node", "a");
-  s.put("node", "a", { id: "a", protocol: 6 });
+  s.put("node", "a", { id: "a" });
   const root = join(tmp(), ".buncargo", "files");
   fixtureStore(join(root, KEY), { ".env": { data: "x".repeat(200_000), updatedAt: "2026-10-01T00:00:00.000Z" } });
   // SQLITE_FULL without a full disk, as a database at its page limit gives it.

@@ -1,6 +1,5 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { LOGIN_KINDS } from "@agentgate/protocol";
 import { groupBy, typedEntries } from "hanzio";
 import {
   antigravityMtime,
@@ -14,13 +13,11 @@ import {
 import { z } from "zod";
 import { defineLocal } from "../local-state.ts";
 import { CLAUDE_DIR, CODEX_DIR, PRIMARY_CLAUDE_DIR, PRIMARY_CODEX_DIR } from "../setup.ts";
-import { nodesBelow, parseData, type Data, type Rec, type Store } from "../store.ts";
+import { parseData, type Data, type Rec, type Store } from "../store.ts";
 import type { Tokens } from "./telemetry.ts";
 
 const HOUR = 3_600_000;
 const DAY = 86_400_000;
-/** The node protocol that understands `tokens` records (see NODE_PROTOCOL in remote.ts). */
-const TOKENS_PROTOCOL = 3;
 /** The Claude Code and Codex homes whose session logs hold this machine's usage: the user's own, and agentgate's. Then
  * Antigravity's data folders: the desktop app's, and the CLI's (agy), which keeps its own. */
 export const LOG_DIRS = {
@@ -216,24 +213,16 @@ function foldTokens(s: Store) {
  * every machine can show all of them. Cursor rows carry their account: its history is account-wide, and whichever node
  * holds the login reads it. */
 export function publishTokens(s: Store) {
-  // An older daemon stalls its Tailscale sync on a record kind it does not know.
-  if (!s.has("node", s.nodeId) || nodesBelow(s, TOKENS_PROTOCOL).length) return;
-  // and rejects a record with Antigravity's rows, which therefore wait. The first round with every node on a version
-  // that knows them sends the whole history with them.
-  const antigravity = !nodesBelow(s, LOGIN_KINDS.antigravity.since).length;
-  if (antigravity && !s.local("tokens:antigravityPublished")) {
-    s.setLocal("tokens:published", undefined);
-    s.setLocal("tokens:antigravityPublished", "1");
-  }
+  if (!s.has("node", s.nodeId)) return;
   const from = Number(s.local("tokens:published") ?? 0);
   const rows = s.db
-    .query<Data<"tokens">["rows"][number] & { account: string | null }, [number, number]>(
+    .query<Data<"tokens">["rows"][number] & { account: string | null }, [number]>(
       `select hour, provider, model, null as account, input, output, cache_read as cacheRead, cache_write as cacheWrite from token_usage where hour >= ?1
      union all select hour, 'cursor', model, account, input, output, cache_read, cache_write from cursor_tokens where hour >= ?1
-     union all select hour, 'antigravity', model, null, sum(input), sum(output), sum(cache_read), sum(cache_write) from antigravity_tokens where hour >= ?1 and ?2 group by hour, model
+     union all select hour, 'antigravity', model, null, sum(input), sum(output), sum(cache_read), sum(cache_write) from antigravity_tokens where hour >= ?1 group by hour, model
      order by hour, provider, model, account`,
     )
-    .all(from, antigravity ? 1 : 0);
+    .all(from);
   const tokenRows: Data<"tokens">["rows"] = rows.map(({ account, ...row }) => (account ? { ...row, account } : row));
   const days = groupBy(tokenRows, (row) => new Date(row.hour).toISOString().slice(0, 10));
   for (const [day, dayRows = []] of typedEntries(days)) {
