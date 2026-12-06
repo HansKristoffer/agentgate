@@ -469,6 +469,23 @@ test("only a 401 from an HTTP server asks for a login, never a stdio server's ow
   }
 });
 
+test("a failed stdio server's stderr tail never shows its env or arguments", async () => {
+  const s = new Store(":memory:");
+  s.setLocal("node", "n");
+  s.put("mcp", "leaky", {
+    ...newInstance({ id: "leaky", command: process.execPath }),
+    env: { API_KEY: "env-secret-value" },
+    args: ["-e", "console.error(process.env.API_KEY, process.argv.at(-1)); process.exit(1)", "arg-secret-value"],
+  });
+  try {
+    const e = await connect(s.get("mcp", "leaky")!, undefined, s).catch((e: Error) => e);
+    expect(String(e)).toContain("stderr: [redacted] [redacted]");
+    for (const secret of ["env-secret-value", "arg-secret-value"]) expect(String(e)).not.toContain(secret);
+  } finally {
+    s.close();
+  }
+});
+
 test("a remote endpoint lists only the server a call names, and answers a failure with the server's alias only", async () => {
   const closed = Bun.serve({ port: 0, fetch: () => new Response() });
   closed.stop(true);
