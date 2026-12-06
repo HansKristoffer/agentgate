@@ -132,37 +132,30 @@ function publish(s: Store) {
 export async function syncLogins(s: Store) {
   for (const l of s.list("login")) {
     const own = adapter(l.id);
-    if (l.from === s.nodeId && isSharedLogin(l.id)) {
+    const sharing = l.from === s.nodeId && isSharedLogin(l.id);
+    let login: Login = l;
+    if (sharing) {
       const current = await read(s, l.id);
       if (typeof current === "string") {
         setLoginState(s, l.id, { error: `${current}; other machines keep the last shared login` });
         continue;
       }
       if (hash(current) !== hash(l)) s.put("login", l.id, current);
-      // A login agentgate owns here too (a held one) is written back once the tool changed it.
-      if (own.stale?.(current, s)) {
-        try {
-          await own.apply(current, s);
-        } catch (e) {
-          setLoginState(s, l.id, { error: getErrorMessage(e) });
-          continue;
-        }
-      }
-      setLoginState(s, l.id, { hash: hash(current), ...(await own.check?.(current, s.now())) });
-      continue;
+      login = current;
     }
-
-    if (loginState(s, l.id).hash !== hash(l) || own.stale?.(l, s)) {
+    // Every other node applies a login that changed; the sharing node, only one agentgate owns there too (a held one)
+    // once the tool changed it.
+    if ((!sharing && loginState(s, l.id).hash !== hash(l)) || own.stale?.(login, s)) {
       try {
-        await own.apply(l, s);
-        s.event(l.id, l.account, `signed in with the login shared from ${l.from}`);
+        await own.apply(login, s);
+        if (!sharing) s.event(l.id, l.account, `signed in with the login shared from ${l.from}`);
       } catch (e) {
         setLoginState(s, l.id, { error: getErrorMessage(e) });
         continue;
       }
     }
     // Signed in is not the same as working: a shared Infisical session expires on every machine at once.
-    setLoginState(s, l.id, { hash: hash(l), ...(await own.check?.(l, s.now())) });
+    setLoginState(s, l.id, { hash: hash(login), ...(await own.check?.(login, s.now())) });
   }
   for (const id of loginIds) adapter(id).tidy?.(s, s.get("login", id));
   publish(s);

@@ -1,7 +1,6 @@
-import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
-import { atomicWrite } from "../files.ts";
+import { atomicWrite, readText } from "../files.ts";
 import { googleEmail, host } from "./host.ts";
 import { defineLogin } from "./kind.ts";
 
@@ -24,8 +23,8 @@ async function antigravityToken() {
   if (host.platform === "darwin") {
     raw = await host.keychain(AGY.service, AGY.account);
     if (raw?.startsWith(AGY.prefix)) raw = Buffer.from(raw.slice(AGY.prefix.length), "base64").toString("utf8");
-  } else if (existsSync(agyFile())) {
-    raw = readFileSync(agyFile(), "utf8");
+  } else {
+    raw = readText(agyFile());
   }
   try {
     return raw ? agyToken.parse(JSON.parse(raw)) : undefined;

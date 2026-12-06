@@ -1,14 +1,13 @@
-import { copyFileSync, existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { z } from "zod";
-import { atomicWrite } from "../files.ts";
+import { atomicWrite, backupOriginal, readJson, readText, writeJson } from "../files.ts";
 import { defineLocal } from "../local-state.ts";
 import { checkoutTrees } from "../skill-links.ts";
 import { nodesBelow, type Store } from "../store.ts";
-import { fileText, host, realHome } from "./host.ts";
+import { browserLogin, host, realHome } from "./host.ts";
 import { defineLogin, type Login, type SignInOptions } from "./kind.ts";
 import { loginState, type LoginState } from "./state.ts";
-import { outputLine } from "../runtime.ts";
 
 /**
  * The Infisical CLI's login. The CLI keeps one profile per account, instance or organization, and every profile signed
@@ -100,7 +99,7 @@ export function bindCheckouts(s: Store) {
     JSON.stringify(Object.entries(a).sort()) === JSON.stringify(Object.entries(b).sort());
   if (!same(next, before)) {
     const directoryProfiles = Object.keys(next).length ? next : undefined;
-    atomicWrite(infisical().config, JSON.stringify({ ...config, directoryProfiles }, null, 2));
+    writeJson(infisical().config, { ...config, directoryProfiles });
   }
   boundLocal.set(s, undefined, Object.keys(want).length ? want : undefined);
 }
@@ -109,14 +108,7 @@ export function bindCheckouts(s: Store) {
 const isKeyringName = (name: unknown): name is string =>
   typeof name === "string" && !!name && basename(name) === name && !name.startsWith(".");
 /** This machine's Infisical CLI config, or undefined when it has none it can read. */
-function localInfisical(): Record<string, unknown> | undefined {
-  try {
-    const config = JSON.parse(fileText(infisical().config) ?? "null");
-    return config && typeof config === "object" ? config : undefined;
-  } catch {
-    return undefined;
-  }
-}
+const localInfisical = () => readJson(infisical().config, z.record(z.string(), z.unknown()));
 const profileNames = (config: { profiles?: unknown } | undefined) =>
   Array.isArray(config?.profiles)
     ? config.profiles.flatMap((p: { name?: unknown }) => (typeof p?.name === "string" ? [p.name] : []))
@@ -254,42 +246,23 @@ async function signIn(s: Store, o: SignInOptions) {
     throw new Error("update the Infisical CLI to sign in from Agentgate; on macOS, run brew upgrade infisical");
   }
 
-  let printed = "";
-  let report = o.url;
   // An explicit profile never moves the CLI's default, so the other profiles' unbound directories keep theirs. A new
   // profile has no instance yet, and without --domain the CLI asks for one on a terminal the daemon does not have.
   const domain = o.add ? infisicalDomain() : undefined;
   const args = ["login", o.add ? "--save-as" : "--profile", profile, ...(domain ? ["--domain", domain] : [])];
-  const login = await host.infisical(args, {
-    terminal: o.terminal,
-    signal: o.signal,
-    timeout: 11 * 60_000, // the CLI gives the browser 10 minutes
-    stderr: (text) => {
-      const url = (printed += text).match(/https?:\/\/\S+callback_port=\d+/)?.[0];
-      if (url && report) {
-        report(url);
-        report = undefined;
-      }
+  await browserLogin("infisical", args, o, {
+    address: /https?:\/\/\S+callback_port=\d+/,
+    missing: "install the Infisical CLI to sign in",
+    // A browser already signed in to Infisical finishes the login at once as that account, which the CLI will not
+    // store under another account's profile.
+    explain: (printed) => {
+      const other = printed.replace(/\x1b\[[0-9;]*m/g, "").match(/but you signed in as (\S+?)\.?(?:\s|$)/)?.[1];
+      return other
+        ? `the browser is signed in to Infisical as ${other}, not the account of profile ${profile}; sign out of Infisical in the browser and try again, or use Add sign-in to keep ${other} as a new profile`
+        : undefined;
     },
   });
-  if (!login) throw new Error("install the Infisical CLI to sign in");
-  if (!login.ok) throw new Error(loginFailure(profile, printed));
   return profile;
-}
-
-/**
- * Why `infisical login` failed, from what it printed. A browser already signed in to Infisical finishes the login at
- * once as that account, which the CLI will not store under another account's profile. The login output holds no
- * secrets (the token only goes to stdout with --plain), so its last line is safe to pass on.
- */
-function loginFailure(profile: string, printed: string) {
-  const text = printed.replace(/\x1b\[[0-9;]*m/g, "");
-  const other = text.match(/but you signed in as (\S+?)\.?(?:\s|$)/)?.[1];
-  if (other) {
-    return `the browser is signed in to Infisical as ${other}, not the account of profile ${profile}; sign out of Infisical in the browser and try again, or use Add sign-in to keep ${other} as a new profile`;
-  }
-  const last = outputLine(text, { cap: 200 });
-  return last ? `the Infisical login did not finish: ${last}` : "the Infisical login did not finish";
 }
 
 /**
@@ -385,7 +358,7 @@ export const infisicalLogin = defineLogin("infisical", {
       : undefined;
     const others = (every ? (listed ?? []) : [])
       .map((p) => p?.name)
-      .filter((n): n is string => n !== profile && isKeyringName(n) && !!fileText(join(files.keyring, n)));
+      .filter((n): n is string => n !== profile && isKeyringName(n) && !!readText(join(files.keyring, n)));
     const sessions = Object.fromEntries(
       [profile, ...others].map((n) => [n, readFileSync(join(files.keyring, n), "utf8")]),
     );
@@ -423,13 +396,10 @@ export const infisicalLogin = defineLogin("infisical", {
       ([, name]) => typeof name === "string" && names.has(name),
     );
     const entries = Object.keys(sessions).map((name) => join(files.keyring, name));
-    for (const file of [files.config, ...entries]) {
-      const backup = `${file}.before-agentgate`;
-      if (existsSync(file) && !existsSync(backup)) copyFileSync(file, backup);
-    }
+    for (const file of [files.config, ...entries]) backupOriginal(file);
     for (const [name, session] of Object.entries(sessions)) atomicWrite(join(files.keyring, name), session);
     const directoryProfiles = bindings.length ? Object.fromEntries(bindings) : undefined;
-    atomicWrite(files.config, JSON.stringify({ ...shared, directoryProfiles }, null, 2));
+    writeJson(files.config, { ...shared, directoryProfiles });
   },
   /**
    * Asked of the CLI's own status command, when it has one that never starts a login; never includes a token. A login

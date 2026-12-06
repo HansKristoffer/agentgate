@@ -1,10 +1,10 @@
 import { rmSync } from "node:fs";
 import { join } from "node:path";
-import { atomicWrite } from "../files.ts";
+import { writeJson } from "../files.ts";
 import type { Store } from "../store.ts";
 import { host } from "./host.ts";
 import { defineLogin } from "./kind.ts";
-import { setLoginState } from "./state.ts";
+import { loginState, setLoginState } from "./state.ts";
 
 /**
  * An Infisical machine identity (Universal Auth), for tools that run unattended, since an Infisical user login expires
@@ -16,15 +16,12 @@ export const identityFile = () => join(host.home, ".infisical", "universal-auth.
 
 export const identity = defineLogin("infisical-identity", {
   apply(l) {
-    atomicWrite(
-      identityFile(),
-      JSON.stringify({ clientId: l.account, clientSecret: l.clientSecret, siteUrl: l.siteUrl }, null, 2),
-    );
+    writeJson(identityFile(), { clientId: l.account, clientSecret: l.clientSecret, siteUrl: l.siteUrl });
   },
   // A forgotten identity must stop being used here too, or tools keep authenticating with it. Only a file this node
   // wrote goes.
   tidy(s, l) {
-    if (l || !s.local("login:infisical-identity")) return;
+    if (l || !Object.keys(loginState(s, "infisical-identity")).length) return;
     rmSync(identityFile(), { force: true });
     setLoginState(s, "infisical-identity", undefined);
   },
