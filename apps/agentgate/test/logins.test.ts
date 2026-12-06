@@ -3,6 +3,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { exportBackup, Store } from "../src/store.ts";
+import { copyRecords } from "./fixtures/store.ts";
+import { until } from "./fixtures/until.ts";
 import {
   bindCheckouts,
   forgetLogin,
@@ -35,9 +37,6 @@ const node = (name: string) => {
   s.setLocal("node", name);
   for (const id of ["a", "b"]) s.put("node", id, { id, protocol: 12 });
   return s;
-};
-const sync = (from: Store, to: Store) => {
-  for (const r of from.changePage(0).records) to.merge(r);
 };
 
 /** A fake gh per home: its github.com token, and every command it ran. */
@@ -174,7 +173,7 @@ test("other machines sign in with a shared login once, and again when the sharin
   expect((await shareLogins(a)).map((r) => r.account)).toEqual(["octocat", "me@example.com", undefined]);
   expect(exportBackup(a, false).records.some((r) => r.kind === "login")).toBe(false);
 
-  sync(a, b);
+  copyRecords(a, b);
   const ghB = on(homeB);
   await syncLogins(b);
   expect(ghB.token).toBe("gho_shared");
@@ -199,14 +198,14 @@ test("other machines sign in with a shared login once, and again when the sharin
   on(homeA);
   writeFileSync(join(homeA, "infisical-keyring/me@example.com"), "session-2");
   await syncLogins(a);
-  sync(a, b);
+  copyRecords(a, b);
   on(homeB);
   await syncLogins(b);
   expect(readFileSync(join(homeB, "infisical-keyring/me@example.com"), "utf8")).toBe("session-2");
   expect(readFileSync(join(homeB, "infisical-keyring/me@example.com.before-agentgate"), "utf8")).toBe("refreshed-on-b");
 
   forgetLogin(a, "infisical");
-  sync(a, b);
+  copyRecords(a, b);
   expect(listLogins(b).map((l) => l.id)).toEqual(["github"]);
 });
 
@@ -262,7 +261,7 @@ test("every signed-in Infisical profile reaches every machine, which keeps its o
     join(homeB, ".infisical/infisical-config.json"),
     JSON.stringify({ directoryProfiles: { "/home/me/work": "work", "/home/me/mine": "mine" } }),
   );
-  sync(a, b);
+  copyRecords(a, b);
   await syncLogins(b);
   for (const name of ["me--acme", "me--globex", "work"]) {
     expect(readFileSync(join(homeB, "infisical-keyring", name), "utf8")).toBe(`session-${name}`);
@@ -296,7 +295,7 @@ test("an Infisical login only carries the default profile while a machine runs a
   expect(shared).toMatchObject({ account: "me@example.com", keyring: "session-me--acme" });
   expect("sessions" in shared).toBe(false);
   // That machine gets the default profile's session, under its profile's name, and only that profile.
-  sync(a, b);
+  copyRecords(a, b);
   on(homeB);
   await syncLogins(b);
   expect(readFileSync(join(homeB, "infisical-keyring/me--acme"), "utf8")).toBe("session-me--acme");
@@ -325,11 +324,11 @@ test("an expired Infisical profile is named where it fails, and signing in picks
   cliA.profiles = { work: "expired" };
   await shareLogins(a, "infisical");
   await syncLogins(a);
-  sync(a, b);
+  copyRecords(a, b);
   on(homeB);
   cli(homeB).profiles = { work: "expired" };
   await syncLogins(b);
-  sync(b, a);
+  copyRecords(b, a);
   const expired = "work: the Infisical session expired on 2026-10-27";
   expect(listLogins(a)[0]!.problems).toEqual([
     { node: "a", problem: expired },
@@ -485,14 +484,14 @@ test("a repository bound to an Infisical profile on the sharing machine is bound
   mkdirSync(join(homeB, ".infisical"), { recursive: true });
   const configB = join(homeB, ".infisical/infisical-config.json");
   writeFileSync(configB, JSON.stringify({ directoryProfiles: { [otherB]: "work" } }));
-  sync(a, b);
+  copyRecords(a, b);
   await syncLogins(b);
   expect(bindings(homeB)).toEqual({ [mainB]: "me--globex", [otherB]: "work", [treeB]: "me--globex" });
 
   // Signing in again on B, which shares from there, keeps the repository binding B never made itself.
   await shareLogins(b, "infisical");
   expect(repos(b)).toEqual({ "acme/globex": "me--globex" });
-  sync(b, a);
+  copyRecords(b, a);
   on(homeA);
   await syncLogins(a);
   expect(bindings(homeA)).toEqual({ [mainA]: "me--globex", [treeA]: "me--globex" });
@@ -514,7 +513,7 @@ test("a repository bound to an Infisical profile on the sharing machine is bound
   // Forgetting the login takes agentgate's bindings away everywhere and leaves the user's.
   forgetLogin(b, "infisical");
   expect(bindings(homeB)).toEqual({ [mainB]: "work", [otherB]: "work" });
-  sync(b, a);
+  copyRecords(b, a);
   on(homeA);
   await syncLogins(a);
   expect(bindings(homeA)).toEqual({ [mainA]: "me--globex" });
@@ -543,7 +542,7 @@ test("a repository bound to an Infisical profile from agentgate is bound on ever
   on(homeB);
   const mainB = join(homeB, "src/globex");
   checkout(b, "acme/globex", mainB);
-  sync(a, b);
+  copyRecords(a, b);
   await syncLogins(b);
   expect(bindings(homeB)).toEqual({ [mainB]: "work" });
 
@@ -551,7 +550,7 @@ test("a repository bound to an Infisical profile from agentgate is bound on ever
   bindInfisicalRepo(b, "Acme/Globex", undefined);
   await syncLogins(b);
   expect(bindings(homeB)).toBeUndefined();
-  sync(b, a);
+  copyRecords(b, a);
   on(homeA);
   await syncLogins(a);
   expect(repos(a)).toBeUndefined();
@@ -606,7 +605,7 @@ test("a machine without the tool a shared login needs says how to get it, and si
     host.platform = "linux";
     c.share(join(temp, `has-${c.id}`));
     expect((await shareLogins(a, c.id))[0]!.skipped).toBeUndefined();
-    sync(a, b);
+    copyRecords(a, b);
     on(receiver);
     c.lack();
     await syncLogins(b);
@@ -649,7 +648,7 @@ test("an Infisical machine identity is checked, written on every machine, and re
     expect(JSON.parse(readFileSync(file(homeA), "utf8"))).toEqual(written);
     expect(JSON.stringify(listLogins(a))).not.toContain("secret-1");
 
-    sync(a, b);
+    copyRecords(a, b);
     on(homeB);
     await syncLogins(b);
     expect(JSON.parse(readFileSync(file(homeB), "utf8"))).toEqual(written);
@@ -660,7 +659,7 @@ test("an Infisical machine identity is checked, written on every machine, and re
     on(homeA);
     forgetLogin(a, "infisical-identity");
     expect(existsSync(file(homeA))).toBe(false);
-    sync(a, b);
+    copyRecords(a, b);
     on(homeB);
     await syncLogins(b);
     expect(existsSync(file(homeB))).toBe(false);
@@ -679,11 +678,11 @@ test("an expired Infisical session shows as not working on every machine that ha
   const cliA = cli(homeA, "expired");
   await shareLogins(a, "infisical");
   await syncLogins(a);
-  sync(a, b);
+  copyRecords(a, b);
   on(homeB);
   cli(homeB, "expired");
   await syncLogins(b);
-  sync(b, a);
+  copyRecords(b, a);
 
   // Signed in here from the files' point of view, but not working, and both machines see where.
   const expired = "the Infisical session expired on 2026-10-27";
@@ -701,7 +700,7 @@ test("an expired Infisical session shows as not working on every machine that ha
   const old = cli(homeB, "expired", "0.43.85");
   await syncLogins(b);
   expect(old.calls).toEqual([["--version"]]);
-  sync(b, a);
+  copyRecords(b, a);
   expect(listLogins(a)[0]!.problems.map((p) => p.node)).toEqual(["a"]);
 
   // Forgetting the login clears this machine's report with it.
@@ -732,7 +731,7 @@ test("signing in to Infisical again shares the fresh session, after which every 
   const cliA = cli(homeA, "expired");
   await shareLogins(a, "infisical");
   await syncLogins(a);
-  sync(a, b);
+  copyRecords(a, b);
   on(homeB);
   cli(homeB, "expired");
   await syncLogins(b);
@@ -760,14 +759,14 @@ test("signing in to Infisical again shares the fresh session, after which every 
   expect(cliA.calls).toContainEqual(["login", "--profile", "me@example.com"]);
   finish();
   // The share follows the finished login in the background.
-  while (!JSON.stringify(a.get("login", "infisical")).includes("session-new")) await Bun.sleep(1);
+  await until(() => JSON.stringify(a.get("login", "infisical")).includes("session-new"), "the shared login");
   await syncLogins(a);
-  sync(a, b);
+  copyRecords(a, b);
   on(homeB);
   infisicalCli.get(homeB)!.status = "authenticated";
   await syncLogins(b);
   expect(readFileSync(join(homeB, "infisical-keyring/me@example.com"), "utf8")).toBe("session-new");
-  sync(b, a);
+  copyRecords(b, a);
   expect(listLogins(a)[0]!.problems).toEqual([]);
 });
 
@@ -842,7 +841,7 @@ test("OpenCode's API keys reach every machine, the shared key takes over, and a 
   });
   expect((await shareLogins(a, "opencode"))[0]).toEqual({ id: "opencode", account: "openrouter, runpod" });
 
-  sync(a, b);
+  copyRecords(a, b);
   on(homeB);
   opencode.set(homeB, { calls: [], credentials: [key("cred_mine", "openrouter", "sk-or-mine")] });
   await syncLogins(b);
@@ -857,7 +856,7 @@ test("OpenCode's API keys reach every machine, the shared key takes over, and a 
   on(homeA);
   opencode.get(homeA)!.credentials[0]!.value.key = "sk-or-2";
   await syncLogins(a);
-  sync(a, b);
+  copyRecords(a, b);
   on(homeB);
   await syncLogins(b);
   expect(keys(homeB).find(([id]) => id === "cred_or")).toEqual(["cred_or", "openrouter", "sk-or-2", true]);
@@ -892,7 +891,7 @@ test("agy's login goes from a Mac's Keychain to a server's token file, installin
   expect(JSON.stringify(a.get("login", "antigravity"))).not.toContain("ya29");
 
   // A headless Linux server without agy installs it and gets the token file agy reads there.
-  sync(a, b);
+  copyRecords(a, b);
   on(homeB);
   host.platform = "linux";
   await syncLogins(b);
@@ -916,7 +915,7 @@ test("agy's login goes from a Mac's Keychain to a server's token file, installin
   keychain.set("gemini/antigravity", saved("1//refresh-2"));
   await syncLogins(a);
   keychain.clear();
-  sync(a, c);
+  copyRecords(a, c);
   on(join(temp, "agy-c"));
   await syncLogins(c);
   const stored = keychain.get("gemini/antigravity")!;
@@ -994,7 +993,7 @@ test("Vercel's login is held: its holder refreshes it for every machine, and no 
     expect(held(a)).toMatchObject({ token: "t1", refreshToken: "r1" });
 
     // A server gets the access token alone, so its CLI can never refresh it.
-    sync(a, b);
+    copyRecords(a, b);
     on(homeB);
     host.platform = "linux";
     await syncLogins(b);
@@ -1012,7 +1011,7 @@ test("Vercel's login is held: its holder refreshes it for every machine, and no 
     expect(held(a)).toMatchObject({ token: "t2", refreshToken: "r2", holder: "a" });
     await syncLogins(a);
     expect(auth(macAuth)).toMatchObject({ token: "t2" });
-    sync(a, b);
+    copyRecords(a, b);
     on(homeB);
     host.platform = "linux";
     await syncLogins(b);
@@ -1044,7 +1043,7 @@ test("Vercel's login is held: its holder refreshes it for every machine, and no 
 
     // Signing in again on the Mac shares the new login, which agentgate holds again.
     refuse = false;
-    sync(b, a);
+    copyRecords(b, a);
     on(homeA);
     host.platform = "darwin";
     login(macAuth, "t9", "r9");
@@ -1101,7 +1100,7 @@ test("gcloud's application-default login reaches every machine, shows when Googl
     // Another machine's own ADC file is kept aside the first time.
     mkdirSync(join(adcPath(homeB), ".."), { recursive: true });
     writeFileSync(adcPath(homeB), adc("1//mine"));
-    sync(a, b);
+    copyRecords(a, b);
     on(homeB);
     await syncLogins(b);
     expect(readFileSync(adcPath(homeB), "utf8")).toBe(adc("1//r1"));
@@ -1111,7 +1110,7 @@ test("gcloud's application-default login reaches every machine, shows when Googl
     // Google ends the session: every machine says so and how to fix it.
     revoked.add("1//r1");
     await syncLogins(b);
-    sync(b, a);
+    copyRecords(b, a);
     expect(listLogins(a)[0]!.problems[0]).toMatchObject({ node: "b" });
     expect(listLogins(a)[0]!.problems[0]!.problem).toContain("agentgate logins signin gcloud");
 
@@ -1126,7 +1125,7 @@ test("gcloud's application-default login reaches every machine, shows when Googl
     };
     expect(await signInLogin(a, "gcloud", { url: (u) => (opened = u) })).toBe("hk@example.com");
     expect(opened).toBe("https://accounts.google.com/o/oauth2/auth?x=1");
-    sync(a, b);
+    copyRecords(a, b);
     on(homeB);
     await syncLogins(b);
     expect(readFileSync(adcPath(homeB), "utf8")).toBe(adc("1//r2"));

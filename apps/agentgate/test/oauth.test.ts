@@ -6,6 +6,7 @@ import { finishLogin, refreshMcp, startLogin, tickMcp } from "../src/mcp/oauth.t
 import { newInstance, parseHeaders } from "../src/mcp/templates.ts";
 import { Store } from "../src/store.ts";
 import { cleanup, testDaemon } from "./fixtures/daemon.ts";
+import { addPeer, copyRecords } from "./fixtures/store.ts";
 
 afterEach(cleanup);
 
@@ -272,8 +273,8 @@ test("MCP refresh uses holder coordination and concurrent callers rotate once", 
   );
   const remote = new Store(":memory:");
   remote.setLocal("node", "remote");
-  for (const r of holder.changePage(0).records) remote.merge(r);
-  remote.db.run("insert into peers values ('holder', 'http://127.0.0.1:1', 'fake', 0, ?)", [remote.now()]);
+  copyRecords(holder, remote);
+  addPeer(remote, "holder", "http://127.0.0.1:1", "fake", remote.now());
   const first = holder.get("mcpCredential", "fake")!.tokens!.access_token;
   await expect(refreshMcp(remote, "fake", true)).rejects.toThrow("holder");
   expect(remote.get("mcpCredential", "fake")?.tokens?.access_token).toBe(first);

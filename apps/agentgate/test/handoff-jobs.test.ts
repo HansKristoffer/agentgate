@@ -3,6 +3,8 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, write
 import { dirname, join, relative } from "node:path";
 import { Hono } from "hono";
 import { repos, sh, tmp, removeTmp } from "./fixtures/git.ts";
+import { addPeer } from "./fixtures/store.ts";
+import { until } from "./fixtures/until.ts";
 import { fakeT3, type FakeThread } from "./fixtures/t3.ts";
 import { t3StateDir, timeline } from "./fixtures/t3-state.ts";
 import { Handoffs } from "../src/handoff/jobs.ts";
@@ -46,17 +48,6 @@ afterEach(async () => {
 });
 
 const SID = "7d1f0c2e-9a7b-4c51-8e3d-2b6f4a9c0e11";
-
-/** Gives up before bun's 5 second test timeout, so a stuck wait fails with what it was waiting for. */
-async function until<T>(fn: () => T | undefined | false, what: string | (() => string), ms = 4_000): Promise<T> {
-  const deadline = Date.now() + ms;
-  for (;;) {
-    const value = fn();
-    if (value) return value;
-    if (Date.now() > deadline) throw new Error(`timed out waiting for ${typeof what === "string" ? what : what()}`);
-    await Bun.sleep(20);
-  }
-}
 
 /**
  * One node: a store, a fake T3 Code with a project for its checkout, a Claude home, and its peer listener. `peer`
@@ -147,12 +138,7 @@ function pair(...nodes: Node[]) {
     for (const m of nodes) {
       n.s.put("node", m.name, { id: m.name, alwaysOn: m.server, protocol: NODE_PROTOCOL });
       if (n !== m)
-        n.s.db.run("insert into peers values (?, ?, ?, 0, ?)", [
-          m.name,
-          m.url,
-          [n.name, m.name].sort().join("-") + "-token-0123456789abcdef",
-          Date.now(),
-        ]);
+        addPeer(n.s, m.name, m.url, [n.name, m.name].sort().join("-") + "-token-0123456789abcdef", Date.now());
     }
 }
 

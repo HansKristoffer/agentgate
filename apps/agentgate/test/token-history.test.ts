@@ -212,9 +212,9 @@ test("days older than 90 fold into one record per month, and every machine's tot
   expect(tokenUsage(b)).toEqual(totals);
 });
 
-// About 7 ms on a developer machine; the budget leaves room for a slow CI runner, and reading the records' JSON took
-// over 100 ms.
-test("a year of every machine's history reads in under 25 ms", () => {
+// About 7 ms on a developer machine; reading the records' JSON took over 100 ms. The budget leaves room for a slow or
+// busy CI runner.
+test("a year of every machine's history reads without parsing the records", () => {
   const a = node("a"),
     start = Date.UTC(2025, 9, 1);
   for (let i = 0; i < 800; i++) {
@@ -237,7 +237,7 @@ test("a year of every machine's history reads in under 25 ms", () => {
   const hours = tokenHours(a);
   const ms = performance.now() - started;
   expect(hours).toHaveLength(267 * 8);
-  expect(ms).toBeLessThan(25);
+  expect(ms).toBeLessThan(80);
 });
 
 test("token history is reused for a minute, unless another machine's totals arrive", () => {

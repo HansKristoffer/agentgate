@@ -13,6 +13,7 @@ import { enableRemote, queueDelete, regenerateAfterUnpair, RemoteEndpoints, rota
 import { writeSkillMd } from "../src/skills.ts";
 import { DEFAULT_RELAY_URL, makeInvite, serviceKeyFor, setServiceKey } from "../src/relay.ts";
 import { exportBackup, Store } from "../src/store.ts";
+import { until } from "./fixtures/until.ts";
 
 const cleanup: (() => unknown)[] = [];
 afterEach(async () => {
@@ -158,11 +159,10 @@ test("aborting a remote request cancels the upstream tool call", async () => {
     {},
     abort.signal,
   );
-  while (!gateway.upstreams.get("slow")?.calls) await Bun.sleep(5);
+  await until(() => gateway.upstreams.get("slow")?.calls, "the call to reach the server");
   abort.abort();
   await expect(pending).rejects.toBeDefined();
-  for (let i = 0; i < 50 && !existsSync(cancelled); i++) await Bun.sleep(100);
-  expect(existsSync(cancelled)).toBe(true);
+  await until(() => existsSync(cancelled), "the server to see the cancellation", 2_000);
 });
 
 test("an endpoint uses this node's relay, and the service key goes to no other relay", () => {
@@ -270,10 +270,7 @@ function fakeRelay() {
     while (!frames.length) await new Promise<void>((r) => waiters.push(r));
     return frames.shift()!;
   };
-  const connected = async () => {
-    while (!socket) await Bun.sleep(10);
-    return socket;
-  };
+  const connected = () => until(() => socket, "the endpoint to connect to the relay");
   return { control, url: `http://127.0.0.1:${server.port}`, puts, upgrades, deletes, next, connected };
 }
 
@@ -319,7 +316,7 @@ test("the serving node pushes the secret hash, answers requests over its socket 
 
   const rotated = rotateSecret(s, "@grok");
   endpoints.reconcile();
-  for (let i = 0; i < 50 && relay.puts.length < 2; i++) await Bun.sleep(20);
+  await until(() => relay.puts.length >= 2, "the new secret's push");
   expect(relay.puts[1]!.body.secretHash).toBe(await sha256Hex(rotated.secret));
   expect(endpoints.summary(s.get("project", "@grok")!)).toMatchObject({ connected: true, updating: false });
 });
@@ -345,9 +342,8 @@ function serving() {
     const endpoints = new RemoteEndpoints(s, gateway);
     cleanup.push(() => endpoints.close());
     endpoints.reconcile();
-    const error = async (text: string) => {
-      while (!endpoints.summary(s.get("project", "@grok")!)?.error?.includes(text)) await Bun.sleep(5);
-    };
+    const error = (text: string) =>
+      until(() => endpoints.summary(s.get("project", "@grok")!)?.error?.includes(text), `the error "${text}"`);
     return { endpoints, error };
   };
   return { s, relay, serve };
@@ -373,7 +369,7 @@ test("an endpoint the relay deleted is not pushed again until its record changes
   socket.close(4001, "endpoint deleted");
   await first.error("deleted");
   // The first retry, after 0.5 s, finds the endpoint deleted and schedules the next one after 1 s.
-  while (!delays.includes(1000)) await Bun.sleep(5);
+  await until(() => delays.includes(1000), "the second retry to be scheduled");
   expect({ puts: relay.puts.length, upgrades: relay.upgrades.length }).toEqual({ puts: 1, upgrades: 1 });
   first.endpoints.close();
 
@@ -384,7 +380,7 @@ test("an endpoint the relay deleted is not pushed again until its record changes
   // A new secret is a deliberate change to the record: the endpoint is pushed and served again.
   const { secret } = rotateSecret(s, "@grok");
   restarted.endpoints.reconcile();
-  while (relay.upgrades.length < 2) await Bun.sleep(5);
+  await until(() => relay.upgrades.length >= 2, "the endpoint to connect again");
   expect(relay.puts[1]!.body.secretHash).toBe(await sha256Hex(secret));
 });
 
@@ -395,10 +391,10 @@ test("an endpoint connecting and dropping each mark status changed", async () =>
   const { endpoints } = serve();
   const connected = () => endpoints.summary(s.get("project", "@grok")!)?.connected;
   const socket = await relay.connected();
-  while (!connected()) await Bun.sleep(5);
+  await until(connected, "the endpoint to connect");
   expect(bumps).toEqual(["status"]);
   socket.close(1000, "relay restarting");
-  while (connected()) await Bun.sleep(5);
+  await until(() => !connected(), "the endpoint to drop");
   expect(bumps).toEqual(["status", "status"]);
 });
 
@@ -422,7 +418,7 @@ test("a machine that stops serving an endpoint no record names any more deletes 
   regenerateAfterUnpair(s, "gone"); // as if synced from another machine: the record now names a new key
   s.setLocal("remote:delete", undefined); // ...whose deletion queue lives on that machine
   endpoints.reconcile();
-  while (!relay.deletes.includes(key)) await Bun.sleep(5);
+  await until(() => relay.deletes.includes(key), "the relay deletion");
 });
 
 test("a deletion the relay keeps failing is retried less and less often, at most hourly", async () => {
@@ -457,7 +453,7 @@ test("a deletion the relay keeps failing is retried less and less often, at most
     const before = attempts();
     endpoints.reconcile();
     if (!due) return;
-    while (attempts() === before) await Bun.sleep(1);
+    await until(() => attempts() !== before, "the deletion's failure to be recorded");
   };
 
   await pass(0, true);
@@ -476,22 +472,22 @@ test("a new secret the relay refused is pushed again on the next pass, and only 
   const { s, relay, serve } = serving();
   const { endpoints } = serve();
   const project = () => s.get("project", "@grok")!;
-  while (!endpoints.summary(project())?.connected) await Bun.sleep(5);
+  await until(() => endpoints.summary(project())?.connected, "the endpoint to connect");
 
   relay.control.failPuts = 1;
   const { secret } = rotateSecret(s, "@grok");
   endpoints.reconcile();
-  while (!endpoints.summary(project())?.error?.includes("503")) await Bun.sleep(5);
+  await until(() => endpoints.summary(project())?.error?.includes("503"), "the refused push");
   expect(endpoints.summary(project())).toMatchObject({ connected: true, updating: true });
 
   endpoints.reconcile();
-  while (relay.puts.length < 2) await Bun.sleep(5);
+  await until(() => relay.puts.length >= 2, "the second push");
   expect(relay.puts[1]!.body.secretHash).toBe(await sha256Hex(secret));
   // Pushes go out in order, so the acknowledged secret sent again would arrive before the next rotation's.
   endpoints.reconcile();
   const next = rotateSecret(s, "@grok");
   endpoints.reconcile();
-  while (relay.puts.length < 3) await Bun.sleep(5);
+  await until(() => relay.puts.length >= 3, "the third push");
   expect(relay.puts[2]!.body.secretHash).toBe(await sha256Hex(next.secret));
 });
 
@@ -503,7 +499,7 @@ test("a relay socket that never opens is closed at the deadline and connects aga
   relay.control.hang = true;
   const { error } = serve();
   await error("could not connect to the relay");
-  while (relay.upgrades.length < 2) await Bun.sleep(5);
+  await until(() => relay.upgrades.length >= 2, "a second connection attempt");
 });
 
 test("a failed request shows a fixed message in status, never the error's text", async () => {

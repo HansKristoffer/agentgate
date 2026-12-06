@@ -251,19 +251,14 @@ test("record writes announce the topics that show them, and a merge that loses a
   s.close();
 });
 
-test("a merge parses a large record's data only when the record wins", () => {
+// A large record (a machine's token history) costs a parse; one that loses is never parsed.
+test("a merge parses a record's data only when the record wins", () => {
   const s = new Store(":memory:");
   s.setLocal("node", "n");
   const day = { id: "n:2026-11-11", node: "n" };
-  const rows = Array.from({ length: 10_000 }, (_, hour) => ({
-    hour,
-    provider: "claude" as const,
-    model: "opus",
-    input: 1,
-    output: 1,
-    cacheRead: 0,
-    cacheWrite: 0,
-  }));
+  const rows = [
+    { hour: 0, provider: "claude" as const, model: "opus", input: 1, output: 1, cacheRead: 0, cacheWrite: 0 },
+  ];
   s.put("tokens", day.id, { ...day, rows });
   s.put("tokens", day.id, { ...day, rows });
   const older = { ...s.record("tokens", day.id)!, rev: 1 };

@@ -7,6 +7,7 @@ import { CLAUDE, claude } from "../src/llm/claude.ts";
 import { accountStatus } from "../src/llm/pool.ts";
 import { Store } from "../src/store.ts";
 import { noteSyncRound, noteSyncTurn } from "../src/sync.ts";
+import { addPeer, copyRecords } from "./fixtures/store.ts";
 
 // Fake OAuth endpoint that rotates refresh tokens: each one works exactly once.
 let valid = new Set<string>();
@@ -52,8 +53,8 @@ function node(name: string) {
 }
 /** Copy everything from one store into another, like a pull. */
 const pull = (into: Store, from: Store) => {
-  for (const r of from.changePage(0).records) into.merge(r);
-  into.db.run("insert or replace into peers values (?, 'http://x', 't', 0, ?)", [from.nodeId, T]);
+  copyRecords(from, into);
+  addPeer(into, from.nodeId, "http://x", "t", T);
 };
 /** Let time pass while `s` keeps syncing every 15 s, as an awake daemon with a working network does, without hearing from the holder. */
 const syncFor = (s: Store, ms: number) => {

@@ -28,6 +28,7 @@ import {
   versionNotice,
   waitForVersion,
 } from "../src/update.ts";
+import { addPeer } from "./fixtures/store.ts";
 
 const asset = `agentgate-${process.platform}-${process.arch === "arm64" ? "arm64" : "x64"}`;
 const sha = (text: string) => new Bun.CryptoHasher("sha256").update(text).digest("hex");
@@ -134,7 +135,7 @@ test("routing a paired node's coding tools asks it over the peer channel; this c
     const s = new Store(":memory:");
     s.setLocal("node", "laptop");
     s.put("node", "laptop", { id: "laptop", alwaysOn: false });
-    s.db.run("insert or replace into peers values ('server', ?, 't', 0, null)", [peer.url.origin]);
+    addPeer(s, "server", peer.url.origin, "t");
     expect(await routeNode(s, "server", false)).toEqual({ node: "server", message: "off" });
     await expect(routeNode(s, "laptop", true)).rejects.toThrow("real setup");
   } finally {
@@ -154,7 +155,7 @@ test("updating a paired node asks it over the peer channel and explains a node t
   try {
     const s = new Store(":memory:");
     s.setLocal("node", "laptop");
-    s.db.run("insert or replace into peers values ('server', ?, 't', 0, null)", [peer.url.origin]);
+    addPeer(s, "server", peer.url.origin, "t");
     expect(await updateNode(s, "server")).toEqual({ node: "server", version: "9.9.9", restarting: true });
     answer = Response.json({ error: "not found" }, { status: 404 });
     await expect(updateNode(s, "server")).rejects.toThrow("too old to update from here");
@@ -245,7 +246,7 @@ test("an update shows while it installs and restarts, clears once the node runs 
     s.now = () => now;
     s.setLocal("node", "laptop");
     s.put("node", "server", { id: "server", version: "9.9.8" });
-    s.db.run("insert or replace into peers values ('server', ?, 't', 0, null)", [peer.url.origin]);
+    addPeer(s, "server", peer.url.origin, "t");
     const running = updateTracked(s, "server");
     expect(nodeUpdate(s, "server")).toMatchObject({ state: "installing" });
     await expect(updateTracked(s, "server")).rejects.toThrow("already updating");
@@ -281,7 +282,7 @@ test("an update waiting for a restart clears once the node runs any other versio
     const s = new Store(":memory:");
     s.setLocal("node", "laptop");
     s.put("node", "server", { id: "server", version: "9.9.8" });
-    s.db.run("insert or replace into peers values ('server', ?, 't', 0, null)", [peer.url.origin]);
+    addPeer(s, "server", peer.url.origin, "t");
     await updateTracked(s, "server");
     expect(nodeUpdate(s, "server")).toMatchObject({ state: "installed", version: "9.9.9" });
     expect(nodeUpdate(s, "server")).not.toHaveProperty("from");

@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { repos, sh, tmp, removeTmp } from "./fixtures/git.ts";
 import { CheckoutFiles } from "../src/checkout-files.ts";
 import { newWorktree } from "../src/daemon.ts";
+import { parseRemote } from "../src/git.ts";
 import { host } from "../src/logins.ts";
 import { SkillLinks } from "../src/skill-links.ts";
 import { Store } from "../src/store.ts";
@@ -74,7 +75,7 @@ test("a new T3 Code worktree gets its repository's synced files and Infisical pr
   s.setLocal("node", "a");
   open.push(s);
   const { main, url } = repos("main");
-  const project = url.match(/github\.com\/(.+)\.git$/)![1]!;
+  const project = parseRemote(url)!;
 
   // The repository's synced files, as buncargo's store keeps them.
   const filesRoot = join(tmp(), "files");

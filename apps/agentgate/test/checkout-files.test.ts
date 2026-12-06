@@ -3,6 +3,8 @@ import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } 
 import { hostname } from "node:os";
 import { join } from "node:path";
 import { sh, tmp, removeTmp } from "./fixtures/git.ts";
+import { copyRecords } from "./fixtures/store.ts";
+import { until } from "./fixtures/until.ts";
 import {
   CheckoutFiles,
   StoreBusy,
@@ -69,9 +71,6 @@ function node(name: string) {
 function pair(...nodes: ReturnType<typeof node>[]) {
   for (const n of nodes) for (const m of nodes) n.s.put("node", m.s.nodeId, { id: m.s.nodeId });
 }
-const copy = (from: Store, to: Store) => {
-  for (const r of from.changePage(0).records) to.merge(r);
-};
 
 const KEY = "github.com/bliss-budget/budget-app";
 
@@ -165,7 +164,7 @@ test("stores sync through the project record, without machine files or machine-b
   expect(record.files!.map((f) => f.path)).toEqual([".env.local", "apps/expo-app/.env"]);
   expect(a.s.list("project")).toHaveLength(1);
 
-  copy(a.s, b.s);
+  copyRecords(a.s, b.s);
   files(b).sync();
   expect(contents(join(b.root, KEY))).toEqual({ ".env.local": "TOKEN=1\n", "apps/expo-app/.env": "EXPO=1\n" });
   expect(readStore(join(b.root, KEY)).files.get(".env.local")!.updatedAt).toBe("2026-10-01T00:00:00.000Z");
@@ -181,7 +180,7 @@ test("stores sync through the project record, without machine files or machine-b
     ["apps/expo-app/.env"],
   );
   reconcile(a.s, a.root, KEY);
-  copy(a.s, b.s);
+  copyRecords(a.s, b.s);
   reconcile(b.s, b.root, KEY);
   expect(contents(join(b.root, KEY))).toEqual({ ".env.local": "TOKEN=2\n", ".env.server": "(machine)" });
 });
@@ -195,7 +194,7 @@ test("concurrent edits on two machines: each file goes to its newer save, and a 
     "old.env": { data: "O\n", updatedAt: "2026-10-01T00:00:00.000Z" },
   });
   reconcile(a.s, a.root, KEY);
-  copy(a.s, b.s);
+  copyRecords(a.s, b.s);
   reconcile(b.s, b.root, KEY);
 
   // Offline from each other: A deletes old.env, B saves a newer .env and a new file.
@@ -212,9 +211,9 @@ test("concurrent edits on two machines: each file goes to its newer save, and a 
   reconcile(b.s, b.root, KEY);
   // B's record wins the record-level merge on A (it has more edits); A's deletion is still kept.
   b.s.put("project", "bliss-budget/budget-app", b.s.get("project", "bliss-budget/budget-app")!);
-  copy(b.s, a.s);
+  copyRecords(b.s, a.s);
   reconcile(a.s, a.root, KEY);
-  copy(a.s, b.s);
+  copyRecords(a.s, b.s);
   reconcile(b.s, b.root, KEY);
   const want = { ".env": "V=2\n", "b.env": "B\n" };
   expect(contents(join(a.root, KEY))).toEqual(want);
@@ -340,13 +339,13 @@ setInterval(() => {}, 1000);
   });
   ended.catch(() => {}); // awaited below only until the pids arrive
   const pidsFile = join(cwd, "pids");
-  while (!existsSync(pidsFile)) await Promise.race([Bun.sleep(10), ended]);
+  await Promise.race([until(() => existsSync(pidsFile), "buncargo's pids"), ended]);
   const pids = readFileSync(pidsFile, "utf8").split(" ").map(Number);
   try {
     files(node("mac")).close();
     await expect(pull).rejects.toThrow("the daemon is stopping");
     // The orphaned child is gone once init reaps it, shortly after the kill.
-    while (pids.some(alive)) await Bun.sleep(10);
+    await until(() => !pids.some(alive), "buncargo and its child to exit");
   } finally {
     for (const pid of pids.filter(alive)) process.kill(pid, "SIGKILL");
   }
