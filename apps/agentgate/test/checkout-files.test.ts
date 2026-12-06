@@ -327,17 +327,20 @@ renameSync("pids.tmp", "pids");
 setInterval(() => {}, 1000);
 `,
   );
+  // A zombie counts as gone: without an init that reaps (a container), it stays in the process table.
   const alive = (pid: number) => {
-    try {
-      process.kill(pid, 0);
-      return true;
-    } catch {
-      return false;
-    }
+    const state = Bun.spawnSync(["ps", "-o", "stat=", "-p", String(pid)])
+      .stdout.toString()
+      .trim();
+    return state !== "" && !state.startsWith("Z");
   };
   const pull = fillCheckout(root, cwd, KEY);
+  const ended = pull.then(() => {
+    throw new Error("buncargo ended before it wrote its pids");
+  });
+  ended.catch(() => {}); // awaited below only until the pids arrive
   const pidsFile = join(cwd, "pids");
-  while (!existsSync(pidsFile)) await Bun.sleep(10);
+  while (!existsSync(pidsFile)) await Promise.race([Bun.sleep(10), ended]);
   const pids = readFileSync(pidsFile, "utf8").split(" ").map(Number);
   try {
     files(node("mac")).close();

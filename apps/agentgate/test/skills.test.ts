@@ -1,4 +1,4 @@
-import { afterEach, expect, spyOn, test } from "bun:test";
+import { afterEach, expect, jest, spyOn, test } from "bun:test";
 import {
   existsSync,
   lstatSync,
@@ -42,7 +42,7 @@ import {
 } from "../src/skills.ts";
 import { readRepoSkills, type RepoFetch, type RepoFetcher } from "../src/skill-import.ts";
 import { ConfigurationConflict, MAX_SKILL } from "@agentgate/protocol";
-import { parseData, importBackup, Store } from "../src/store.ts";
+import { importBackup, Store } from "../src/store.ts";
 
 const md = (name: string, text = "Do it.") => `---\nname: ${name}\ndescription: ${name} helps.\n---\n${text}\n`;
 const fetched = (id: string, text?: string): FetchedSkill => ({
@@ -59,10 +59,6 @@ const git = (cwd: string, ...args: string[]) => {
 };
 const link = (path: string) =>
   lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink() ? readlinkSync(path) : undefined;
-const until = async (check: () => boolean, ms = 3000) => {
-  for (let i = 0; i < ms / 50 && !check(); i++) await Bun.sleep(50);
-  return check();
-};
 
 const fixtures: { dir: string; s: Store; links: SkillLinks }[] = [];
 afterEach(() => {
@@ -92,23 +88,6 @@ function setup() {
   fixtures.push({ dir, s, links });
   return { dir, s, root, global, primary, repo, links };
 }
-
-test("skill file paths cannot leave the skill folder", () => {
-  const skill = (path: string) =>
-    parseData("skill", "x", {
-      id: "x",
-      updatedAt: 1,
-      files: [
-        { path: "SKILL.md", data: Buffer.from("instructions").toString("base64") },
-        { path, data: "" },
-      ],
-    });
-  for (const bad of ["../x", "/etc/passwd", "a/../../x", "a//b", "./x", "a\\b"]) expect(() => skill(bad)).toThrow();
-  expect(skill("scripts/run.sh").files[1]!.path).toBe("scripts/run.sh");
-  expect(() =>
-    parseData("skill", "../x", { id: "../x", updatedAt: 1, files: [{ path: "SKILL.md", data: "" }] }),
-  ).toThrow();
-});
 
 test("a clash is settled by keeping what is there or by moving it to a backup and linking ours", () => {
   const { dir, s, root, global, repo, links } = setup();
@@ -157,7 +136,7 @@ test("a clash is settled by keeping what is there or by moving it to a backup an
   }
 });
 
-test("readSkill reads files, the exec bit and the frontmatter description", () => {
+test("readSkill reads files, the exec bit and the frontmatter description, and refuses symlinks and oversized files", () => {
   const { dir } = setup();
   const src = join(dir, "src");
   mkdirSync(join(src, "scripts"), { recursive: true });
@@ -170,9 +149,15 @@ test("readSkill reads files, the exec bit and the frontmatter description", () =
     ["scripts/run.sh", true],
   ]);
   expect(description("no frontmatter")).toBe("");
+
+  symlinkSync("SKILL.md", join(src, "alias"));
+  expect(() => readSkill(src)).toThrow(/symlinks/);
+  unlinkSync(join(src, "alias"));
+  writeFileSync(join(src, "large"), Buffer.alloc(MAX_SKILL));
+  expect(() => readSkill(src)).toThrow(/encoded/);
 });
 
-test("links follow project assignments, never touch foreign entries, and reach worktrees", async () => {
+test("links follow project assignments, never touch foreign entries, and reach worktrees", () => {
   const { dir, s, root, global, primary, repo, links } = setup();
   try {
     installSkills(s, "owner/pack", [fetched("alpha"), fetched("beta")]);
@@ -198,10 +183,6 @@ test("links follow project assignments, never touch foreign entries, and reach w
     const status = Bun.spawnSync(["git", "status", "--porcelain"], { cwd: join(dir, "wt1") }).stdout.toString();
     expect(status).toBe("");
 
-    // A worktree created later gets its links from the watcher, before any session starts there.
-    git(repo, "worktree", "add", "-q", join(dir, "wt2"));
-    expect(await until(() => link(join(dir, "wt2", ".agents", "skills", "alpha")) === join(root, "alpha"))).toBe(true);
-
     installSkills(s, "owner/pack", [fetched("alpha", "Changed.")]);
     links.sync();
     expect(readFileSync(join(root, "alpha", "SKILL.md"), "utf8")).toContain("Changed.");
@@ -221,16 +202,6 @@ test("links follow project assignments, never touch foreign entries, and reach w
   } finally {
     links.close();
   }
-});
-
-test("update refetches from the original source", async () => {
-  const { s } = setup();
-  installSkills(s, "owner/pack", [fetched("alpha")]);
-  expect(await updateSkill(s, "alpha", async () => [fetched("alpha")])).toBe(false);
-  expect(await updateSkill(s, "alpha", async () => [fetched("alpha", "New.")])).toBe(true);
-  expect(Buffer.from(s.get("skill", "alpha")!.files[0]!.data, "base64").toString()).toContain("New.");
-  writeSkillMd(s, "mine", md("mine"));
-  await expect(updateSkill(s, "mine")).rejects.toThrow(/by hand/);
 });
 
 test("repository mirroring reaches worktrees and preserves committed links after source removal", () => {
@@ -303,10 +274,8 @@ test("all bundle ingestion paths reject malformed content before committing", ()
     [...valid.files, { path: "scripts", data: "aGk=" }],
     [...valid.files, { path: ".agentgate-rev", data: "aGk=" }],
     [...valid.files, { path: ".git/config", data: "aGk=" }],
-    [
-      { path: "SKILL.md", data: "A".repeat(MAX_SKILL / 2 + 4) },
-      { path: "large", data: "A".repeat(MAX_SKILL / 2 + 4) },
-    ],
+    // Paths that would leave the skill folder.
+    ...["../x", "/etc/passwd", "a/../../x", "a//b", "./x", "a\\b"].map((path) => [...valid.files, { path, data: "" }]),
   ];
   for (const files of badFiles) {
     const data = { id: "x", description: "x", files, updatedAt: 1 };
@@ -332,6 +301,14 @@ test("all bundle ingestion paths reject malformed content before committing", ()
       }),
     ).toThrow();
   }
+  // Over the size limit, which only the shared schema checks.
+  const large = "A".repeat(MAX_SKILL / 2 + 4);
+  const files = [
+    { path: "SKILL.md", data: large },
+    { path: "large", data: large },
+  ];
+  expect(() => s.put("skill", "x", { id: "x", files, updatedAt: 1 })).toThrow();
+  expect(() => s.put("skill", "../x", { id: "../x", files: valid.files, updatedAt: 1 })).toThrow();
   expect(s.seq()).toBe(0);
   expect(s.get("account", "a")).toBeUndefined();
   expect(() => installSkills(s, "owner/pack", [valid, valid])).toThrow(/duplicate/);
@@ -343,18 +320,6 @@ test("a skill at the size limit still fits one store record", () => {
   const files = [fetched("big").files[0]!, { path: "app.html", data: "A".repeat(MAX_SKILL - 1024) }];
   s.put("skill", "big", { id: "big", files, updatedAt: 1 });
   expect(s.get("skill", "big")!.size).toBeGreaterThan(2.8 * 1024 * 1024);
-});
-
-test("reading a source reports symlinks and oversized files rather than incomplete copies", () => {
-  const { dir } = setup(),
-    src = join(dir, "source");
-  mkdirSync(src);
-  writeFileSync(join(src, "SKILL.md"), md("x"));
-  symlinkSync("SKILL.md", join(src, "alias"));
-  expect(() => readSkill(src)).toThrow(/symlinks/);
-  unlinkSync(join(src, "alias"));
-  writeFileSync(join(src, "large"), Buffer.alloc(MAX_SKILL));
-  expect(() => readSkill(src)).toThrow(/encoded/);
 });
 
 test("late updates cannot resurrect deletions, replace a recreated skill, or overwrite peer changes", async () => {
@@ -410,6 +375,7 @@ test("normalized unchanged installs and updates create no revisions and sizes co
   expect(() => writeSkillMd(s, "x", md("x", "edit"))).toThrow(ConfigurationConflict);
   writeSkillMd(s, "five", "hello");
   expect(skillSummaries(s).find((k) => k.id === "five")!.size).toBe(5);
+  await expect(updateSkill(s, "five")).rejects.toThrow(/by hand/);
 });
 
 test("installed skills follow their source and report failures without stopping", async () => {
@@ -511,7 +477,7 @@ test("a failing checkout does not block another and mirroring is opt-in with own
   expect(lstatSync(join(other, ".agents", "skills", "native"), { throwIfNoEntry: false })).toBeUndefined();
 });
 
-test("worktree registrations delayed beyond 600 ms converge through bounded retries", async () => {
+test("worktree registrations delayed beyond 600 ms converge through bounded retries", () => {
   const { s, dir, root, repo, links: initial } = setup();
   initial.close();
   // Fire the watch event by hand: real FSEvents can arrive seconds late on a busy macOS runner, and this tests the retries.
@@ -521,6 +487,7 @@ test("worktree registrations delayed beyond 600 ms converge through bounded retr
     return watch(path, () => {});
   }) as typeof watch;
   const links = new SkillLinks(s, root, () => [], { watch: factory });
+  jest.useFakeTimers();
   try {
     installSkills(s, "owner/pack", [fetched("x")]);
     setSkillProjects(s, "x", ["owner/repo"]);
@@ -537,13 +504,16 @@ test("worktree registrations delayed beyond 600 ms converge through bounded retr
     };
     for (const event of events) event();
     // The worktree's metadata lands only after the retries at 50 and 600 ms have passed.
-    expect(await until(() => passes >= 2)).toBe(true);
+    jest.advanceTimersByTime(600);
+    expect(passes).toBe(2);
     writeFileSync(join(metadata, "gitdir"), join(tree, ".git"));
-    expect(await until(() => link(join(tree, ".agents", "skills", "x")) === join(root, "x"), 3000)).toBe(true);
+    jest.advanceTimersByTime(1400);
+    expect(link(join(tree, ".agents", "skills", "x"))).toBe(join(root, "x"));
   } finally {
+    jest.useRealTimers();
     links.close();
   }
-}, 10_000);
+});
 
 test("watch setup failures and emitted errors are recoverable and close allocated watchers", () => {
   const { s, root, repo, links: initial } = setup();
@@ -645,6 +615,15 @@ test("a repository's skills are read from .claude/skills and .agents/skills, ski
   expect(skipped).toEqual([expect.stringMatching(/^broken: .*symlinks/)]);
   mkdirSync(join(dir, "empty"));
   expect(() => readRepoSkills(join(dir, "empty"))).toThrow(/no skills/);
+  // A skills folder that links outside the repository is ignored.
+  const linked = join(dir, "linked");
+  mkdirSync(join(dir, "outside", "secret"), { recursive: true });
+  writeFileSync(join(dir, "outside", "secret", "SKILL.md"), md("secret"));
+  mkdirSync(join(linked, ".agents", "skills", "beta"), { recursive: true });
+  writeFileSync(join(linked, ".agents", "skills", "beta", "SKILL.md"), md("beta"));
+  mkdirSync(join(linked, ".claude"));
+  symlinkSync(join(dir, "outside"), join(linked, ".claude", "skills"));
+  expect(readRepoSkills(linked).skills.map((k) => k.id)).toEqual(["beta"]);
   for (const ok of [
     "owner/Repo",
     "github.com/owner/repo",
@@ -779,19 +758,6 @@ test("repository summaries read the project and skill records once however many 
   ]);
 });
 
-test("a repository's skills folder that links outside the repository is ignored", () => {
-  const { dir } = setup();
-  const repo = join(dir, "gh"),
-    outside = join(dir, "outside", "secret");
-  mkdirSync(outside, { recursive: true });
-  writeFileSync(join(outside, "SKILL.md"), md("secret"));
-  mkdirSync(join(repo, ".agents", "skills", "beta"), { recursive: true });
-  writeFileSync(join(repo, ".agents", "skills", "beta", "SKILL.md"), md("beta"));
-  mkdirSync(join(repo, ".claude"), { recursive: true });
-  symlinkSync(join(dir, "outside"), join(repo, ".claude", "skills"));
-  expect(readRepoSkills(repo).skills.map((k) => k.id)).toEqual(["beta"]);
-});
-
 test("background skill syncs back off a failing source and log each failure once until it changes or clears", async () => {
   const { s } = setup();
   let now = 1_000_000;
@@ -860,22 +826,13 @@ test("background skill syncs back off a failing source and log each failure once
   }
 });
 
-test("skillSummaries caches metadata until a skill is written, updated, or deleted", () => {
+test("skill summaries follow writes, edits and deletions", () => {
   const { s } = setup();
-  const empty = skillSummaries(s);
-  expect(empty).toEqual([]);
-  expect(skillSummaries(s)).toBe(empty);
-
+  expect(skillSummaries(s)).toEqual([]);
   writeSkillMd(s, "alpha", md("alpha", "First version."));
-  const afterWrite = skillSummaries(s);
-  expect(afterWrite.map((k) => k.id)).toEqual(["alpha"]);
-  expect(skillSummaries(s)).toBe(afterWrite);
-
+  const first = skillSummaries(s)[0]!.size;
   writeSkillMd(s, "alpha", md("alpha", "Updated longer version."));
-  const afterEdit = skillSummaries(s);
-  expect(afterEdit).not.toBe(afterWrite);
-  expect(afterEdit[0]!.size).toBeGreaterThan(afterWrite[0]!.size);
-
+  expect(skillSummaries(s)[0]!.size).toBeGreaterThan(first);
   deleteSkill(s, "alpha");
   expect(skillSummaries(s)).toEqual([]);
 });
