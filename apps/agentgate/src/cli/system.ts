@@ -59,7 +59,10 @@ export const run: Run = async (cmd, [sub], opts) => {
       }
       s.setLocal("node", name);
       // A new store: the first `service install` routes this machine's own Claude Code, Codex and Cursor.
-      if (!old && !s.local("setup:routing")) s.setLocal("setup:routing", "pending");
+      if (!old) {
+        const { routingChoice } = await import("../setup.ts");
+        if (!routingChoice.get(s)) routingChoice.set(s, undefined, "pending");
+      }
       if (!s.local("adminToken")) s.setLocal("adminToken", crypto.randomUUID().replace(/-/g, ""));
       const ts = await tailscale();
       const prev = s.get("node", name);
@@ -161,23 +164,22 @@ export const run: Run = async (cmd, [sub], opts) => {
       console.log(`\nT3 Code: ${t3Line}`);
 
       const setupMod = await import("../setup.ts");
-      const claude = setupMod.claudeStatus();
-      const codex = setupMod.primaryState().codex;
+      const tools = setupMod.toolsState();
       const uses = (on: boolean) => (on ? "uses agentgate" : "does not use agentgate");
-      const tools = [
-        ["Cursor", setupMod.mcpFileEnabled(setupMod.CURSOR_MCP_FILE)],
-        ["Antigravity", setupMod.antigravityMcpEnabled()],
+      const others = [
+        ["Cursor", tools.cursorMcp],
+        ["Antigravity", tools.antigravityMcp],
       ] as const;
-      const toolLines = tools
+      const otherLines = others
         .filter(([, on]) => on !== undefined)
         .map(([name, on]) => `\n${name} MCP servers ${on ? "on" : "off"}`)
         .join("");
       console.log(
-        `\nClaude Code ${uses(claude.routing)}, MCP servers ${claude.mcp ? "on" : "off"}\nCodex ${uses(codex)}${toolLines}`,
+        `\nClaude Code ${uses(tools.claude)}, MCP servers ${tools.mcp ? "on" : "off"}\nCodex ${uses(tools.codex)}${otherLines}`,
       );
-      if (!claude.routing || !codex) console.log("  to route them: agentgate setup --primary");
-      const restored = Number(s.local(setupMod.MCP_RESTORED));
-      if (claude.mcp && restored > Date.now() - 86_400_000) {
+      if (!tools.claude || !tools.codex) console.log("  to route them: agentgate setup --primary");
+      const restored = setupMod.mcpRestoredAt.get(s) ?? 0;
+      if (tools.mcp && restored > Date.now() - 86_400_000) {
         console.log(
           `  agentgate put its MCP server back in Claude Code at ${new Date(restored).toLocaleTimeString()}; to remove it for good: agentgate setup --mcp off`,
         );

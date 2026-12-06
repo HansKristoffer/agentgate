@@ -16,7 +16,7 @@ import { ProxyOperations } from "./llm/operations.ts";
 import { Gateway, aliasesFor, gcloudLoginChanged } from "./mcp/gateway.ts";
 import { expireLogins, tickMcp } from "./mcp/oauth.ts";
 import { BodyTooLarge, MAX_PROXY_BODY, serialTask } from "./runtime.ts";
-import { pollDesktopLogin, status as desktopStatus } from "./desktop.ts";
+import { desktopState, pollDesktopLogin } from "./desktop.ts";
 import { Changes } from "./changes.ts";
 import { rotateLogs } from "./service.ts";
 import { DEV, nodesBelow, PORT, sqliteDetail, type Kind, type Store } from "./store.ts";
@@ -373,7 +373,10 @@ export async function serve(
       publishRouting(s);
       const changes = await keepMcp(s);
       for (const change of changes) console.log(change);
-      if (changes.length) ctx.skills.soon();
+      if (!changes.length) return;
+      ctx.skills.soon();
+      // The app reads the MCP state with Claude Desktop's.
+      ctx.changes.bump("desktop");
     }, 60_000);
     schedule(() => localClaudeLogin(s), 30_000);
   }
@@ -447,7 +450,7 @@ export async function serve(
     if (process.platform !== "darwin") return;
     await pollDesktopLogin(s);
     // Desktop changes behind the daemon (the user signs in, or quits it): tell the app when what it shows moved.
-    const seen = JSON.stringify(desktopStatus(s));
+    const seen = JSON.stringify(desktopState(s));
     if (desktopSeen !== undefined && seen !== desktopSeen) ctx.changes.bump("desktop");
     desktopSeen = seen;
   }, 2000);

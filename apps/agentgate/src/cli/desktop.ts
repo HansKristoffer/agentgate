@@ -98,7 +98,7 @@ export const run: Run = async (_cmd, [sub, ...rest]) => {
         );
       }
       // Gone before the 10 minutes were up: cancelled in the app, or another switch replaced it.
-      if (!s.local("desktop:pendingAdd")) {
+      if (!desktop.adding(s)) {
         const reason =
           Date.now() - started < 10 * 60_000 ? "The sign-in was cancelled" : "Timed out waiting for the sign-in";
         die(`${reason}. Try again with: agentgate desktop add${rest[0] ? ` ${rest[0]}` : ""}`);

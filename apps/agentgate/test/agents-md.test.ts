@@ -156,19 +156,19 @@ test("T3 Antigravity instances get global AGENTS.md when routed and leave a syml
 
   setAgentsMd(s, "Global steering.\n");
   // Primary routed, T3 instance not routed yet: primary gets AGENTS.md, shared skills symlink is untouched.
-  await antigravityMcp(true, join(primaryAgy, "mcp_config.json"));
+  await antigravityMcp(true, { antigravity: join(primaryAgy, "mcp_config.json") });
   links.sync();
   expect(link(join(primaryAgy, "AGENTS.md"))).toBe(file);
   expect(exists(join(instanceConfig, "AGENTS.md"))).toBe(false);
   expect(link(join(instanceConfig, "skills"))).toBe(join(primaryAgy, "skills"));
 
   // Routing both via antigravityMcp gives the T3 instance AGENTS.md too.
-  await antigravityMcp(true, join(primaryAgy, "mcp_config.json"), t3Providers);
+  await antigravityMcp(true, { antigravity: join(primaryAgy, "mcp_config.json"), t3Antigravity: t3Providers });
   links.sync();
   expect(link(join(instanceConfig, "AGENTS.md"))).toBe(file);
 
   // Turning off removes AGENTS.md from both without breaking the skills symlink.
-  await antigravityMcp(false, join(primaryAgy, "mcp_config.json"), t3Providers);
+  await antigravityMcp(false, { antigravity: join(primaryAgy, "mcp_config.json"), t3Antigravity: t3Providers });
   links.sync();
   expect(exists(join(primaryAgy, "AGENTS.md"))).toBe(false);
   expect(exists(join(instanceConfig, "AGENTS.md"))).toBe(false);
