@@ -17,7 +17,6 @@ const T3_PROTOCOL = 2;
 const PROTOCOL_HEADER = "x-t3-orchestration-protocol";
 /** Bearer tokens live 30 days with no refresh token; ask for a new pairing a few days ahead. */
 const REPAIR_AHEAD = 3 * 86_400_000;
-const STREAM_PING_MS = 15_000;
 
 const hostedSegment = (id: string) =>
   encodeURIComponent(id).replace(/[.!~*'()]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
@@ -260,61 +259,11 @@ export class T3 {
       ws.close();
     }
   }
-
-  /** Read one of T3's streaming RPCs, such as `orchestration.subscribeShell`, on its own WebSocket until T3 ends it,
-   * the socket drops or `signal` aborts. T3 sends the next chunk only after the last one is acknowledged, so each is
-   * acknowledged once `onValues` has taken it. T3 never pings a client, so a ping that goes unanswered for a whole
-   * interval ends the stream instead of leaving it hanging on a dead connection. */
-  async stream(method: string, payload: unknown, onValues: (values: unknown[]) => void, signal: AbortSignal) {
-    signal.throwIfAborted();
-    const ws = await this.open();
-    const id = "1";
-    let ping: ReturnType<typeof setInterval> | undefined;
-    let onAbort = () => {};
-    try {
-      await new Promise<void>((resolve, reject) => {
-        onAbort = () => reject(signal.reason);
-        signal.addEventListener("abort", onAbort);
-        if (signal.aborted) return onAbort(); // aborted while the socket opened
-        let heard = true;
-        ping = setInterval(() => {
-          if (!heard) return reject(new T3Error(`T3 Code on ${this.node} stopped answering ${method}`));
-          heard = false;
-          ws.send(JSON.stringify({ _tag: "Ping" }));
-        }, STREAM_PING_MS);
-        ws.onclose = () => reject(new T3Error(`T3 Code on ${this.node} closed the WebSocket`));
-        ws.onerror = () => reject(new T3Error(`T3 Code on ${this.node} broke the WebSocket`));
-        ws.onmessage = (event) => {
-          heard = true;
-          const frame = parseFrame(event.data);
-          if (frame?._tag === "Ping") return ws.send(JSON.stringify({ _tag: "Pong" }));
-          if (frame?.requestId !== id) return;
-          if (frame._tag === "Chunk") {
-            try {
-              onValues(Array.isArray(frame.values) ? frame.values : []);
-            } catch (error) {
-              return reject(error);
-            }
-            ws.send(JSON.stringify({ _tag: "Ack", requestId: id }));
-          } else if (frame._tag === "Exit") {
-            if (frame.exit?._tag === "Success") resolve();
-            else reject(failure(this.node, frame.exit?.cause));
-          }
-        };
-        ws.send(JSON.stringify({ _tag: "Request", id, tag: method, payload, headers: [] }));
-      });
-    } finally {
-      clearInterval(ping);
-      signal.removeEventListener("abort", onAbort);
-      ws.close();
-    }
-  }
 }
 
 type Frame = {
   _tag?: string;
   requestId?: string;
-  values?: unknown;
   exit?: { _tag: string; value?: unknown; cause?: unknown };
 };
 function parseFrame(data: unknown): Frame | undefined {
@@ -384,7 +333,7 @@ export function activeT3(home: string) {
 }
 
 /** T3 Code's own CLI: the running server's own binary first, because the `t3` on PATH can be an older launcher whose
- * pairing tokens the server refuses and which lacks `--scope`; then `t3` on PATH, then the launcher T3 Code's desktop
+ * pairing tokens the server refuses; then `t3` on PATH, then the launcher T3 Code's desktop
  * app writes. Tests point it elsewhere. */
 export const host = {
   t3: () =>
@@ -394,12 +343,12 @@ export const host = {
 };
 
 export const pairingLinkInput = z.object({ tailscale: z.boolean().optional() }).strict();
-type PairOptions = { label?: string; tailscale?: boolean; scopes?: string[] };
+type PairOptions = { label?: string; tailscale?: boolean };
 
 /** A new single-use pairing link from the T3 Code server running on this machine, made by its `t3 pair`, which writes
  * straight into T3's own state: no token of ours is needed, so it also works when agentgate's token expired. With
  * `tailscale`, T3 Code publishes itself over Tailscale Serve (a lasting change T3 reports in the notes) so the link
- * works from other machines. `scopes` replaces T3's default set of permissions for the link. */
+ * works from other machines. */
 export async function createPairingLink(s: Store, options: PairOptions = {}): Promise<T3PairingLink> {
   return (await pair(s, options)).link;
 }
@@ -419,7 +368,6 @@ async function pair(s: Store, options: PairOptions) {
       "error",
       ...(options.label ? ["--label", options.label] : []),
       ...(options.tailscale ? ["--tailscale"] : []),
-      ...(options.scopes ?? []).flatMap((scope) => ["--scope", scope]),
     ],
     {
       // Run inside a T3 worktree, `t3 pair` looks for a server in the worktree's own `.t3` and finds none.
