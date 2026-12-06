@@ -4,7 +4,11 @@ import { join } from "node:path";
 import { z } from "zod";
 import type { HandoffJob, HandoffTiming } from "@agentgate/protocol";
 import { fetchHeaders, killGroup, serialTask, readText } from "../runtime.ts";
-import type { Store } from "../store.ts";
+import { homedir } from "node:os";
+import { CONFIG_DIR, DEV, type Store } from "../store.ts";
+import { defineLocal } from "../local-state.ts";
+import { PRIMARY_CLAUDE_DIR, PRIMARY_CODEX_DIR } from "../setup.ts";
+import { FILES_ROOT } from "../checkout-files.ts";
 import { peers } from "../sync.ts";
 import { relayInvite, via } from "../relay.ts";
 import { relayCall } from "../channel.ts";
@@ -62,6 +66,29 @@ export interface HandoffOptions {
   pollMs?: number;
   setupTimeoutMs?: number;
   retryPauseMs?: number;
+}
+
+/** Where handoffs put new worktrees and clones on this machine, as `t3 dirs` sets them. Stored raw, so folders set
+ * before the key was typed still read. */
+export const handoffDirs = defineLocal("handoff:", z.string());
+
+/** This node's handoff folders, the configured ones read on each use. A checkout's dev daemon keeps its worktrees and
+ * clones in its own state. The worktree folder also serves health and the worktree watcher. */
+export function handoffOptions(s: Store): HandoffOptions {
+  const home = DEV ? CONFIG_DIR : homedir();
+  return {
+    claudeDir: PRIMARY_CLAUDE_DIR,
+    codexDir: PRIMARY_CODEX_DIR,
+    get worktreesDir() {
+      return handoffDirs.get(s, "worktreesDir") ?? join(home, DEV ? "worktrees" : ".t3/worktrees");
+    },
+    get cloneDir() {
+      return handoffDirs.get(s, "cloneDir") ?? join(home, DEV ? "clones" : "Documents/GitHub");
+    },
+    tempDir: join(CONFIG_DIR, "handoffs"),
+    t3StateDir: DEV ? undefined : join(process.env.T3CODE_HOME || join(homedir(), ".t3"), "userdata"),
+    filesRoot: FILES_ROOT,
+  };
 }
 
 /** Where sessions of `driver`'s T3 provider instances live when T3 names no home for them. */

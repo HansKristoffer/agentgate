@@ -1,6 +1,7 @@
 import { afterAll, afterEach, expect, test } from "bun:test";
 import { join } from "node:path";
-import { app, handoffOptions, makeCtx } from "../src/daemon.ts";
+import { app, makeCtx } from "../src/daemon.ts";
+import { handoffOptions } from "../src/handoff/jobs.ts";
 import { Store } from "../src/store.ts";
 import { peers } from "../src/sync.ts";
 import { removeTmp, tmp } from "./fixtures/git.ts";

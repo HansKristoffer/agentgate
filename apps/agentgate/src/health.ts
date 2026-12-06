@@ -301,14 +301,12 @@ export class HealthSampler {
   private history: Point[] = [];
   /** Settles when the next sample lands, for a read that started sampling. */
   private landed = Promise.withResolvers<void>();
-  private readonly worktreesDir: () => string;
 
   constructor(
     private readonly s: Store,
-    options: { worktreesDir?: () => string } = {},
-  ) {
-    this.worktreesDir = options.worktreesDir ?? (() => join(os.homedir(), ".t3", "worktrees"));
-  }
+    /** Where this node's worktrees are (the handoffs' folder), counted for the health view. */
+    private readonly worktreesDir: () => string,
+  ) {}
 
   stop() {
     this.stopped = true;

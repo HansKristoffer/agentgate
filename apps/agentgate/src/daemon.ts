@@ -3,8 +3,6 @@ import { safeEqual } from "hanzio/crypto";
 import { getErrorMessage } from "hanzio";
 import { HTTPException } from "hono/http-exception";
 import { z, ZodError } from "zod";
-import { homedir } from "node:os";
-import { join } from "node:path";
 import { projectIdSchema, SkillConflict, ConfigurationConflict } from "@agentgate/protocol";
 import packageInfo from "../../../package.json";
 import { Credentials, drainRefresh } from "./credentials.ts";
@@ -21,7 +19,7 @@ import { BodyTooLarge, MAX_PROXY_BODY, serialTask } from "./runtime.ts";
 import { pollDesktopLogin, status as desktopStatus } from "./desktop.ts";
 import { Changes } from "./changes.ts";
 import { rotateLogs } from "./service.ts";
-import { CONFIG_DIR, DEV, nodesBelow, PORT, sqliteDetail, type Kind, type Store } from "./store.ts";
+import { DEV, nodesBelow, PORT, sqliteDetail, type Kind, type Store } from "./store.ts";
 import {
   PULL_INTERVAL,
   drainPulls,
@@ -44,16 +42,15 @@ import { NODE_PROTOCOL, RemoteEndpoints } from "./remote.ts";
 import { bindCheckouts, syncLogins, tickLogins } from "./logins.ts";
 import { autoSetupShell, noteStaleServices, writeShellEnv } from "./shell-vars.ts";
 import { appOwned, refreshPathCopyRetrying } from "./update.ts";
-import { keepMcp, PRIMARY_CLAUDE_DIR, PRIMARY_CODEX_DIR, publishRouting } from "./setup.ts";
-import { Handoffs, type HandoffOptions } from "./handoff/jobs.ts";
+import { keepMcp, publishRouting } from "./setup.ts";
+import { Handoffs, handoffOptions, type HandoffOptions } from "./handoff/jobs.ts";
 import { handoffRoutes, relayedRoutes } from "./handoff/routes.ts";
 import { handoffSource } from "./handoff/tools.ts";
 import { forgetView } from "./handoff/threads.ts";
 import { publishT3 } from "./handoff/t3.ts";
 import { NodeChannel } from "./channel.ts";
-import { CheckoutFiles, FILES_ROOT } from "./checkout-files.ts";
+import { CheckoutFiles } from "./checkout-files.ts";
 import { startLagProbe } from "./lag.ts";
-import { handoffDirs } from "./ops/nodes.ts";
 import { WorktreeWatcher } from "./worktree-watch.ts";
 import { localClaudeLogin } from "./claude-local.ts";
 
@@ -80,24 +77,6 @@ export interface Ctx {
   changes: Changes;
 }
 
-/** Where handoffs put new worktrees and clones (node-local, read on each use); a checkout's dev daemon keeps them in its own state. */
-export function handoffOptions(s: Store): HandoffOptions {
-  const home = DEV ? CONFIG_DIR : homedir();
-  return {
-    claudeDir: PRIMARY_CLAUDE_DIR,
-    codexDir: PRIMARY_CODEX_DIR,
-    get worktreesDir() {
-      return handoffDirs.get(s, "worktreesDir") ?? join(home, DEV ? "worktrees" : ".t3/worktrees");
-    },
-    get cloneDir() {
-      return handoffDirs.get(s, "cloneDir") ?? join(home, DEV ? "clones" : "Documents/GitHub");
-    },
-    tempDir: join(CONFIG_DIR, "handoffs"),
-    t3StateDir: DEV ? undefined : join(process.env.T3CODE_HOME || join(homedir(), ".t3"), "userdata"),
-    filesRoot: FILES_ROOT,
-  };
-}
-
 export function makeCtx(
   s: Store,
   options: {
@@ -105,7 +84,6 @@ export function makeCtx(
     files?: CheckoutFiles;
     imports?: SkillImports;
     handoffs?: HandoffOptions;
-    worktreesDir?: () => string;
   } = {},
 ): Ctx {
   const creds = new Credentials(
@@ -127,10 +105,7 @@ export function makeCtx(
     for (const c of checkouts) skills.register(c.path, c.project, false);
     if (JSON.stringify(skills.checkouts()) !== before) skills.sync();
   });
-  const health = new HealthSampler(s, {
-    worktreesDir:
-      options.worktreesDir ?? (() => handoffDirs.get(s, "worktreesDir") ?? join(homedir(), ".t3", "worktrees")),
-  });
+  const health = new HealthSampler(s, () => handoffs.options.worktreesDir);
   const ctx: Ctx = {
     s,
     changes: new Changes(s),
@@ -431,7 +406,7 @@ export async function serve(
     DEV || s.db.filename === ":memory:"
       ? undefined
       : new WorktreeWatcher(
-          () => handoffOptions(s).worktreesDir,
+          () => ctx.handoffs.options.worktreesDir,
           (path) => newWorktree(ctx, path),
         );
   if (worktrees) schedule(() => worktrees.refresh(), 30_000);

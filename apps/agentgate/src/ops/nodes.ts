@@ -3,8 +3,7 @@ import { machineHealthSchema, type MachineHealth } from "@agentgate/protocol";
 import { getErrorMessage } from "hanzio";
 import { z } from "zod";
 import type { Ctx } from "../daemon.ts";
-import { PeerError, peerCall } from "../handoff/jobs.ts";
-import { defineLocal } from "../local-state.ts";
+import { PeerError, handoffDirs, handoffOptions, peerCall } from "../handoff/jobs.ts";
 import {
   cleanupRelay,
   createRelay,
@@ -461,10 +460,6 @@ controlOp({
   },
 });
 
-/** Where handoffs put new worktrees and clones on this machine (`handoffOptions` in daemon.ts reads them). Stored raw,
- * so folders set before the key was typed still read. */
-export const handoffDirs = defineLocal("handoff:", z.string());
-
 /** A folder as given, with `~` for this machine's home; a relative one names a folder under the CLI's directory. */
 const folder = z.string().min(1).max(4096);
 
@@ -487,8 +482,6 @@ controlOp({
       if (dir) handoffDirs.set(s, id, resolve(expandHome(dir)));
     }
 
-    // Loaded on use, not imported at the top: daemon.ts imports this file.
-    const { handoffOptions } = await import("../daemon.ts");
     const o = handoffOptions(s);
     return { worktreesDir: o.worktreesDir, cloneDir: o.cloneDir };
   },

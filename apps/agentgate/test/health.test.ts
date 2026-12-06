@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { machineHealthSchema } from "@agentgate/protocol";
 import { app, makeCtx } from "../src/daemon.ts";
 import { countWorktrees, dockerDisk } from "../src/health.ts";
+import { handoffDirs } from "../src/handoff/jobs.ts";
 import { startLagProbe } from "../src/lag.ts";
 import { NODE_PROTOCOL } from "../src/remote.ts";
 import { Store } from "../src/store.ts";
@@ -15,12 +16,13 @@ afterEach(async () => {
 });
 
 /** A machine with the daemon's routes. */
-function machine(name = "mac", options: { worktreesDir?: () => string } = {}) {
+function machine(name = "mac", options: { worktreesDir?: string } = {}) {
   const s = new Store(":memory:");
   s.setLocal("node", name);
   s.setLocal("adminToken", "admin-secret");
   s.put("node", name, { id: name, url: `http://${name}.tail123.ts.net:7878`, protocol: NODE_PROTOCOL });
-  const ctx = makeCtx(s, { worktreesDir: options.worktreesDir }),
+  if (options.worktreesDir) handoffDirs.set(s, "worktreesDir", options.worktreesDir);
+  const ctx = makeCtx(s),
     handler = app(ctx);
   cleanup.push(async () => {
     ctx.health.stop();
@@ -219,14 +221,14 @@ test.skipIf(process.platform !== "linux")(
     mkdirSync(join(wtRoot, "repo-a", "wt-1"), { recursive: true });
     mkdirSync(join(wtRoot, "repo-a", "wt-2"), { recursive: true });
 
-    const withWt = machine("worker", { worktreesDir: () => wtRoot });
+    const withWt = machine("worker", { worktreesDir: wtRoot });
     const sample = machineHealthSchema.parse(await withWt.firstRead());
     expect(sample.disk.inodes_used_percent).toBeGreaterThanOrEqual(0);
     expect(sample.disk.inodes_used_percent).toBeLessThanOrEqual(100);
     expect(sample.disk.inodes_total).toBeGreaterThan(0);
     expect(sample.workload.worktrees).toEqual({ count: 2, path: wtRoot });
 
-    const withoutWt = machine("worker-no-wt", { worktreesDir: () => join(dir, "absent") });
+    const withoutWt = machine("worker-no-wt", { worktreesDir: join(dir, "absent") });
     const sampleNoWt = machineHealthSchema.parse(await withoutWt.firstRead());
     expect(sampleNoWt.workload.worktrees).toBeUndefined();
   },
