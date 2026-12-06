@@ -48,8 +48,9 @@ jobs:
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName
       - uses: actions/checkout@v5
+      # npm.ts imports targets.ts, so both go into one folder.
       - name: Keep package recovery tools
-        run: cp scripts/npm.ts "$RUNNER_TEMP/agentgate-npm.ts"
+        run: mkdir -p "$RUNNER_TEMP/npm" && cp scripts/npm.ts scripts/targets.ts "$RUNNER_TEMP/npm/"
       - uses: actions/checkout@v5
         with:
           ref: ${{ env.TAG }}
@@ -85,7 +86,7 @@ jobs:
         with:
           node-version: "24"
       # The script skips versions already on npm, so a failed run can be rerun.
-      - run: bun "$RUNNER_TEMP/agentgate-npm.ts" "$TAG" --publish
+      - run: bun "$RUNNER_TEMP/npm/npm.ts" "$TAG" --publish
       - run: gh release upload "$TAG" dist/agentgate-* dist/SHA256SUMS --clobber
         env:
           GH_TOKEN: ${{ github.token }}
