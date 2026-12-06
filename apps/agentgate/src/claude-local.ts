@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { localClaudeLoginSchema } from "@agentgate/protocol";
+import { isRecord } from "hanzio";
 import { z } from "zod";
 import { defineLocal } from "./local-state.ts";
 import { keychainPassword, killGroup, sha256Hex } from "./runtime.ts";
@@ -19,12 +20,22 @@ const credentials = z.object({
 export const claudeJsonIn = (dir: string, home = homedir()) =>
   dir === join(home, ".claude") ? join(home, ".claude.json") : join(dir, ".claude.json");
 
-/** Claude Code's Keychain items for a config dir: suffixed with a short hash of the dir, then the plain name the
- * primary dir uses. */
-export const keychainNames = (dir: string) => [
+/** Claude Code's Keychain items for a config dir, most specific first: suffixed with a short hash of the dir (which
+ * Claude Code uses whenever CLAUDE_CONFIG_DIR is set), then for the primary dir the plain name. */
+export const keychainNames = (dir: string, home = homedir()) => [
   `Claude Code-credentials-${sha256Hex(dir).slice(0, 8)}`,
-  "Claude Code-credentials",
+  ...(dir === join(home, ".claude") ? ["Claude Code-credentials"] : []),
 ];
+
+/** Who Claude Code is signed in as for a config dir (`oauthAccount` in its `.claude.json`): identity, never tokens. */
+export function claudeAccount(dir: string, home = homedir()): Record<string, unknown> | undefined {
+  try {
+    const account = JSON.parse(readFileSync(claudeJsonIn(dir, home), "utf8")).oauthAccount;
+    return isRecord(account) ? account : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 /** Claude Code owns these files and Keychain entries. Read only; never refresh its tokens. */
 export const host = {
@@ -95,21 +106,14 @@ export const host = {
 /** Read only identity and terminal login health; unknown or refreshable credentials leave native auth in place. */
 export async function readClaudeLogin(dir: string, now: number) {
   if (DEV && dir === join(homedir(), ".claude")) return undefined;
-  const primary = dir === join(host.home, ".claude");
-  const configFile = claudeJsonIn(dir, host.home);
-  let email: string | undefined;
-  try {
-    const config = JSON.parse(readFileSync(configFile, "utf8"));
-    email = z.email().safeParse(config.oauthAccount?.emailAddress).data;
-  } catch {
-    /* The terminal marker still matters when the identity file is missing. */
-  }
+  // The terminal marker below still matters when the identity file is missing.
+  const email = z.email().safeParse(claudeAccount(dir, host.home)?.emailAddress).data;
 
   try {
     const file = join(dir, ".credentials.json");
     let raw = existsSync(file) ? readFileSync(file, "utf8") : undefined;
     if (!raw && process.platform === "darwin") {
-      for (const name of keychainNames(dir).slice(0, primary ? 2 : 1)) raw ||= await host.keychain(name);
+      for (const name of keychainNames(dir, host.home)) raw ||= await host.keychain(name);
     }
 
     const oauth = raw ? credentials.safeParse(JSON.parse(raw)).data?.claudeAiOauth : undefined;

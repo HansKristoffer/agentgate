@@ -1,10 +1,10 @@
 import type { QuotaWindow } from "@agentgate/protocol";
 import { clamp, isRecord } from "hanzio";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
 import { join } from "node:path";
 import { tokenRequest, type Tokens } from "../credentials.ts";
-import { claudeJsonIn, keychainNames } from "../claude-local.ts";
+import { claudeAccount, keychainNames } from "../claude-local.ts";
 import { keychainPassword, runProcess } from "../runtime.ts";
 import type { Store } from "../store.ts";
 import { fetchJson } from "./http.ts";
@@ -249,14 +249,10 @@ async function enrich(s: Store, id: string) {
 
 /** Who Claude Code itself is signed in as on this machine. Reads only ~/.claude.json, never the keychain or tokens. */
 export function detect(dir = join(homedir(), ".claude")): { email: string; plan?: string } | undefined {
-  try {
-    const a = JSON.parse(readFileSync(claudeJsonIn(dir), "utf8")).oauthAccount;
-    return typeof a?.emailAddress === "string"
-      ? { email: a.emailAddress, plan: typeof a.organizationType === "string" ? a.organizationType : undefined }
-      : undefined;
-  } catch {
-    return undefined;
-  }
+  const a = claudeAccount(dir);
+  return typeof a?.emailAddress === "string"
+    ? { email: a.emailAddress, plan: typeof a.organizationType === "string" ? a.organizationType : undefined }
+    : undefined;
 }
 
 /** Take over a Claude Code login from a config dir (`.credentials.json`, or the macOS Keychain). */
@@ -266,8 +262,7 @@ export async function importFrom(s: Store, dir: string, label?: string, cleanupK
   const file = join(dir, ".credentials.json");
   if (existsSync(file)) raw = await Bun.file(file).text();
   else if (process.platform === "darwin") {
-    const isDefault = dir === join(homedir(), ".claude");
-    for (const name of isDefault ? keychainNames(dir).slice(1) : keychainNames(dir).slice(0, 1)) {
+    for (const name of keychainNames(dir)) {
       // Up to 10 s: the Keychain may ask the user to allow the read.
       raw = await keychainPassword(name, { account: userInfo().username, timeoutMs: 10_000 });
       if (raw === undefined) continue;
