@@ -4,6 +4,7 @@ import { atomicWrite } from "../files.ts";
 import { basename, join } from "node:path";
 import { handoffTimingSchema, safePath, type HandoffJob } from "@agentgate/protocol";
 import { z } from "zod";
+import { originOf } from "../git.ts";
 import { parseRemote } from "../mcp/gateway.ts";
 import { killGroup, sleep } from "../runtime.ts";
 import {
@@ -15,7 +16,6 @@ import {
   git,
   manifestsChanged,
   moveToSource,
-  run,
   worktrees,
 } from "./code.ts";
 import { defaultHome, sessionNote, timed, type DestJob, type DestStep, type Handoffs } from "./jobs.ts";
@@ -372,8 +372,7 @@ async function findProject(h: Handoffs, remoteUrl: string) {
 /** Whether the checkout at `dir` has `remoteUrl`'s repository as its origin. */
 async function sameRepo(dir: string, remoteUrl: string) {
   const want = parseRemote(remoteUrl)?.toLowerCase();
-  const origin = (await run(dir, ["config", "--get", "remote.origin.url"])).out.trim();
-  return !!want && parseRemote(origin)?.toLowerCase() === want;
+  return !!want && parseRemote(await originOf(dir))?.toLowerCase() === want;
 }
 
 /** Clone the repository with this node's own git credentials and make it a T3 project. A clone an earlier attempt

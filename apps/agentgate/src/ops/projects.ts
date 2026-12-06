@@ -6,9 +6,9 @@ import {
   skillIdSchema,
   type ToolPreview,
 } from "@agentgate/protocol";
-import { readdir, readFile, realpath, stat } from "node:fs/promises";
+import { realpath } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, relative, resolve } from "node:path";
 import { z } from "zod";
 import {
   addFileAt,
@@ -21,10 +21,11 @@ import {
 } from "../checkout-files.ts";
 import { revision } from "../configuration.ts";
 import type { Ctx } from "../daemon.ts";
-import { aliasesFor, canonicalProject, definitionChars, parseRemote, toolName } from "../mcp/gateway.ts";
+import { aliasesFor, canonicalProject, definitionChars, toolName } from "../mcp/gateway.ts";
 import { bindInfisicalRepo } from "../logins.ts";
 import { saveProject } from "../operations.ts";
 import { setSetupScript } from "../t3-scripts.ts";
+import { scanRepos } from "../git.ts";
 import { deleteProject, disableRemote, enableRemote, regenerate, rotateSecret } from "../remote.ts";
 import { runProcess } from "../runtime.ts";
 import type { Store } from "../store.ts";
@@ -265,31 +266,6 @@ controlOp({
   },
 });
 
-/** The git repositories directly inside `dir` whose origin names owner/repo, read without blocking the daemon: the
- * origin comes from `.git/config`, and only a worktree, whose `.git` is a file, asks git. */
-async function scanRepos(dir: string) {
-  const names = await readdir(dir).catch(() => {
-    throw new UserError(`Cannot read the folder ${dir}`);
-  });
-  const found = await Promise.all(
-    names
-      .filter((name) => !name.startsWith("."))
-      .map(async (name) => {
-        const path = join(dir, name);
-        const info = await stat(join(path, ".git")).catch(() => undefined);
-        if (!info) return;
-        const origin = info.isDirectory()
-          ? (await readFile(join(path, ".git", "config"), "utf8").catch(() => "")).match(
-              /\[remote "origin"\][^[]*?\burl\s*=\s*(.+)/,
-            )?.[1]
-          : await git(path, "remote", "get-url", "origin");
-        const repo = origin && parseRemote(origin);
-        return repo ? { repo, path, worktree: !info.isDirectory() } : undefined;
-      }),
-  );
-  return found.filter((r) => !!r).sort((a, b) => a.path.localeCompare(b.path));
-}
-
 /** A checkout's main checkout, where its skills are linked. */
 async function mainCheckout(path: string, worktree: boolean) {
   if (!worktree) return realpath(path);
@@ -305,7 +281,10 @@ controlOp({
   loopbackOnly: true,
   async run({ dir }, { s, daemon }) {
     const { skills } = needsDaemon(daemon);
-    const found = await scanRepos(dir.replace(/^~(?=$|\/)/, homedir()));
+    const folder = dir.replace(/^~(?=$|\/)/, homedir());
+    const found = await scanRepos(folder).catch(() => {
+      throw new UserError(`Cannot read the folder ${folder}`);
+    });
     // Registering spawns git; a checkout already registered for its repository needs none.
     const registered = skills.checkouts();
     for (const r of found) {

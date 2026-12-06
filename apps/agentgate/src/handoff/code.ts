@@ -1,6 +1,7 @@
 import { copyFileSync, existsSync, lstatSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
+import { originOf } from "../git.ts";
 import { runProcess } from "../runtime.ts";
 
 /** The code that travels with a thread: local commits plus a snapshot commit of uncommitted, untracked and ignored
@@ -63,7 +64,7 @@ const ref = (id: string) => `refs/agentgate/handoff/${id}`;
 export async function describe(cwd: string) {
   const headSha = await git(cwd, ["rev-parse", "HEAD"]);
   const branch = await git(cwd, ["rev-parse", "--abbrev-ref", "HEAD"]);
-  const origin = await maybe(cwd, ["config", "--get", "remote.origin.url"]);
+  const origin = await originOf(cwd);
   if (!origin) throw new Error("the repository has no origin remote, so the other machine cannot find or clone it");
   const unpushed = (await git(cwd, ["rev-list", "--reverse", "HEAD", "--not", "--remotes=origin"]))
     .split("\n")

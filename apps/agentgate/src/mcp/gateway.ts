@@ -19,8 +19,6 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { PassThrough } from "node:stream";
 import { Server, WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/server";
 import { anySignal, exponentialBackoff, getErrorMessage, isTruthy } from "hanzio";
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { join } from "node:path";
 import { isVirtual, projectIdSchema } from "@agentgate/protocol";
 import { REMOTE_LIMITS } from "@agentgate/protocol/remote";
 import { z } from "zod";
@@ -1113,28 +1111,4 @@ export class Gateway {
     this.retired.clear();
     this.sessions.clear();
   }
-}
-
-/** Git repos directly inside `dir` whose origin parses as owner/repo. */
-export function scanRepos(dir: string): { repo: string; path: string }[] {
-  const names = readdirSync(dir).sort((a, b) => a.localeCompare(b));
-  const out: { repo: string; path: string }[] = [];
-  for (const name of names) {
-    const path = join(dir, name);
-    const git = join(path, ".git");
-    if (name.startsWith(".") || !existsSync(git)) continue;
-    let remote: string | undefined;
-    if (statSync(git).isDirectory()) {
-      // Reading the config beats spawning git once per folder.
-      if (!existsSync(join(git, "config"))) continue;
-      const cfg = readFileSync(join(git, "config"), "utf8");
-      remote = cfg.match(/\[remote "origin"\][^[]*?\burl\s*=\s*(.+)/)?.[1];
-    } else {
-      const r = Bun.spawnSync(["git", "remote", "get-url", "origin"], { cwd: path, stderr: "ignore", timeout: 5000 });
-      if (r.exitCode === 0) remote = r.stdout.toString();
-    }
-    const repo = remote && parseRemote(remote);
-    if (repo) out.push({ repo, path });
-  }
-  return out;
 }
