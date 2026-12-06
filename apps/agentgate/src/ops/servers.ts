@@ -16,7 +16,6 @@ import { forgetCredential, refreshFailure } from "../credentials.ts";
 import {
   canonicalProject,
   definitionChars,
-  listAllTools,
   needsLogin,
   recordHealth,
   serverHealth,
@@ -261,7 +260,7 @@ export function tuningNotes(t: Stored<ServerTuning>) {
 export async function toolList(ctx: Ctx, inst: McpInstance) {
   if (inst.mode === "perSession" || ctx.gateway.upstreams.get(inst.id)?.state.kind === "backoff")
     return serverTools(ctx.s, inst);
-  return listAllTools(await ctx.gateway.shared(inst));
+  return ctx.gateway.tools(inst);
 }
 
 controlOp({

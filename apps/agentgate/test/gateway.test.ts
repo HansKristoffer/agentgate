@@ -330,7 +330,8 @@ test("a server that cannot be reached is retried with backoff, not on every list
   let time = Date.now();
   g.s.now = () => time;
   const logged = spyOn(console, "error").mockImplementation(() => {});
-  const failures = () => logged.mock.calls.filter(([line]) => String(line).startsWith("mcp up: connect failed")).length;
+  const failures = () =>
+    logged.mock.calls.filter(([line]) => String(line).startsWith("mcp up: o/r: connect failed")).length;
   try {
     const client = await g.session();
     await client.listTools();
@@ -496,8 +497,7 @@ test("a remote endpoint lists only the server a call names, and answers a failur
   g.s.put("project", "@grok", { id: "@grok", mcp: { up: "up", other: "other", down: "down" } });
   const call = async (name: string) => {
     const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: {} } });
-    const { response } = await g.ctx.gateway.handleRemote("@grok", body, {}, AbortSignal.timeout(5000));
-    return response.text();
+    return (await g.ctx.gateway.handleRemote("@grok", body, {}, AbortSignal.timeout(5000))).body;
   };
   try {
     expect(JSON.parse(await call("up__echo")).result.content[0].text).toBe("{}");

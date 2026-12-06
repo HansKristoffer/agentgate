@@ -3,7 +3,7 @@ import { afterEach, expect, test } from "bun:test";
 import { existsSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { sha256Hex } from "@agentgate/protocol/remote";
+import { sha256Hex } from "hanzio/crypto";
 import { app, makeCtx } from "../src/daemon.ts";
 import { Gateway } from "../src/mcp/gateway.ts";
 import { newInstance } from "../src/mcp/templates.ts";
@@ -81,9 +81,8 @@ test("a virtual project answers stateless JSON requests with its servers and ski
   const gateway = new Gateway(s);
   cleanup.push(() => gateway.close());
   const call = async (body: string) => {
-    const { response, failed } = await gateway.handleRemote("@grok", body, {}, new AbortController().signal);
-    const text = await response.text();
-    return { status: response.status, json: text ? JSON.parse(text) : undefined, failed };
+    const answer = await gateway.handleRemote("@grok", body, {}, new AbortController().signal);
+    return { status: answer.status, json: answer.body ? JSON.parse(answer.body) : undefined, failed: answer.failed };
   };
 
   const init = await call(INIT);
@@ -127,13 +126,13 @@ test("a virtual project's endpoint never offers the * skills, even on a record t
   s.put("project", "@grok", { id: "@grok", skills: ["public"], inheritDefaults: true });
   const gateway = new Gateway(s);
   cleanup.push(() => gateway.close());
-  const { response } = await gateway.handleRemote(
+  const answer = await gateway.handleRemote(
     "@grok",
     rpc("tools/call", { name: "skills__list", arguments: {} }),
     {},
     new AbortController().signal,
   );
-  const body = (await response.json()) as { result: { content: { text: string }[] } };
+  const body = JSON.parse(answer.body) as { result: { content: { text: string }[] } };
   expect(JSON.parse(body.result.content[0]!.text)).toEqual({ skills: [{ id: "public", description: "for grok" }] });
 });
 

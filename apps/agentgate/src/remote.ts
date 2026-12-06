@@ -1,10 +1,10 @@
 import { isVirtual, type PublicProject, type RemoteSummary } from "@agentgate/protocol";
-import { randomToken } from "hanzio/crypto";
+import { randomToken, sha256Hex } from "hanzio/crypto";
 import { exponentialBackoff } from "hanzio";
 import {
   REMOTE_LIMITS,
   relayFrame,
-  sha256Hex,
+  rpcError,
   type remoteRequestFrame,
   type RemoteResponseFrame,
 } from "@agentgate/protocol/remote";
@@ -12,7 +12,7 @@ import { z } from "zod";
 import { defineLocal } from "./local-state.ts";
 import type { Gateway } from "./mcp/gateway.ts";
 import { RelaySocket } from "./relay-socket.ts";
-import { checkRelayUrl, relayUrl, serviceKeyFor } from "./relay.ts";
+import { checkRelayUrl, relayHeaders, relayUrl, serviceKeyFor } from "./relay.ts";
 import { fetchHeaders, serialTask } from "./runtime.ts";
 import { sent, type Data, type Project, type Store } from "./store.ts";
 
@@ -256,20 +256,12 @@ export class RemoteEndpoints {
 
     const marker = this.pushedValue(r, r.enabled);
     if (this.s.local(`remote:pushed:${r.key}`) === marker) return;
-    const key = serviceKeyFor(this.s, r.relay);
     const res = await fetchHeaders(
       `${r.relay}/e/${r.key}`,
       {
         method: "PUT",
-        headers: {
-          authorization: `Bearer ${r.token}`,
-          "content-type": "application/json",
-          ...(key && { "x-relay-key": key }),
-        },
-        body: JSON.stringify({
-          secretHash: await sha256Hex(r.secret),
-          enabled: r.enabled,
-        }),
+        headers: { ...relayHeaders(r.token, serviceKeyFor(this.s, r.relay)), "content-type": "application/json" },
+        body: JSON.stringify({ secretHash: await sha256Hex(r.secret), enabled: r.enabled }),
       },
       10_000,
     );
@@ -305,14 +297,12 @@ export class RemoteEndpoints {
     const socket: RelaySocket = new RelaySocket({
       dial: async () => {
         await this.put(c.remote);
-        const key = serviceKeyFor(this.s, c.remote.relay);
         // The relay authenticates the upgrade with the endpoint token. Bun reads headers from the options object, which
         // its typings declare as a protocols list, hence the cast.
         return new WebSocket(`${c.remote.relay.replace(/^http/, "ws")}/e/${c.remote.key}/connect`, {
           headers: {
-            authorization: `Bearer ${c.remote.token}`,
+            ...relayHeaders(c.remote.token, serviceKeyFor(this.s, c.remote.relay)),
             "x-agentgate-node": this.s.nodeId,
-            ...(key && { "x-relay-key": key }),
           },
         } as unknown as string[]);
       },
@@ -370,19 +360,17 @@ export class RemoteEndpoints {
       id,
       status,
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ jsonrpc: "2.0", error: { code, message }, id: null }),
+      body: JSON.stringify(rpcError(code, message)),
     });
     try {
       const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(REMOTE_LIMITS.timeoutMs)]);
-      const answered = await this.gateway.handleRemote(c.id, frame.body, frame.headers, signal);
-      const response = answered.response;
-      c.failed = answered.failed;
-      const text = await response.text();
-      if (text.length > REMOTE_LIMITS.responseBytes) {
+      const answer = await this.gateway.handleRemote(c.id, frame.body, frame.headers, signal);
+      c.failed = answer.failed;
+      if (answer.body.length > REMOTE_LIMITS.responseBytes) {
         return send(failure(413, -32000, "response too large for the relay (4 MiB)"));
       }
-      const type = response.headers.get("content-type");
-      send({ t: "res", id, status: response.status, headers: type ? { "content-type": type } : {}, body: text });
+      const headers: Record<string, string> = answer.contentType ? { "content-type": answer.contentType } : {};
+      send({ t: "res", id, status: answer.status, headers, body: answer.body });
     } catch (e) {
       if (abort.signal.aborted) return; // the relay already answered the client
       send(failure(500, -32603, "agentgate failed to handle the request"));
@@ -400,10 +388,9 @@ export class RemoteEndpoints {
     const left: typeof queue = [];
     for (const d of queue) {
       try {
-        const key = serviceKeyFor(this.s, d.relay);
         const res = await fetchHeaders(
           `${d.relay}/e/${d.key}`,
-          { method: "DELETE", headers: { authorization: `Bearer ${d.token}`, ...(key && { "x-relay-key": key }) } },
+          { method: "DELETE", headers: relayHeaders(d.token, serviceKeyFor(this.s, d.relay)) },
           10_000,
         );
         await res.body?.cancel();

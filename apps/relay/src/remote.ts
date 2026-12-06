@@ -1,5 +1,5 @@
-import { REMOTE_LIMITS, endpointUpdate, remoteResponseFrame, sha256Hex } from "@agentgate/protocol/remote";
-import { safeEqual } from "hanzio/crypto";
+import { REMOTE_LIMITS, endpointUpdate, remoteResponseFrame, rpcError as rpcBody } from "@agentgate/protocol/remote";
+import { safeEqual, sha256Hex } from "hanzio/crypto";
 import { relayNode } from "@agentgate/protocol/relay";
 import type { EndpointOp } from "./app.ts";
 import { readBounded } from "./body.ts";
@@ -39,7 +39,7 @@ const PENDING_MS = 10 * 60_000;
 /** A node socket sending more frames than this in a minute is closed. */
 const SOCKET_MESSAGES_PER_MINUTE = 1200;
 const rpcError = (status: number, message: string, headers: Record<string, string> = {}) =>
-  json(status, { jsonrpc: "2.0", error: { code: -32000, message }, id: null }, headers);
+  json(status, rpcBody(-32000, message), headers);
 const bearer = (req: Request) => req.headers.get("authorization")?.match(/^Bearer ([A-Za-z0-9_-]{43})$/)?.[1];
 
 export class EndpointCore {

@@ -1115,13 +1115,13 @@ test("the handoff tools reach local sessions once T3 Code is connected, never a 
   });
   expect(stale.isError).toBe(true);
   saveProject(a.s, "@grok", { mcp: {} });
-  const { response } = await gateway.handleRemote(
+  const { body } = await gateway.handleRemote(
     "@grok",
     JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
     {},
     new AbortController().signal,
   );
-  expect(JSON.stringify(await response.json())).not.toContain("handoff");
+  expect(body).not.toContain("handoff");
   expect(() => saveProject(a.s, "o/r", { mcp: { agentgate: "x" } })).toThrow("reserved");
   disconnectT3(a.s);
   expect(await tools()).toEqual(agentsMd);

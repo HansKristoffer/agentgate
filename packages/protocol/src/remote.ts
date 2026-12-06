@@ -40,4 +40,9 @@ export const endpointUpdate = z
   .object({ secretHash: z.string().regex(/^[0-9a-f]{64}$/), enabled: z.boolean() })
   .strict();
 
-export { sha256Hex } from "hanzio/crypto";
+/** The JSON-RPC error body agentgate and the relay answer an MCP request with when no MCP server handled it. */
+export const rpcError = (code: number, message: string) => ({
+  jsonrpc: "2.0" as const,
+  error: { code, message },
+  id: null,
+});
