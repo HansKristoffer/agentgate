@@ -3,6 +3,7 @@ import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 import type { Ctx } from "../daemon.ts";
 import { jsonInput } from "../http.ts";
+import { asUserError, shownError } from "../ops/registry.ts";
 
 /** The control API's shared helpers, used by every family's routes in this folder. */
 
@@ -22,6 +23,21 @@ export const local = (listener: string) => {
 export const signal = (ctx: Ctx, req: Request) => AbortSignal.any([req.signal, ctx.abort.signal]);
 
 export const optionalJson = async (req: Request) => (req.headers.get("content-type") ? jsonInput(req) : {});
+
+/**
+ * Runs a route's work under the control operations' error rule (ops/registry.ts): a UserError, a refused input, or an
+ * error `visible` words is a 400 with its text. Any other error goes on to the daemon's error handler, which answers a
+ * conflict's 409 or a fixed 500 that logs only the error's name.
+ */
+export async function shown<T>(fn: () => T | Promise<T>, visible?: (e: unknown) => string | undefined): Promise<T> {
+  try {
+    return await (visible ? asUserError(fn, visible) : fn());
+  } catch (error) {
+    const message = shownError(error);
+    if (message !== undefined) throw new HTTPException(400, { message: message || "Invalid operation" });
+    throw error;
+  }
+}
 
 // Operational input errors are safe to show to a signed-in administrator.
 export const input = <T>(fn: () => T): T => {

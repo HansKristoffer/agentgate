@@ -3,7 +3,7 @@ import { createCache, startTimer } from "hanzio";
 import { join } from "node:path";
 import { z } from "zod";
 import type { HandoffJob, HandoffTiming } from "@agentgate/protocol";
-import { fetchHeaders, killGroup, serialTask, readText } from "../runtime.ts";
+import { BodyTooLarge, fetchHeaders, killGroup, serialTask, readText } from "../runtime.ts";
 import { homedir } from "node:os";
 import { CONFIG_DIR, DEV, type Store } from "../store.ts";
 import { defineLocal } from "../local-state.ts";
@@ -165,7 +165,12 @@ export async function peerCall<S extends z.ZodType>(
     res = await relayCall(s, node, path, { method, body, type, timeout });
   } else throw new Error(`${node} is not paired with ${s.nodeId} over Tailscale or a relay`);
 
-  const text = await readText(res.body, 16 * 1024 * 1024, deadline);
+  // An answer cut off by the deadline or too large is worded here, so the caller sees which machine failed.
+  const text = await readText(res.body, 16 * 1024 * 1024, deadline).catch((e) => {
+    throw new Error(
+      e instanceof BodyTooLarge ? `${node} answered too much` : `${node} did not finish answering in time`,
+    );
+  });
   let data: Record<string, unknown> = {};
   try {
     data = JSON.parse(text);

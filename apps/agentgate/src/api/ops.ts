@@ -3,8 +3,8 @@ import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 import type { Ctx, Env } from "../daemon.ts";
 import { jsonInput as json } from "../http.ts";
-import { controlOps, runTerminal, shownError, terminalOpFor } from "../ops/index.ts";
-import { local } from "./http.ts";
+import { controlOps, runTerminal, terminalOpFor } from "../ops/index.ts";
+import { local, shown } from "./http.ts";
 
 const terminalInput = z
   .object({
@@ -20,18 +20,6 @@ const terminalInput = z
   })
   .strict();
 
-/** A UserError or a refused input is a 400 with its message. Any other error goes on to the daemon's error handler,
- * which answers a fixed 500 and logs only the error's name. */
-async function shown<T>(fn: () => Promise<T>): Promise<T> {
-  try {
-    return await fn();
-  } catch (error) {
-    const message = shownError(error);
-    if (message !== undefined) throw new HTTPException(400, { message: message || "Invalid operation" });
-    throw error;
-  }
-}
-
 /** The registered control operations (ops/): a typed call for the app, and the CLI's words. */
 export function ops(ctx: Ctx) {
   const { s } = ctx;
@@ -41,7 +29,7 @@ export function ops(ctx: Ctx) {
     if (!op) throw new HTTPException(404, { message: "No such operation" });
     if (op.loopbackOnly) local(c.env.listener);
     const given = await json(c.req.raw);
-    return c.json((await shown(async () => op.run(op.input.parse(given), { s, daemon: ctx }))) ?? null);
+    return c.json((await shown(() => op.run(op.input.parse(given), { s, daemon: ctx }))) ?? null);
   });
   // Loopback only as a whole: the CLI runs here, and the app sends typed input.
   app.post("/ops-terminal", async (c) => {

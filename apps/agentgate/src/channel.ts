@@ -36,7 +36,7 @@ async function group(s: Store): Promise<Conn | undefined> {
   return invite ? conn(s, invite) : undefined;
 }
 
-class ChannelError extends Error {
+export class ChannelError extends Error {
   constructor(
     message: string,
     readonly status = 0,

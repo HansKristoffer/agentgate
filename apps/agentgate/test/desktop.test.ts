@@ -402,7 +402,7 @@ test("a crash recovery that cannot finish keeps the record, so a mixed login is 
   capture(s);
   s.setLocal("desktop:switching", JSON.stringify({ target: "aaaa" }));
   writeFileSync(join(DESKTOP.data, "config.json"), "{ half-written"); // neither aaaa nor signing out can go in
-  await expect(use(s, "bbbb")).rejects.toThrow();
+  await expect(use(s, "bbbb")).rejects.toThrow("config.json is not valid JSON; fix or remove it");
   expect(s.local("desktop:switching")).toBeDefined();
   expect(() => capture(s)).toThrow("interrupted");
 

@@ -134,7 +134,13 @@ const libraryDir = () => join(DESKTOP.data3p, "configLibrary");
 const gatewayUrl = () => `${LOCAL_URL}/anthropic`;
 
 function readJson(file: string): Record<string, unknown> {
-  const value = readJsonFile(file);
+  let value: unknown;
+  try {
+    value = readJsonFile(file);
+  } catch (e) {
+    if (!(e instanceof SyntaxError)) throw e;
+    throw new Error(`${file} is not valid JSON; fix or remove it, then try again`);
+  }
   if (!isRecord(value)) throw new Error(`${file}: expected an object`);
   return value;
 }
@@ -232,7 +238,7 @@ function unreadable(): boolean {
 }
 
 /** writeLogin could not put the old cookies back after a failed config write: Desktop now mixes two accounts. */
-class HalfSwitched extends Error {
+export class HalfSwitched extends Error {
   constructor(cause: unknown) {
     super(getErrorMessage(cause), { cause });
   }

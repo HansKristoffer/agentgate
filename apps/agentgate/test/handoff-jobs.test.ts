@@ -1,13 +1,14 @@
-import { afterAll, afterEach, expect, test } from "bun:test";
+import { afterAll, afterEach, expect, onTestFinished, test } from "bun:test";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { Hono } from "hono";
+import { z } from "zod";
 import { repos, sh, tmp, removeTmp } from "./fixtures/git.ts";
 import { addPeer } from "./fixtures/store.ts";
 import { until } from "./fixtures/until.ts";
 import { fakeT3, type FakeThread } from "./fixtures/t3.ts";
 import { t3StateDir, timeline } from "./fixtures/t3-state.ts";
-import { Handoffs } from "../src/handoff/jobs.ts";
+import { Handoffs, peerCall } from "../src/handoff/jobs.ts";
 import { handoffRoutes } from "../src/handoff/routes.ts";
 import { CONTINUE, abort, cloneProject, restartTasks, type Manifest } from "../src/handoff/destination.ts";
 import { createBundle, snapshot } from "../src/handoff/code.ts";
@@ -1406,4 +1407,22 @@ test("requestHandoff with an explicit node and target skips unrelated peers, and
   aDown = true;
   const fallback = await handoffJob(b.h, started.handoffId, "a");
   expect(fallback).toMatchObject({ id: started.handoffId, role: "destination", status: "done", from: "a", to: "b" });
+});
+
+test("a machine that stops in the middle of its answer is named, not reported as a bare timeout", async () => {
+  // Headers, then a body that never ends.
+  const server = Bun.serve({
+    port: 0,
+    fetch: () => new Response(new ReadableStream({ start: (c) => c.enqueue(new TextEncoder().encode("{")) })),
+  });
+  const s = new Store(":memory:");
+  onTestFinished(() => {
+    s.close();
+    void server.stop(true);
+  });
+  s.setLocal("node", "a");
+  addPeer(s, "slow", `http://127.0.0.1:${server.port}`);
+  await expect(peerCall(s, "slow", "/threads", z.unknown(), { timeout: 200 })).rejects.toThrow(
+    "slow did not finish answering in time",
+  );
 });

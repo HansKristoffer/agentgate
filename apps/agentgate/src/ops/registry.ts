@@ -119,9 +119,18 @@ export const onOff = (word: string | undefined) => {
   return word === "on";
 };
 
-/** A plain `Error`'s message: the record changes and provider adapters word those for the caller. A subclass, such as
- * a TypeError from `URL` quoting credentials or a SyntaxError quoting a credentials file, stays hidden. */
-export const plainMessage = (e: unknown) => (e instanceof Error && e.constructor === Error ? e.message : undefined);
+/** A plain `Error`'s message: the record changes, logins and provider adapters word those for the caller. A subclass,
+ * such as a TypeError from `URL` quoting credentials or a SyntaxError quoting a credentials file, stays hidden, and so
+ * does a system error: on Bun a file or SQLite error is a plain Error with a `code`, and its message names paths. */
+export const plainMessage = (e: unknown) =>
+  e instanceof Error && e.constructor === Error && !("code" in e) ? e.message : undefined;
+
+/** For `asUserError`: a plain Error's message (plainMessage), or the message of an error of one of `classes`, which
+ * their modules word for the caller. */
+export const plainOr =
+  (...classes: (abstract new (...args: never[]) => Error)[]) =>
+  (e: unknown) =>
+    classes.some((c) => e instanceof c) ? (e as Error).message : plainMessage(e);
 
 /** Runs `fn`, sync or async, and rethrows an error `shown` gives a message for as a UserError with that message. */
 export function asUserError<T>(fn: () => T, shown: (e: unknown) => string | undefined = plainMessage): T {

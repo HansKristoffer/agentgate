@@ -32,7 +32,7 @@ import {
 } from "../skills.ts";
 import type { Store } from "../store.ts";
 import { agentsMdPath } from "../skill-links.ts";
-import { asUserError, controlOp, parseWords, plainMessage, shownError, UserError } from "./registry.ts";
+import { asUserError, controlOp, parseWords, plainOr, shownError, UserError } from "./registry.ts";
 import { expandHome } from "../files.ts";
 
 /** The skills family's control operations. None is loopback-only: the app manages a paired server's skills too. */
@@ -408,10 +408,7 @@ controlOp({
   input: z.object({ text: z.string().max(MAX_AGENTS_MD), revision: z.string().max(1024).optional() }).strict(),
   needs: "store",
   run({ text, revision }, { s }) {
-    asUserError(
-      () => setAgentsMd(s, text, revision),
-      (e) => (e instanceof ConfigurationConflict ? e.message : plainMessage(e)),
-    );
+    asUserError(() => setAgentsMd(s, text, revision), plainOr(ConfigurationConflict));
     return null;
   },
   terminal: {

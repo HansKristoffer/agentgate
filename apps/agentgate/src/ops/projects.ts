@@ -28,22 +28,16 @@ import { scanRepos } from "../git.ts";
 import { deleteProject, disableRemote, enableRemote, regenerate, rotateSecret } from "../remote.ts";
 import { runProcess } from "../runtime.ts";
 import { canonicalProject, type Store } from "../store.ts";
-import { asUserError, controlOp, onOff, UserError } from "./registry.ts";
+import { asUserError, controlOp, onOff, plainOr, UserError } from "./registry.ts";
 import { toolList } from "./servers.ts";
 import { expandHome } from "../files.ts";
 
 /** The projects family's control operations: projects, their env files and virtual projects' endpoints. */
 
-/** The project, file and endpoint helpers throw a plain Error whose message is meant for the caller. A system error
- * (it has a `code`) or any other class is not shown. */
-const shown = <T>(fn: () => T) =>
-  asUserError(fn, (e) =>
-    e instanceof ConfigurationConflict ||
-    e instanceof StoreBusy ||
-    (e instanceof Error && e.constructor === Error && !("code" in e))
-      ? e.message
-      : undefined,
-  );
+/** The project, file and endpoint helpers throw a plain Error whose message is meant for the caller (plainMessage). The
+ * projects' reads (api/projects.ts) show the same. */
+export const projectErrors = plainOr(ConfigurationConflict, StoreBusy);
+const shown = <T>(fn: () => T) => asUserError(fn, projectErrors);
 
 /** A git command's output, or undefined when it fails or runs past its deadline. */
 async function git(cwd: string, ...args: string[]) {

@@ -6,7 +6,7 @@ import { z } from "zod";
 import { cool, cooldowns } from "../src/llm/policy.ts";
 import { recordUsage } from "../src/llm/quota.ts";
 import { newInstance } from "../src/mcp/templates.ts";
-import { controlOp, controlOps } from "../src/ops/index.ts";
+import { asUserError, controlOp, controlOps, UserError } from "../src/ops/index.ts";
 import { renameInstance } from "../src/ops/servers.ts";
 import { Store } from "../src/store.ts";
 import { cleanup, cli, closedPort, onCleanup, testDaemon } from "./fixtures/daemon.ts";
@@ -222,6 +222,26 @@ test("exactly the local-only operations are refused on the tailnet listener", as
   const local = [...controlOps.values()].filter((o) => o.loopbackOnly).map((o) => o.name);
   expect(local.toSorted()).toEqual(LOOPBACK_ONLY);
   for (const name of LOOPBACK_ONLY) expect((await op(name, {}, "tailnet")).status).toBe(403);
+});
+
+test("a plain error's message is shown, but not a system error's or another class's, whose text can name paths", () => {
+  const caught = (e: Error) => {
+    try {
+      asUserError(() => {
+        throw e;
+      });
+    } catch (thrown) {
+      return thrown;
+    }
+    return undefined;
+  };
+  expect(caught(new Error("Infisical is not shared"))).toEqual(new UserError("Infisical is not shared"));
+  const system = Object.assign(new Error("EACCES: permission denied, open '/Users/me/.claude.json'"), {
+    code: "EACCES",
+  });
+  expect(caught(system)).toBe(system);
+  const syntax = new SyntaxError("JSON Parse error in /Users/me/creds.json");
+  expect(caught(syntax)).toBe(syntax);
 });
 
 test("an operation's unexpected error answers a fixed 500 and keeps its text out of the response and the log", async () => {
