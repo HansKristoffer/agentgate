@@ -320,7 +320,7 @@ const tokenResponse = z.object({
 /** POST a token request; maps OAuth errors that mean "this refresh token is dead" to InvalidGrant. */
 export async function tokenRequest(url: string, body: Record<string, string>, form = false) {
   // One deadline for the headers and the body. A stall throws TimeoutError, never Unavailable: refresh bookkeeping
-  // (refreshCredential) tells the two apart.
+  // (refreshOwned) tells the two apart.
   const deadline = AbortSignal.timeout(30_000);
   const res = await fetch(url, {
     method: "POST",

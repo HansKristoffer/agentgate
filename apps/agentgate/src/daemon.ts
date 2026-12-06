@@ -314,8 +314,8 @@ export async function serve(
     if (any("mcp", "mcpCredential", "project")) ctx.gateway.toolsChanged();
     if (any("skill", "project")) ctx.skills.soon();
     if (any("project")) ctx.remote.reconcile();
-    // A store arrived from another machine, or the last old node updated so stores may sync.
-    if (any("project", "node")) ctx.files.soon();
+    // A store arrived from another machine.
+    if (any("project")) ctx.files.soon();
     // A project another machine's T3 Code has, or the sync switch, arrived: add it now rather than next round.
     if (any("project", "setting")) void ctx.handoffs.syncProjects().catch(() => {});
     if (any("login"))

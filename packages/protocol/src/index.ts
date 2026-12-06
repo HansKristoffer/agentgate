@@ -85,8 +85,7 @@ export const projectSchema = z.object({
   /** A T3 Code project for this repo exists on some node, under this title; set once by T3 project sync. Older daemons
    * drop this field when they save the project; the node that has it in T3 sets it again. */
   t3Title: z.string().max(500).optional(),
-  /** The repository's file store (gitignored files), synced to every machine. Written only once every node runs node
-   * protocol 6, since older daemons drop it when they save the project. */
+  /** The repository's file store (gitignored files), synced to every machine. */
   files: z
     .array(checkoutFileSchema)
     .max(1000)
@@ -94,8 +93,7 @@ export const projectSchema = z.object({
     .optional(),
   /** Paths `agentgate project files add` keeps in the file store, for repositories without buncargo. */
   fileList: z.array(checkoutPath).max(200).optional(),
-  /** Global defaults only: the AGENTS.md every Claude Code and Codex session reads, on every machine (skill-links.ts).
-   * Written only once every node runs node protocol 11, since older daemons drop it when they save the project. */
+  /** Global defaults only: the AGENTS.md every Claude Code and Codex session reads, on every machine (skill-links.ts). */
   agentsMd: z.string().max(MAX_AGENTS_MD).optional(),
   /** The command T3 Code runs in each new worktree of this repository, on every machine (t3-scripts.ts). Written only
    * once every node runs node protocol 15, since older daemons drop it when they save the project. */
@@ -144,7 +142,7 @@ export const nodeSchema = z.object({
   id: z.string(),
   url: z.string().optional(),
   alwaysOn: z.boolean().default(false),
-  /** Sync features this node's daemon understands; 2 = remote MCP endpoints. Absent on older daemons. */
+  /** Sync features this node's daemon understands (NODE_PROTOCOL in the daemon's store.ts). Absent on older daemons. */
   protocol: z.number().int().optional(),
   /** The agentgate release this node's daemon last started as. Absent on older daemons. */
   version: z.string().max(64).optional(),
