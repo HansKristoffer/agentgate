@@ -21,9 +21,6 @@ import { T3PermissionError, t3Client, t3Local, t3State, type T3 } from "./t3.ts"
  * counts once it has arrived: removing a failed clone in T3 lets the next round try again. */
 
 const KNOWN = defineLocal("t3:repos", z.array(z.string()));
-// The key an earlier version wrote. Cleared on every sync, so the list it kept, which also held clones that never
-// arrived, stays gone.
-const OLD_KNOWN = defineLocal("t3:knownRepos", z.string());
 /** Clones this node started, as lowercase `owner/repo` → destination. Whatever arrives there counts, even when its
  * origin names another repository: GitHub redirects a renamed one, so a clone of `old/name` checks out `new/name`. */
 const CLONES = defineLocal("t3:clones", z.record(z.string(), z.string()));
@@ -83,7 +80,6 @@ export async function syncT3Projects(h: Handoffs) {
   }
 
   if (!s.settings().t3ProjectSync) return report(setupErrors);
-  OLD_KNOWN.set(s, undefined, undefined);
   const known = new Set(KNOWN.get(s));
   const remember = (repo: string) => {
     known.add(repo.toLowerCase());

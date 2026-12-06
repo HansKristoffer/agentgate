@@ -125,7 +125,7 @@ const deletes = defineLocal(
       relay: z.string(),
       key: z.string(),
       token: z.string(),
-      // Absent on entries queued before retries backed off, and on new ones: those go out on the next pass.
+      // Absent on a new entry, which goes out on the next pass.
       attempts: z.number().optional(),
       nextAt: z.number().optional(),
     }),

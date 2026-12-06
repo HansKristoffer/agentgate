@@ -76,7 +76,7 @@ const contentHash = (files: Skill["files"]) => sha256Hex(JSON.stringify(files));
 
 const summaryCache = new WeakMap<Store, { key: string; list: SkillSummary[] }>();
 
-/** JSON metadata only; legacy bundles are measured without decoding all contents. Cached per store until any skill
+/** JSON metadata only, never the files. Cached per store until any skill
  * record changes (`seq` or row count), since `/status` and repo summaries both call this on every refresh. */
 export function skillSummaries(s: Store): SkillSummary[] {
   const stamp = s.db
@@ -99,9 +99,7 @@ export function skillSummaries(s: Store): SkillSummary[] {
       `select r.id, json_extract(r.data, '$.description') as description,
     json_extract(r.data, '$.source') as source, json_extract(r.data, '$.hash') as hash,
     json_extract(r.data, '$.contentHash') as contentHash, json_extract(r.data, '$.updatedAt') as updatedAt,
-    coalesce(json_extract(r.data, '$.size'), (select sum(length(json_extract(f.value, '$.data')) / 4 * 3
-      - case when json_extract(f.value, '$.data') like '%==' then 2 when json_extract(f.value, '$.data') like '%=' then 1 else 0 end)
-      from json_each(r.data, '$.files') f)) as size
+    json_extract(r.data, '$.size') as size
     from records r where kind = 'skill' and deleted = 0 order by id`,
     )
     .all()

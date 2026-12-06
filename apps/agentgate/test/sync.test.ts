@@ -452,7 +452,7 @@ test("/peer/topics needs the peer token and holds the answer until this machine'
   await topics();
   // Neither moves what peers follow: a status change, or a change this machine heard from another peer.
   changes.bump("status");
-  changes.bumpFromPeer("threads");
+  changes.bumpFromPeer();
   await topics();
   expect(answered).toBe(false);
 

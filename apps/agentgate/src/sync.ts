@@ -1,8 +1,8 @@
 import { Hono } from "hono";
-import { recordFromKeys, trimTrailingSlash } from "hanzio";
+import { trimTrailingSlash } from "hanzio";
 import { safeEqual } from "hanzio/crypto";
 import { z } from "zod";
-import { PEER_TOPICS, type Changes, type PeerTopic } from "./changes.ts";
+import type { Changes } from "./changes.ts";
 import { defineLocal } from "./local-state.ts";
 import { MAX_BODY, fetchHeaders, readBody, runProcess, readJson, fetchJson } from "./runtime.ts";
 import { parseEnvelope, PORT, type Store } from "./store.ts";
@@ -260,19 +260,14 @@ export function poke(s: Store) {
 const TOPICS_WAIT = 25_000;
 const topicsAnswer = z.object({
   token: z.string().max(200),
-  versions: z.object(recordFromKeys(PEER_TOPICS, () => z.number())),
+  versions: z.object({ threads: z.number() }),
 });
 
 /** While an app waits on this daemon's `/api/changes`, one long-poll to each peer seen in the last minute turns a
  * change to that peer's threads into a local one, so the app shows it within a second. With no app open
  * nothing runs; after the last app leaves, each poll ends with its peer's next answer. Relay-only machines have no
  * such feed; the app's slower poll covers them. */
-export function followPeers(
-  s: Store,
-  changes: Changes,
-  signal: AbortSignal,
-  onMove: (node: string, topic: PeerTopic) => void,
-) {
+export function followPeers(s: Store, changes: Changes, signal: AbortSignal, onMove: (node: string) => void) {
   const running = new Set<string>();
   const retryAt = new Map<string, number>();
   // Each peer's last answer, kept between runs, so a change made while no app waited still shows when one returns.
@@ -298,9 +293,7 @@ export function followPeers(
         }
         const next = topicsAnswer.parse(await readJson(res.body, 64 * 1024, deadline));
         if (last) {
-          for (const topic of PEER_TOPICS) {
-            if (next.versions[topic] !== last.versions[topic]) onMove(node, topic);
-          }
+          if (next.versions.threads !== last.versions.threads) onMove(node);
         }
         known.set(node, next);
       }

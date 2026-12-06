@@ -122,8 +122,6 @@ const begun = z.object({
   needsSetup: z.boolean().optional(),
   /** The setup script finished (or there was none to wait for); a restart runs an unfinished one again. */
   setupDone: z.boolean().optional(),
-  /** Kept optional for in-flight rows written by older daemons. */
-  readied: z.boolean().optional(),
   /** Recorded before sending, so a restart never sends a message twice. */
   continued: z.boolean().optional(),
   /** How many queued messages were sent, counted before each. */

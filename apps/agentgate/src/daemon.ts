@@ -148,9 +148,9 @@ export function makeCtx(
     health,
     channel: new NodeChannel(s, relayedRoutes(handoffs, healthPeerRoutes(health))),
   };
-  followPeers(s, ctx.changes, ctx.abort.signal, (node, topic) => {
+  followPeers(s, ctx.changes, ctx.abort.signal, (node) => {
     forgetView(handoffs, node);
-    ctx.changes.bumpFromPeer(topic);
+    ctx.changes.bumpFromPeer();
   });
   gateway.builtin = () => handoffSource(handoffs);
   return ctx;
