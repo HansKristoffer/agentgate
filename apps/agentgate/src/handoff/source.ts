@@ -129,8 +129,7 @@ const gzip = promisify(gzipCallback);
  * cannot move fails here; the agent is interrupted only after the caller has the job id. */
 export async function startHandoff(h: Handoffs, threadId: string, target: string): Promise<string> {
   if (target === h.s.nodeId) throw new T3Error("the thread already runs on this node");
-  if (h.list("source").some((j) => j.thread === threadId && !["done", "failed", "finish"].includes(j.step)))
-    throw new T3Error("a handoff of this thread is already running");
+  if (h.handingOff(threadId)) throw new T3Error("a handoff of this thread is already running");
   const id = crypto.randomUUID();
   const job: SourceJob<"resolve"> = {
     id,

@@ -166,12 +166,7 @@ export function sidebarOrder<T extends Ordered>(threads: T[]): T[] {
 export async function localView(
   h: Handoffs,
 ): Promise<{ t3: T3NodeState; threads: ViewThread[]; jobs: HandoffJob[]; error?: string }> {
-  const recent = (j: { step: string; updatedAt: number }) =>
-    !["done", "failed"].includes(j.step) || h.s.now() - j.updatedAt < RECENT;
-  const jobs = h
-    .list("source")
-    .filter(recent)
-    .map((j) => h.view(j));
+  const jobs = h.list("source", h.s.now() - RECENT).map((j) => h.view(j));
   const t3 = t3State(h.s);
   if (!t3.connected) return { t3, threads: [], jobs };
   try {

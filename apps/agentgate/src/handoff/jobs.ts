@@ -264,13 +264,24 @@ export class Handoffs {
     return row ? (this.read(row) as JobOf<R>) : undefined;
   }
 
-  list<R extends Role = Role>(role?: R): JobOf<R>[] {
+  /** The newest jobs, of `role` when given. With `since`, only unfinished ones and those that finished after it: a
+   * finished row can hold thousands of file entries, which a frequent listing should not parse. */
+  list<R extends Role = Role>(role?: R, since?: number): JobOf<R>[] {
     const rows = this.s.db
-      .query<Row, [string | null]>(
-        "select * from handoffs where ?1 is null or role = ?1 order by created_at desc limit 200",
+      .query<Row, [string | null, number | null]>(
+        `select * from handoffs where (?1 is null or role = ?1)
+           and (?2 is null or step not in ('done', 'failed') or updated_at > ?2)
+         order by created_at desc limit 200`,
       )
-      .all(role ?? null);
+      .all(role ?? null, since ?? null);
     return rows.map((r) => this.read(r) as JobOf<R>);
+  }
+
+  /** Whether a handoff of `thread` from this node is under way: before `finish`, which only archives it here. */
+  handingOff(thread: string) {
+    return !!this.s.db
+      .query("select 1 from handoffs where role = 'source' and thread = ? and step not in ('finish', 'done', 'failed')")
+      .get(thread);
   }
 
   // Jobs are shown with the threads, so every write the user can see marks `threads` changed; `touch` does not.
