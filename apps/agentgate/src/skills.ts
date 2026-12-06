@@ -8,9 +8,9 @@ import {
   type SkillRepoSummary,
   type SkillSummary,
 } from "@agentgate/protocol";
-import { getErrorMessage, getUniqueValues, sumBy } from "hanzio";
+import { exponentialBackoff, getErrorMessage, getUniqueValues, sumBy } from "hanzio";
 import { z } from "zod";
-import { Backoff, sha256Hex } from "./runtime.ts";
+import { sha256Hex } from "./runtime.ts";
 import { defineLocal } from "./local-state.ts";
 import { UserError } from "./ops/registry.ts";
 import { canonicalProject } from "./mcp/gateway.ts";
@@ -285,16 +285,13 @@ export function updateSkill(
 /** Background syncs of failing skill sources wait longer after each failure, and log a failure once until it changes or
  * clears, so a missing repository or a slow network does not fill the log. In memory: a restart logs it once more. */
 export class SkillBackoff {
-  // 10 minutes, doubling up to 6 hours.
-  private tries: Backoff;
+  private tries = new Map<string, { failures: number; retryAt: number }>();
   private errors = new Map<string, string>();
 
-  constructor(s: Store) {
-    this.tries = new Backoff(s, { baseMs: 10 * 60_000, maxMs: 6 * 3_600_000 });
-  }
+  constructor(private s: Store) {}
 
   due(key: string) {
-    return this.tries.due(key);
+    return (this.tries.get(key)?.retryAt ?? 0) <= this.s.now();
   }
 
   /** `error` undefined records a success. */
@@ -302,10 +299,13 @@ export class SkillBackoff {
     const prev = this.errors.get(key);
     if (error === undefined) {
       this.errors.delete(key);
-      if (this.tries.ok(key)) console.log(`skills: ${key}: works again`);
+      if (this.tries.delete(key)) console.log(`skills: ${key}: works again`);
       return;
     }
-    this.tries.failed(key);
+    const failures = (this.tries.get(key)?.failures ?? 0) + 1;
+    // 10 minutes, doubling up to 6 hours.
+    const wait = exponentialBackoff(failures, { baseMs: 10 * 60_000, maxMs: 6 * 3_600_000, jitter: false });
+    this.tries.set(key, { failures, retryAt: this.s.now() + wait });
     this.errors.set(key, error);
     if (prev !== error) console.error(`skills: ${key}: ${error}`);
   }
