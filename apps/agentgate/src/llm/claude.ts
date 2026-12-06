@@ -1,3 +1,4 @@
+import type { QuotaWindow } from "@agentgate/protocol";
 import { clamp, isRecord } from "hanzio";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
@@ -7,8 +8,7 @@ import { claudeJsonIn, keychainNames } from "../claude-local.ts";
 import { keychainPassword, runProcess } from "../runtime.ts";
 import type { Store } from "../store.ts";
 import { fetchJson } from "./http.ts";
-import { loginInTempDir, toTokens, upsertAccount, type Provider, type Window } from "./provider.ts";
-import { claudeSession } from "./sessions.ts";
+import { loginInTempDir, text, toTokens, upsertAccount, type Provider } from "./provider.ts";
 
 // Undocumented upstream details, kept in one place. Mutable so tests can point them at fakes.
 export const CLAUDE = {
@@ -22,6 +22,20 @@ export const CLAUDE = {
   oauthBeta: "oauth-2025-04-20",
   quotaPrefix: "anthropic-ratelimit-unified-",
 };
+
+/** Claude Code's session id inside `metadata.user_id`, which is either JSON or `user_…_account_<uuid>_session_<id>`. */
+function metadataSession(body: unknown) {
+  const metadata = isRecord(body) ? body.metadata : undefined;
+  const userId = isRecord(metadata) ? metadata.user_id : undefined;
+  if (typeof userId !== "string") return undefined;
+  try {
+    const parsed = JSON.parse(userId);
+    if (typeof parsed?.session_id === "string") return parsed.session_id as string;
+  } catch {
+    // Not JSON: the older underscore form below.
+  }
+  return userId.match(/_session_([\w-]{1,128})$/)?.[1];
+}
 
 /** Claude Code puts the account uuid in metadata.user_id, either as JSON or as `user_…_account_<uuid>_session_…`. */
 function rewriteUserId(userId: string, uuid: string): string {
@@ -52,7 +66,8 @@ export const claude: Provider = {
     if (!Array.isArray(models)) throw new Error("Unrecognized model response");
     return models.flatMap((m) => (isRecord(m) && typeof m.id === "string" ? [m.id] : []));
   },
-  session: claudeSession,
+  // Claude Code names its session in a header; older versions only inside `metadata.user_id`.
+  session: (headers, body) => headers.get("x-claude-code-session-id") ?? metadataSession(body),
   classifyFailure: (status, _headers, body) =>
     status === 404 && /model/i.test(body) ? "model" : status >= 500 ? "transient" : "request",
   probe: {
@@ -83,7 +98,7 @@ export const claude: Provider = {
   },
 
   usage(h) {
-    const windows: Window[] = [];
+    const windows: QuotaWindow[] = [];
     h.forEach((value, key) => {
       const m = key.match(new RegExp(`^${CLAUDE.quotaPrefix}(5h|7d(?:_[a-z0-9]+)?)-utilization$`));
       if (!m) return;
@@ -126,8 +141,8 @@ const USAGE_WINDOWS: Record<string, string> = {
   seven_day_sonnet: "7d:sonnet",
 };
 
-export function parseUsage(body: unknown): { windows: Window[]; status: "ok" | "exhausted" } | undefined {
-  const windows: Window[] = [];
+export function parseUsage(body: unknown): { windows: QuotaWindow[]; status: "ok" | "exhausted" } | undefined {
+  const windows: QuotaWindow[] = [];
   for (const [key, name] of Object.entries(USAGE_WINDOWS)) {
     const w = isRecord(body) ? body[key] : undefined;
     if (!isRecord(w) || typeof w.utilization !== "number") continue;
@@ -202,8 +217,6 @@ function save(s: Store, tokens: Tokens, who: Who, label?: string) {
     { ...tokens, accountUuid: who.uuid },
   );
 }
-
-const text = (value: unknown) => (typeof value === "string" ? value : undefined);
 
 async function profile(accessToken: string): Promise<Who> {
   const p = await fetchJson(

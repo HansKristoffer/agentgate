@@ -8,8 +8,11 @@ import { saveAccount } from "../operations.ts";
 import type { Credential, Store, Usage } from "../store.ts";
 
 export type { ProviderName };
-export type Window = QuotaWindow;
-export type Observation = { windows: Window[]; status: Usage["status"] };
+export type Observation = { windows: QuotaWindow[]; status: Usage["status"] };
+
+/** A non-empty string from an upstream payload, or undefined. */
+export const text = (value: unknown) => (typeof value === "string" && value ? value : undefined);
+export const record = (value: unknown) => (isRecord(value) ? value : undefined);
 
 export interface Provider {
   name: ProviderName;

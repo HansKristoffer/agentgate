@@ -10,6 +10,7 @@ import type { Credentials } from "../credentials.ts";
 import type { Store } from "../store.ts";
 import { revision } from "../configuration.ts";
 import { readBody } from "../runtime.ts";
+import { PLACEHOLDER_TOKEN } from "../setup.ts";
 import { resetCooldown } from "./policy.ts";
 import { proxy } from "./pool.ts";
 import { modelErrors, modelSnapshots } from "./routing.ts";
@@ -100,7 +101,8 @@ export class ProxyOperations {
                 headers: {
                   "content-type": "application/json",
                   "anthropic-version": "2023-06-01",
-                  authorization: "Bearer agentgate",
+                  // The placeholder clients send, so the pool serves the probe from the account, not as the client's own login.
+                  authorization: `Bearer ${PLACEHOLDER_TOKEN}`,
                 },
                 body: JSON.stringify(probe.body(model)),
               }),

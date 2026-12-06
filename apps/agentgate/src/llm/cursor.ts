@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
-import { clamp, isRecord, safeJsonParse } from "hanzio";
+import { clamp, safeJsonParse } from "hanzio";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
@@ -7,7 +7,7 @@ import { type Credentials, InvalidGrant, pkce, type Tokens } from "../credential
 import { fetchHeaders, sleep, readText, readJson, fetchJson as fetchJsonAt, sha256Hex } from "../runtime.ts";
 import type { Store } from "../store.ts";
 import { fetchJson } from "./http.ts";
-import { jwtClaims, toTokens, upsertAccount, type Observation, type Provider } from "./provider.ts";
+import { jwtClaims, record, text, toTokens, upsertAccount, type Observation, type Provider } from "./provider.ts";
 import { addHour, type Hours } from "./token-history.ts";
 
 // Undocumented upstream details from the Cursor CLI and IDE bundles, kept in one place. Mutable so tests can point them at fakes.
@@ -51,9 +51,6 @@ function connect(
 function dashboard(method: string, accessToken: string, signal: AbortSignal) {
   return connect(`/aiserver.v1.DashboardService/${method}`, accessToken, signal);
 }
-
-const text = (value: unknown) => (typeof value === "string" && value ? value : undefined);
-const record = (value: unknown) => (isRecord(value) ? value : undefined);
 
 /** Model ids from `GetUsableModels`. Display-only rows are skipped. */
 export function parseModels(payload: unknown): string[] {
