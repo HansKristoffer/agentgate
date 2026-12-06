@@ -43,19 +43,17 @@ import {
   saveConnection,
   status,
 } from "./api.ts";
+import { Accounts } from "./views/Accounts.tsx";
+import { ActivityView } from "./views/Activity.tsx";
+import { Dashboard } from "./views/Dashboard.tsx";
+import { Nodes } from "./views/Nodes.tsx";
+import { Projects } from "./views/Projects.tsx";
+import { Servers } from "./views/Servers.tsx";
+import { Settings } from "./views/Settings.tsx";
+import { Skills } from "./views/Skills.tsx";
+import { T3Code } from "./views/T3Code.tsx";
 import {
-  Accounts,
-  ActivityView,
-  Dashboard,
   Factory,
-  Nodes,
-  Projects,
-  Servers,
-  Settings,
-  Skills,
-  T3Code,
-} from "./views/index.ts";
-import {
   FACTORY_SECTIONS,
   loadSavedFactoryMachine,
   warmFactoryHealth,
@@ -373,7 +371,7 @@ function Main({
     if (!props) return null;
     switch (view) {
       case "overview":
-        return <Dashboard {...props} navigate={setView} />;
+        return <Dashboard {...props} navigate={setView} titleOf={(id) => navigation.find((n) => n.id === id)!.title} />;
       case "accounts":
         return <Accounts {...props} />;
       case "servers":

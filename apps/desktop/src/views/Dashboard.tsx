@@ -15,22 +15,14 @@ function problemTone(problem: string): BadgeTone {
   return "warning";
 }
 
-const pageTitle: Record<Page, string> = {
-  accounts: "Accounts",
-  servers: "MCP servers",
-  skills: "Skills",
-  projects: "Projects",
-  nodes: "Machines",
-  t3: "T3 Code",
-};
-
 export function Dashboard({
   data,
   connection,
   perform,
   local,
   navigate,
-}: ViewProps & { navigate: (view: Page) => void }) {
+  titleOf,
+}: ViewProps & { navigate: (view: Page) => void; titleOf: (view: Page) => string }) {
   const issues = problems(data);
   const enabledAccounts = data.accounts.filter((a) => a.account.enabled).length;
   const onlineNodes = data.nodes.filter((n) => n.online).length;
@@ -94,7 +86,7 @@ export function Dashboard({
                 </Button>
               ) : (
                 <Button size="sm" variant="tertiary" onPress={() => navigate(p.page)}>
-                  {pageTitle[p.page]}
+                  {titleOf(p.page)}
                   <ArrowRight size={14} />
                 </Button>
               )}

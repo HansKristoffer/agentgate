@@ -11,6 +11,7 @@ const DAY = 86_400_000;
 export const tightest = (a?: AccountStatus) => a?.windows.slice().sort((x, y) => y.usedPct - x.usedPct)[0];
 export const nameOf = (l: { label?: string; email?: string; accountUuid: string }) =>
   l.label ?? l.email ?? `Account ${l.accountUuid.slice(0, 8)}`;
+export const usable = (l?: DesktopLogin) => !!l && !l.expired && !l.problem;
 
 /** Switching restarts Desktop; say so once, then trust the user. */
 async function confirmRestart() {
@@ -58,7 +59,7 @@ function suggestion(data: Status, desktop: DesktopStatus) {
   const now = tightest(byId(desktop.current.accountId));
   if (!now || now.usedPct < data.settings.threshold) return undefined;
   const room = desktop.logins
-    .filter((l) => l.accountId && l.accountUuid !== desktop.current?.accountUuid && !l.expired && !l.problem)
+    .filter((l) => l.accountId && l.accountUuid !== desktop.current?.accountUuid && usable(l))
     .map((l) => ({ login: l, used: tightest(byId(l.accountId))?.usedPct ?? 0 }))
     .filter((x) => x.used < data.settings.threshold && !byId(x.login.accountId)?.exhausted)
     .sort((a, b) => a.used - b.used)[0];
@@ -66,7 +67,6 @@ function suggestion(data: Status, desktop: DesktopStatus) {
 }
 
 type Actions = ReturnType<typeof desktopActions>;
-export const usable = (l?: DesktopLogin) => !!l && !l.expired && !l.problem;
 const isCurrent = (desktop: DesktopStatus, l?: DesktopLogin) =>
   !!l && desktop.mode === "signed-in" && desktop.current?.accountUuid === l.accountUuid;
 

@@ -180,7 +180,7 @@ export function Projects(props: ViewProps) {
                 { label: "Env files", onAction: () => setFiles(p.id) },
                 // Only once Infisical shares its profiles; a single default profile leaves nothing to choose.
                 !!infisical?.profiles?.length && { label: "Infisical profile", onAction: () => setInfisicalFor(p.id) },
-                !isVirtual(p.id) && { label: "Setup command", onAction: () => setSetupFor(p) },
+                { label: "Setup command", onAction: () => setSetupFor(p) },
                 mirrorItem(p.id),
                 {
                   label: "Delete",

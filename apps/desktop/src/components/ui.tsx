@@ -22,7 +22,6 @@ import {
   Description,
   EmptyState,
   FieldError,
-  Header,
   Input,
   Label,
   ListBox,
@@ -257,16 +256,8 @@ export function Choice({
 }: ComponentProps<typeof Select> & {
   label: ReactNode;
   description?: ReactNode;
-  /** Options with a `group` are listed under that heading, after the ungrouped ones. */
-  options: { id: string; label: string; group?: string }[];
+  options: { id: string; label: string }[];
 }) {
-  const item = (o: { id: string; label: string }) => (
-    <ListBox.Item key={o.id} id={o.id} textValue={o.label}>
-      {o.label}
-      <ListBox.ItemIndicator />
-    </ListBox.Item>
-  );
-  const groups = [...new Set(options.map((o) => o.group).filter(isTruthy))];
   return (
     <Select className={className} {...props}>
       <Labelled label={label} description={description} />
@@ -276,12 +267,11 @@ export function Choice({
       </Select.Trigger>
       <Select.Popover>
         <ListBox>
-          {options.filter((o) => !o.group).map(item)}
-          {groups.map((group) => (
-            <ListBox.Section key={group}>
-              <Header>{group}</Header>
-              {options.filter((o) => o.group === group).map(item)}
-            </ListBox.Section>
+          {options.map((o) => (
+            <ListBox.Item key={o.id} id={o.id} textValue={o.label}>
+              {o.label}
+              <ListBox.ItemIndicator />
+            </ListBox.Item>
           ))}
         </ListBox>
       </Select.Popover>
@@ -384,21 +374,17 @@ export function Check({
 export function Disclosure({
   summary,
   detail,
-  badge,
   defaultOpen = false,
-  className = "",
   children,
 }: {
   summary: ReactNode;
   detail?: ReactNode;
-  badge?: ReactNode;
   defaultOpen?: boolean;
-  className?: string;
   children: ReactNode;
 }) {
   const [open, setOpen] = useState(defaultOpen);
   return (
-    <details className={className ? `disclosure ${className}` : "disclosure"} open={open}>
+    <details className="disclosure" open={open}>
       <summary
         className="disclosure-summary"
         onClick={(e) => {
@@ -411,7 +397,6 @@ export function Disclosure({
           <strong>{summary}</strong>
           {detail && <small>{detail}</small>}
         </span>
-        {badge}
       </summary>
       <div className="disclosure-body">{children}</div>
     </details>

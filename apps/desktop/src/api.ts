@@ -93,7 +93,6 @@ export function factoryOrigin(
 
 /** Probes a machine's local skill-factory directly over HTTP (localhost or Tailscale) through Rust. */
 export function factoryHealth(origin: string): Promise<FactoryHealth> {
-  if (!native) return Promise.reject(new Error("Open the Agentgate native app to connect to your setup."));
   return invoke<FactoryHealth>("factory_health", { origin });
 }
 

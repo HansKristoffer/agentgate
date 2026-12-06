@@ -86,7 +86,7 @@ export function useClaudeCodeLogin(connection: Connection, perform: Perform, sta
 
 /** The browser sign-in for an account: `start` opens the login page, `dialog` takes the pasted code,
  * or for Cursor waits until the browser sign-in finishes. */
-export function useAccountLogin(connection: Connection, perform: Perform, done?: () => void) {
+export function useAccountLogin(connection: Connection, perform: Perform) {
   const [login, setLogin] = useState<LoginStart>();
   const capture = useGeneration(connection);
   const attempt = useRef(0);
@@ -121,7 +121,6 @@ export function useAccountLogin(connection: Connection, perform: Perform, done?:
         if (!id || !live()) return;
         pending.current = undefined;
         setLogin(undefined);
-        done?.();
         await perform(async () => {}, "Account added");
       } catch (e) {
         if (live()) {
@@ -180,7 +179,6 @@ export function useAccountLogin(connection: Connection, perform: Perform, done?:
               if (!current() || generation !== attempt.current) return;
               pending.current = undefined;
               setLogin(undefined);
-              done?.();
             }, "Account added");
           }}
         >

@@ -2,7 +2,7 @@ import { useState, type ReactNode } from "react";
 import { Button } from "@heroui/react";
 import { isVirtual, type Project, type ProjectChange, type ServerSummary, type Status } from "@agentgate/protocol";
 import { getUniqueValues } from "hanzio";
-import { Check, Empty, Modal } from "./ui.tsx";
+import { Check, Modal } from "./ui.tsx";
 import { repoClashes } from "../skill-assignment.ts";
 
 function AssignmentChecks({
@@ -37,7 +37,6 @@ function AssignmentChecks({
             </span>
           </Check>
         ))}
-        {!choices.length && <Empty>Install a skill first.</Empty>}
       </div>
     </fieldset>
   );
