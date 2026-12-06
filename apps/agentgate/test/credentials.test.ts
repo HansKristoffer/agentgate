@@ -255,27 +255,31 @@ test("a refused refresh token is sent once, and the login needs a sign-in once t
   expect(mac.get("credential", "a")!.needsLogin).toBe(true);
 });
 
-test("a holder change that syncs in during a refresh keeps the freshly rotated tokens", async () => {
-  let release!: () => void;
-  let entered!: () => void;
-  const gate = new Promise<void>((r) => (release = r));
-  const started = new Promise<void>((r) => (entered = r));
+// The always-on server reclaims the holder role, or marks the very tokens being rotated dead, and that record arrives
+// while the provider rotates rt-0: the provider's new tokens are the only working ones.
+test.each([
+  ["a holder change", { holder: "srv" }],
+  ["a 'needs login' for the tokens being rotated", { needsLogin: true }],
+])("%s that syncs in during a refresh keeps the freshly rotated tokens", async (_, change) => {
+  const gate = Promise.withResolvers<void>();
+  const started = Promise.withResolvers<void>();
   const task = new Credentials(
     mac,
     async () => {
-      entered();
-      await gate;
+      started.resolve();
+      await gate.promise;
       return { accessToken: "at-1", refreshToken: "rt-1", expiresAt: T + 8 * 60 * MIN };
     },
     async () => {},
   ).refresh("a");
-  await started;
-  // The always-on server reclaims the holder role, and that record arrives while the provider rotates rt-0.
-  srv.put("credential", "a", { ...srv.get("credential", "a")!, holder: "srv" });
+  await started.promise;
+  T += 1000;
+  srv.put("credential", "a", { ...srv.get("credential", "a")!, ...change });
   pull(mac, srv);
-  release();
+  gate.resolve();
   expect((await task).refreshToken).toBe("rt-1");
-  expect(mac.get("credential", "a")!.refreshToken).toBe("rt-1");
+  pull(srv, mac);
+  expect(srv.get("credential", "a")).toMatchObject({ refreshToken: "rt-1", needsLogin: false });
 });
 
 test("simultaneous forced refreshes across independent stores rotate exactly once", async () => {
@@ -300,54 +304,36 @@ test("forced 401 refresh on a non-holder requests its live holder instead of rot
 });
 
 test("a late refresh cannot overwrite a new login or recreate deleted credentials", async () => {
-  let release!: () => void;
-  let entered!: () => void;
-  const gate = new Promise<void>((r) => (release = r));
-  const started = new Promise<void>((r) => (entered = r));
+  const gate = Promise.withResolvers<void>();
+  const started = Promise.withResolvers<void>();
   const c = new Credentials(
     mac,
     async () => {
-      entered();
-      await gate;
+      started.resolve();
+      await gate.promise;
       return { accessToken: "late", refreshToken: "late-rt", expiresAt: T + MIN };
     },
     async () => {},
   );
   const task = c.refresh("a");
-  await started;
+  await started.promise;
   mac.put("credential", "a", { ...mac.get("credential", "a")!, accessToken: "new-login", refreshToken: "new-rt" });
-  release();
+  gate.resolve();
   expect((await task).accessToken).toBe("new-login");
-  let resolve!: () => void;
-  const wait = new Promise<void>((r) => (resolve = r));
+  const wait = Promise.withResolvers<void>();
   const deleting = new Credentials(
     mac,
     async () => {
-      await wait;
+      await wait.promise;
       return { accessToken: "lost", refreshToken: "lost", expiresAt: T + MIN };
     },
     async () => {},
   );
   const late = deleting.refresh("a");
   mac.del("credential", "a");
-  resolve();
+  wait.resolve();
   await expect(late).rejects.toBeInstanceOf(NeedsLogin);
   expect(mac.get("credential", "a")).toBeUndefined();
-});
-
-test("a transient proactive refresh failure retains a valid token and reports health", async () => {
-  const c = new Credentials(
-    mac,
-    async () => {
-      throw new Error("network failure with private details");
-    },
-    async () => {},
-  );
-  expect((await c.token("a")).accessToken).toBe("at-0");
-  expect(mac.get("credential", "a")?.needsLogin).toBeFalsy();
-  expect(mac.local("refreshError:credential:a")).not.toContain("private details");
-  mac.put("credential", "a", { ...mac.get("credential", "a")!, expiresAt: T - 1 });
-  await expect(c.token("a")).rejects.toThrow("token refresh failed");
 });
 
 test("offline takeover survives two complete token cycles and the returning node catches up", async () => {
@@ -401,47 +387,27 @@ test("a copy still carrying a refresh token this node rotated away from cannot o
   expect(mac.get("credential", "a")!.refreshToken).toBe("rt-new");
 });
 
-test("a 'needs login' for the very tokens being rotated, synced in during the refresh, does not lose the new tokens", async () => {
-  let release!: () => void;
-  let entered!: () => void;
-  const gate = new Promise<void>((r) => (release = r));
-  const started = new Promise<void>((r) => (entered = r));
-  const task = new Credentials(
-    mac,
-    async () => {
-      entered();
-      await gate;
-      return { accessToken: "at-1", refreshToken: "rt-1", expiresAt: T + 8 * 60 * MIN };
-    },
-    async () => {},
-  ).refresh("a");
-  await started;
-  T += 1000;
-  srv.put("credential", "a", { ...srv.get("credential", "a")!, needsLogin: true });
-  pull(mac, srv);
-  release();
-  expect((await task).refreshToken).toBe("rt-1");
-  pull(srv, mac);
-  expect(srv.get("credential", "a")).toMatchObject({ refreshToken: "rt-1", needsLogin: false });
-});
-
-test("a failing refresh backs off for a minute and serves the still-valid token, forced or not", async () => {
+test("a failing refresh backs off for a minute, serves the still-valid token, forced or not, and reports sanitized health", async () => {
   let calls = 0;
   const c = new Credentials(
     mac,
     async () => {
       calls++;
-      throw new Error("token endpoint down");
+      throw new Error("network failure with private details");
     },
     async () => {},
   );
   expect((await c.token("a")).accessToken).toBe("at-0");
+  expect(mac.get("credential", "a")?.needsLogin).toBeFalsy();
+  expect(mac.local("refreshError:credential:a")).not.toContain("private details");
   expect((await c.token("a")).accessToken).toBe("at-0");
   expect((await c.refresh("a")).accessToken).toBe("at-0"); // a 401 or a peer's request forces one
   expect(calls).toBe(1);
   T += MIN + 1;
   expect((await c.refresh("a")).accessToken).toBe("at-0");
   expect(calls).toBe(2);
+  mac.put("credential", "a", { ...mac.get("credential", "a")!, expiresAt: T - 1 });
+  await expect(c.token("a")).rejects.toThrow("token refresh failed");
 });
 
 test("a refresh failure stops showing once newer tokens arrive", async () => {

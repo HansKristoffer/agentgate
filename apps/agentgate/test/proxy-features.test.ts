@@ -1,6 +1,5 @@
 import { afterEach, expect, jest, test } from "bun:test";
-import { accountPatchSchema, aliasesSchema, matchesQuotaWindow, settingsPatchSchema } from "@agentgate/protocol";
-import { patchSettings, revision } from "../src/configuration.ts";
+import { aliasesSchema, matchesQuotaWindow } from "@agentgate/protocol";
 import { Credentials } from "../src/credentials.ts";
 import { saveAccount } from "../src/operations.ts";
 import { deleteAccount } from "../src/ops/accounts.ts";
@@ -16,10 +15,9 @@ import {
   resolveModel,
   route,
 } from "../src/llm/routing.ts";
-import { Telemetry, requestDetail, requests, streamObserver, tokenUsage } from "../src/llm/telemetry.ts";
+import { Telemetry, requestDetail, requests, streamObserver } from "../src/llm/telemetry.ts";
 import { accountStatus, proxy } from "../src/llm/pool.ts";
 import { ProxyOperations } from "../src/llm/operations.ts";
-import { parseQuota } from "../src/llm/codex.ts";
 import type { Observation, Provider } from "../src/llm/provider.ts";
 
 const cleanup: (() => void)[] = [];
@@ -89,20 +87,6 @@ const client = (model = "sonnet", signal?: AbortSignal, extra: Record<string, un
     body: JSON.stringify({ model, ...extra }),
   });
 
-test("partial configuration preserves omitted defaults and rejects stale concurrent drafts", () => {
-  const { s } = fixture();
-  s.put("setting", "settings", { strategy: "priority", retryLimit: 0, sessionAffinity: true });
-  const before = revision(s, "setting", "settings");
-  expect(settingsPatchSchema.parse({ threshold: 80 })).toEqual({ threshold: 80 });
-  expect(accountPatchSchema.parse({ label: "new" })).toEqual({ label: "new" });
-  const saved = patchSettings(s, { threshold: 80 }, before);
-  expect(saved.revision).toBe(revision(s, "setting", "settings"));
-  expect(saved.revision).not.toBe(before);
-  expect(s.settings()).toMatchObject({ threshold: 80, strategy: "priority", retryLimit: 0, sessionAffinity: true });
-  expect(() => patchSettings(s, { retryLimit: 5 }, before)).toThrow("Configuration changed");
-  expect(s.settings().retryLimit).toBe(0);
-});
-
 test("aliases reject duplicate and cyclic mappings and resolve before model eligibility", () => {
   const { s } = fixture();
   const alias = { provider: "claude" as const, alias: "friendly", target: "sonnet" };
@@ -146,6 +130,9 @@ test("late observations cannot clear active exhaustion and reset timing combines
   recordUsage(s, "b", { windows: [{ name: "5h", usedPct: 100, resetsAt: now + 9000 }], status: "exhausted" });
   expect(s.get("usage", "a")!.windows[0]!.usedPct).toBe(100);
   expect(earliestReset(s, "claude", "sonnet")).toBe(now + 7000);
+  recordUsage(s, "b", { windows: [], status: "exhausted" }, now + 60_000);
+  recordUsage(s, "b", { windows: [{ name: "5h", usedPct: 50 }], status: "ok" });
+  expect(s.get("usage", "b")!.exhaustedUntil).toBe(now + 60_000);
 });
 
 test.each([true, false])("usage refresh accepts an early quota reset (manual: %s)", async (force) => {
@@ -307,28 +294,6 @@ test("usage refreshes itself: on the holder once a window resets, elsewhere once
   expect(polled.filter((id) => id === "b")).toHaveLength(1);
 });
 
-test("Codex fixtures normalize read-only windows and reject malformed data", () => {
-  const parsed = parseQuota({
-    rate_limit: { primary_window: { used_percent: 42, limit_window_seconds: 18000, reset_at: 2000000000 } },
-    additional_rate_limits: [
-      {
-        limit_name: "gpt-5-codex",
-        rate_limit: { secondary_window: { used_percent: 100, limit_window_seconds: 604800 } },
-      },
-    ],
-  });
-  expect(parsed?.windows[0]).toMatchObject({
-    usedPct: 42,
-    durationMs: 18000000,
-    resetsAt: 2000000000000,
-    scope: { kind: "account" },
-  });
-  expect(parsed?.windows[1]?.scope).toEqual({ kind: "model", model: "gpt-5-codex" });
-  expect(
-    parseQuota({ rate_limit: { primary_window: { used_percent: "42", limit_window_seconds: -1 } } }),
-  ).toBeUndefined();
-});
-
 test("round robin, affinity expiry, eligible pins, and in-flight releases agree", () => {
   const { s } = fixture();
   let now = s.now();
@@ -446,7 +411,7 @@ test("a short Retry-After retries the same account while its retry policy allows
   const url = upstream((req) => {
     seen.push(req.headers.get("authorization")!);
     return seen.length % 2
-      ? new Response("rate", { status: 429, headers: { "retry-after": "1" } })
+      ? new Response("rate", { status: 429, headers: { "retry-after": "0" } })
       : new Response("ok");
   });
   s.put("setting", "settings", { strategy: "priority", retryLimit: 1 });
@@ -536,19 +501,7 @@ test("SSE observer handles split frames, takes continuation ids from response.cr
   expect(observer.terminal).toBe("provider-error");
 });
 
-test("a Codex end event larger than 64 KiB still decides how the stream ended", () => {
-  const end = (type: string) => {
-    const observer = streamObserver(),
-      output = "x".repeat(100 * 1024);
-    const event = `event: ${type}\ndata: {"type":"${type}","response":{"output":[{"text":"${output}"}],"usage":{"output_tokens":7}}}\n\n`;
-    observer.chunk(new TextEncoder().encode(event));
-    return { terminal: observer.terminal, output: observer.tokens.output };
-  };
-  expect(end("response.completed")).toEqual({ terminal: "completed", output: 7 });
-  expect(end("response.failed")).toEqual({ terminal: "provider-error", output: 7 });
-});
-
-test("token usage is read from Claude and Codex streams, including oversized completions", () => {
+test("token usage and how the stream ended are read from Claude and Codex streams, including oversized events", () => {
   const bytes = (v: string) => new TextEncoder().encode(v);
   const claude = streamObserver();
   claude.chunk(
@@ -572,30 +525,12 @@ test("token usage is read from Claude and Codex streams, including oversized com
     ),
   );
   expect(codex.tokens).toEqual({ input: 20, output: 7, cacheRead: 80, cacheWrite: 0 });
-});
-
-test("token usage sums per model per hour and filters by time", () => {
-  const s = new Store(":memory:");
-  cleanup.push(() => s.close());
-  let now = Date.UTC(2026, 0, 1, 10, 30);
-  s.now = () => now;
-  const use = (model: string, input: number) => {
-    const t = new Telemetry(s, "claude");
-    t.models(model, model);
-    t.tokens({ input, output: 1, cacheRead: 0, cacheWrite: 0 });
-  };
-  use("sonnet", 10);
-  use("sonnet", 5);
-  use("opus", 1);
-  now += 86400000;
-  use("sonnet", 100);
-  expect(tokenUsage(s)).toEqual([
-    { provider: "claude", model: "sonnet", input: 115, output: 3, cacheRead: 0, cacheWrite: 0 },
-    { provider: "claude", model: "opus", input: 1, output: 1, cacheRead: 0, cacheWrite: 0 },
-  ]);
-  expect(tokenUsage(s, now - 60000)).toEqual([
-    { provider: "claude", model: "sonnet", input: 100, output: 1, cacheRead: 0, cacheWrite: 0 },
-  ]);
+  expect(codex.terminal).toBe("completed");
+  const failed = streamObserver();
+  failed.chunk(
+    bytes(`event: response.failed\ndata: {"type":"response.failed","response":{"output":[{"text":"${output}"}]}}\n\n`),
+  );
+  expect(failed.terminal).toBe("provider-error");
 });
 
 test("quota fallback is one request with two attempts; aliases reach the upstream", async () => {

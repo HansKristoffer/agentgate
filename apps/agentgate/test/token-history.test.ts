@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Store } from "../src/store.ts";
-import { tokenHours, tokenUsage } from "../src/llm/telemetry.ts";
+import { Telemetry, tokenHours, tokenUsage } from "../src/llm/telemetry.ts";
 import { backfillTokens, collectAntigravity, publishTokens } from "../src/llm/token-history.ts";
 import { Database } from "bun:sqlite";
 import { utimesSync } from "node:fs";
@@ -22,6 +22,17 @@ const node = (name: string) => {
   s.setLocal("node", name);
   s.now = () => Date.UTC(2026, 9, 1, 12);
   return s;
+};
+
+const paired = (...names: string[]) =>
+  names.map((name) => {
+    const s = node(name);
+    for (const id of names) s.put("node", id, { id, protocol: 12 });
+    return s;
+  });
+const syncSince = (from: Store, to: Store, since: number) => {
+  for (const r of from.changePage(since).records) to.merge(r);
+  return from.seq();
 };
 
 test("history before the proxy counted comes from Claude Code and Codex logs, once", async () => {
@@ -114,27 +125,21 @@ test("a Codex rollout that logs only its running total counts each request's sha
 });
 
 test("each machine's totals reach the others, and Cursor's account-wide history counts once", () => {
-  const a = node("a"),
-    b = node("b");
-  for (const s of [a, b]) for (const id of ["a", "b"]) s.put("node", id, { id, protocol: 12 });
+  const [a, b] = paired("a", "b") as [Store, Store];
   const hour = Date.UTC(2026, 9, 1, 10);
   a.db.run("insert into token_usage values (?, 'claude', 'opus', 1, 0, 0, 0)", [hour]);
   b.db.run("insert into token_usage values (?, 'claude', 'opus', 10, 0, 0, 0)", [hour + HOUR]);
   b.db.run("insert into token_usage values (?, 'codex', 'gpt-6', 20, 0, 0, 0)", [hour - 86_400_000]);
   // Both machines have held the Cursor login, so both read the same history.
   for (const s of [a, b]) s.db.run("insert into cursor_tokens values ('c1', ?, 'auto', 100, 0, 0, 0)", [hour]);
-  const sync = (from: Store, to: Store) => {
-    for (const r of from.changePage(0).records) to.merge(r);
-  };
-
   publishTokens(a);
   publishTokens(b);
   expect(b.list("tokens").map((r) => r.id)).toEqual(["b:2026-09-30", "b:2026-10-01"]);
   const rev = b.record("tokens", "b:2026-10-01")!.rev;
   publishTokens(b);
   expect(b.record("tokens", "b:2026-10-01")!.rev).toBe(rev); // unchanged totals are not written again
-  sync(b, a);
-  sync(a, b);
+  syncSince(b, a, 0);
+  syncSince(a, b, 0);
   for (const s of [a, b])
     expect(tokenUsage(s)).toEqual([
       { provider: "cursor", model: "auto", input: 100, output: 0, cacheRead: 0, cacheWrite: 0 },
@@ -150,17 +155,6 @@ test("each machine's totals reach the others, and Cursor's account-wide history 
     [hour + HOUR, 10],
   ]);
 });
-
-const paired = (...names: string[]) =>
-  names.map((name) => {
-    const s = node(name);
-    for (const id of names) s.put("node", id, { id, protocol: 12 });
-    return s;
-  });
-const syncSince = (from: Store, to: Store, since: number) => {
-  for (const r of from.changePage(since).records) to.merge(r);
-  return from.seq();
-};
 
 test("another machine's newer totals replace its old ones, and a deleted day stops counting", () => {
   const [a, b] = paired("a", "b") as [Store, Store];
@@ -247,9 +241,7 @@ test("a year of every machine's history reads in under 25 ms", () => {
 });
 
 test("token history is reused for a minute, unless another machine's totals arrive", () => {
-  const a = node("a"),
-    b = node("b");
-  for (const s of [a, b]) for (const id of ["a", "b"]) s.put("node", id, { id, protocol: 12 });
+  const [a, b] = paired("a", "b") as [Store, Store];
   const hour = Date.UTC(2026, 9, 1, 10),
     start = a.now();
   a.db.run("insert into token_usage values (?, 'claude', 'opus', 1, 0, 0, 0)", [hour]);
@@ -259,7 +251,7 @@ test("token history is reused for a minute, unless another machine's totals arri
 
   b.db.run("insert into token_usage values (?, 'claude', 'opus', 10, 0, 0, 0)", [hour]);
   publishTokens(b);
-  for (const r of b.changePage(0).records) a.merge(r);
+  syncSince(b, a, 0);
   expect(tokenHours(a)).toEqual([[hour, 15]]);
 
   a.db.run("update token_usage set input = 7");
@@ -300,12 +292,10 @@ const conversation = (path: string, calls: { h: number; model: string; input: nu
 };
 
 test("Antigravity's usage comes from its conversations, a rewind replaces it, and it syncs", async () => {
-  const a = node("a"),
-    b = node("b"),
-    app = join(temp, "agy-app"),
+  const [a, b] = paired("a", "b") as [Store, Store];
+  const app = join(temp, "agy-app"),
     cli = join(temp, "agy-cli"),
     file = join(cli, "conversations", "c1.db");
-  for (const s of [a, b]) for (const id of ["a", "b"]) s.put("node", id, { id, protocol: 12 });
   conversation(join(app, "conversations", "c0.db"), [{ h: 8, model: "gemini-3-pro", input: 1, output: 1 }]);
   conversation(file, [
     { h: 9, model: "gemini-3-pro", input: 10, output: 5 },
@@ -330,6 +320,30 @@ test("Antigravity's usage comes from its conversations, a rewind replaces it, an
   ]);
 
   publishTokens(a);
-  for (const r of a.changePage(0).records) b.merge(r);
+  syncSince(a, b, 0);
   expect(usage(b)).toEqual(usage(a));
+});
+
+test("token usage sums per model per hour and filters by time", () => {
+  const s = new Store(":memory:");
+  let now = Date.UTC(2026, 0, 1, 10, 30);
+  s.now = () => now;
+  const use = (model: string, input: number) => {
+    const t = new Telemetry(s, "claude");
+    t.models(model, model);
+    t.tokens({ input, output: 1, cacheRead: 0, cacheWrite: 0 });
+  };
+  use("sonnet", 10);
+  use("sonnet", 5);
+  use("opus", 1);
+  now += 86400000;
+  use("sonnet", 100);
+  expect(tokenUsage(s)).toEqual([
+    { provider: "claude", model: "sonnet", input: 115, output: 3, cacheRead: 0, cacheWrite: 0 },
+    { provider: "claude", model: "opus", input: 1, output: 1, cacheRead: 0, cacheWrite: 0 },
+  ]);
+  expect(tokenUsage(s, now - 60000)).toEqual([
+    { provider: "claude", model: "sonnet", input: 100, output: 1, cacheRead: 0, cacheWrite: 0 },
+  ]);
+  s.close();
 });
