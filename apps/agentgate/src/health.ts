@@ -524,7 +524,7 @@ function point(sample: Sample): Point {
 }
 
 /** `GET /health` among a node's `/peer` routes, over Tailscale and through the relay: what the health operation asks of
- * another machine. Never a 404, which the asking machine reads as a version without this route. */
+ * another machine. */
 export function healthPeerRoutes(health: HealthSampler) {
   return new Hono().get("/health", async (c) => {
     try {

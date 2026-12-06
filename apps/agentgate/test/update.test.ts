@@ -122,7 +122,7 @@ test("nodes behind the newest reported release are outdated, including ones too 
 });
 
 test("routing a paired node's coding tools asks it over the peer channel; this checkout never touches its own", async () => {
-  let answer = (on: boolean) => Response.json({ node: "server", message: on ? "on" : "off" });
+  const answer = (on: boolean) => Response.json({ node: "server", message: on ? "on" : "off" });
   const peer = Bun.serve({
     port: 0,
     fetch: async (req) =>
@@ -136,8 +136,6 @@ test("routing a paired node's coding tools asks it over the peer channel; this c
     s.put("node", "laptop", { id: "laptop", alwaysOn: false });
     s.db.run("insert or replace into peers values ('server', ?, 't', 0, null)", [peer.url.origin]);
     expect(await routeNode(s, "server", false)).toEqual({ node: "server", message: "off" });
-    answer = () => Response.json({ error: "not found" }, { status: 404 });
-    await expect(routeNode(s, "server", true)).rejects.toThrow("too old to switch from here");
     await expect(routeNode(s, "laptop", true)).rejects.toThrow("real setup");
   } finally {
     peer.stop(true);

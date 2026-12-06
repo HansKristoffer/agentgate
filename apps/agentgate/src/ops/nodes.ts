@@ -251,12 +251,6 @@ async function machineHealth(s: Store, daemon: Ctx, node: string) {
   try {
     return await peerCall(s, node, "/health", machineHealthSchema);
   } catch (e) {
-    // Its /health route never answers 404, so a 404 is a daemon from before it.
-    if (e instanceof PeerError && e.status === 404) {
-      throw new UserError(
-        `${node} runs an older Agentgate that cannot report its health. Update it with \`agentgate update ${node}\`.`,
-      );
-    }
     throw new UserError(getErrorMessage(e));
   }
 }

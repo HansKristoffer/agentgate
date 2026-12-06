@@ -1,6 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { Hono } from "hono";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { machineHealthSchema } from "@agentgate/protocol";
@@ -68,18 +67,9 @@ test("health needs the admin token on the tailnet, and names a machine that is n
   expect(await errorOf(unknown)).toContain("No machine named nobody");
 });
 
-test("another machine's health is asked of its own daemon, and one from before the route names the update", async () => {
-  // A bare Hono app answers like a daemon from before /peer/health.
-  const oldDaemon = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: (req) => new Hono().fetch(req) });
-  cleanup.push(() => oldDaemon.stop(true));
+test("another machine's health names a machine that is not paired", async () => {
   const { s, health } = machine("laptop");
-  s.put("node", "server", { id: "server", protocol: NODE_PROTOCOL });
   s.put("node", "lonely", { id: "lonely", protocol: NODE_PROTOCOL });
-  s.db.run("insert into peers values ('server', ?, 'token', 0, ?)", [`http://127.0.0.1:${oldDaemon.port}`, s.now()]);
-
-  const old = await health({ node: "server" });
-  expect(old.status).toBe(400);
-  expect(await errorOf(old)).toContain("agentgate update server");
 
   const unpaired = await health({ node: "lonely" });
   expect(await errorOf(unpaired)).toContain("lonely is not paired with laptop");

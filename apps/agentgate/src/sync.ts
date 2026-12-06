@@ -292,12 +292,6 @@ export function followPeers(
           { headers: { authorization: `Bearer ${p.token}` }, signal: deadline },
           TOPICS_WAIT + 10_000,
         );
-        if (res.status === 404) {
-          // A release without the feed: ask again later, in case it updated.
-          await res.body?.cancel();
-          retryAt.set(node, s.now() + 10 * 60_000);
-          return;
-        }
         if (!res.ok) {
           await res.body?.cancel();
           throw new Error(`topics ${node}: ${res.status}`);

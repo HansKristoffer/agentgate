@@ -105,16 +105,7 @@ export async function updateHere(s: Store) {
  * coding-tool setup being local-only: routing your own server is something you set up from your laptop. */
 export async function routeNode(s: Store, node: string, on: boolean): Promise<Awaited<ReturnType<typeof routeHere>>> {
   if (node === s.nodeId) return routeHere(s, on);
-  try {
-    return await peerCall(s, node, "/setup/primary", { json: { on } });
-  } catch (e) {
-    if (e instanceof PeerError && e.status === 404) {
-      throw new Error(
-        `${node} runs an agentgate too old to switch from here; run agentgate setup --primary on ${node}`,
-      );
-    }
-    throw e;
-  }
+  return peerCall(s, node, "/setup/primary", { json: { on } });
 }
 
 /** Update any node: this one, or a paired one over the peer channel.
