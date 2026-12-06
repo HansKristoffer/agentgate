@@ -166,14 +166,14 @@ export async function syncLogins(s: Store) {
  * a while before it expires or when another machine asked for it, an always-on node takes the holder role from one
  * that sleeps, and a refresh token the provider refused marks it as needing a login (credentials.ts).
  */
-async function refreshLogin(s: Store, id: HeldLoginId, force = false, pull: () => Promise<unknown> = () => syncAll(s)) {
+async function refreshLogin(s: Store, id: HeldLoginId, pull: () => Promise<unknown>) {
   const l = s.get("login", id);
   if (!l || !isHeld(l) || l.needsLogin) return;
   const requested = s.get("refreshRequest", `login:${id}`)?.tokenHash === tokenHash(l);
   const valid = l.expiresAt === undefined || l.expiresAt > s.now();
-  if (!force && !canRefresh(s, l) && !(requested && l.holder === s.nodeId) && valid) return;
+  if (!canRefresh(s, l) && !(requested && l.holder === s.nodeId) && valid) return;
   const refresh = ADAPTERS[id].refresh;
-  await refreshOwned(s, "login", id, (c) => refresh(c, s), pull, force || requested);
+  await refreshOwned(s, "login", id, (c) => refresh(c, s), pull, requested);
 }
 
 /** One minute's round of every held login, as tickMcp does for MCP logins. `pull` hears from the other machines. */
@@ -182,7 +182,7 @@ export async function tickLogins(s: Store, signal?: AbortSignal, pull?: () => Pr
     if (signal?.aborted) break;
     if (!isHeldLogin(l.id) || !isHeld(l) || l.needsLogin) continue;
     reclaimHolder(s, "login", l.id, l);
-    await refreshLogin(s, l.id, false, pull).catch(() => {});
+    await refreshLogin(s, l.id, pull ?? (() => syncAll(s))).catch(() => {});
   }
 }
 

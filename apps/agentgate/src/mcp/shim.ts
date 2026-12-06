@@ -242,7 +242,7 @@ export async function buildShim(
       children.clear();
       daemon = undefined;
     })());
-  return { project, server, close };
+  return { server, close };
 }
 
 export async function runShim(daemonUrl = LOCAL_URL) {
