@@ -7,7 +7,7 @@ import {
   type ToolPreview,
 } from "@agentgate/protocol";
 import { realpath } from "node:fs/promises";
-import { basename, dirname, isAbsolute, relative, resolve } from "node:path";
+import { isAbsolute, relative, resolve } from "node:path";
 import { z } from "zod";
 import {
   addFileAt,
@@ -266,13 +266,6 @@ controlOp({
   },
 });
 
-/** A checkout's main checkout, where its skills are linked. */
-async function mainCheckout(path: string, worktree: boolean) {
-  if (!worktree) return realpath(path);
-  const common = await git(path, "rev-parse", "--path-format=absolute", "--git-common-dir");
-  return common && basename(common) === ".git" ? realpath(dirname(common)) : undefined;
-}
-
 controlOp({
   name: "project scan",
   summary: "find the repositories in a folder here; their checkouts get their projects' skills",
@@ -285,13 +278,13 @@ controlOp({
     const found = await scanRepos(folder).catch(() => {
       throw new UserError(`Cannot read the folder ${folder}`);
     });
-    // Registering spawns git; a checkout already registered for its repository needs none.
+    // Registering spawns git, which finds a worktree's main checkout; a main checkout already registered for its
+    // repository needs none.
     const registered = skills.checkouts();
     for (const r of found) {
-      const main = await mainCheckout(r.path, r.worktree).catch(() => undefined);
-      if (main && registered[main]?.toLowerCase() !== canonicalProject(s, r.repo).toLowerCase()) {
-        skills.register(main, r.repo, false);
-      }
+      const main = r.worktree ? undefined : await realpath(r.path).catch(() => undefined);
+      const known = !!main && registered[main]?.toLowerCase() === canonicalProject(s, r.repo).toLowerCase();
+      if (!known) skills.register(r.path, r.repo, false);
     }
     skills.sync();
     return { repos: found.map(({ repo, path }) => ({ repo, path })) };
