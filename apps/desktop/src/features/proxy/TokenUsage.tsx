@@ -37,8 +37,8 @@ function arcPath(start: number, end: number, full: boolean) {
   const large = end - start > Math.PI ? 1 : 0;
   return `M${point(start, 1)} A1 1 0 ${large} 1 ${point(end, 1)} L${point(end, INNER)} A${INNER} ${INNER} 0 ${large} 0 ${point(start, INNER)}Z`;
 }
-/** The colour slot a slice draws in: its rank, or the shared "other" slot for the folded rest. */
-const slot = (s: { detail?: ModelTokens }, i: number) => `slice-${s.detail ? i + 1 : "other"}`;
+/** The colour a slice draws in: its rank's series slot, or the shared "other" slot for the folded rest. */
+const slot = (s: { detail?: ModelTokens }, i: number) => `var(--slice-${s.detail ? i + 1 : "other"})`;
 
 export function TokenUsage({ connection }: { connection: Connection }) {
   const [range, setRangeState] = useState<Range>(savedRange);
@@ -77,7 +77,7 @@ export function TokenUsage({ connection }: { connection: Connection }) {
       angle += totalSum ? (s.value / totalSum) * 2 * Math.PI : 0;
       return {
         ...s,
-        slotClass: slot(s, i),
+        color: slot(s, i),
         pct: totalSum ? Math.round((s.value / totalSum) * 100) : 0,
         path: arcPath(start, angle, list.length === 1),
       };
@@ -108,10 +108,9 @@ export function TokenUsage({ connection }: { connection: Connection }) {
               {slices.map((s) => (
                 <path
                   key={s.key}
-                  className={s.slotClass}
                   d={s.path}
                   fillRule="evenodd"
-                  style={hovered && hovered !== s.key ? { opacity: 0.3 } : undefined}
+                  style={{ fill: s.color, opacity: hovered && hovered !== s.key ? 0.3 : undefined }}
                   onMouseEnter={() => setHovered(s.key)}
                 />
               ))}
@@ -128,7 +127,7 @@ export function TokenUsage({ connection }: { connection: Connection }) {
                 key={s.key}
                 onMouseEnter={() => setHovered(s.key)}
               >
-                <i className={s.slotClass} />
+                <i style={{ background: s.color }} />
                 <div className="grow">
                   <strong>{s.label}</strong>
                   {s.detail && (

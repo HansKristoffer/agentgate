@@ -8,6 +8,23 @@
   --mono: ui-monospace, "SF Mono", Menlo, monospace;
   --group-radius: 10px;
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  /* Chart series: the validated categorical slots, stepped for each appearance. */
+  --slice-1: #2a78d6;
+  --slice-2: #eb6834;
+  --slice-3: #1baf7a;
+  --slice-4: #eda100;
+  --slice-5: #e87ba4;
+  --slice-6: #008300;
+  --slice-other: #a3a29c;
+}
+.dark {
+  --slice-1: #3987e5;
+  --slice-2: #d95926;
+  --slice-3: #199e70;
+  --slice-4: #c98500;
+  --slice-5: #d55181;
+  --slice-6: #008300;
+  --slice-other: #6f6e69;
 }
 
 strong {
@@ -248,12 +265,6 @@ select.factory-select:not(.factory-select-wrap > select) {
 }
 .callout.alert--accent {
   --callout-tone: var(--accent);
-}
-.callout.alert--success {
-  --callout-tone: var(--success);
-}
-.callout.alert--danger {
-  --callout-tone: var(--danger);
 }
 .callout .alert__title {
   font-size: 13px;
@@ -829,28 +840,12 @@ select.factory-select:not(.factory-select-wrap > select) {
   color: var(--muted);
 }
 
-/* Token usage donut. Series colours are the validated categorical slots, stepped for each appearance. */
+/* Token usage donut, in the chart series colours. */
 .tokens {
   display: flex;
   align-items: center;
   gap: 24px;
   padding: 16px 14px;
-  --slice-1: #2a78d6;
-  --slice-2: #eb6834;
-  --slice-3: #1baf7a;
-  --slice-4: #eda100;
-  --slice-5: #e87ba4;
-  --slice-6: #008300;
-  --slice-other: #a3a29c;
-}
-.dark .tokens {
-  --slice-1: #3987e5;
-  --slice-2: #d95926;
-  --slice-3: #199e70;
-  --slice-4: #c98500;
-  --slice-5: #d55181;
-  --slice-6: #008300;
-  --slice-other: #6f6e69;
 }
 .token-range {
   flex-shrink: 0;
@@ -924,34 +919,6 @@ select.factory-select:not(.factory-select-wrap > select) {
   border-radius: 3px;
   flex-shrink: 0;
 }
-.tokens .slice-1 {
-  fill: var(--slice-1);
-  background: var(--slice-1);
-}
-.tokens .slice-2 {
-  fill: var(--slice-2);
-  background: var(--slice-2);
-}
-.tokens .slice-3 {
-  fill: var(--slice-3);
-  background: var(--slice-3);
-}
-.tokens .slice-4 {
-  fill: var(--slice-4);
-  background: var(--slice-4);
-}
-.tokens .slice-5 {
-  fill: var(--slice-5);
-  background: var(--slice-5);
-}
-.tokens .slice-6 {
-  fill: var(--slice-6);
-  background: var(--slice-6);
-}
-.tokens .slice-other {
-  fill: var(--slice-other);
-  background: var(--slice-other);
-}
 .token-row > span {
   font-variant-numeric: tabular-nums;
   text-align: right;
@@ -1008,26 +975,6 @@ select.factory-select:not(.factory-select-wrap > select) {
 .token-calendar text {
   fill: var(--muted);
   font-size: 9px;
-}
-.token-calendar .level-0 {
-  fill: var(--level-0);
-  background: var(--level-0);
-}
-.token-calendar .level-1 {
-  fill: var(--level-1);
-  background: var(--level-1);
-}
-.token-calendar .level-2 {
-  fill: var(--level-2);
-  background: var(--level-2);
-}
-.token-calendar .level-3 {
-  fill: var(--level-3);
-  background: var(--level-3);
-}
-.token-calendar .level-4 {
-  fill: var(--level-4);
-  background: var(--level-4);
 }
 .token-legend {
   display: flex;
@@ -1098,10 +1045,6 @@ select.factory-select:not(.factory-select-wrap > select) {
 }
 .dot.warning {
   background: var(--warning);
-}
-.attention-icon {
-  color: var(--warning);
-  flex: none;
 }
 .dot-button {
   display: inline-flex;
@@ -1555,9 +1498,6 @@ h3 {
   --h-warn-line: rgba(154, 90, 9, 0.28);
   --h-bad: #cc3340;
   --h-bad-soft: #fdeeef;
-  --h-series-1: #2a78d6;
-  --h-series-2: #eb6834;
-  --h-series-3: #1baf7a;
   --h-grid: #ececf0;
   --h-axis: #d6d6dc;
   --h-shadow: 0 0 0 1px rgb(0 0 0 / 0.06), 0 1px 2px -1px rgb(0 0 0 / 0.05), 0 2px 4px rgb(0 0 0 / 0.03);
@@ -1580,9 +1520,6 @@ h3 {
   --h-warn-line: rgb(229 165 74 / 0.3);
   --h-bad: #f0717b;
   --h-bad-soft: rgb(240 113 123 / 0.12);
-  --h-series-1: #3987e5;
-  --h-series-2: #d95926;
-  --h-series-3: #199e70;
   --h-grid: #222228;
   --h-axis: #34343c;
   --h-shadow: 0 0 0 1px rgb(255 255 255 / 0.08), 0 1px 2px -1px rgb(0 0 0 / 0.4), 0 2px 4px rgb(0 0 0 / 0.3);

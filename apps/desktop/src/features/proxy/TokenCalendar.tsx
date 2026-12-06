@@ -69,7 +69,7 @@ const CalendarGrid = memo(function CalendarGrid({
       {model.cells.map((cell, i) => (
         <rect
           key={i}
-          className={`level-${cell.level}`}
+          style={{ fill: `var(--level-${cell.level})` }}
           x={LEFT + Math.floor(i / 7) * STEP}
           y={TOP + (i % 7) * STEP}
           width={CELL}
@@ -152,7 +152,7 @@ export function TokenCalendar({ connection }: { connection: Connection }) {
           <div className="token-legend">
             Less
             {[0, 1, 2, 3, 4].map((l) => (
-              <i key={l} className={`level-${l}`} />
+              <i key={l} style={{ background: `var(--level-${l})` }} />
             ))}
             More
           </div>
