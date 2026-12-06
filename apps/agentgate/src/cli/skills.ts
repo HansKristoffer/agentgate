@@ -1,37 +1,10 @@
 import type { Status } from "@agentgate/protocol";
-import type { ControlOps } from "@agentgate/protocol/control";
 import { resolve } from "node:path";
-import { controlOps, shownError } from "../ops/index.ts";
 import { previewLines, sourceFrom } from "../ops/skills.ts";
-import { store, type Store } from "../store.ts";
-import { die, initialized, management, noDaemon, showHelp, stringOption, type Run } from "./common.ts";
+import { store } from "../store.ts";
+import { die, initialized, management, showHelp, stringOption, type Run } from "./common.ts";
+import { callOp } from "./ops.ts";
 import { expandHome } from "../files.ts";
-
-/**
- * Control operations called one after another through the running daemon, or all in this process when none answers
- * (like cli/ops.ts), so a preview and the install that follows it happen in the same place.
- */
-function controls(s: Store) {
-  let here = false;
-  return async <N extends keyof ControlOps>(name: N, input: ControlOps[N]["input"]) => {
-    if (!here) {
-      try {
-        return await management<ControlOps[N]["result"]>(`/ops/${encodeURIComponent(name)}`, "POST", input);
-      } catch (e) {
-        if (!noDaemon(e)) throw e;
-        // No daemon answers: this and every later call in the same run goes through this process.
-        here = true;
-      }
-    }
-
-    const op = controlOps.get(name)!;
-    try {
-      return (await op.run(op.input.parse(input), { s })) as ControlOps[N]["result"];
-    } catch (e) {
-      return die(shownError(e) || `The operation failed (${e instanceof Error ? e.name : "error"})`);
-    }
-  };
-}
 
 /** `skills <sub>` for what is not a control operation (ops/skills.ts): reads, `add`, and preparing a checkout. */
 export const run: Run = async (_cmd, [sub, ...rest], opts) => {
@@ -84,8 +57,7 @@ export const run: Run = async (_cmd, [sub, ...rest], opts) => {
       rest[0] ?? die("skills add <owner/repo|url|folder> [--skill <name>] [--project <owner/repo|*> ...] [--yes]"),
     );
     const projects = (opts.project as string[] | undefined) ?? [];
-    const control = controls(s);
-    const preview = await control("skills preview", { source, skill: str("skill") });
+    const preview = await callOp("skills preview", { source, skill: str("skill") });
     for (const line of previewLines(preview)) console.log(line);
     const ids = preview.skills.filter((k) => !k.conflict).map((k) => k.id);
     if (!ids.length) die("Nothing to install: each of these clashes with a skill you already have");
@@ -94,7 +66,7 @@ export const run: Run = async (_cmd, [sub, ...rest], opts) => {
       if (!process.stdin.isTTY) die("Nothing installed. Run it again with --yes to install these.");
       if (!/^y(es)?$/i.test(prompt(`Install ${ids.join(", ")}? [y/N]`)?.trim() ?? "")) die("Nothing installed.");
     }
-    const { installed } = await control("skills add", { token: preview.token, ids, projects });
+    const { installed } = await callOp("skills add", { token: preview.token, ids, projects });
     console.log(`installed ${installed.join(", ")}`);
     if (!projects.length) console.log("Link it with: agentgate skills projects <name> <owner/repo|*>");
     return;

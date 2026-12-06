@@ -1,6 +1,14 @@
-import { ConfigurationConflict, SkillConflict } from "@agentgate/protocol";
-import { runTerminal, shownError, type TerminalOp, type TerminalResult } from "../ops/index.ts";
-import { store } from "../store.ts";
+import { ConfigurationConflict } from "@agentgate/protocol";
+import type { ControlOps } from "@agentgate/protocol/control";
+import {
+  controlOps,
+  runTerminal,
+  shownError,
+  type ControlOp,
+  type TerminalOp,
+  type TerminalResult,
+} from "../ops/index.ts";
+import { store, type Store } from "../store.ts";
 import { die, initialized, management, noDaemon, typedSecret } from "./common.ts";
 
 /**
@@ -27,19 +35,40 @@ export async function runOp(op: TerminalOp, words: string[]): Promise<never> {
     if (noDaemon(e)) return undefined;
     throw e;
   });
-  const result = answer ?? (await here(op, words, stdin, cwd));
+  const result = answer ?? (await inProcess(op, (s) => runTerminal(op, words, stdin, cwd, { s })));
   for (const line of result.lines) console.log(line);
   process.exit(result.code);
 }
 
-async function here(op: TerminalOp, words: string[], stdin: string | undefined, cwd: string) {
+/** Set once no daemon answered: every later call in the same run goes through this process too, so a skill preview and
+ * the install that takes its token happen in the same place. */
+let local = false;
+
+/** A control operation with its typed result: through the running daemon, or in this process when none answers. */
+export async function callOp<N extends keyof ControlOps>(
+  name: N,
+  input: ControlOps[N]["input"],
+): Promise<ControlOps[N]["result"]> {
+  if (!local) {
+    try {
+      return await management<ControlOps[N]["result"]>(`/ops/${encodeURIComponent(name)}`, "POST", input);
+    } catch (e) {
+      if (!noDaemon(e)) throw e;
+      local = true;
+    }
+  }
+  const op = controlOps.get(name)!;
+  return inProcess(op, async (s) => (await op.run(op.input.parse(input), { s })) as ControlOps[N]["result"]);
+}
+
+async function inProcess<T>(op: ControlOp, run: (s: Store) => Promise<T>): Promise<T> {
   if (op.needs === "daemon") return die("agentgate is not running (agentgate serve or service start)");
   const s = initialized(store());
   try {
-    return await runTerminal(op, words, stdin, cwd, { s });
+    return await run(s);
   } catch (e) {
     // The same text the daemon's routes would answer (daemon.ts onError): refused input, and a conflict's message.
-    if (e instanceof SkillConflict || e instanceof ConfigurationConflict) return die(e.message);
+    if (e instanceof ConfigurationConflict) return die(e.message);
     return die(shownError(e) || `The operation failed (${e instanceof Error ? e.name : "error"})`);
   }
 }

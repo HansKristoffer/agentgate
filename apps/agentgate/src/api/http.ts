@@ -1,4 +1,4 @@
-import { ConfigurationConflict, SkillConflict } from "@agentgate/protocol";
+import { ConfigurationConflict } from "@agentgate/protocol";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 import type { Ctx } from "../daemon.ts";
@@ -42,12 +42,7 @@ export const inputAsync = async <T>(fn: () => Promise<T>): Promise<T> => {
 
 /** Errors the routes already answer pass through; any other failure becomes a 400 with its message. */
 const inputError = (error: unknown) => {
-  if (
-    error instanceof z.ZodError ||
-    error instanceof HTTPException ||
-    error instanceof SkillConflict ||
-    error instanceof ConfigurationConflict
-  )
+  if (error instanceof z.ZodError || error instanceof HTTPException || error instanceof ConfigurationConflict)
     return error;
   return new HTTPException(400, {
     message: error instanceof Error ? error.message : "Invalid operation",

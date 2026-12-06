@@ -106,10 +106,3 @@ export const skillSchema = z
     ),
     size: sumBy(skill.files, (file) => decodedSize(file.data)),
   }));
-
-export class SkillConflict extends Error {
-  constructor(message = "This skill changed while you were working. Refresh and try again.") {
-    super(message);
-    this.name = "SkillConflict";
-  }
-}

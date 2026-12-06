@@ -5,18 +5,15 @@ const pack = (id = "x", text = "instructions"): FetchedSkill[] => [
   { id, description: id, files: [{ path: "SKILL.md", data: Buffer.from(text).toString("base64") }] },
 ];
 
-test("preview fetches coalesce and mutable caller data cannot change an artifact", async () => {
-  const gate = Promise.withResolvers<FetchedSkill[]>();
+test("a preview of the same source is reused, and mutable caller data cannot change an artifact", async () => {
   let calls = 0;
   const imports = new SkillImports(async () => {
     calls++;
-    return gate.promise;
+    return pack();
   });
   try {
-    const a = imports.preview("owner/pack"),
-      b = imports.preview("owner/pack");
-    gate.resolve(pack());
-    const [first, second] = await Promise.all([a, b]);
+    const first = await imports.preview("owner/pack");
+    const second = await imports.preview("owner/pack");
     expect(calls).toBe(1);
     expect(first.token).toBe(second.token);
     first.skills[0]!.files[0]!.data = "changed";
@@ -49,32 +46,25 @@ test("preview cache bounds retained bytes, expires artifacts, and uses unambiguo
   }
 });
 
-test("cancelled preview callers release work only when the last subscriber leaves", async () => {
+test("a cancelled preview stops its fetch, and drain waits for the fetch to end", async () => {
   let aborted = false;
   const gate = Promise.withResolvers<FetchedSkill[]>();
   const imports = new SkillImports(async (_source, _selector, signal) => {
-    signal!.addEventListener(
-      "abort",
-      () => {
-        aborted = true;
-        gate.reject(signal!.reason);
-      },
-      { once: true },
-    );
+    signal!.addEventListener("abort", () => (aborted = true), { once: true });
     return gate.promise;
   });
-  const abortA = new AbortController(),
-    abortB = new AbortController();
-  const a = imports.preview("owner/pack", "*", abortA.signal),
-    b = imports.preview("owner/pack", "*", abortB.signal);
-  abortA.abort(new Error("cancel A"));
-  await expect(a).rejects.toThrow("cancel A");
-  expect(aborted).toBe(false);
-  abortB.abort(new Error("cancel B"));
-  await expect(b).rejects.toThrow("cancel B");
+  const abort = new AbortController();
+  const running = imports.preview("owner/pack", "*", abort.signal);
+  abort.abort(new Error("cancel"));
+  await expect(running).rejects.toThrow("cancel");
   expect(aborted).toBe(true);
+  let drained = false;
+  const drain = imports.drain().then(() => (drained = true));
+  await Bun.sleep(0);
+  expect(drained).toBe(false);
+  gate.resolve(pack());
+  await drain;
   imports.close();
-  await imports.drain();
 });
 
 test("closing the importer cancels work and rejects additional imports", async () => {
@@ -123,19 +113,4 @@ test("the pinned CLI JSON contract reports invalid and incompatible output clear
     parseSkillOutput('[{"name":"x","status":"installed","path":"/scratch/x","hash":null,"security":{"gen":"low"}}]')[0]!
       .name,
   ).toBe("x");
-});
-
-test("updates fetch fresh contents without replacing an existing reviewed preview", async () => {
-  let version = 0;
-  const imports = new SkillImports(async () => pack("x", `version-${++version}`));
-  try {
-    const preview = await imports.preview("owner/pack");
-    const fresh = await imports.fetchFresh("owner/pack");
-    expect(version).toBe(2);
-    expect(Buffer.from(fresh[0]!.files[0]!.data, "base64").toString()).toBe("version-2");
-    expect(Buffer.from(imports.get(preview.token).skills[0]!.files[0]!.data, "base64").toString()).toBe("version-1");
-  } finally {
-    imports.close();
-    await imports.drain();
-  }
 });

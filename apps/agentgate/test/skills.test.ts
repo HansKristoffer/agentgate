@@ -41,7 +41,7 @@ import {
   type FetchedSkill,
 } from "../src/skills.ts";
 import { readRepoSkills, type RepoFetch, type RepoFetcher } from "../src/skill-import.ts";
-import { MAX_SKILL, SkillConflict } from "@agentgate/protocol";
+import { ConfigurationConflict, MAX_SKILL } from "@agentgate/protocol";
 import { parseData, importBackup, Store } from "../src/store.ts";
 
 const md = (name: string, text = "Do it.") => `---\nname: ${name}\ndescription: ${name} helps.\n---\n${text}\n`;
@@ -372,7 +372,7 @@ test("late updates cannot resurrect deletions, replace a recreated skill, or ove
       s.merge({ ...record, rev: record.rev + 1, node: "peer", data: JSON.stringify(data) });
     }
     gate.resolve([fetched(id, "upstream")]);
-    await expect(updating).rejects.toBeInstanceOf(SkillConflict);
+    await expect(updating).rejects.toBeInstanceOf(ConfigurationConflict);
     if (action === "delete") expect(s.get("skill", id)).toBeUndefined();
     else
       expect(Buffer.from(s.get("skill", id)!.files[0]!.data, "base64").toString()).toContain(
@@ -385,9 +385,9 @@ test("editor revisions protect existing records and creation rejects an occupied
   const { s } = setup();
   writeSkillMd(s, "x", md("x"), null);
   const rev = skillRevision(s, "x")!;
-  expect(() => writeSkillMd(s, "x", md("x", "other"), null)).toThrow(SkillConflict);
+  expect(() => writeSkillMd(s, "x", md("x", "other"), null)).toThrow(ConfigurationConflict);
   writeSkillMd(s, "x", md("x", "new"), rev);
-  expect(() => writeSkillMd(s, "x", md("x", "stale"), rev)).toThrow(SkillConflict);
+  expect(() => writeSkillMd(s, "x", md("x", "stale"), rev)).toThrow(ConfigurationConflict);
   expect(() => writeSkillMd(s, "x", md("wrong"))).toThrow(/name/);
   expect(() => writeSkillMd(s, "x", "---\nname: [\n---\nbody")).toThrow(/frontmatter/);
 });
@@ -407,7 +407,7 @@ test("normalized unchanged installs and updates create no revisions and sizes co
     await updateSkill(s, "x", async () => [{ ...skill, files: skill.files.map((f) => ({ ...f, executable: false })) }]),
   ).toBe(true);
   // A skill with a source follows it, so it can't be edited locally.
-  expect(() => writeSkillMd(s, "x", md("x", "edit"))).toThrow(SkillConflict);
+  expect(() => writeSkillMd(s, "x", md("x", "edit"))).toThrow(ConfigurationConflict);
   writeSkillMd(s, "five", "hello");
   expect(skillSummaries(s).find((k) => k.id === "five")!.size).toBe(5);
 });
@@ -704,7 +704,7 @@ test("a connected repository installs, links, updates and removes its skills, an
       skipped: ["gamma: a skill with this name already exists"],
     }),
   ]);
-  expect(() => deleteSkill(s, "alpha")).toThrow(SkillConflict);
+  expect(() => deleteSkill(s, "alpha")).toThrow(ConfigurationConflict);
 
   // Unchanged HEAD: the fetcher is asked with the known commit and writes nothing.
   next = null;

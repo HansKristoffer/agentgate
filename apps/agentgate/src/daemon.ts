@@ -3,7 +3,7 @@ import { safeEqual } from "hanzio/crypto";
 import { getErrorMessage } from "hanzio";
 import { HTTPException } from "hono/http-exception";
 import { z, ZodError } from "zod";
-import { projectIdSchema, SkillConflict, ConfigurationConflict } from "@agentgate/protocol";
+import { projectIdSchema, ConfigurationConflict } from "@agentgate/protocol";
 import packageInfo from "../../../package.json";
 import { Credentials, drainRefresh } from "./credentials.ts";
 import { proxy } from "./llm/pool.ts";
@@ -139,7 +139,7 @@ export function app(ctx: Ctx) {
 
   app.onError((error, c) => {
     if (error instanceof HTTPException) return c.json({ error: error.message || "Request failed" }, error.status);
-    if (error instanceof SkillConflict || error instanceof ConfigurationConflict) {
+    if (error instanceof ConfigurationConflict) {
       return c.json({ error: error.message }, 409);
     }
     if (error instanceof ZodError) {

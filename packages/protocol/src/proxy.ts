@@ -241,8 +241,10 @@ export const modelSnapshotSchema = z.object({
   at: z.number(),
   models: z.array(modelIdSchema).max(1000),
 });
+/** A write refused because what it was based on changed meanwhile, or because it clashes with what is there: a 409 with
+ * its message. */
 export class ConfigurationConflict extends Error {
-  constructor() {
-    super("Configuration changed. Reload or reapply your draft.");
+  constructor(message = "Configuration changed. Reload or reapply your draft.") {
+    super(message);
   }
 }

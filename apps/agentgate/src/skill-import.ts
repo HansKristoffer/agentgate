@@ -1,9 +1,9 @@
 import {
+  ConfigurationConflict,
   MAX_SKILL,
   MAX_SKILL_FILES,
   SKILL_MARKER,
   SKILL_TOO_LARGE,
-  SkillConflict,
   skillSchema,
   type SkillSearchResult,
 } from "@agentgate/protocol";
@@ -328,10 +328,12 @@ interface Artifact {
   bytes: number;
   skills: FetchedSkill[];
 }
+/** Previews keep what they fetched, so an install takes exactly the reviewed files by token. A preview of the same
+ * source is reused until it expires, at most two fetches run at once, and retained previews are bounded in bytes. */
 export class SkillImports {
   private artifacts = new Map<string, Artifact>();
-  private flights = new Map<string, { work: Promise<Artifact>; abort: AbortController; users: number }>();
-  private closed = false;
+  private running = new Set<Promise<unknown>>();
+  private stop = new AbortController();
 
   constructor(
     private fetch: SkillFetcher = fetchSkills,
@@ -346,79 +348,56 @@ export class SkillImports {
     }
   }
 
-  preview(source: string, selector = "*", signal?: AbortSignal): Promise<Artifact> {
-    return this.acquire(source, selector, signal, false);
-  }
-
-  fetchFresh: SkillFetcher = async (source, selector = "*", signal) =>
-    (await this.acquire(source, selector, signal, true)).skills;
-
-  private async acquire(
-    source: string,
-    selector: string,
-    signal: AbortSignal | undefined,
-    fresh: boolean,
-  ): Promise<Artifact> {
-    if (this.closed) throw new Error("skill importer is closed");
+  async preview(source: string, selector = "*", signal?: AbortSignal): Promise<Artifact> {
+    if (this.stop.signal.aborted) throw new Error("skill importer is closed");
     signal?.throwIfAborted();
     this.prune();
-    const cached = !fresh && [...this.artifacts.values()].find((a) => a.source === source && a.selector === selector);
+    const cached = [...this.artifacts.values()].find((a) => a.source === source && a.selector === selector);
     if (cached) return structuredClone(cached);
-    const key = JSON.stringify([fresh, source, selector]);
-    let flight = this.flights.get(key);
-    if (!flight) {
-      if (this.flights.size >= 2) throw new SkillConflict("Two skill imports are already running. Try again shortly.");
-      const abort = new AbortController();
-      const work = (async () => {
-        const skills = validateFetched(await this.fetch(source, selector, abort.signal));
-        abort.signal.throwIfAborted();
-        const bytes = Buffer.byteLength(JSON.stringify(skills));
-        if (bytes > this.maxBytes) {
-          throw new UserError("skill preview exceeds the cache limit; select individual skills");
-        }
-
-        // Evict the oldest previews until this one fits.
-        this.prune();
-        while (
-          !fresh &&
-          this.artifacts.size &&
-          (this.artifacts.size >= 16 || sumBy([...this.artifacts.values()], "bytes") + bytes > this.maxBytes)
-        ) {
-          this.artifacts.delete(this.artifacts.keys().next().value!);
-        }
-
-        const artifact = { token: crypto.randomUUID(), source, selector, at: this.now(), bytes, skills };
-        if (!fresh) this.artifacts.set(artifact.token, artifact);
-        return artifact;
-      })().finally(() => this.flights.delete(key));
-      flight = { work, abort, users: 0 };
-      this.flights.set(key, flight);
+    if (this.running.size >= 2) {
+      throw new ConfigurationConflict("Two skill imports are already running. Try again shortly.");
     }
-    flight.users++;
-    const current = flight;
-    try {
-      return structuredClone(await raceAbort(current.work, signal));
-    } finally {
-      if (--current.users === 0 && this.flights.get(key) === current) current.abort.abort();
+    const bounded = signal ? AbortSignal.any([signal, this.stop.signal]) : this.stop.signal;
+    const work = this.fetch(source, selector, bounded);
+    // Counted until the fetch itself ends, even when its caller stopped waiting, so `drain` waits for it.
+    const done = () => this.running.delete(work);
+    this.running.add(work);
+    work.then(done, done);
+    const skills = validateFetched(await raceAbort(work, signal));
+    bounded.throwIfAborted();
+    const bytes = Buffer.byteLength(JSON.stringify(skills));
+    if (bytes > this.maxBytes) throw new UserError("skill preview exceeds the cache limit; select individual skills");
+
+    // Evict the oldest previews until this one fits.
+    this.prune();
+    while (
+      this.artifacts.size &&
+      (this.artifacts.size >= 16 || sumBy([...this.artifacts.values()], "bytes") + bytes > this.maxBytes)
+    ) {
+      this.artifacts.delete(this.artifacts.keys().next().value!);
     }
+    const artifact = { token: crypto.randomUUID(), source, selector, at: this.now(), bytes, skills };
+    this.artifacts.set(artifact.token, artifact);
+    return structuredClone(artifact);
   }
 
   get(token: string): Artifact {
     this.prune();
     const artifact = this.artifacts.get(token);
     if (!artifact) {
-      throw new SkillConflict("This preview expired or was evicted. Preview the source again before installing.");
+      throw new ConfigurationConflict(
+        "This preview expired or was evicted. Preview the source again before installing.",
+      );
     }
     return structuredClone(artifact);
   }
 
   close() {
-    this.closed = true;
+    this.stop.abort(new Error("skill importer is closed"));
     this.artifacts.clear();
-    for (const flight of this.flights.values()) flight.abort.abort();
   }
 
   async drain() {
-    await Promise.allSettled([...this.flights.values()].map((f) => f.work));
+    await Promise.allSettled(this.running);
   }
 }

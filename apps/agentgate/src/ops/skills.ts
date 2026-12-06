@@ -18,7 +18,6 @@ import {
   changeSkillRepoProjects,
   connectSkillRepo,
   deleteSkill,
-  fetchSkills,
   installSkills,
   repoUrl,
   setSkillRepoProjects,
@@ -228,10 +227,9 @@ controlOp({
   input: z.object({ id: z.string().min(1).max(256).optional() }).strict(),
   needs: "store",
   async run({ id }, { s, daemon }) {
-    const fetch = daemon?.imports.fetchFresh ?? fetchSkills;
     const signal = daemon?.abort.signal;
-    if (id) return [{ name: id, outcome: outcome(await updateSkill(s, id, fetch, signal)) }];
-    const skills = (await updateSkills(s, fetch, signal)).map((r) => ({ name: r.id, outcome: r.outcome }));
+    if (id) return [{ name: id, outcome: outcome(await updateSkill(s, id, undefined, signal)) }];
+    const skills = (await updateSkills(s, undefined, signal)).map((r) => ({ name: r.id, outcome: r.outcome }));
     const repos = await syncRepos(
       s,
       skillRepoSummaries(s).map((r) => r.url),

@@ -1,5 +1,5 @@
 import {
-  SkillConflict,
+  ConfigurationConflict,
   decodedSize,
   projectIdSchema,
   skillSchema,
@@ -29,6 +29,10 @@ import type { Skill, Store, Stored } from "./store.ts";
 
 export { SkillLinks } from "./skill-links.ts";
 export { description, readSkill, fetchSkills, searchSkills, repoUrl, type FetchedSkill } from "./skill-import.ts";
+
+/** A skill write refused because the skill changed since it was read (409). */
+const changedMeanwhile = () =>
+  new ConfigurationConflict("This skill changed while you were working. Refresh and try again.");
 
 export const skillRevision = (s: Store, id: string) => {
   const record = s.record("skill", id);
@@ -160,7 +164,7 @@ export function installSkills(
       .map((f) => {
         const prev = s.get("skill", f.id);
         if (prev && prev.source !== source) {
-          throw new SkillConflict(
+          throw new ConfigurationConflict(
             `a skill named ${f.id} already exists${prev.source ? ` from ${prev.source}` : ""}; remove it first`,
           );
         }
@@ -181,11 +185,11 @@ export function installSkills(
 /** null creates a new skill; a revision replaces an existing one; omitted is for internal callers. */
 export function writeSkillMd(s: Store, id: string, text: string, expectedRevision?: string | null) {
   return s.transaction(() => {
-    if (expectedRevision !== undefined && skillRevision(s, id) !== expectedRevision) throw new SkillConflict();
+    if (expectedRevision !== undefined && skillRevision(s, id) !== expectedRevision) throw changedMeanwhile();
     const prev = s.get("skill", id);
     // It follows its source, which would overwrite any edit on the next update.
     if (prev?.source) {
-      throw new SkillConflict(`${id} comes from ${prev.source} and updates from it, so it can't be edited`);
+      throw new ConfigurationConflict(`${id} comes from ${prev.source} and updates from it, so it can't be edited`);
     }
     if (!text.trim()) throw new UserError("SKILL.md is empty");
     description(text, id);
@@ -209,7 +213,9 @@ export function deleteSkill(s: Store, id: string) {
     const source = s.get("skill", id)?.source;
     // The next sync would bring it back.
     if (source && repoProjects(s, source).length) {
-      throw new SkillConflict(`${id} comes from ${source}. Unlink it from its projects, or disconnect the repository.`);
+      throw new ConfigurationConflict(
+        `${id} comes from ${source}. Unlink it from its projects, or disconnect the repository.`,
+      );
     }
     removeSkill(s, id);
   });
@@ -264,7 +270,7 @@ export function updateSkill(
     if (!fresh) throw new UserError(`${skill.source} no longer has ${id}`);
     signal?.throwIfAborted();
     return s.transaction(() => {
-      if (skillRevision(s, id) !== revision) throw new SkillConflict();
+      if (skillRevision(s, id) !== revision) throw changedMeanwhile();
       const before = s.seq();
       putSkill(s, {
         ...skill,
