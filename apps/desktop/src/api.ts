@@ -59,13 +59,8 @@ export const desktopStatus = (connection: Connection) => request<DesktopStatus>(
 
 const FACTORY_PORT = 4440;
 
-export type FactoryHealth = {
-  ok: boolean;
-  version?: string;
-  pid?: number;
-  port?: number;
-  tailnet?: { ip: string; name: string | null } | null;
-};
+/** The factory service's `/health`; the app reads only its version. */
+export type FactoryHealth = { version?: string };
 
 /** Derives a machine's direct Factory HTTP origin from the connected daemon or its synced Tailscale URL. */
 export function factoryOrigin(

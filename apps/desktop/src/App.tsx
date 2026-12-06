@@ -47,6 +47,7 @@ import { Skills } from "./views/Skills.tsx";
 import { T3Code } from "./views/T3Code.tsx";
 import {
   Factory,
+  FACTORY_IDLE,
   FACTORY_SECTIONS,
   loadSavedFactoryMachine,
   warmFactoryHealth,
@@ -161,17 +162,7 @@ function Main({
   const [factoryMachine, setFactoryMachine] = useState("");
   const [factoryHash, setFactoryHash] = useState("#/");
   const factoryRef = useRef<FactoryHandle | null>(null);
-  const [factoryState, setFactoryState] = useState<FactoryLiveState>({
-    section: "board",
-    hash: "#/",
-    open: 0,
-    needsYou: 0,
-    repos: [],
-    repoScope: "",
-    connected: false,
-    loaded: false,
-    issueTitle: null,
-  });
+  const [factoryState, setFactoryState] = useState<FactoryLiveState>(FACTORY_IDLE);
   const version = useAppVersion();
   const [welcome, setWelcome] = useState(false);
   // Actions under way, by key: each control shows its own, and the rest of the window stays usable. Only actions
@@ -235,22 +226,19 @@ function Main({
     return () => toast.close(id);
   }, [updater.update, updater.install, dismissed]);
 
+  /** Opens a Factory section, also when an issue is open in it. */
+  const goToFactory = (section: (typeof FACTORY_SECTIONS)[number]) => {
+    setFactoryMounted(true);
+    setView("factory");
+    setFactoryHash(section.hash);
+    factoryRef.current?.navigate(section.hash);
+    setFactoryState((prev) => ({ ...prev, section: section.id, issueTitle: null }));
+  };
+  // Factory again, from Factory, goes back to its board.
   const openView = (id: View) => {
-    if (id === "factory") {
-      setFactoryMounted(true);
-      if (view === "factory") {
-        setFactoryHash("#/");
-        factoryRef.current?.navigate("#/");
-        setFactoryState((prev) => ({
-          ...prev,
-          section: "board",
-          hash: "#/",
-          issueTitle: null,
-        }));
-      } else {
-        setView("factory");
-      }
-    } else {
+    if (id === "factory" && view === "factory") goToFactory(FACTORY_SECTIONS[0]!);
+    else {
+      if (id === "factory") setFactoryMounted(true);
       setView(id);
     }
   };
@@ -417,18 +405,7 @@ function Main({
                                   className="group flex h-[30px] cursor-pointer w-full items-center gap-2 rounded-[8px] px-2.5 text-left text-[13px] font-medium whitespace-nowrap text-(--tau-side-fg-2) transition-[background-color,color,transform] duration-150 hover:bg-(--tau-side-row-hover) hover:text-(--tau-side-fg) active:scale-[0.985] aria-[current=page]:bg-(--tau-side-row) aria-[current=page]:text-(--tau-side-fg)"
                                   onMouseEnter={() => factoryRef.current?.prefetch(sub.hash)}
                                   onPointerDown={() => factoryRef.current?.prefetch(sub.hash)}
-                                  onClick={() => {
-                                    setFactoryMounted(true);
-                                    setView("factory");
-                                    setFactoryHash(sub.hash);
-                                    factoryRef.current?.navigate(sub.hash);
-                                    setFactoryState((prev) => ({
-                                      ...prev,
-                                      section: sub.id,
-                                      hash: sub.hash,
-                                      issueTitle: null,
-                                    }));
-                                  }}
+                                  onClick={() => goToFactory(sub)}
                                 >
                                   <SubIcon size={14} className="shrink-0 opacity-80" />
                                   {sub.label}
@@ -503,16 +480,7 @@ function Main({
                     machine={selectedFactoryMachine}
                     onMachineChange={(node) => {
                       setFactoryMachine(node);
-                      setFactoryState((prev) => ({
-                        ...prev,
-                        open: 0,
-                        needsYou: 0,
-                        repos: [],
-                        repoScope: "",
-                        connected: false,
-                        loaded: false,
-                        issueTitle: null,
-                      }));
+                      setFactoryState((prev) => ({ ...FACTORY_IDLE, section: prev.section }));
                     }}
                     initialHash={factoryHash}
                     controlRef={factoryRef}
