@@ -314,11 +314,7 @@ export function followPeers(s: Store, changes: Changes, signal: AbortSignal, onM
 }
 
 /** Routes served on the tailnet listener. `changes` serves `/topics`, which daemons follow with followPeers. */
-export function peerRoutes(
-  s: Store,
-  onPoke: (p: Peer) => void = (p) => pullPeer(s, p).catch(() => {}),
-  changes?: Changes,
-) {
+export function peerRoutes(s: Store, changes?: Changes) {
   const app = new Hono<{ Variables: { peer: Peer } }>();
 
   app.post("/join", async (c) => {
@@ -395,7 +391,7 @@ export function peerRoutes(
   }
 
   app.post("/poke", (c) => {
-    onPoke(c.get("peer"));
+    void pullPeer(s, c.get("peer")).catch(() => {});
     return c.json({ ok: true });
   });
 

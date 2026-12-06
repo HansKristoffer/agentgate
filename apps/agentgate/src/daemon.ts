@@ -242,9 +242,7 @@ export function app(ctx: Ctx) {
   // Handoff and health routes sit behind the peer token check that peerRoutes registers first.
   app.route(
     "/peer",
-    peerRoutes(s, undefined, ctx.changes)
-      .route("/", handoffRoutes(ctx.handoffs))
-      .route("/", healthPeerRoutes(ctx.health)),
+    peerRoutes(s, ctx.changes).route("/", handoffRoutes(ctx.handoffs)).route("/", healthPeerRoutes(ctx.health)),
   );
 
   app.get("/oauth/callback", oauthCallback(ctx));

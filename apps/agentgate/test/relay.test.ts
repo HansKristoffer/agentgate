@@ -444,10 +444,7 @@ test("mixed group: a Tailscale pair and a relay pair converge through the middle
     c = node("c");
   const server = Bun.serve({
     port: 0,
-    fetch: new Hono().route(
-      "/peer",
-      peerRoutes(a, () => {}),
-    ).fetch,
+    fetch: new Hono().route("/peer", peerRoutes(a)).fetch,
   });
   servers.push(server);
   addPeer(a, "b");
@@ -660,10 +657,7 @@ test("rotation cannot revoke a removed machine's Tailscale path", async () => {
   await joinRelay(c, invite);
   const server = Bun.serve({
     port: 0,
-    fetch: new Hono().route(
-      "/peer",
-      peerRoutes(b, () => {}),
-    ).fetch,
+    fetch: new Hono().route("/peer", peerRoutes(b)).fetch,
   });
   servers.push(server);
   addPeer(b, "c");

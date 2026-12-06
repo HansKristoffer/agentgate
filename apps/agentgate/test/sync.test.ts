@@ -40,10 +40,7 @@ afterAll(() => servers.forEach((x) => x.stop(true)));
 afterAll(removeTmp);
 
 function listen(s: Store) {
-  const app = new Hono().route(
-    "/peer",
-    peerRoutes(s, () => {}),
-  );
+  const app = new Hono().route("/peer", peerRoutes(s));
   const server = Bun.serve({ port: 0, fetch: app.fetch });
   servers.push(server);
   return `http://127.0.0.1:${server.port}`;
@@ -373,6 +370,20 @@ test("a peer whose pull hangs does not hold back another peer's next round", asy
   expect(asleep.count()).toBe(1); // still pending, and not started twice
 });
 
+test("a poke from a peer, and only from one, makes this machine pull from it at once", async () => {
+  const a = node("a"),
+    b = node("b");
+  addPeer(a, "b");
+  addPeer(b, "a", listen(a));
+  a.put("account", "acc", { id: "acc", provider: "claude", label: "from a" });
+  const poke = (token: string) =>
+    fetch(`${listen(b)}/peer/poke`, { method: "POST", headers: { authorization: `Bearer ${token}` } });
+
+  expect((await poke("wrong")).status).toBe(401);
+  expect((await poke("tok")).status).toBe(200);
+  await until(() => b.get("account", "acc"), "b to pull from a");
+});
+
 test("a poke during a pull brings exactly one more pull after it", async () => {
   const b = node("b");
   const a = heldPeer();
@@ -412,10 +423,7 @@ test("/peer/topics needs the peer token and holds the answer until this machine'
   const s = node("a");
   addPeer(s, "b");
   const changes = new Changes(s);
-  const routes = new Hono().route(
-    "/peer",
-    peerRoutes(s, () => {}, changes),
-  );
+  const routes = new Hono().route("/peer", peerRoutes(s, changes));
   const topics = async (query = "", token = "tok") =>
     routes.request(`/peer/topics${query}`, { headers: { authorization: `Bearer ${token}` } });
 

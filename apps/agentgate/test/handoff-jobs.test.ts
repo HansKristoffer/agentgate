@@ -91,7 +91,7 @@ async function node(
     },
     (checkouts) => registered.push(...checkouts.map((c) => c.path)),
   );
-  const routes = new Hono().route("/peer", peerRoutes(s, () => {}).route("/", handoffRoutes(h)));
+  const routes = new Hono().route("/peer", peerRoutes(s).route("/", handoffRoutes(h)));
   const next = async (req: Request) => routes.fetch(req);
   const server = Bun.serve({ port: 0, fetch: (req) => (options.peer ? options.peer(req, next) : next(req)) });
   cleanup.push(async () => {
