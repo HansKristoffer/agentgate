@@ -3,8 +3,7 @@ import { Button } from "@heroui/react";
 import { accountPatchSchema, type AccountStatus, type Connection } from "@agentgate/protocol";
 import type { Perform } from "../../types.ts";
 import { control } from "../../api.ts";
-import { Choice, Disclosure, Field, Modal, NumberInput } from "../../components/ui.tsx";
-import { useGeneration } from "./useGeneration.ts";
+import { Choice, Disclosure, Field, Modal, NumberInput, useMounted } from "../../components/ui.tsx";
 
 /** Model identifiers are typed one per line or comma-separated. */
 const list = (value: FormDataEntryValue | null) =>
@@ -29,7 +28,7 @@ export function AccountPolicy({
     current.policy?.retryLimit === undefined ? "inherit" : "custom",
   );
   const [error, setError] = useState("");
-  const capture = useGeneration(connection);
+  const mounted = useMounted();
   const hasAdvanced =
     current.policy?.retryLimit !== undefined ||
     !!current.policy?.allowModels?.length ||
@@ -56,7 +55,6 @@ export function AccountPolicy({
     // One operation per field, each passing the revision the one before saved, so a change made elsewhere since this
     // dialog opened stops the save instead of being overwritten.
     void perform(async () => {
-      const isCurrent = capture();
       const id = current.id;
       let { revision } = account;
       if (patch.label !== undefined && patch.label !== current.label)
@@ -65,7 +63,8 @@ export function AccountPolicy({
         ({ revision } = await control(connection, "accounts priority", { id, priority: patch.priority, revision }));
       if (JSON.stringify(patch.policy ?? {}) !== JSON.stringify(current.policy ?? {}))
         await control(connection, "accounts policy", { id, policy: patch.policy ?? {}, revision });
-      if (isCurrent()) close();
+      // `close` is the page's: once this dialog is gone, another may be open in its place.
+      if (mounted()) close();
     }, "Account saved");
   };
 

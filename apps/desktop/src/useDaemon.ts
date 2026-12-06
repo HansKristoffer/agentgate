@@ -45,7 +45,7 @@ const onVisibility = (change: () => void) => {
 };
 const isVisible = () => document.visibilityState !== "hidden";
 
-export type Answer<T> = {
+type Answer<T> = {
   data?: T;
   error: string;
   failures: number;
@@ -55,58 +55,9 @@ export type Answer<T> = {
 };
 const none: Answer<never> = { error: "", failures: 0 };
 
-const prefetchInflight = new WeakMap<Map<string, unknown>, Map<string, Promise<void>>>();
-const flightKey = (connection: Connection, key: string) => `${connection.url}\n${connection.token ?? ""}\n${key}`;
-
-/** Warms a keyed read into the shared `Feed` cache (deduped in-flight) so switching tabs shows data immediately. */
-export function prefetch<T>(
-  cache: Map<string, unknown>,
-  connection: Connection,
-  key: string,
-  read: () => Promise<T>,
-  staleTime = 10_000,
-): Promise<void> {
-  const existing = cache.get(key) as Answer<T> | undefined;
-  if (existing && existing.connection === connection && existing.at && Date.now() - existing.at < staleTime) {
-    return Promise.resolve();
-  }
-  let flights = prefetchInflight.get(cache);
-  if (!flights) prefetchInflight.set(cache, (flights = new Map()));
-  const fKey = flightKey(connection, key);
-  const running = flights.get(fKey);
-  if (running) return running;
-  const started = Date.now();
-  const task = Promise.resolve()
-    .then(read)
-    .then(
-      (next) => {
-        const prev = cache.get(key) as Answer<T> | undefined;
-        // Do not let an older machine's late prefetch overwrite a newer cache entry from another connection.
-        if (prev && prev.connection !== connection && (prev.at ?? 0) > started) return;
-        const prevData = prev?.connection === connection ? prev.data : undefined;
-        cache.set(key, {
-          data: reuse(prevData, next),
-          error: "",
-          failures: 0,
-          at: Date.now(),
-          connection,
-          key,
-        } satisfies Answer<T>);
-      },
-      () => {},
-    )
-    .finally(() => {
-      if (flights?.get(fKey) === task) flights.delete(fKey);
-    });
-  flights.set(fKey, task);
-  return task;
-}
-
-function cachedFor<T>(cache: Map<string, unknown>, connection: Connection, key?: string): Answer<T> | undefined {
-  if (!key) return undefined;
-  const hit = cache.get(key) as Answer<T> | undefined;
-  return hit && hit.connection === connection ? hit : undefined;
-}
+/** The cache is made per connection (`Feed`), so a hit is always this connection's. */
+const cachedFor = <T>(cache: Map<string, unknown>, key?: string) =>
+  key ? (cache.get(key) as Answer<T> | undefined) : undefined;
 
 /** One read. One request in flight; a reload asked meanwhile runs once after it. Answers for older deps or an
  * unmounted view are dropped. Data is kept on error, and `failures` counts the errors since the last answer. Reloads
@@ -132,12 +83,12 @@ export function useDaemon<T>(
   const period = useSyncExternalStore(onVisibility, isVisible) ? every : hidden;
   const enabled = read !== false;
   const tick = topics.map((t) => versions[t]).join();
-  const [state, setState] = useState<Answer<T>>(() => cachedFor<T>(cache, connection, key) ?? none);
+  const [state, setState] = useState<Answer<T>>(() => cachedFor<T>(cache, key) ?? none);
   // A switch to another daemon or another key reads that key's cached answer immediately instead of showing stale data.
   const own =
     state.connection === connection && (key === undefined || state.key === key)
       ? state
-      : (cachedFor<T>(cache, connection, key) ?? none);
+      : (cachedFor<T>(cache, key) ?? none);
 
   const latest = useRef({ read, connection, cache, key, ownAt: own.at });
   latest.current = { read, connection, cache, key, ownAt: own.at };
@@ -166,7 +117,7 @@ export function useDaemon<T>(
     const ours = (prev: Answer<T>) =>
       prev.connection === connection && (key === undefined || prev.key === key)
         ? prev
-        : (cachedFor<T>(cache, connection, key) ?? none);
+        : (cachedFor<T>(cache, key) ?? none);
     f.now = Promise.resolve()
       .then(read)
       .then(

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useChanges } from "./useChanges.ts";
-import { prefetch, useDaemon } from "./useDaemon.ts";
+import { useDaemon } from "./useDaemon.ts";
 import { Feed } from "./AppContext.tsx";
 import { trimTrailingSlash } from "hanzio";
 import { Alert, Button, ScrollShadow, Spinner, Toast, toast } from "@heroui/react";
@@ -25,13 +25,7 @@ import {
   SquareTerminal,
   Users,
 } from "lucide-react";
-import {
-  nodeThreadsSchema,
-  type Connection,
-  type ModelTokens,
-  type RequestPage,
-  type TokenHour,
-} from "@agentgate/protocol";
+import type { Connection } from "@agentgate/protocol";
 import {
   desktopStatus,
   factoryOrigin,
@@ -39,7 +33,6 @@ import {
   localAction,
   localConnection,
   native,
-  request,
   saveConnection,
   status,
 } from "./api.ts";
@@ -62,7 +55,6 @@ import {
   type FactorySection,
 } from "./views/Factory.tsx";
 import { desktopActions } from "./views/ClaudeDesktop.tsx";
-import { tokenYearStart } from "./views/utils.ts";
 import { problems } from "@agentgate/protocol/attention";
 import { useDesktopNotifications, useDesktopTray } from "./desktopTray.ts";
 import type { Perform } from "./types.ts";
@@ -142,7 +134,6 @@ export function App() {
     <Feed value={{ connection, versions, cache }}>
       <Main
         connection={connection}
-        cache={cache}
         connect={setConnection}
         local={trimTrailingSlash(connection.url.replace("localhost", "127.0.0.1")) === localUrl}
         ready={ready && native}
@@ -154,14 +145,12 @@ export function App() {
 
 function Main({
   connection,
-  cache,
   connect,
   local,
   ready,
   loadError,
 }: {
   connection: Connection;
-  cache: Map<string, unknown>;
   connect: (c: Connection) => void;
   local: boolean;
   ready: boolean;
@@ -212,26 +201,6 @@ function Main({
   const running = useRef(new Set<string>());
   const unkeyed = useRef(new Set<string>());
   const selected = navigation.find((n) => n.id === view)!;
-
-  // Warm Overview's token charts in parallel with /status on launch instead of waiting for /status to resolve first.
-  useEffect(() => {
-    if (!ready) return;
-    const todayStart = new Date().setHours(0, 0, 0, 0);
-    void prefetch(
-      cache,
-      connection,
-      "token-hours",
-      () => request<TokenHour[]>(connection, `/proxy/tokens/hours?since=${tokenYearStart()}`),
-      30_000,
-    );
-    void prefetch(
-      cache,
-      connection,
-      "tokens:today",
-      () => request<ModelTokens[]>(connection, `/proxy/tokens?since=${todayStart}`),
-      30_000,
-    );
-  }, [ready, cache, connection]);
 
   // The two reads the whole app shares. They follow the change feed, also while the window is hidden, because the
   // tray menu and the notifications depend on them; only their safety interval slows.
@@ -343,28 +312,6 @@ function Main({
     void warmFactoryHealth(selectedFactoryOrigin).catch(() => {});
   }, [data, selectedFactoryOrigin]);
 
-  // Warm heavier views on sidebar hover / pointerDown so clicking them renders cached data immediately.
-  const warmView = (id: View) => {
-    if (!ready || !data) return;
-    if (id === "factory" && selectedFactoryOrigin) {
-      void warmFactoryHealth(selectedFactoryOrigin).catch(() => {});
-    } else if (id === "t3") {
-      void prefetch(
-        cache,
-        connection,
-        "threads",
-        async () => {
-          const parsed = nodeThreadsSchema.array().safeParse(await request(connection, "/threads"));
-          if (!parsed.success) throw new Error("Incompatible thread data");
-          return { nodes: parsed.data, jobs: {} };
-        },
-        8_000,
-      );
-    } else if (id === "activity") {
-      void prefetch(cache, connection, "activity?", () => request<RequestPage>(connection, "/requests?"), 5_000);
-    }
-  };
-
   const activeFactorySection = FACTORY_SECTIONS.find((s) => s.id === factoryState.section) ?? FACTORY_SECTIONS[0]!;
   const props = data && { data, connection, perform, local, desktop };
   const renderView = () => {
@@ -441,8 +388,6 @@ function Main({
                         <button
                           aria-current={view === n.id && n.id !== "factory" ? "page" : undefined}
                           className={`group flex h-[34px] cursor-pointer w-full items-center gap-2.5 rounded-[10px] px-2.5 text-left text-sm font-medium whitespace-nowrap text-(--tau-side-fg) transition-[background-color,color,transform] duration-150 hover:bg-(--tau-side-row-hover) active:scale-[0.985] aria-[current=page]:bg-(--tau-side-row)${view === "factory" && n.id === "factory" ? " bg-(--tau-side-row-hover)" : ""}`}
-                          onMouseEnter={() => warmView(n.id)}
-                          onPointerDown={() => warmView(n.id)}
                           onClick={() => openView(n.id)}
                         >
                           <n.icon

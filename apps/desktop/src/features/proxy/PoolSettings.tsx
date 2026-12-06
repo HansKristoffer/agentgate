@@ -13,7 +13,6 @@ import { request } from "../../api.ts";
 import { Badge, Choice, Disclosure, Field, NumberInput, Panel, ProviderIcon, Toggle } from "../../components/ui.tsx";
 import { formatBytes, formatDurationMs, providerName, providerOptions } from "../../views/utils.ts";
 import { ModelAliases } from "./ModelAliases.tsx";
-import { useGeneration } from "./useGeneration.ts";
 
 export function PoolSettings({ data, connection, perform }: Pick<ViewProps, "data" | "connection" | "perform">) {
   const [base, setBase] = useState(() => ({
@@ -22,7 +21,6 @@ export function PoolSettings({ data, connection, perform }: Pick<ViewProps, "dat
   }));
   const [draft, setDraft] = useState<Settings>(base.settings);
   const [error, setError] = useState("");
-  const capture = useGeneration(connection);
   const change = <K extends keyof Settings>(key: K, value: Settings[K]) => {
     setDraft((old) => ({ ...old, [key]: value }));
     setError("");
@@ -52,12 +50,10 @@ export function PoolSettings({ data, connection, perform }: Pick<ViewProps, "dat
     if (!Object.keys(patch).length) return;
     setError("");
     void perform(async () => {
-      const current = capture();
       const { revision, ...settings } = await request<SettingsUpdateResult>(connection, "/settings", "PATCH", {
         revision: base.revision,
         patch,
       });
-      if (!current()) return;
       setBase({ settings, revision });
       setDraft(settings);
     }, "Pool settings saved");
@@ -212,7 +208,6 @@ export function PoolSettings({ data, connection, perform }: Pick<ViewProps, "dat
 /** Troubleshooting tools tucked into one calm panel at the bottom of Settings. */
 export function Diagnostics({ data, connection, perform }: Pick<ViewProps, "data" | "connection" | "perform">) {
   const [explanation, setExplanation] = useState<RouteExplanation>();
-  const capture = useGeneration(connection);
   const daemon = data.daemon;
   const label = (id?: string) => data.accounts.find((a) => a.account.id === id)?.account.label ?? id;
   const explainRouting = (event: FormEvent<HTMLFormElement>) => {
@@ -223,9 +218,7 @@ export function Diagnostics({ data, connection, perform }: Pick<ViewProps, "data
       model: String(form.get("model") ?? "").trim() || undefined,
     });
     void perform(async () => {
-      const current = capture();
-      const result = await request<RouteExplanation>(connection, `/proxy/route?${query}`);
-      if (current()) setExplanation(result);
+      setExplanation(await request<RouteExplanation>(connection, `/proxy/route?${query}`));
     });
   };
   return (

@@ -4,7 +4,9 @@ import { ChevronRight, Ellipsis } from "lucide-react";
 import {
   createContext,
   useContext,
+  useEffect,
   useOptimistic,
+  useRef,
   useState,
   useTransition,
   type ComponentProps,
@@ -40,6 +42,17 @@ export const BusyContext = createContext(false);
 /** The actions under way, by the key `perform` got. */
 export const PendingContext = createContext<ReadonlySet<string>>(new Set());
 export const usePending = () => useContext(PendingContext);
+/** Whether the component is still mounted, for an action that may finish after its dialog closed. */
+export function useMounted() {
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+  return () => mounted.current;
+}
 /** A button for an action that can take a while: a spinner while `perform` runs it under `pendingKey`. */
 export function ActionButton({
   pendingKey,
