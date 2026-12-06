@@ -7,32 +7,9 @@ in a handoff ([`checkout-files.ts`](../../apps/agentgate/src/checkout-files.ts))
 
 ## The contract (owned by buncargo)
 
-This is a copy of buncargo's checkout files spec (on its `checkout-files` branch). If they differ, buncargo's wins;
-fix this side and its fixture stores in `test/checkout-files.test.ts`.
-
-- Store root: `$HOME/.buncargo/files`.
-- Repo key, from `git remote get-url origin` in the checkout:
-  - scp form `user@host:path` → `host/path`; URL form `scheme://[user[:pass]@]host[:port]/path` → `host/path` (drop the port);
-  - strip a trailing `/` and `.git`, lowercase the whole key;
-  - it must match `^[a-z0-9.-]+(/[a-z0-9._-]+)+$`; otherwise, or without an origin:
-    `local/<first 16 hex of sha256(realpath of the git common dir)>`. Such stores are machine-bound and never sync.
-  - `https://github.com/Bliss-Budget/budget-app.git` and `git@github.com:Bliss-Budget/budget-app.git` both give
-    `github.com/bliss-budget/budget-app`.
-- Store dir `<root>/<repo key>/`, directories 0700, files 0600:
-  - `manifest.json`: `{ "version": 1, "files": { "<path>": { "sha256": "<hex of data bytes>", "updatedAt": "<ISO-8601 UTC>", "machine": false } } }`
-  - `data/<path>`: the exact bytes. `<path>` is a POSIX path relative to the checkout root: no `..`, no leading `/`,
-    no backslash; at most 1 MiB.
-- Writing: take the lock, write data files (temp + rename in the same directory), then the manifest (temp + rename),
-  release. Removing: drop the manifest entry, then the data file. Readers trust the manifest; a data file whose sha256
-  differs from its entry counts as absent (mid-write) and is retried; data files without an entry are ignored.
-- Lock: `mkdir <store dir>/.lock` (atomic), then write `{ "pid", "host", "createdAt" }` to `.lock/owner.json`. It is
-  stale when the pid is dead on this host or it is older than 30 seconds. Remove the directory to release.
-- An unknown `version`: leave the store alone and warn.
-- `machine: true` entries never leave their machine.
-- In a checkout that uses buncargo (`dev.config.ts` and buncargo in `node_modules`):
-  `bunx buncargo files status --json` → `{ "version": 1, "repoKey": "...", "files": [ { "path", "state", "machine" } ] }`
-  with `state` one of `in-sync`, `store-newer`, `local-edits`, `conflict`, `missing`; and
-  `bunx buncargo files pull [path…]` copies the store into the checkout and never overwrites local edits.
+The store's layout, repository keys, lock and the `buncargo files` commands agentgate calls are buncargo's
+[checkout files contract](https://github.com/HansKristoffer/buncargo/blob/main/docs/internals/checkout-files.md#contract).
+Change both programs or neither. The fixture stores in `test/checkout-files.test.ts` pin the parts agentgate relies on.
 
 ## Decisions
 

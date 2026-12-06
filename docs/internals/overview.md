@@ -120,11 +120,3 @@ rejects foreign `Host` headers (DNS rebinding), and the control API and `/mcp` r
 Fetch Metadata headers, so a web page cannot use them. The provider proxies do not check those headers yet. On the tailnet listener the control API requires the admin bearer token
 and peer sync (`/peer`) its peer tokens; the proxy and MCP endpoints are never served there. Code that is reachable from the relay, such as remote MCP endpoints, must be called
 directly and never through a loopback listener, so it cannot borrow loopback trust.
-
-## More
-
-- [Relay](relay.md): sync through an encrypted Cloudflare mailbox.
-- [Remote MCP endpoints](remote-mcp.md): virtual projects served at a public relay URL.
-- [Skills](skills.md): synced skill bundles and the links each node maintains.
-- [Checkout files](checkout-files.md): gitignored files between machines through buncargo's file store.
-- [Claude Desktop](claude-desktop.md): switching Desktop's login and gateway mode.

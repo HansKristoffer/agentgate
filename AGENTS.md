@@ -76,7 +76,7 @@ An empty store is a bad test. With your dev daemon stopped, run `bun run seed-de
 - **Do not run repo-wide checks** (`bun test` for everything, `bun run typecheck`, `bun run build`, `build:desktop`) unless asked. CI owns the full suite.
 - Daemon behavior changes ship with focused tests for that behavior. Test meaningful logic and observable behavior, not wiring or a mirror of the implementation.
 - Fake time through `store.now`, and stub processes and files through the seams modules already export (`host`, `files`). Prefer awaiting the event that marks a milestone over sleeping; a new test that needs a generous timeout to pass is usually wrong.
-- Rust changes: `cargo check` in `apps/desktop/src-tauri` (`bun run check:native` runs clippy). The build needs a sidecar file in `apps/desktop/src-tauri/binaries/`; an empty placeholder named for your target is enough for a check.
+- Rust changes: `bun run check:native` runs clippy, with a placeholder for the daemon sidecar the build expects.
 - Live provider traffic, real logins, two physical machines and installed services are outside CI. Say when a change needs one of those checks rather than claiming it works.
 - Do not verify in the desktop app or a browser unless the developer asks for it.
 - Before calling work done, check the diff against [CODING_STANDARDS.md](CODING_STANDARDS.md): the review rules for error text, credential refresh, deadlines and child processes.
