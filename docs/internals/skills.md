@@ -30,9 +30,9 @@ its own copy to disk and links it where it is assigned
 
 ## Traps
 
-- Publishing a new disk copy is a two-rename swap (`dir → .old`, `.tmp → dir`) with rollback and recovery
-  on restart. There is a brief gap during the swap; avoiding it would need versioned directories behind a
-  symlink.
+- Publishing a new disk copy is a two-rename swap (`dir → .old`, `.tmp → dir`) with rollback. A copy an
+  interrupted swap leaves behind is deleted, and the store rebuilds the folder. There is a brief gap during the
+  swap; avoiding it would need versioned directories behind a symlink.
 - Claude Code and Codex read skills before a session's MCP servers start, so links must exist before a
   session launches. Watching worktrees cannot guarantee that for the first session; `skills prepare`
   exists for that.

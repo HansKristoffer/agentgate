@@ -65,16 +65,33 @@ export function sqliteDetail(e: unknown, file: string) {
   return `${getErrorMessage(e)} (${code}; ${free(dirname(file))}, ${free(tmpdir())})`;
 }
 
-/** `sync` for a timer: the daemon exits on an uncaught exception, so a locked or full database must not escape it. */
-export const timerSync = (s: Store, label: string, sync: () => void) => () => {
-  try {
-    sync();
-  } catch (e) {
-    console.error(
-      `${label}: sync failed: ${sqliteDetail(e, s.db.filename) ?? (e instanceof Error ? e.name : "failed")}`,
-    );
-  }
-};
+/** `sync` after each of `delays`, the series restarted by every `soon()`: events prompt bounded retries, and a periodic
+ * pass repairs what they miss. The daemon exits on an uncaught exception, so a locked or full database is logged by
+ * name instead of escaping the timer. */
+export function syncSoon(s: Store, label: string, sync: () => void, delays: number[]) {
+  let timers: ReturnType<typeof setTimeout>[] = [];
+  const run = () => {
+    try {
+      sync();
+    } catch (e) {
+      console.error(
+        `${label}: sync failed: ${sqliteDetail(e, s.db.filename) ?? (e instanceof Error ? e.name : "failed")}`,
+      );
+    }
+  };
+  const close = () => timers.forEach(clearTimeout);
+  return {
+    soon() {
+      close();
+      timers = delays.map((ms) => {
+        const t = setTimeout(run, ms);
+        t.unref?.();
+        return t;
+      });
+    },
+    close,
+  };
+}
 
 const id = z.string().min(1).max(512);
 const timestamp = z.number().int().nonnegative();

@@ -250,18 +250,28 @@ export function changeSkillProjects(s: Store, id: string, change: ProjectChange)
   });
 }
 
-const updates = new WeakMap<Store, Map<string, Promise<boolean>>>();
+/** One run per store and key at a time: a caller that arrives while one runs shares its result. */
+function singleFlight<T>() {
+  const all = new WeakMap<Store, Map<string, Promise<T>>>();
+  return (s: Store, key: string, run: () => Promise<T>): Promise<T> => {
+    let flights = all.get(s);
+    if (!flights) all.set(s, (flights = new Map()));
+    const hit = flights.get(key);
+    if (hit) return hit;
+    const work = run().finally(() => flights.delete(key));
+    flights.set(key, work);
+    return work;
+  };
+}
+
+const updateFlight = singleFlight<boolean>();
 export function updateSkill(
   s: Store,
   id: string,
   fetch: SkillFetcher = fetchSkills,
   signal?: AbortSignal,
 ): Promise<boolean> {
-  const flights = updates.get(s) ?? new Map<string, Promise<boolean>>();
-  updates.set(s, flights);
-  const hit = flights.get(id);
-  if (hit) return hit;
-  const work = (async () => {
+  return updateFlight(s, id, async () => {
     const { skill, revision } = s.transaction(() => ({ skill: s.get("skill", id), revision: skillRevision(s, id) }));
     if (!skill) throw new UserError(`no skill ${id}`);
     if (!skill.source) throw new UserError(`${id} was written by hand; edit it instead`);
@@ -281,9 +291,7 @@ export function updateSkill(
       });
       return s.seq() !== before;
     });
-  })().finally(() => flights.delete(id));
-  flights.set(id, work);
-  return work;
+  });
 }
 
 /** Background syncs of failing skill sources wait longer after each failure, and log a failure once until it changes or
@@ -496,7 +504,7 @@ export async function takeRepoSkill(
   return url;
 }
 
-const repoFlights = new WeakMap<Store, Map<string, Promise<boolean>>>();
+const repoFlight = singleFlight<boolean>();
 /** Refetches only when HEAD moved, a skill it installed went missing or a skipped name is free. Resolves whether anything
  * changed. */
 export function syncSkillRepo(
@@ -506,11 +514,7 @@ export function syncSkillRepo(
   signal?: AbortSignal,
 ): Promise<boolean> {
   const url = repoUrl(input);
-  const flights = repoFlights.get(s) ?? new Map<string, Promise<boolean>>();
-  repoFlights.set(s, flights);
-  const hit = flights.get(url);
-  if (hit) return hit;
-  const work = (async () => {
+  return repoFlight(s, url, async () => {
     if (!repoProjects(s, url).length) throw new UserError(`${url} is not connected`);
     const state = repoState(s, url);
     const present = repoSkills(s, url);
@@ -532,9 +536,7 @@ export function syncSkillRepo(
       if (repoProjects(s, url).length) repoStates.set(s, url, { ...state, error: getErrorMessage(error) });
       throw error;
     }
-  })().finally(() => flights.delete(url));
-  flights.set(url, work);
-  return work;
+  });
 }
 
 /** The background sync; a failure stays on the repository's summary, where the app and `skills repos` show it. */

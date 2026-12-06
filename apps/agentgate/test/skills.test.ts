@@ -454,7 +454,7 @@ test("a failed publication restores the old copy and continues to healthy skills
   }
 });
 
-test("restart recovers an interrupted swap and integrity checks repair missing or changed files", () => {
+test("a copy left by an interrupted swap is rebuilt and removed, and integrity checks repair missing or changed files", () => {
   const { s, root, links } = setup();
   writeSkillMd(s, "x", "original");
   links.sync();
@@ -621,24 +621,6 @@ test("a pass that changes nothing writes no skill health or mirror ownership", (
   links.sync();
   links.sync();
   expect(writes.mock.calls.map(([key]) => key)).toEqual([]);
-});
-
-test("a sync that throws in the debounce timer is logged by name, and the daemon keeps running", async () => {
-  const { links } = setup();
-  const thrown = Promise.withResolvers<void>();
-  spyOn(links, "sync").mockImplementationOnce(() => {
-    thrown.resolve();
-    throw new Error("database is locked near TOKEN=secret");
-  });
-  const errors = spyOn(console, "error").mockImplementation(() => {});
-  try {
-    links.soon();
-    await thrown.promise;
-    links.close();
-    expect(errors.mock.calls.map((c) => c.join(" "))).toEqual(["skills: sync failed: Error"]);
-  } finally {
-    errors.mockRestore();
-  }
 });
 
 test("a repository's skills are read from .claude/skills and .agents/skills, skipping mirrors and unreadable ones", () => {

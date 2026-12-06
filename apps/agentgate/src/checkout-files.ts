@@ -19,7 +19,7 @@ import { z } from "zod";
 import { worktrees } from "./handoff/code.ts";
 import { defineLocal } from "./local-state.ts";
 import { canonicalProject } from "./mcp/gateway.ts";
-import { CONFIG_DIR, DEV, sqliteDetail, timerSync, type Store, type Stored } from "./store.ts";
+import { CONFIG_DIR, DEV, sqliteDetail, syncSoon, type Store, type Stored } from "./store.ts";
 import { atomicWrite } from "./files.ts";
 import { runProcess, sha256Hex } from "./runtime.ts";
 import { checkoutTrees, registeredCheckouts } from "./skill-links.ts";
@@ -352,26 +352,19 @@ function storeKeys(root: string): string[] {
  * periodic pass repairs what events miss. */
 export class CheckoutFiles {
   private watcher?: FSWatcher;
-  private timers: ReturnType<typeof setTimeout>[] = [];
+  private retries: ReturnType<typeof syncSoon>;
   private closed = false;
 
   /** `root` null turns the store off (in-memory stores, tests). */
   constructor(
     private s: Store,
     readonly root: string | null = FILES_ROOT,
-  ) {}
+  ) {
+    this.retries = syncSoon(s, "checkout files", () => this.sync(), [100, 1000, 5000]);
+  }
 
   soon() {
-    if (this.closed || !this.root) return;
-    for (const t of this.timers) clearTimeout(t);
-    this.timers = [100, 1000, 5000].map((ms) => {
-      const t = setTimeout(
-        timerSync(this.s, "checkout files", () => this.sync()),
-        ms,
-      );
-      t.unref?.();
-      return t;
-    });
+    if (!this.closed && this.root) this.retries.soon();
   }
 
   sync() {
@@ -453,7 +446,7 @@ export class CheckoutFiles {
   /** Also stops every buncargo still running, whoever started it, so none outlives the daemon. */
   close() {
     this.closed = true;
-    for (const t of this.timers) clearTimeout(t);
+    this.retries.close();
     this.watcher?.close();
     stopBuncargo.abort(new Error("the daemon is stopping"));
     stopBuncargo = new AbortController();

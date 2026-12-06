@@ -33,7 +33,7 @@ import {
   T3_ANTIGRAVITY_DIR,
   t3AntigravityDirs,
 } from "./setup.ts";
-import { CONFIG_DIR, liveOnly, SKILL_ID, timerSync, type Rec, type Store } from "./store.ts";
+import { CONFIG_DIR, liveOnly, SKILL_ID, syncSoon, type Rec, type Store } from "./store.ts";
 import { z } from "zod";
 import { defineLocal } from "./local-state.ts";
 import { UserError } from "./ops/registry.ts";
@@ -183,7 +183,7 @@ export class SkillLinks {
     { rev: string; files: { path: string; size: number; executable: boolean; digest: string; mtime?: number }[] }
   >();
   private errors: SkillHealth["errors"] = [];
-  private timers: ReturnType<typeof setTimeout>[] = [];
+  private retries: ReturnType<typeof syncSoon>;
   private closed = false;
 
   /** `root` null turns disk work off (in-memory stores, tests): skills never touch the real agent folders. */
@@ -192,7 +192,9 @@ export class SkillLinks {
     private root: string | null = SKILLS_DIR,
     private globalDirs: () => [dir: string | undefined, on: boolean, instructions?: string][] = globalSkillDirs,
     private io: { rename?: typeof renameSync; watch?: typeof watch } = {},
-  ) {}
+  ) {
+    this.retries = syncSoon(s, "skills", () => this.sync(), [50, 600, 2000, 5000, 10000]);
+  }
 
   health(): SkillHealth {
     return healthLocal.get(this.s) ?? { errors: [] };
@@ -307,18 +309,8 @@ export class SkillLinks {
     return main;
   }
 
-  /** Events prompt bounded retries; the independent periodic pass provides eventual repair. */
   soon() {
-    if (this.closed || !this.root) return;
-    for (const t of this.timers) clearTimeout(t);
-    this.timers = [50, 600, 2000, 5000, 10000].map((ms) => {
-      const t = setTimeout(
-        timerSync(this.s, "skills", () => this.sync()),
-        ms,
-      );
-      t.unref?.();
-      return t;
-    });
+    if (!this.closed && this.root) this.retries.soon();
   }
 
   sync() {
@@ -354,7 +346,7 @@ export class SkillLinks {
 
   close() {
     this.closed = true;
-    for (const t of this.timers) clearTimeout(t);
+    this.retries.close();
     for (const { watcher } of this.watchers.values()) watcher.close();
     this.watchers.clear();
     this.agentsWatcher?.close();
@@ -376,23 +368,6 @@ export class SkillLinks {
     const rows = this.records();
     const keep = new Set(rows.map((r) => r.id));
     const rename = this.io.rename ?? renameSync;
-    // Recover a previous copy before attempting publication or cleaning recognized leftovers.
-    for (const name of readdirSync(root)) {
-      if (keep.has(name)) continue;
-      const artifact = name.match(/^(.+)\.[0-9a-f-]{36}\.(old|tmp)$/);
-      if (!artifact || !SKILL_ID.test(artifact[1]!)) continue;
-      this.attempt(join(root, name), () => {
-        const path = join(root, name);
-        const dir = join(root, artifact[1]!);
-        const isRestorable =
-          artifact[2] === "old" &&
-          keep.has(artifact[1]!) &&
-          !lstatSync(dir, { throwIfNoEntry: false }) &&
-          existsSync(join(path, MARKER));
-        if (isRestorable) rename(path, dir);
-        else rmSync(path, { recursive: true, force: true });
-      });
-    }
     for (const row of rows) {
       const dir = join(root, row.id);
       const rev = `${row.rev}:${row.node}:${row.updated_at}`;
@@ -465,13 +440,14 @@ export class SkillLinks {
       });
     }
 
+    // A removed skill's folder, and copies an interrupted swap left behind: the store rebuilt what they held.
     for (const name of readdirSync(root)) {
-      const isStale =
-        !keep.has(name) &&
-        !/^.+\.[0-9a-f-]{36}\.(old|tmp)$/.test(name) &&
-        SKILL_ID.test(name) &&
-        existsSync(join(root, name, MARKER));
-      if (isStale) this.attempt(join(root, name), () => rmSync(join(root, name), { recursive: true, force: true }));
+      if (keep.has(name)) continue;
+      const leftover = name.match(/^(.+)\.[0-9a-f-]{36}\.(old|tmp)$/);
+      const isOurs = leftover
+        ? SKILL_ID.test(leftover[1]!)
+        : SKILL_ID.test(name) && existsSync(join(root, name, MARKER));
+      if (isOurs) this.attempt(join(root, name), () => rmSync(join(root, name), { recursive: true, force: true }));
     }
 
     for (const id of this.manifests.keys()) {
@@ -506,19 +482,7 @@ export class SkillLinks {
     const checkouts = this.checkouts();
     const live: Record<string, string> = {};
     const watched = new Set<string>();
-    const catalog = this.s.list("project");
-    const projects = new Map(catalog.map((p) => [p.id.toLowerCase(), p]));
-    const seen = new Set<string>();
-    for (const p of catalog) {
-      const id = p.id.toLowerCase();
-      if (seen.has(id)) {
-        this.errors.push({
-          path: p.id,
-          message: "Case-variant project IDs already exist. Consolidate their assignments before removing one.",
-        });
-      }
-      seen.add(id);
-    }
+    const projects = new Map(this.s.list("project").map((p) => [p.id.toLowerCase(), p]));
     for (const [main, project] of Object.entries(checkouts)) {
       this.attempt(main, () => {
         const common = join(main, ".git");
