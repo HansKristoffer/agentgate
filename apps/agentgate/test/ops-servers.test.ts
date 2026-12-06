@@ -3,6 +3,7 @@ import { afterAll, afterEach, expect, test } from "bun:test";
 import { join } from "node:path";
 import { app, makeCtx } from "../src/daemon.ts";
 import { newInstance } from "../src/mcp/templates.ts";
+import { renameInstance } from "../src/ops/servers.ts";
 import { Store } from "../src/store.ts";
 import { removeTmp, tmp } from "./fixtures/git.ts";
 
@@ -113,4 +114,17 @@ test("removing a server that does not exist is refused with its name", async () 
 
   expect(res.status).toBe(400);
   expect(await res.json()).toEqual({ error: "No MCP server missing" });
+});
+
+test("renaming a server moves its repo mappings; an alias equal to the old name follows", () => {
+  const s = new Store(":memory:");
+  s.put("mcp", "posthog", newInstance({ id: "posthog", url: "https://mcp.posthog.com/mcp" }));
+  s.put("project", "*", { id: "*", mcp: { posthog: "posthog" } });
+  s.put("project", "o/r", { id: "o/r", mcp: { analytics: "posthog" } });
+  renameInstance(s, "posthog", "posthog-lullu");
+  expect(s.get("mcp", "posthog")).toBeUndefined();
+  expect(s.get("mcp", "posthog-lullu")!.id).toBe("posthog-lullu");
+  expect(s.get("project", "*")!.mcp).toEqual({ "posthog-lullu": "posthog-lullu" });
+  expect(s.get("project", "o/r")!.mcp).toEqual({ analytics: "posthog-lullu" });
+  expect(() => renameInstance(s, "posthog-lullu", "bad name")).toThrow();
 });

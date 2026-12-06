@@ -187,11 +187,14 @@ test("a project save naming a stale revision is refused the same way from the ap
   expect([inProcess.code, inProcess.err.trim()]).toEqual([1, STALE]);
 });
 
-test("project set from the CLI changes only the tool prefixes it names, and an empty server removes one", async () => {
-  const { s, port } = daemon();
+test("project set changes only the tool prefixes it names; an empty server or a null removes one", async () => {
+  const { s, op, port } = daemon();
   for (const id of ["a", "b", "c"]) s.put("mcp", id, newInstance({ id, url: `https://${id}.example/mcp` }));
   s.put("project", "owner/repo", { id: "owner/repo", mcp: { a: "a", b: "b" } });
 
   expect((await cli(tmp(), port, "project", "set", "owner/repo", "b=", "c=c")).code).toBe(0);
   expect(s.get("project", "owner/repo")!.mcp).toEqual({ a: "a", c: "c" });
+  // As the app's form sends it: a prefix it dropped is named with null, and a custom prefix stays.
+  expect((await op("project set", { id: "owner/repo", mcp: { a: "a", custom: "b", c: null } })).status).toBe(200);
+  expect(s.get("project", "owner/repo")!.mcp).toEqual({ a: "a", custom: "b" });
 });

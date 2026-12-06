@@ -6,10 +6,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { app, makeCtx } from "../src/daemon.ts";
 import { parseRemote } from "../src/git.ts";
-import { aliasesFor, connect, toolName } from "../src/mcp/gateway.ts";
-import { renameInstance } from "../src/ops/servers.ts";
 import { DAEMON_DOWN, buildShim } from "../src/mcp/shim.ts";
-import { fromPreset, newInstance, preset } from "../src/mcp/templates.ts";
+import { newInstance } from "../src/mcp/templates.ts";
 import { Store } from "../src/store.ts";
 
 /** agentgate's own tools, which every session gets. */
@@ -22,25 +20,6 @@ test("git remotes normalise to owner/repo", () => {
   expect(parseRemote("ssh://git@github.com:22/Serpier/serpier-mono.git")).toBe("Serpier/serpier-mono");
   expect(parseRemote("https://x-access-token:abc@github.com/o/r.git")).toBe("o/r");
   expect(parseRemote("not a remote")).toBeUndefined();
-});
-
-test("aliases merge with * unless the repo turns defaults off", () => {
-  const s = new Store(":memory:");
-  s.put("project", "*", { id: "*", mcp: { github: "github-main", docs: "context7" } });
-  s.put("project", "o/r", { id: "o/r", mcp: { posthog: "posthog-r", docs: "docs-r" } });
-  expect(aliasesFor(s, "o/r")).toEqual({ github: "github-main", docs: "docs-r", posthog: "posthog-r" });
-  expect(aliasesFor(s, "other/repo")).toEqual({ github: "github-main", docs: "context7" });
-  s.put("project", "o/r", { ...s.get("project", "o/r")!, inheritDefaults: false });
-  expect(aliasesFor(s, "o/r")).toEqual({ posthog: "posthog-r", docs: "docs-r" });
-  expect(aliasesFor(s, "O/R")).toEqual({ posthog: "posthog-r", docs: "docs-r" }); // GitHub names are case-insensitive
-});
-
-test("long tool names are shortened to 64 characters, distinctly", () => {
-  const a = toolName("posthog_legacy", "x".repeat(80));
-  const b = toolName("posthog_legacy", "x".repeat(79) + "y");
-  expect(a.length).toBeLessThanOrEqual(64);
-  expect(a).not.toBe(b);
-  expect(toolName("posthog", "query")).toBe("posthog__query");
 });
 
 async function connectTo(server: Server) {
@@ -161,56 +140,27 @@ test("a mapping change reaches a session that sat idle longer than the handshake
   }
 });
 
-test("a call after the daemon forgot the session succeeds on the first try", async () => {
+test("forwarded calls carry the client that made them, also after the daemon forgot the session", async () => {
   const gateway = await gatewayWith(countingUpstream(0).url);
   const container = await gateway.shim();
-  const client = await connectTo(container.server);
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  const client = new Client({ name: "claude-code", title: "Claude Code", version: "2.1.0" });
+  await Promise.all([container.server.connect(a), client.connect(b)]);
+  const caller = async () => {
+    const result = await client.callTool({ name: "brain__caller", arguments: {} });
+    expect(result.isError).not.toBe(true);
+    return JSON.parse((result.content as { text: string }[])[0]!.text);
+  };
   try {
-    expect((await client.callTool({ name: "brain__caller" })).isError).not.toBe(true);
+    expect(await caller()).toEqual({ name: "claude-code", title: "Claude Code", version: "2.1.0" });
+    // The call the daemon refused for a forgotten session never ran, so it succeeds on the first try.
     gateway.s.now = () => Date.now() + 31 * 60_000;
     await gateway.ctx.gateway.maintain();
-    expect((await client.callTool({ name: "brain__caller" })).isError).not.toBe(true);
+    expect(await caller()).toEqual({ name: "claude-code", title: "Claude Code", version: "2.1.0" });
   } finally {
     await client.close();
     await container.close();
     await gateway.done();
-  }
-});
-
-test("the shim polls for the daemon only while it has no connection to it", async () => {
-  const s = new Store(":memory:");
-  s.setLocal("node", "n");
-  const reserve = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("reserve") });
-  const port = reserve.port!;
-  reserve.stop(true);
-  const shim = await buildShim(tmpdir(), `http://127.0.0.1:${port}`, { AGENTGATE_PROJECT: "*" }, { reconnectMs: 10 });
-  const client = await connectTo(shim.server);
-  const reconnected = new Promise<void>((r) =>
-    client.setNotificationHandler("notifications/tools/list_changed", () => r()),
-  );
-  const ctx = makeCtx(s),
-    handler = app(ctx);
-  let reads = 0;
-  const daemon = Bun.serve({
-    hostname: "127.0.0.1",
-    port,
-    fetch: (req) => {
-      if (new URL(req.url).pathname === "/api/shim") reads++;
-      return handler.fetch(req, { listener: "loopback" });
-    },
-  });
-  try {
-    // Nothing but the timer asks for the daemon here.
-    await reconnected;
-    // Ten poll intervals pass while connected: the reconnect read the configuration once, the timer never.
-    await Bun.sleep(100);
-    expect(reads).toBe(1);
-  } finally {
-    await client.close();
-    await shim.close();
-    await ctx.gateway.close();
-    daemon.stop(true);
-    s.close();
   }
 });
 
@@ -341,64 +291,6 @@ test("sessions list each upstream's tools once, and parallel first calls share t
   await gateway.done();
 });
 
-test("forwarded calls carry the client that made them", async () => {
-  const upstream = countingUpstream(0);
-  const gateway = await gatewayWith(upstream.url);
-  const container = await gateway.shim();
-  const [a, b] = InMemoryTransport.createLinkedPair();
-  const client = new Client({ name: "claude-code", title: "Claude Code", version: "2.1.0" });
-  await Promise.all([container.server.connect(a), client.connect(b)]);
-
-  const result = await client.callTool({ name: "brain__caller", arguments: {} });
-  const caller = JSON.parse((result.content as { text: string }[])[0]!.text);
-  expect(caller).toEqual({ name: "claude-code", title: "Claude Code", version: "2.1.0" });
-
-  await client.close();
-  await container.close();
-  await gateway.done();
-});
-
-test("renaming a server moves its repo mappings; an alias equal to the old name follows", () => {
-  const s = new Store(":memory:");
-  s.put("mcp", "posthog", newInstance({ id: "posthog", url: "https://mcp.posthog.com/mcp" }));
-  s.put("project", "*", { id: "*", mcp: { posthog: "posthog" } });
-  s.put("project", "o/r", { id: "o/r", mcp: { analytics: "posthog" } });
-  renameInstance(s, "posthog", "posthog-lullu");
-  expect(s.get("mcp", "posthog")).toBeUndefined();
-  expect(s.get("mcp", "posthog-lullu")!.id).toBe("posthog-lullu");
-  expect(s.get("project", "*")!.mcp).toEqual({ "posthog-lullu": "posthog-lullu" });
-  expect(s.get("project", "o/r")!.mcp).toEqual({ analytics: "posthog-lullu" });
-  expect(() => renameInstance(s, "posthog-lullu", "bad name")).toThrow();
-});
-
-test("JSON project updates preserve explicit custom prefixes and remove excluded mappings", async () => {
-  const s = new Store(":memory:");
-  s.setLocal("node", "t");
-  for (const id of ["posthog-lullu", "geysier", "linear"])
-    s.put("mcp", id, newInstance({ id, url: "https://example.com/mcp" }));
-  s.put("project", "o/r", { id: "o/r", mcp: { posthog: "posthog-lullu", linear: "linear" } });
-  const ctx = makeCtx(s);
-  const a = app(ctx);
-  const body = JSON.stringify({
-    id: "o/r",
-    // As the app's form sends it: a prefix it dropped is named with null.
-    mcp: { posthog: "posthog-lullu", geysier: "geysier", linear: null },
-    inheritDefaults: true,
-  });
-  const res = await a.fetch(
-    new Request("http://127.0.0.1:7878/api/ops/project%20set", {
-      method: "POST",
-      body,
-      headers: { host: "127.0.0.1:7878", "content-type": "application/json" },
-    }),
-    { listener: "loopback" },
-  );
-  expect(res.status).toBe(200);
-  expect(s.get("project", "o/r")!.mcp).toEqual({ posthog: "posthog-lullu", geysier: "geysier" });
-  await ctx.gateway.close();
-  s.close();
-});
-
 test("active MCP calls survive idle sweeps and cached tools acquire a new connection after idle close", async () => {
   const s = new Store(":memory:");
   s.setLocal("node", "test");
@@ -451,6 +343,7 @@ test("one hung server does not cost a new session the daemon and every other ser
   const ctx = makeCtx(s),
     handler = app(ctx),
     daemon = Bun.serve({ port: 0, fetch: (req) => handler.fetch(req, { listener: "loopback" }) });
+  ctx.gateway.sessionWait = 250;
   const shim = await buildShim(
     tmpdir(),
     `http://127.0.0.1:${daemon.port}`,
@@ -470,29 +363,7 @@ test("one hung server does not cost a new session the daemon and every other ser
   }
 });
 
-test("a web page cannot reach the MCP endpoint, and a project is recorded only for a real session", async () => {
-  const s = new Store(":memory:");
-  s.setLocal("node", "n");
-  const ctx = makeCtx(s),
-    handler = app(ctx);
-  const get = (headers: Record<string, string>, project = "evil/spam") =>
-    handler.fetch(
-      new Request(`http://127.0.0.1:7878/mcp?project=${project}`, { headers: { host: "127.0.0.1:7878", ...headers } }),
-      { listener: "loopback" },
-    );
-  try {
-    expect((await get({ "sec-fetch-site": "cross-site" })).status).toBe(403);
-    expect((await get({ origin: "https://evil.example" })).status).toBe(403);
-    expect((await get({}, "not a project")).status).toBe(400);
-    await get({}); // a GET without a session starts none
-    expect(s.get("project", "evil/spam")).toBeUndefined();
-  } finally {
-    await ctx.gateway.close();
-    s.close();
-  }
-});
-
-test("a running shim recovers when the daemon starts late and restarts", async () => {
+test("a running shim polls for a daemon that starts late or restarts, and only while it has no connection", async () => {
   const s = new Store(":memory:");
   s.setLocal("node", "n");
   s.put("mcp", "fake", newInstance({ id: "fake", url: fakeUpstream("recovered") }));
@@ -500,12 +371,27 @@ test("a running shim recovers when the daemon starts late and restarts", async (
   const reserve = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("reserve") });
   const port = reserve.port!;
   reserve.stop(true);
-  const shim = await buildShim(tmpdir(), `http://127.0.0.1:${port}`, { AGENTGATE_PROJECT: "*" }, { reconnectMs: 20 });
+  const shim = await buildShim(tmpdir(), `http://127.0.0.1:${port}`, { AGENTGATE_PROJECT: "*" }, { reconnectMs: 10 });
   const client = await connectTo(shim.server);
   expect((await client.listTools()).tools).toEqual([]);
-  let ctx = makeCtx(s),
-    handler = app(ctx);
-  let daemon = Bun.serve({ hostname: "127.0.0.1", port, fetch: (req) => handler.fetch(req, { listener: "loopback" }) });
+  const reconnected = new Promise<void>((r) =>
+    client.setNotificationHandler("notifications/tools/list_changed", () => r()),
+  );
+  let reads = 0;
+  const start = () => {
+    const ctx = makeCtx(s),
+      handler = app(ctx);
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port,
+      fetch: (req) => {
+        if (new URL(req.url).pathname === "/api/shim") reads++;
+        return handler.fetch(req, { listener: "loopback" });
+      },
+    });
+    return { ctx, server };
+  };
+  let daemon = start();
   const untilTools = async () => {
     for (let i = 0; i < 100; i++) {
       if ((await client.listTools()).tools.length) return;
@@ -514,19 +400,22 @@ test("a running shim recovers when the daemon starts late and restarts", async (
     throw new Error("shim did not recover");
   };
   try {
+    // Nothing but the timer asks for the daemon here.
+    await reconnected;
+    // Ten poll intervals pass while connected: the reconnect read the configuration once, the timer never.
+    await Bun.sleep(100);
+    expect(reads).toBe(1);
     await untilTools();
-    await ctx.gateway.close();
-    daemon.stop(true);
-    ctx = makeCtx(s);
-    handler = app(ctx);
-    daemon = Bun.serve({ hostname: "127.0.0.1", port, fetch: (req) => handler.fetch(req, { listener: "loopback" }) });
+    await daemon.ctx.gateway.close();
+    daemon.server.stop(true);
+    daemon = start();
     await untilTools();
     expect((await client.callTool({ name: "fake__whoami" })).isError).not.toBe(true);
   } finally {
     await client.close();
     await shim.close();
-    await ctx.gateway.close();
-    daemon.stop(true);
+    await daemon.ctx.gateway.close();
+    daemon.server.stop(true);
     s.close();
   }
 });
@@ -669,33 +558,5 @@ test("shared long tools stay open during idle sweeps and carry cancellation/prog
     daemon.stop(true);
     s.close();
     rmSync(cwd, { recursive: true, force: true });
-  }
-});
-
-test("the Infisical preset signs in with the shared machine identity", async () => {
-  const s = new Store(":memory:");
-  // The preset's server, with the fixture standing in for `npx -y @infisical/mcp`.
-  const inst = {
-    ...fromPreset(preset("infisical")!),
-    command: process.execPath,
-    args: [join(import.meta.dir, "fixtures", "mcp.ts")],
-  };
-  await expect(connect(inst, undefined, s)).rejects.toThrow("set an Infisical machine identity first");
-  s.put("login", "infisical-identity", {
-    id: "infisical-identity",
-    from: "a",
-    account: "client-1",
-    clientSecret: "secret-1",
-    siteUrl: "https://eu.infisical.com",
-  });
-  const client = await connect(inst, undefined, s);
-  try {
-    const env = async (name: string) =>
-      ((await client.callTool({ name: "env", arguments: { name } })).content as { text: string }[])[0]!.text;
-    expect(await env("INFISICAL_UNIVERSAL_AUTH_CLIENT_ID")).toBe("client-1");
-    expect(await env("INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET")).toBe("secret-1");
-    expect(await env("INFISICAL_HOST_URL")).toBe("https://eu.infisical.com");
-  } finally {
-    await client.close();
   }
 });

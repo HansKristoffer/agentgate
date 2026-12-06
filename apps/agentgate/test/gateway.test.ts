@@ -7,14 +7,16 @@ import { join } from "node:path";
 import { app, makeCtx } from "../src/daemon.ts";
 import {
   MAX_RESULT_CHARS,
+  aliasesFor,
   capResult,
   connect,
   mergeInstructions,
   serverHealth,
+  toolName,
   type Source,
 } from "../src/mcp/gateway.ts";
 import { buildShim } from "../src/mcp/shim.ts";
-import { newInstance } from "../src/mcp/templates.ts";
+import { fromPreset, newInstance, preset } from "../src/mcp/templates.ts";
 import { Store, type McpInstance } from "../src/store.ts";
 
 const servers: ReturnType<typeof Bun.serve>[] = [];
@@ -24,6 +26,25 @@ const source = (alias: string, instructions: string, instance?: Partial<McpInsta
   alias,
   client: { getInstructions: () => instructions } as Client,
   instance: instance as McpInstance,
+});
+
+test("aliases merge with * unless the repo turns defaults off", () => {
+  const s = new Store(":memory:");
+  s.put("project", "*", { id: "*", mcp: { github: "github-main", docs: "context7" } });
+  s.put("project", "o/r", { id: "o/r", mcp: { posthog: "posthog-r", docs: "docs-r" } });
+  expect(aliasesFor(s, "o/r")).toEqual({ github: "github-main", docs: "docs-r", posthog: "posthog-r" });
+  expect(aliasesFor(s, "other/repo")).toEqual({ github: "github-main", docs: "context7" });
+  s.put("project", "o/r", { ...s.get("project", "o/r")!, inheritDefaults: false });
+  expect(aliasesFor(s, "o/r")).toEqual({ posthog: "posthog-r", docs: "docs-r" });
+  expect(aliasesFor(s, "O/R")).toEqual({ posthog: "posthog-r", docs: "docs-r" }); // GitHub names are case-insensitive
+});
+
+test("long tool names are shortened to 64 characters, distinctly", () => {
+  const a = toolName("posthog_legacy", "x".repeat(80));
+  const b = toolName("posthog_legacy", "x".repeat(79) + "y");
+  expect(a.length).toBeLessThanOrEqual(64);
+  expect(a).not.toBe(b);
+  expect(toolName("posthog", "query")).toBe("posthog__query");
 });
 
 test("merged instructions fit the budget, and every server keeps its heading and first lines", () => {
@@ -595,5 +616,55 @@ await import(${JSON.stringify(join(import.meta.dir, "fixtures", "mcp.ts"))});`;
   } finally {
     if (alive()) process.kill(pid, "SIGKILL");
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a web page cannot reach the MCP endpoint, and a project is recorded only for a real session", async () => {
+  const s = new Store(":memory:");
+  s.setLocal("node", "n");
+  const ctx = makeCtx(s),
+    handler = app(ctx);
+  const get = (headers: Record<string, string>, project = "evil/spam") =>
+    handler.fetch(
+      new Request(`http://127.0.0.1:7878/mcp?project=${project}`, { headers: { host: "127.0.0.1:7878", ...headers } }),
+      { listener: "loopback" },
+    );
+  try {
+    expect((await get({ "sec-fetch-site": "cross-site" })).status).toBe(403);
+    expect((await get({ origin: "https://evil.example" })).status).toBe(403);
+    expect((await get({}, "not a project")).status).toBe(400);
+    await get({}); // a GET without a session starts none
+    expect(s.get("project", "evil/spam")).toBeUndefined();
+  } finally {
+    await ctx.gateway.close();
+    s.close();
+  }
+});
+
+test("the Infisical preset signs in with the shared machine identity", async () => {
+  const s = new Store(":memory:");
+  // The preset's server, with the fixture standing in for `npx -y @infisical/mcp`.
+  const inst = {
+    ...fromPreset(preset("infisical")!),
+    command: process.execPath,
+    args: [join(import.meta.dir, "fixtures", "mcp.ts")],
+  };
+  await expect(connect(inst, undefined, s)).rejects.toThrow("set an Infisical machine identity first");
+  s.put("login", "infisical-identity", {
+    id: "infisical-identity",
+    from: "a",
+    account: "client-1",
+    clientSecret: "secret-1",
+    siteUrl: "https://eu.infisical.com",
+  });
+  const client = await connect(inst, undefined, s);
+  try {
+    const env = async (name: string) =>
+      ((await client.callTool({ name: "env", arguments: { name } })).content as { text: string }[])[0]!.text;
+    expect(await env("INFISICAL_UNIVERSAL_AUTH_CLIENT_ID")).toBe("client-1");
+    expect(await env("INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET")).toBe("secret-1");
+    expect(await env("INFISICAL_HOST_URL")).toBe("https://eu.infisical.com");
+  } finally {
+    await client.close();
   }
 });
