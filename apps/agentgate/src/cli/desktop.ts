@@ -2,8 +2,10 @@ import { typedSwitch } from "hanzio";
 import { relevant } from "../llm/quota.ts";
 import { store } from "../store.ts";
 import { cliCommand, die, initialized } from "./common.ts";
+import { callOp } from "./ops.ts";
 
-/** `desktop`: Claude Desktop on this Mac. */
+/** `desktop`: Claude Desktop on this Mac. Its changes are operations (ops/desktop.ts); `add` waits here for the
+ * sign-in. */
 export const commands = [
   cliCommand({
     name: "desktop",
@@ -73,17 +75,17 @@ export const commands = [
         }
         return;
       }
-      if (sub === "capture") return console.log(`saved ${desktop.capture(s)}`);
+      if (sub === "capture") return console.log(`saved ${(await callOp("desktop capture", {})).accountUuid}`);
       if (sub === "use") {
-        await desktop.use(s, find(rest[0]));
+        await callOp("desktop use", { accountUuid: find(rest[0]) });
         return console.log("switched; Claude Desktop is restarting");
       }
       if (sub === "forget") {
-        desktop.forget(s, find(rest[0]));
+        await callOp("desktop forget", { accountUuid: find(rest[0]) });
         return console.log("ok");
       }
       if (sub === "gateway") {
-        await desktop.gateway(s, rest[0] !== "off");
+        await callOp("desktop gateway", { on: rest[0] !== "off" });
         return console.log(
           rest[0] === "off"
             ? "Claude Desktop uses its own sign-in again"
@@ -92,7 +94,7 @@ export const commands = [
       }
       if (sub === "add") {
         const started = Date.now();
-        await desktop.add(s, rest[0]);
+        await callOp("desktop add", { ...(rest[0] && { expected: rest[0] }) });
         console.log(
           `Claude Desktop restarted signed out. Sign in${rest[0] ? ` with ${rest[0]}` : " with the next account"}; this waits up to 10 minutes. Don't use Log out in Desktop: it ends saved logins.`,
         );

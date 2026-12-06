@@ -40,7 +40,7 @@ export const signInStarted = (id: SignInLoginId) =>
  * takes a `profile` (by default the next one that expired), or with `add` another account or organization as that new
  * profile. */
 export async function signInTo(connection: Connection, id: SignInLoginId, body?: { profile: string; add?: boolean }) {
-  const r = await request<{ url?: string; opened: boolean }>(connection, `/logins/${id}/signin`, "POST", body);
+  const r = await control(connection, "logins signin", { id, ...body });
   if (r.url && !r.opened) await openExternal(r.url);
 }
 /** The commands `local_action` in src-tauri/src/lib.rs runs with this machine's own CLI. */

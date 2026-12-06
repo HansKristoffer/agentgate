@@ -940,12 +940,12 @@ test("a server's T3 Code is connected from the main machine: the pairing link go
 
   // The link shows the server's LAN address, as T3 Code does; b redeems it with its own T3 Code over loopback.
   const link = `http://192.168.1.20:${new URL(b.t3.url).port}/pair#token=${b.t3.pairingToken()}`;
-  expect(await connectNode(a.h, "b", { pairingUrl: link })).toMatchObject({ connected: true });
+  expect(await connectNode(a.s, "b", { pairingUrl: link })).toMatchObject({ connected: true });
   expect(t3State(b.s)).toMatchObject({ connected: true, url: b.t3.url });
   expect(a.s.local("t3:url")).toBe(a.t3.url); // a's own connection is untouched
 
-  await expect(connectNode(a.h, "b", { pairingUrl: link })).rejects.toThrow("single-use");
-  await disconnectNode(a.h, "b");
+  await expect(connectNode(a.s, "b", { pairingUrl: link })).rejects.toThrow("single-use");
+  await disconnectNode(a.s, "b");
   expect(t3State(b.s).connected).toBe(false);
 });
 

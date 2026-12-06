@@ -20,7 +20,7 @@ export * from "./proxy.ts";
 export * from "./handoff.ts";
 export * from "./health.ts";
 
-export const API_VERSION = 5;
+export const API_VERSION = 6;
 export const accountSchema = z.object({
   id: z.string(),
   provider: providerSchema,

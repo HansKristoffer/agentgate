@@ -2,7 +2,7 @@ import { statusSchema, type AccountState } from "@agentgate/protocol";
 import { accountState, problems } from "@agentgate/protocol/attention";
 import { hostname } from "node:os";
 import packageInfo from "../../../../package.json";
-import { patchSettings, revision } from "../configuration.ts";
+import { revision } from "../configuration.ts";
 import { accountStatus } from "../llm/pool.ts";
 import { relayStatus, usesRelay } from "../relay.ts";
 import { exportBackup, importBackup, LOCAL_URL, NODE_PROTOCOL, store } from "../store.ts";
@@ -212,7 +212,7 @@ export const commands = [
       if (sub !== "set") die("settings show | settings set --file patch.json");
       const expected = revision(s, "setting", "settings");
       const patch = await Bun.file(values.file ?? die("--file patch.json is required")).json();
-      return console.log(JSON.stringify(patchSettings(s, patch, expected), null, 2));
+      return console.log(JSON.stringify(await callOp("settings set", { revision: expected, patch }), null, 2));
     },
   }),
   cliCommand({

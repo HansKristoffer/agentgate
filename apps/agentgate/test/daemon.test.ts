@@ -37,12 +37,12 @@ test("loopback rejects foreign hosts and malformed settings return actionable 40
   const { s, handler, call } = testDaemon();
   const hostile = new Request("http://hostile.example/api/status", { headers: { host: "hostile.example" } });
   expect((await handler.fetch(hostile, { listener: "loopback" })).status).toBe(403);
-  const res = await call("/api/settings", "PATCH", {
+  const res = await call("/api/ops/settings%20set", "POST", {
     revision: "0".repeat(64),
     patch: { threshold: "NaN", retryLimit: 999, logRetention: -1, whenExhausted: "other" },
   });
   expect(res.status).toBe(400);
-  expect(await res.text()).toContain("invalid input");
+  expect(await res.text()).toContain("patch.threshold");
   expect(s.get("setting", "settings")).toBeUndefined();
 });
 

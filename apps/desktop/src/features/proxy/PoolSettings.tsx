@@ -1,15 +1,9 @@
 import { useMemo, useState, type FormEvent } from "react";
 import { buildQueryString, typedKeys } from "hanzio";
 import { Button } from "@heroui/react";
-import {
-  settingsSchema,
-  settingsPatchSchema,
-  type Settings,
-  type RouteExplanation,
-  type SettingsUpdateResult,
-} from "@agentgate/protocol";
+import { settingsSchema, settingsPatchSchema, type Settings, type RouteExplanation } from "@agentgate/protocol";
 import type { ViewProps } from "../../types.ts";
-import { request } from "../../api.ts";
+import { control, request } from "../../api.ts";
 import { Badge, Choice, Disclosure, Field, NumberInput, Panel, ProviderIcon, Toggle } from "../../components/ui.tsx";
 import { formatBytes, formatDurationMs, providerName, providerOptions } from "../../views/utils.ts";
 import { ModelAliases } from "./ModelAliases.tsx";
@@ -50,10 +44,7 @@ export function PoolSettings({ data, connection, perform }: Pick<ViewProps, "dat
     if (!Object.keys(patch).length) return;
     setError("");
     void perform(async () => {
-      const { revision, ...settings } = await request<SettingsUpdateResult>(connection, "/settings", "PATCH", {
-        revision: base.revision,
-        patch,
-      });
+      const { revision, ...settings } = await control(connection, "settings set", { revision: base.revision, patch });
       setBase({ settings, revision });
       setDraft(settings);
     }, "Pool settings saved");

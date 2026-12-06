@@ -204,7 +204,7 @@ test("proxy management saves revision-safe patches and filters diagnostics witho
   const initial = (await (await call("/api/status")).json()) as Status;
   expect(statusSchema.safeParse(initial).success).toBe(true);
   expect(initial.daemon?.lag).toEqual({ worstMs: 0, p99Ms: 0 });
-  const savedResponse = await call("/api/settings", "PATCH", {
+  const savedResponse = await call("/api/ops/settings%20set", "POST", {
     revision: initial.settingsRevision,
     patch: { strategy: "priority", retryLimit: 0 },
   });
@@ -213,7 +213,8 @@ test("proxy management saves revision-safe patches and filters diagnostics witho
   expect(saved).toMatchObject({ strategy: "priority", retryLimit: 0, revision: revision(s, "setting", "settings") });
   expect(s.get("setting", "settings")).not.toHaveProperty("revision");
   expect(
-    (await call("/api/settings", "PATCH", { revision: initial.settingsRevision, patch: { threshold: 50 } })).status,
+    (await call("/api/ops/settings%20set", "POST", { revision: initial.settingsRevision, patch: { threshold: 50 } }))
+      .status,
   ).toBe(409);
   const accountRevision = revision(s, "account", "a");
   expect(
@@ -421,8 +422,8 @@ test("malformed JSON and form submissions get clear errors without changing sett
     ["threshold=10", "application/x-www-form-urlencoded", 415],
   ] as const) {
     const response = await handler.fetch(
-      new Request("http://127.0.0.1:7878/api/settings", {
-        method: "PATCH",
+      new Request("http://127.0.0.1:7878/api/ops/settings%20set", {
+        method: "POST",
         body,
         headers: { host: "127.0.0.1:7878", "content-type": type },
       }),
@@ -434,27 +435,29 @@ test("malformed JSON and form submissions get clear errors without changing sett
   expect(s.get("setting", "settings")).toBeUndefined();
 });
 
-test("Claude Desktop endpoints are local only", async () => {
+test("Claude Desktop's status and operations are local only", async () => {
   const { host } = await import("../src/desktop.ts");
   const installed = host.installed;
   host.installed = () => false; // never read this Mac's real Claude Desktop
   onCleanup(() => (host.installed = installed));
   const { call } = fixture();
   const remote = { authorization: "Bearer admin-secret" };
-  for (const [path, method, body] of [
-    ["/api/desktop", "GET"],
-    ["/api/desktop/capture", "POST", {}],
-    ["/api/desktop/add", "POST", {}],
-    ["/api/desktop/add", "DELETE"],
-    ["/api/desktop/use", "POST", { accountUuid: "x" }],
-    ["/api/desktop/logins/x", "DELETE"],
-    ["/api/desktop/gateway", "POST", { on: true }],
+  expect((await call("/api/desktop", "GET", undefined, "tailnet", remote)).status).toBe(403);
+  for (const [name, body] of [
+    ["desktop capture", {}],
+    ["desktop add", {}],
+    ["desktop add cancel", {}],
+    ["desktop use", { accountUuid: "x" }],
+    ["desktop forget", { accountUuid: "x" }],
+    ["desktop gateway", { on: true }],
   ] as const)
-    expect((await call(path, method, body, "tailnet", remote)).status).toBe(403);
+    expect((await call(`/api/ops/${encodeURIComponent(name)}`, "POST", body, "tailnet", remote)).status).toBe(403);
   const local = await call("/api/desktop");
   expect(local.status).toBe(200);
   expect(await local.json()).toHaveProperty("mode");
-  expect((await call("/api/desktop/use", "POST", { accountUuid: "nobody" })).status).toBe(400);
+  const refused = await call("/api/ops/desktop%20use", "POST", { accountUuid: "nobody" });
+  expect(refused.status).toBe(400);
+  expect(((await refused.json()) as { error: string }).error).toContain("No saved Claude Desktop login");
 });
 
 test("signed-in Claude Code and Codex logins are detected by identity only, and pre-selected at sign-in", async () => {
@@ -519,9 +522,10 @@ test("omitted project skills preserve explicit assignments and malformed status 
 test("a one-key settings patch needs no revision; a patch of several still does", async () => {
   const { call, s } = fixture();
   s.put("setting", "settings", { ...s.settings(), threshold: 50 });
-  expect((await call("/api/settings", "PATCH", { patch: { t3ProjectSync: true } })).status).toBe(200);
+  const set = (patch: object) => call("/api/ops/settings%20set", "POST", { patch });
+  expect((await set({ t3ProjectSync: true })).status).toBe(200);
   expect(s.settings()).toMatchObject({ threshold: 50, t3ProjectSync: true });
-  expect((await call("/api/settings", "PATCH", { patch: { t3ProjectSync: false, threshold: 60 } })).status).toBe(409);
+  expect((await set({ t3ProjectSync: false, threshold: 60 })).status).toBe(409);
   expect(s.settings()).toMatchObject({ threshold: 50, t3ProjectSync: true });
 });
 
@@ -536,12 +540,12 @@ test("the app's status schema keeps the relay and how each machine is reached", 
   expect(parsed.nodes.find((n) => n.id === "b")?.via).toEqual(["relay"]);
 });
 
-test("thread handoff routes: cross-node listing, and connect only from this machine", async () => {
+test("thread handoffs: cross-node listing, and connect only from this machine", async () => {
   const { s, call } = fixture();
   s.put("node", "test", { id: "test", alwaysOn: false });
   expect(
     (
-      await call("/api/t3/connect", "POST", { url: "http://127.0.0.1:1", token: "x" }, "tailnet", {
+      await call("/api/ops/t3%20connect", "POST", { connect: { url: "http://127.0.0.1:1", token: "x" } }, "tailnet", {
         authorization: "Bearer admin-secret",
       })
     ).status,
@@ -550,7 +554,7 @@ test("thread handoff routes: cross-node listing, and connect only from this mach
   expect(nodes).toEqual([
     { node: "test", server: false, online: true, t3: { connected: false }, threads: [], jobs: [] },
   ]);
-  const started = await call("/api/handoffs", "POST", { threadId: "nope" });
+  const started = await call("/api/ops/handoff", "POST", { threadId: "nope" });
   expect(started.status).toBe(400);
   expect(((await started.json()) as { error: string }).error).toBe("no active thread nope on any node");
   expect((await call("/api/handoffs/nope")).status).toBe(404);
@@ -566,9 +570,9 @@ test("shared logins show in status without their secrets, share only locally and
     { id: "github", account: "octocat", from: "mac", signedIn: false, problems: [] },
   ]);
   const auth = { authorization: "Bearer admin-secret" };
-  expect((await call("/api/logins/share", "POST", {}, "tailnet", auth)).status).toBe(403);
-  expect((await call("/api/logins/infisical/signin", "POST", {}, "tailnet", auth)).status).toBe(403);
-  expect((await call("/api/logins/github", "DELETE", undefined, "tailnet", auth)).status).toBe(200);
+  expect((await call("/api/ops/logins%20share", "POST", {}, "tailnet", auth)).status).toBe(403);
+  expect((await call("/api/ops/logins%20signin", "POST", { id: "infisical" }, "tailnet", auth)).status).toBe(403);
+  expect((await call("/api/ops/logins%20forget", "POST", { id: "github" }, "tailnet", auth)).status).toBe(200);
   expect(s.list("login")).toEqual([]);
 });
 

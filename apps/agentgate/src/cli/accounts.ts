@@ -185,14 +185,14 @@ export const commands = [
           // From stdin so it stays out of shell history and process lists.
           const clientSecret =
             (process.stdin.isTTY ? typedSecret("Client secret:") : await Bun.stdin.text()).trim() || die(usage);
-          const siteUrl = values.site ?? lg.infisicalSite();
-          await lg.setInfisicalIdentity(s, { clientId, clientSecret, siteUrl });
+          await callOp("logins identity", { clientId, clientSecret, ...(values.site && { siteUrl: values.site }) });
           return console.log(
             `Infisical machine identity ${clientId} set; every machine keeps it in ~/.infisical/universal-auth.json`,
           );
         }
         if (sub === "share") {
-          for (const r of await lg.shareLogins(s, id)) {
+          const { results } = await callOp("logins share", { ...(id && { id }) });
+          for (const r of results) {
             const account = r.account ? ` (${r.account})` : "";
             console.log(
               r.skipped
@@ -212,11 +212,11 @@ export const commands = [
         }
         if (sub === "remove") {
           if (id !== "infisical" || !rest[1]) return die("logins remove infisical <profile>");
-          await lg.removeInfisicalProfile(s, rest[1]);
+          await callOp("logins remove", { profile: rest[1] });
           return console.log(`Infisical profile ${rest[1]} removed here and from every machine`);
         }
         if (sub === "forget") {
-          lg.forgetLogin(s, id ?? die(`logins forget ${loginIds.join("|")}`));
+          await callOp("logins forget", { id: id ?? die(`logins forget ${loginIds.join("|")}`) });
           return console.log(
             id === "infisical-identity"
               ? "ok; removed from every machine"

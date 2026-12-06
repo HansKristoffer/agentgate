@@ -1,6 +1,4 @@
-import { ConfigurationConflict } from "@agentgate/protocol";
 import { HTTPException } from "hono/http-exception";
-import { z } from "zod";
 import type { Ctx } from "../daemon.ts";
 import { jsonInput } from "../http.ts";
 import { asUserError, shownError } from "../ops/registry.ts";
@@ -38,29 +36,3 @@ export async function shown<T>(fn: () => T | Promise<T>, visible?: (e: unknown) 
     throw error;
   }
 }
-
-// Operational input errors are safe to show to a signed-in administrator.
-export const input = <T>(fn: () => T): T => {
-  try {
-    return fn();
-  } catch (error) {
-    throw inputError(error);
-  }
-};
-
-export const inputAsync = async <T>(fn: () => Promise<T>): Promise<T> => {
-  try {
-    return await fn();
-  } catch (error) {
-    throw inputError(error);
-  }
-};
-
-/** Errors the routes already answer pass through; any other failure becomes a 400 with its message. */
-const inputError = (error: unknown) => {
-  if (error instanceof z.ZodError || error instanceof HTTPException || error instanceof ConfigurationConflict)
-    return error;
-  return new HTTPException(400, {
-    message: error instanceof Error ? error.message : "Invalid operation",
-  });
-};

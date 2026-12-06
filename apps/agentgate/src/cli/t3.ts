@@ -1,9 +1,9 @@
-import type { HandoffCancel, HandoffJob, NodeThreads, T3NodeState, T3PairingLink } from "@agentgate/protocol";
-import { patchSettings } from "../configuration.ts";
+import type { HandoffJob, NodeThreads } from "@agentgate/protocol";
 import { store } from "../store.ts";
 import { cliCommand, die, initialized, management } from "./common.ts";
+import { callOp } from "./ops.ts";
 
-/** t3, threads, handoff and handoffs. */
+/** t3, threads, handoff and handoffs. Their changes are operations (ops/t3.ts); these print, and `handoff` waits. */
 export const commands = [
   cliCommand({
     name: "t3",
@@ -36,50 +36,42 @@ export const commands = [
       const t3 = await import("../handoff/t3.ts");
       // Another machine (--node) is set up through this machine's daemon, which forwards the link to it.
       const node = values.node && values.node !== s.nodeId ? values.node : undefined;
-      const query = node ? `?node=${encodeURIComponent(node)}` : "";
+      const at = node ? { node } : {};
       if (sub === "connect") {
         // No link: that machine's T3 Code creates one with `t3 pair`.
         const url = values.url;
-        const input = rest[0]
+        const connect = rest[0]
           ? { pairingUrl: rest[0] }
           : url
             ? { url, token: values.token ?? die("--token is required") }
             : { create: true as const };
-        const state = node
-          ? await management<T3NodeState>(`/t3/connect${query}`, "POST", input)
-          : await t3.connectWith(s, input);
+        const state = await callOp("t3 connect", { ...at, connect });
         const label = state.label ? ` (${state.label})` : "";
         const expires = new Date(state.expiresAt!).toISOString().slice(0, 10);
         return console.log(`connected ${node ?? "this machine"} to T3 Code${label}; the token expires ${expires}`);
       }
       if (sub === "pair") {
-        const input = { ...(values.tailscale && { tailscale: true }) };
-        const link = node
-          ? await management<T3PairingLink>(`/t3/pairing-link${query}`, "POST", input)
-          : await t3.createPairingLink(s, input);
+        const link = await callOp("t3 pair", { ...at, ...(values.tailscale && { tailscale: true }) });
         console.log(link.url);
         if (link.expiresAt) console.log(`single use, expires ${link.expiresAt}`);
         for (const note of link.notes) console.log(note);
         return;
       }
       if (sub === "disconnect") {
-        if (node) await management(`/t3${query}`, "DELETE");
-        else t3.disconnectT3(s);
+        await callOp("t3 disconnect", at);
         return console.log("disconnected");
       }
       if (sub === "sync") {
-        if (rest[0] === "on" || rest[0] === "off") patchSettings(s, { t3ProjectSync: rest[0] === "on" });
-        else if (rest[0]) die("t3 sync [on|off]");
-        await management("/t3/projects/sync", "POST").catch(() => {}); // a stopped daemon syncs when it starts
-        const error = t3.t3State(s).projectSyncError;
-        const state = s.settings().t3ProjectSync ? "on" : "off";
-        return console.log(`T3 project sync is ${state} on every machine${error ? `; here: ${error}` : ""}`);
+        if (rest[0] && rest[0] !== "on" && rest[0] !== "off") die("t3 sync [on|off]");
+        const sync = await callOp("t3 sync", rest[0] ? { on: rest[0] === "on" } : {});
+        const state = sync.on ? "on" : "off";
+        return console.log(`T3 project sync is ${state} on every machine${sync.error ? `; here: ${sync.error}` : ""}`);
       }
       if (sub === "history") {
-        if (rest[0] === "on" || rest[0] === "off") patchSettings(s, { t3HandoffHistory: rest[0] === "on" });
-        else if (rest[0]) die("t3 history [on|off]");
+        if (rest[0] && rest[0] !== "on" && rest[0] !== "off") die("t3 history [on|off]");
+        const history = await callOp("t3 history", rest[0] ? { on: rest[0] === "on" } : {});
         return console.log(
-          `Copying a returning thread's messages into T3 Code is ${s.settings().t3HandoffHistory ? "on" : "off"} on every machine. It writes T3 Code's own database, which T3 Code does not support; turn it off if T3 Code misbehaves after a handoff.`,
+          `Copying a returning thread's messages into T3 Code is ${history.on ? "on" : "off"} on every machine. It writes T3 Code's own database, which T3 Code does not support; turn it off if T3 Code misbehaves after a handoff.`,
         );
       }
       const st = t3.t3State(s);
@@ -123,10 +115,7 @@ export const commands = [
     async run([sub], values) {
       initialized(store());
       const threadId = sub ?? die("handoff <thread> [--to server|here|<node>] [--no-wait]");
-      const started = await management<{ handoffId: string; node: string; to: string }>("/handoffs", "POST", {
-        threadId,
-        to: values.to ?? "server",
-      });
+      const started = await callOp("handoff", { threadId, to: values.to ?? "server" });
       if (values["no-wait"]) return console.log(started.handoffId);
       console.log(`handing ${threadId} from ${started.node} to ${started.to} (${started.handoffId})`);
       let last = "";
@@ -163,11 +152,7 @@ export const commands = [
       initialized(store());
       if (sub === "cancel") {
         const id = rest[0] ?? die("handoffs cancel <id> [--node <node>]");
-        const node = values.node;
-        const r = await management<HandoffCancel>(
-          `/handoffs/${encodeURIComponent(id)}/cancel${node ? `?node=${encodeURIComponent(node)}` : ""}`,
-          "POST",
-        );
+        const r = await callOp("handoffs cancel", { id, ...(values.node && { node: values.node }) });
         return console.log(r.message);
       }
       for (const job of await management<HandoffJob[]>("/handoffs")) {

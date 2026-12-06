@@ -1,7 +1,7 @@
 import { Alert, Button } from "@heroui/react";
 import { confirmDialog } from "@hanskristoffer/taurio/runtime";
 import type { AccountStatus, Connection, DesktopLogin, DesktopStatus, Status } from "@agentgate/protocol";
-import { request } from "../api.ts";
+import { control } from "../api.ts";
 import { Modal } from "../components/ui.tsx";
 import type { Perform, ViewProps } from "../types.ts";
 import { askFirst } from "./utils.ts";
@@ -27,25 +27,26 @@ async function confirmRestart() {
 
 /** Desktop actions shared by this screen and the menu bar. */
 export function desktopActions(connection: Connection, perform: Perform) {
-  const run = async (path: string, body: unknown, message: string) => {
-    if (await confirmRestart()) await perform(() => request(connection, path, "POST", body), message);
+  const run = async (change: () => Promise<unknown>, message: string) => {
+    if (await confirmRestart()) await perform(change, message);
   };
   return {
     use: (l: DesktopLogin) =>
-      run("/desktop/use", { accountUuid: l.accountUuid }, `Claude Desktop is restarting with ${nameOf(l)}`),
+      run(
+        () => control(connection, "desktop use", { accountUuid: l.accountUuid }),
+        `Claude Desktop is restarting with ${nameOf(l)}`,
+      ),
     connect: (email?: string) =>
       run(
-        "/desktop/add",
-        { expected: email },
+        () => control(connection, "desktop add", { expected: email }),
         `Claude Desktop restarted. Sign in${email ? ` with ${email}` : ""} there; Agentgate saves it automatically.`,
       ),
     /** Keep the login Desktop runs now, so switching back to it later needs no sign-in. */
     save: () =>
-      perform(() => request(connection, "/desktop/capture", "POST"), "Login saved; you can switch back to it any time"),
+      perform(() => control(connection, "desktop capture", {}), "Login saved; you can switch back to it any time"),
     pool: (on: boolean) =>
       run(
-        "/desktop/gateway",
-        { on },
+        () => control(connection, "desktop gateway", { on }),
         on
           ? "Claude Desktop is restarting; its Code tab now shares your subscriptions"
           : "Claude Desktop is restarting with its own sign-in",
@@ -86,11 +87,7 @@ export const forgetLogin = (connection: Connection, perform: Perform, l: Desktop
   askFirst(
     `Forget the saved Claude Desktop login for ${nameOf(l)}? You can connect it again later.`,
     { okLabel: "Forget" },
-    () =>
-      perform(
-        () => request(connection, `/desktop/logins/${encodeURIComponent(l.accountUuid)}`, "DELETE"),
-        "Login forgotten",
-      ),
+    () => perform(() => control(connection, "desktop forget", { accountUuid: l.accountUuid }), "Login forgotten"),
   );
 
 /** Sign-in progress and problems, shown above the accounts. */
@@ -103,7 +100,7 @@ export function DesktopAlerts({
 }: ViewProps & { desktop: DesktopStatus; act: Actions }) {
   const suggest = suggestion(data, desktop);
   const mismatch = desktop.addMismatch;
-  const dismiss = () => void perform(() => request(connection, "/desktop/add", "DELETE"));
+  const dismiss = () => void perform(() => control(connection, "desktop add cancel", {}));
   return (
     <>
       {desktop.pendingAdd && (

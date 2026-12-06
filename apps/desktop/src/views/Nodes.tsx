@@ -18,7 +18,7 @@ import {
   usePending,
 } from "../components/ui.tsx";
 import type { ViewProps } from "../types.ts";
-import { control, request, signInStarted, signInTo } from "../api.ts";
+import { control, signInStarted, signInTo } from "../api.ts";
 import { useDaemon } from "../useDaemon.ts";
 import { MachineHealth } from "./MachineHealth.tsx";
 import { ShellVariables } from "./ShellVariables.tsx";
@@ -539,12 +539,7 @@ function HandoffFolders({ data, connection, perform }: ViewProps) {
 function SharedLogins({ data, connection, perform, local }: ViewProps) {
   const share = (id: SharedLogin["id"]) =>
     void perform(async () => {
-      const { results } = await request<{ results: { account?: string; skipped?: string }[] }>(
-        connection,
-        "/logins/share",
-        "POST",
-        { id },
-      );
+      const { results } = await control(connection, "logins share", { id });
       for (const r of results) {
         const account = r.account ? ` ${r.account}` : "";
         toast(r.skipped ? `Not shared: ${r.skipped}` : `Shared${account}; every machine signs in with it`);
@@ -649,7 +644,7 @@ function SharedLogins({ data, connection, perform, local }: ViewProps) {
                       `Stop sharing the ${name} login? Machines already signed in stay signed in.`,
                       { destructive: true, okLabel: "Stop sharing" },
                       () =>
-                        perform(() => request(connection, `/logins/${id}`, "DELETE"), `${name} login no longer shared`),
+                        perform(() => control(connection, "logins forget", { id }), `${name} login no longer shared`),
                     ),
                   },
                 ]}
@@ -722,7 +717,7 @@ function InfisicalProfiles({
                     { destructive: true, okLabel: "Remove" },
                     () =>
                       perform(
-                        () => request(connection, `/logins/infisical/profiles/${encodeURIComponent(p.name)}`, "DELETE"),
+                        () => control(connection, "logins remove", { profile: p.name }),
                         `Removed ${p.name} from every machine`,
                       ),
                   ),
@@ -807,7 +802,7 @@ function InfisicalIdentity({ data, connection, perform, local }: ViewProps) {
                 { destructive: true, okLabel: "Remove" },
                 () =>
                   perform(
-                    () => request(connection, "/logins/infisical-identity", "DELETE"),
+                    () => control(connection, "logins forget", { id: "infisical-identity" }),
                     "Infisical machine identity removed",
                   ),
               ),
@@ -822,7 +817,7 @@ function InfisicalIdentity({ data, connection, perform, local }: ViewProps) {
           submit={(f) => {
             const siteUrl = field(f, "siteUrl");
             void perform(async () => {
-              await request(connection, "/logins/infisical-identity", "PUT", {
+              await control(connection, "logins identity", {
                 clientId: field(f, "clientId"),
                 clientSecret: field(f, "clientSecret"),
                 ...(siteUrl && { siteUrl }),
