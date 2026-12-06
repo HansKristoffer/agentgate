@@ -76,6 +76,7 @@ const navigation = [
 ] as const;
 const sidebarNav = navigation.filter((n) => n.id !== "settings");
 type View = (typeof navigation)[number]["id"];
+const titleOf = (id: View) => navigation.find((n) => n.id === id)!.title;
 const FACTORY_SUB_ICONS: Record<FactorySection, typeof Layers> = {
   board: Layers,
   dashboard: BarChart3,
@@ -191,7 +192,6 @@ function Main({
   const [actions, setActions] = useState<HTMLDivElement | null>(null);
   const running = useRef(new Set<string>());
   const unkeyed = useRef(new Set<string>());
-  const selected = navigation.find((n) => n.id === view)!;
 
   // The two reads the whole app shares. They follow the change feed, also while the window is hidden, because the
   // tray menu and the notifications depend on them; only their safety interval slows.
@@ -306,7 +306,7 @@ function Main({
     if (!props) return null;
     switch (view) {
       case "overview":
-        return <Dashboard {...props} navigate={setView} titleOf={(id) => navigation.find((n) => n.id === id)!.title} />;
+        return <Dashboard {...props} navigate={setView} titleOf={titleOf} />;
       case "accounts":
         return <Accounts {...props} />;
       case "servers":
@@ -462,7 +462,7 @@ function Main({
           >
             <header className="card-header" data-tauri-drag-region="deep">
               <div className="card-title-row">
-                <h1>{view === "factory" ? activeFactorySection.label : selected.title}</h1>
+                <h1>{view === "factory" ? activeFactorySection.label : titleOf(view)}</h1>
                 {!local && <Badge>Remote</Badge>}
                 {view === "factory" && factoryState.loaded && !factoryState.connected && <Badge>Reconnecting</Badge>}
                 {pending.size > 0 && <Spinner size="sm" color="current" aria-label="Working" />}
