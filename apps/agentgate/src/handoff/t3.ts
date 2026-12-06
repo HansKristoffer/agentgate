@@ -303,6 +303,30 @@ export const dispatch = (call: Call, command: Record<string, unknown>) =>
   call("orchestration.dispatchCommand", { ...command, commandId: crypto.randomUUID() });
 export const projection = async (call: Call, threadId: string) =>
   projectionSchema.parse(await call("orchestration.getThreadProjection", { threadId }));
+/** The provider thread that holds the thread's agent session now. */
+export const activeProvider = (p: z.output<typeof projectionSchema>) =>
+  p.providerThreads.find((pt) => pt.id === p.thread.activeProviderThreadId);
+
+/** Send `text` as the user's message; its id. */
+export async function sendMessage(
+  call: Call,
+  threadId: string,
+  text: string,
+  mode: "start_immediately" | "queue_after_active",
+) {
+  const messageId = crypto.randomUUID();
+  await dispatch(call, {
+    type: "message.dispatch",
+    threadId,
+    messageId,
+    text,
+    attachments: [],
+    dispatchMode: { type: mode },
+    createdBy: "user",
+    creationSource: "web",
+  });
+  return messageId;
+}
 
 /** What connecting takes: T3's pairing link, its URL and the token `t3 pair` prints, or `create` to have this machine's
  * T3 Code create the link itself. */

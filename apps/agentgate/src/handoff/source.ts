@@ -27,8 +27,17 @@ import {
   unmovable,
   type SessionDriver,
 } from "./session.ts";
-import { ACTIVE, T3Error, dispatch, projection, providerInstance, t3Client } from "./t3.ts";
-import { QUEUED_MAX, peerStatusSchema, send as sendMessage, type Manifest } from "./destination.ts";
+import {
+  ACTIVE,
+  T3Error,
+  activeProvider,
+  dispatch,
+  projection,
+  providerInstance,
+  sendMessage,
+  t3Client,
+} from "./t3.ts";
+import { QUEUED_MAX, peerStatusSchema, type Manifest } from "./destination.ts";
 import { localEdits, managedFiles } from "../checkout-files.ts";
 import { canonicalProject, parseRemote } from "../mcp/gateway.ts";
 import { handoffTimingSchema, type HandoffCancel } from "@agentgate/protocol";
@@ -121,7 +130,6 @@ const RELAY_MAX = 512 * 1024 * 1024;
 const UPLOAD_CONCURRENCY = 6;
 const LOST = 30 * 60_000;
 const FINISH_TRIES = 120;
-const BEFORE_IMPORT = new Set(["resolve", "stop", "package", "send", "await"]);
 /** On zlib's thread pool: a session can be hundreds of megabytes, and every other stream here waits while one gzips. */
 const gzip = promisify(gzipCallback);
 
@@ -163,7 +171,7 @@ async function resolve(h: Handoffs, job: SourceJob<"resolve">) {
     const t = p.thread;
     if (t.archivedAt) throw new T3Error("the thread is archived");
 
-    const native = p.providerThreads.find((pt) => pt.id === t.activeProviderThreadId);
+    const native = activeProvider(p);
     const driver = SESSION_DRIVERS.find((d) => d === native?.driver);
     if (!driver) throw new T3Error(unmovable(native?.driver));
     if (driver === "codex" && nodesBelow(h.s, CODEX_PROTOCOL).includes(job.target))
@@ -248,7 +256,8 @@ export async function runSource(h: Handoffs, id: string) {
       // A stop cuts the step short (its git is killed); it runs again on the next start.
       if (h.closed) return;
       const message = `${job.step} on ${h.s.nodeId}: ${getErrorMessage(e)}`;
-      if (!BEFORE_IMPORT.has(job.step)) {
+      // Finishing, B has the thread: only archiving it here is left.
+      if (job.step === "finish") {
         st.warnings.push(message);
         h.save(job);
         return;
@@ -271,8 +280,7 @@ async function stop(h: Handoffs, job: SourceJob<"stop">) {
         st.wasWorking = true;
         h.save(job);
       }
-      const tasks =
-        p.providerThreads.find((pt) => pt.id === p.thread.activeProviderThreadId)?.pendingBackgroundTasks ?? [];
+      const tasks = activeProvider(p)?.pendingBackgroundTasks ?? [];
       if (tasks.length > 0 && !st.background) {
         st.background = tasks
           .slice(0, 20)
@@ -317,8 +325,7 @@ async function stop(h: Handoffs, job: SourceJob<"stop">) {
       if (!st.background) return;
       p = await projection(call, job.thread);
       const latest = p.runs.at(-1);
-      const left =
-        p.providerThreads.find((pt) => pt.id === p.thread.activeProviderThreadId)?.pendingBackgroundTasks ?? [];
+      const left = activeProvider(p)?.pendingBackgroundTasks ?? [];
       if (left.length === 0 || !latest) return;
       await dispatch(call, {
         type: "run.interrupt",
@@ -419,12 +426,17 @@ function locate(driver: SessionDriver, home: string, sessionId: string, cwd: str
   return located;
 }
 
+/** What the file store lists for the repository at `remoteUrl`; undefined for a remote that names none. */
+function listedFiles(h: Handoffs, remoteUrl: string) {
+  const repo = parseRemote(remoteUrl);
+  return repo ? (h.s.get("project", canonicalProject(h.s, repo))?.fileList ?? []) : undefined;
+}
+
 /** The files the file store manages for this checkout; they travel through it, never in the snapshot. */
 async function storeFiles(h: Handoffs, job: SourceJob<"package">): Promise<string[]> {
   const root = h.options.filesRoot;
-  const repo = parseRemote(job.state.remoteUrl);
-  if (!root || !repo) return [];
-  const listed = h.s.get("project", canonicalProject(h.s, repo))?.fileList ?? [];
+  const listed = listedFiles(h, job.state.remoteUrl);
+  if (!root || !listed) return [];
   // A checkout the file store cannot list leaves its managed files out of the snapshot.
   return managedFiles(root, job.state.cwd, listed).catch(() => []);
 }
@@ -436,10 +448,7 @@ async function carriedFiles(h: Handoffs, job: SourceJob<"package">): Promise<str
   const root = h.options.filesRoot;
   if (!root) return [];
   try {
-    const repo = parseRemote(st.remoteUrl);
-    const listed = repo ? (h.s.get("project", canonicalProject(h.s, repo))?.fileList ?? []) : [];
-    const paths = await localEdits(root, st.cwd, listed);
-    return paths;
+    return await localEdits(root, st.cwd, listedFiles(h, st.remoteUrl) ?? []);
   } catch (e) {
     st.warnings.push(`Changes to gitignored files stayed on ${h.s.nodeId}: ${getErrorMessage(e)}`);
     return [];

@@ -35,7 +35,7 @@ import { createRelay, deriveKeys, joinRelay, parseInvite, syncAll } from "../src
 import { NodeChannel } from "../src/channel.ts";
 import { relayedRoutes } from "../src/handoff/routes.ts";
 import { NODE_PROTOCOL } from "../src/remote.ts";
-import { checkoutFile } from "../src/handoff/destination.ts";
+import { handoffFile } from "../src/handoff/destination.ts";
 import { parseRemote } from "../src/mcp/gateway.ts";
 import { keyForProject, writeStore } from "../src/checkout-files.ts";
 
@@ -528,9 +528,9 @@ test("gitignored files the thread changed travel with it; the store's other file
 });
 
 test("handed-off checkout files are plain paths inside the checkout", () => {
-  expect(checkoutFile("checkout-files/apps/expo-app/.env")).toBe(true);
+  expect(handoffFile("checkout-files/apps/expo-app/.env")).toBe(true);
   for (const path of ["checkout-files/../x", "checkout-files//x", "checkout-files/.git/config", "checkout-files/"])
-    expect(checkoutFile(path)).toBe(false);
+    expect(handoffFile(path)).toBe(false);
 });
 
 test("a repository the destination clones runs its setup script from t3.json", async () => {

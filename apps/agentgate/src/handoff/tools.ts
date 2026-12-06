@@ -3,7 +3,7 @@ import { getErrorMessage } from "hanzio";
 import { z } from "zod";
 import { BUILTIN_ALIAS } from "../mcp/gateway.ts";
 import { inProcessSource, toolFail, toolText } from "../mcp/source.ts";
-import type { Handoffs } from "./jobs.ts";
+import { firstIssue, type Handoffs } from "./jobs.ts";
 import { t3State } from "./t3.ts";
 import { MAX_AGENTS_MD, handoffTargets } from "@agentgate/protocol";
 import { agentsMd, setAgentsMd } from "../agents-md.ts";
@@ -12,12 +12,6 @@ import { agentsMdPath } from "../skill-links.ts";
 import { allNodes, requestHandoff } from "./threads.ts";
 
 const text = (value: unknown) => toolText(JSON.stringify(value, null, 2));
-/** What an agent is told about arguments a tool refuses: the first problem, by its field. */
-function refused(error: z.ZodError) {
-  const issue = error.issues[0]!;
-  const field = [...issue.path, ...(issue.code === "unrecognized_keys" ? [issue.keys[0]!] : [])].join(".");
-  return `${field ? `${field}: ` : ""}${issue.message}`;
-}
 
 const agentsMdWrite = z
   .object({ text: z.string().max(MAX_AGENTS_MD), revision: z.string().max(1024).optional() })
@@ -89,7 +83,7 @@ function handoffServer(h: Handoffs): Server {
       });
       return text({ status: "started", ...started });
     } catch (e) {
-      return toolFail(e instanceof z.ZodError ? refused(e) : getErrorMessage(e));
+      return toolFail(e instanceof z.ZodError ? firstIssue(e) : getErrorMessage(e));
     }
   });
   return server;

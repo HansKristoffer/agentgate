@@ -20,7 +20,17 @@ import {
 } from "./code.ts";
 import { defaultHome, sessionNote, timed, type DestJob, type DestStep, type Handoffs } from "./jobs.ts";
 import { SAFE_ID, SESSION_DRIVERS, safeRelative, sessionProviders, type SessionDriver } from "./session.ts";
-import { T3Error, TERMINAL, dispatch, projection, providerInstance, t3Client, t3State, type Call } from "./t3.ts";
+import {
+  T3Error,
+  TERMINAL,
+  dispatch,
+  projection,
+  providerInstance,
+  sendMessage,
+  t3Client,
+  t3State,
+  type Call,
+} from "./t3.ts";
 import { HistoryError, appendToThread, sessionMessages, t3Database } from "./history.ts";
 import { checkoutKey, fillCheckout, placeEdit, rememberCheckout } from "../checkout-files.ts";
 import { cloneTarget, createT3Project } from "./projects.ts";
@@ -73,8 +83,9 @@ type Prepare = z.infer<typeof prepareSchema>;
 
 /** A gitignored file from the source checkout, such as `.env.local` (checkout-files.ts). */
 const CHECKOUT_FILES = "checkout-files/";
-export const checkoutFile = (path: string) =>
-  path.startsWith(CHECKOUT_FILES) && safePath(path.slice(CHECKOUT_FILES.length));
+const checkoutFile = (path: string) => path.startsWith(CHECKOUT_FILES) && safePath(path.slice(CHECKOUT_FILES.length));
+/** The files a handoff carries: the code bundle, the session's files and checkout files. */
+export const handoffFile = (path: string) => path === "bundle" || path.startsWith("session/") || checkoutFile(path);
 
 /** The checkout file paths a manifest carries, relative to the checkout. */
 const carried = (m: Manifest) =>
@@ -248,9 +259,11 @@ export function start(h: Handoffs, id: string, source: string, manifest: Manifes
 
   if (job.step === "prepare" || job.step === "prepared") {
     for (const f of manifest.files) {
-      const session = f.path.startsWith("session/");
-      if (!session && f.path !== "bundle" && !checkoutFile(f.path)) throw new T3Error(`unexpected file ${f.path}`);
-      if (session && !sessionProviders[manifest.driver].accepts(manifest.sessionId, f.path.slice(8)))
+      if (!handoffFile(f.path)) throw new T3Error(`unexpected file ${f.path}`);
+      if (
+        f.path.startsWith("session/") &&
+        !sessionProviders[manifest.driver].accepts(manifest.sessionId, f.path.slice(8))
+      )
         throw new T3Error(`unexpected session file ${f.path}`);
       const path = join(h.dir(id), "files", f.path);
       if (!existsSync(path) || Bun.file(path).size !== f.size) throw new T3Error(`${f.path} has not fully arrived`);
@@ -750,7 +763,7 @@ async function carryOn(h: Handoffs, job: DestJob<"continue">) {
           if (i < (st.requeued ?? 0)) continue;
           st.requeued = i + 1;
           h.save(job);
-          await send(call, st.threadId, text, "queue_after_active");
+          await sendMessage(call, st.threadId, text, "queue_after_active");
         }
       }),
     );
@@ -777,26 +790,6 @@ async function fillFiles(h: Handoffs, job: DestJob<"apply" | "continue">, cwd: s
   h.save(job);
 }
 
-export async function send(
-  call: Call,
-  threadId: string,
-  text: string,
-  mode: "start_immediately" | "queue_after_active",
-) {
-  const messageId = crypto.randomUUID();
-  await dispatch(call, {
-    type: "message.dispatch",
-    threadId,
-    messageId,
-    text,
-    attachments: [],
-    dispatchMode: { type: mode },
-    createdBy: "user",
-    creationSource: "web",
-  });
-  return messageId;
-}
-
 async function turnOrRetry(h: Handoffs, call: Call, threadId: string, text: string): Promise<string> {
   const first = await turn(h, call, threadId, text);
   if (first !== "failed") return first;
@@ -805,7 +798,7 @@ async function turnOrRetry(h: Handoffs, call: Call, threadId: string, text: stri
 }
 
 async function turn(h: Handoffs, call: Call, threadId: string, text: string): Promise<string> {
-  const messageId = await send(call, threadId, text, "start_immediately");
+  const messageId = await sendMessage(call, threadId, text, "start_immediately");
   const deadline = h.s.now() + FIRST_TURN;
   for (;;) {
     const r = (await projection(call, threadId)).runs.find((candidate) => candidate.userMessageId === messageId);

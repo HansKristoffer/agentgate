@@ -156,11 +156,13 @@ export async function peerCall<S extends z.ZodType>(
   );
 }
 
-const firstIssue = (error: z.ZodError) => {
+/** The first problem zod found, by its field. */
+export function firstIssue(error: z.ZodError) {
   const issue = error.issues[0];
-  const at = issue?.path.join(".");
-  return `${at ? `${at}: ` : ""}${issue?.message ?? "invalid"}`;
-};
+  if (!issue) return "invalid";
+  const field = [...issue.path, ...(issue.code === "unrecognized_keys" ? [issue.keys[0]!] : [])].join(".");
+  return `${field ? `${field}: ` : ""}${issue.message}`;
+}
 
 type Row = {
   id: string;
@@ -184,6 +186,9 @@ export class Handoffs {
   setups = new Map<string, Promise<{ warnings: string[]; timings: HandoffTiming[] }>>();
   /** Their processes, stopped on close: a restart runs an unfinished setup again. */
   setupProcesses = new Set<{ pid: number; kill(signal?: number | NodeJS.Signals): void }>();
+  /** Bytes each destination job holds on disk, kept up by its chunks (routes.ts). Counted from disk once per daemon
+   * run, and shared by the Tailscale and relay routes, which one handoff may switch between. */
+  readonly received = new Map<string, number>();
   /** Short-lived listing cache: T3's provider instances and environment, and other nodes' views. */
   cache = createCache({ now: () => this.s.now() });
   private stop = new AbortController();
