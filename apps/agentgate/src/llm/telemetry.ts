@@ -8,10 +8,28 @@ import {
   type RequestDetail,
   type RequestPage,
 } from "@agentgate/protocol";
-import { clamp, safeJsonParse, startTimer } from "hanzio";
+import { clamp, isRecord, safeJsonParse, startTimer } from "hanzio";
 import type { Data, Rec, Store } from "../store.ts";
 import type { ProviderName } from "./provider.ts";
 
+/** Bookkeeping on the proxy path (telemetry, local state, observed quota) is best-effort: a full disk or a busy store
+ * must not fail a request the upstream can serve, least of all one it already accepted. Each kind of failure is logged
+ * once, by error name and SQLite code only. */
+const bookkeepingFailed = new Set<string>();
+
+export function bestEffort<T>(kind: string, write: () => T): T | undefined {
+  try {
+    return write();
+  } catch (e) {
+    if (bookkeepingFailed.has(kind)) return;
+    bookkeepingFailed.add(kind);
+    const code = isRecord(e) && typeof e.code === "string" ? ` ${e.code}` : "";
+    console.error(`proxy: ${kind} not recorded: ${e instanceof Error ? e.name : "error"}${code}`);
+    return undefined;
+  }
+}
+
+/** One proxied request's row and its attempts' rows. Every write is best-effort, so a caller never guards one. */
 export class Telemetry {
   readonly request: ProxyRequest;
   private elapsed = startTimer();
@@ -37,28 +55,28 @@ export class Telemetry {
     this.save();
   }
 
-  private safeModel(value?: string) {
-    if (!value) return "";
-    const parsed = modelIdSchema.safeParse(value);
-    // A model name that looks like a key, or contains one, is never stored.
-    if (
-      !parsed.success ||
-      /^(sk-|sk_ant|eyJ[A-Za-z0-9_-]+\.)/.test(parsed.data) ||
-      this.sensitive.some((token) => token && value.includes(token)) ||
-      this.s
-        .list("credential")
-        .some(
-          (c) => (c.accessToken && value.includes(c.accessToken)) || (c.refreshToken && value.includes(c.refreshToken)),
-        )
-    )
-      return "[redacted]";
-    return parsed.data;
-  }
-
+  /** Saved with the next write: every request makes an attempt or fails, and both save. */
   models(requested?: string, routed?: string) {
-    this.request.requestedModel = this.safeModel(requested);
-    this.request.routedModel = this.safeModel(routed);
-    this.save();
+    bestEffort("telemetry", () => {
+      const secrets = [
+        ...this.sensitive,
+        ...this.s.list("credential").flatMap((c) => [c.accessToken, c.refreshToken]),
+      ].filter(Boolean);
+      const safe = (value?: string) => {
+        if (!value) return "";
+        const parsed = modelIdSchema.safeParse(value);
+        // A model name that looks like a key, or contains one, is never stored.
+        if (
+          !parsed.success ||
+          /^(sk-|sk_ant|eyJ[A-Za-z0-9_-]+\.)/.test(parsed.data) ||
+          secrets.some((token) => value.includes(token))
+        )
+          return "[redacted]";
+        return parsed.data;
+      };
+      this.request.requestedModel = safe(requested);
+      this.request.routedModel = safe(routed);
+    });
   }
 
   attempt(account: string, selection: string): ProxyAttempt {
@@ -82,13 +100,15 @@ export class Telemetry {
   saveAttempt(attempt: ProxyAttempt) {
     if (this.s.closed) return;
     const data = JSON.stringify(attempt);
-    this.s.db.run("insert or replace into proxy_attempts values (?, ?, ?, ?, ?)", [
-      attempt.id,
-      attempt.requestId,
-      attempt.number,
-      Buffer.byteLength(data),
-      data,
-    ]);
+    bestEffort("telemetry", () =>
+      this.s.db.run("insert or replace into proxy_attempts values (?, ?, ?, ?, ?)", [
+        attempt.id,
+        attempt.requestId,
+        attempt.number,
+        Buffer.byteLength(data),
+        data,
+      ]),
+    );
   }
 
   headers(status: number) {
@@ -112,23 +132,22 @@ export class Telemetry {
     });
     this.save();
     if (this.s.closed) return;
-    trimTelemetry(this.s);
-    bumpActivity(this.s);
-  }
-
-  /** The model a response's tokens count under. */
-  get tokenModel() {
-    return this.request.routedModel || this.request.requestedModel || "unknown";
+    bestEffort("telemetry", () => {
+      trimTelemetry(this.s);
+      bumpActivity(this.s);
+    });
   }
 
   /** Adds a response's token counts to this hour's total for its model. */
   tokens(t: Tokens) {
     if (this.s.closed || !(t.input + t.output + t.cacheRead + t.cacheWrite)) return;
     const now = this.s.now();
-    const model = this.tokenModel;
-    this.s.db.run(
-      "insert into token_usage values (?,?,?,?,?,?,?) on conflict(hour, provider, model) do update set input=input+excluded.input, output=output+excluded.output, cache_read=cache_read+excluded.cache_read, cache_write=cache_write+excluded.cache_write",
-      [now - (now % 3600000), this.request.provider, model, t.input, t.output, t.cacheRead, t.cacheWrite],
+    const model = this.request.routedModel || this.request.requestedModel || "unknown";
+    bestEffort("telemetry", () =>
+      this.s.db.run(
+        "insert into token_usage values (?,?,?,?,?,?,?) on conflict(hour, provider, model) do update set input=input+excluded.input, output=output+excluded.output, cache_read=cache_read+excluded.cache_read, cache_write=cache_write+excluded.cache_write",
+        [now - (now % 3600000), this.request.provider, model, t.input, t.output, t.cacheRead, t.cacheWrite],
+      ),
     );
   }
 
@@ -136,9 +155,11 @@ export class Telemetry {
     if (this.s.closed) return;
     const r = this.request;
     const data = JSON.stringify(r);
-    this.s.db.run(
-      "insert into proxy_requests (id,at,provider,account,model,outcome,failure,bytes,data) values (?,?,?,?,?,?,?,?,?) on conflict(id) do update set account=excluded.account, model=excluded.model, outcome=excluded.outcome, failure=excluded.failure, bytes=excluded.bytes, data=excluded.data",
-      [r.id, r.at, r.provider, r.account, r.routedModel, r.outcome, r.failure ?? null, Buffer.byteLength(data), data],
+    bestEffort("telemetry", () =>
+      this.s.db.run(
+        "insert into proxy_requests (id,at,provider,account,model,outcome,failure,bytes,data) values (?,?,?,?,?,?,?,?,?) on conflict(id) do update set account=excluded.account, model=excluded.model, outcome=excluded.outcome, failure=excluded.failure, bytes=excluded.bytes, data=excluded.data",
+        [r.id, r.at, r.provider, r.account, r.routedModel, r.outcome, r.failure ?? null, Buffer.byteLength(data), data],
+      ),
     );
   }
 }

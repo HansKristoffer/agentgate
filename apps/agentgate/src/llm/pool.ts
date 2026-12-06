@@ -23,7 +23,7 @@ import {
   resolveModel,
   route,
 } from "./routing.ts";
-import { Telemetry, streamObserver } from "./telemetry.ts";
+import { Telemetry, bestEffort, streamObserver } from "./telemetry.ts";
 export { recordUsage } from "./quota.ts";
 
 /** Rate-limit waits up to this long retry the same account; longer ones move to the next account. */
@@ -61,27 +61,6 @@ function exhaustedResponse(provider: ProviderName, resetAt: number | undefined, 
   return Response.json(body, { status: 429, headers: { "retry-after": String(secs) } });
 }
 
-/** Bookkeeping on the proxy path (telemetry, local state, observed quota) is best-effort, as in
- * sessions.ts: a full disk or a busy store must not fail a request the upstream can serve, least of all one it already
- * accepted. Each kind of failure is logged once, by error name and SQLite code only. */
-const bookkeepingFailed = new Set<string>();
-
-function bestEffort<T>(kind: string, write: () => T): T | undefined {
-  try {
-    return write();
-  } catch (e) {
-    if (bookkeepingFailed.has(kind)) return;
-    bookkeepingFailed.add(kind);
-    const code = isRecord(e) && typeof e.code === "string" ? ` ${e.code}` : "";
-    console.error(`proxy: ${kind} not recorded: ${e instanceof Error ? e.name : "error"}${code}`);
-    return undefined;
-  }
-}
-
-/** Telemetry over a store that reads as closed records nothing: the stand-in when the real one cannot write. */
-const silentTelemetry = (s: Store, provider: ProviderName, sensitive: string[] = []) =>
-  new Telemetry(Object.assign(Object.create(s) as Store, { closed: true }), provider, sensitive);
-
 function cleanHeaders(h: Headers): Headers {
   const out = new Headers(h);
   for (const key of ["content-encoding", "content-length", "transfer-encoding", "connection"]) out.delete(key);
@@ -103,26 +82,22 @@ export async function proxy(
     req.headers.get("authorization")?.replace(/^Bearer\s+/i, "") ?? "",
     req.headers.get("x-api-key") ?? "",
   ];
-  const telemetry =
-    bestEffort("telemetry", () => new Telemetry(s, provider.name, sensitive)) ??
-    silentTelemetry(s, provider.name, sensitive);
+  const telemetry = new Telemetry(s, provider.name, sensitive);
   const budget = new Budget(req.signal, settings.bootstrapTimeoutMs);
 
-  const track = (write: () => void) => bestEffort("telemetry", write);
-  const attemptOn = (account: string, selection: string) =>
-    bestEffort("telemetry", () => telemetry.attempt(account, selection)) ??
-    silentTelemetry(s, provider.name).attempt(account, selection);
   const log = (account: string, note: string) => s.event(provider.name, account, note);
   const observe = (id: string, observation: Parameters<typeof recordUsage>[2], until?: number) =>
     bestEffort("quota", () => recordUsage(s, id, observation, until));
   let body: Uint8Array | undefined;
   let json: Record<string, unknown> | undefined;
-  const error = (status: number, message: string, failure: Failure) => {
+  /** Ends the request without a stream to deliver. */
+  const failed = (status: number, failure: Failure) => {
     budget.close();
-    track(() => {
-      telemetry.headers(status);
-      telemetry.finish(failure === "cancelled" ? "cancelled" : "failed", failure, "none");
-    });
+    telemetry.headers(status);
+    telemetry.finish(failure === "cancelled" ? "cancelled" : "failed", failure, "none");
+  };
+  const error = (status: number, message: string, failure: Failure) => {
+    failed(status, failure);
     return Response.json(
       { error: { type: status === 429 ? "rate_limit_error" : "api_error", message: `agentgate: ${message}` } },
       { status },
@@ -146,7 +121,7 @@ export async function proxy(
   }
   const requestedModel = provider.requestedModel?.(json) ?? (typeof json?.model === "string" ? json.model : undefined);
   const model = resolveModel(s, provider.name, requestedModel);
-  track(() => telemetry.models(requestedModel, model));
+  telemetry.models(requestedModel, model);
   if (json && model && model !== requestedModel) {
     json = provider.rewriteModel?.(json, model) ?? { ...json, model };
     body = new TextEncoder().encode(JSON.stringify(json));
@@ -167,7 +142,7 @@ export async function proxy(
   const headerWait = () => Math.min(json && json.stream !== true ? Infinity : limits.headerTimeout, budget.remaining());
   const deliver = (res: Response, accountId: string, release: () => void) => {
     budget.close();
-    track(() => telemetry.headers(res.status));
+    telemetry.headers(res.status);
     const observer = streamObserver((id) => {
       if (accountId) rememberContinuation(s, id, accountId);
     });
@@ -178,33 +153,31 @@ export async function proxy(
       },
       end: (outcome) => {
         release();
-        track(() => telemetry.tokens(observer.tokens));
+        telemetry.tokens(observer.tokens);
         const streamOutcome = outcome === "eof" ? (observer.terminal ?? "eof") : outcome;
-        track(() =>
-          telemetry.finish(
-            outcome === "cancelled"
-              ? "cancelled"
-              : outcome !== "eof"
-                ? "interrupted"
-                : !res.ok || observer.terminal === "provider-error"
-                  ? "failed"
-                  : "success",
-            outcome === "cancelled"
-              ? "cancelled"
-              : !res.ok
-                ? classify(provider, res.status, res.headers, "")
-                : observer.terminal === "provider-error" || outcome !== "eof"
-                  ? "transient"
-                  : undefined,
-            streamOutcome,
-          ),
+        telemetry.finish(
+          outcome === "cancelled"
+            ? "cancelled"
+            : outcome !== "eof"
+              ? "interrupted"
+              : !res.ok || observer.terminal === "provider-error"
+                ? "failed"
+                : "success",
+          outcome === "cancelled"
+            ? "cancelled"
+            : !res.ok
+              ? classify(provider, res.status, res.headers, "")
+              : observer.terminal === "provider-error" || outcome !== "eof"
+                ? "transient"
+                : undefined,
+          streamOutcome,
         );
       },
     });
     return new Response(stream, { status: res.status, statusText: res.statusText, headers: cleanHeaders(res.headers) });
   };
   const passthrough = async () => {
-    const attempt = attemptOn("", "client login fallback");
+    const attempt = telemetry.attempt("", "client login fallback");
     const elapsed = startTimer();
     const up = provider.prepare(path, new Headers(headers), body, {
       accessToken: own,
@@ -218,13 +191,13 @@ export async function proxy(
       attempt.status = res.status;
       attempt.headersMs = Math.round(elapsed());
       if (!res.ok) attempt.failure = classify(provider, res.status, res.headers, "");
-      track(() => telemetry.saveAttempt(attempt));
+      telemetry.saveAttempt(attempt);
       return deliver(res, "", () => {});
     } catch {
       attempt.status = 502;
       attempt.failure = "transient";
       attempt.headersMs = Math.round(elapsed());
-      track(() => telemetry.saveAttempt(attempt));
+      telemetry.saveAttempt(attempt);
       return error(
         req.signal.aborted ? 408 : 502,
         "upstream unreachable or timed out",
@@ -250,11 +223,7 @@ export async function proxy(
     const account = decision.account ? s.get("account", decision.account) : undefined;
     if (!account || accountCount >= settings.maxAccounts) {
       if (rateLimited) {
-        budget.close();
-        track(() => {
-          telemetry.headers(429);
-          telemetry.finish("failed", "rate", "none");
-        });
+        failed(429, "rate");
         return new Response(rateLimited.text, { status: 429, headers: rateLimited.headers });
       }
       if (requiredAccount) return error(409, "selected account cannot serve this continuation or probe", "stateful");
@@ -306,13 +275,8 @@ export async function proxy(
         if (reset) response.headers.set("retry-after", String(Math.max(1, Math.ceil((reset - s.now()) / 1000))));
         return response;
       }
-      const response = exhaustedResponse(provider.name, reset, s.now());
-      budget.close();
-      track(() => {
-        telemetry.headers(429);
-        telemetry.finish("failed", "quota", "none");
-      });
-      return response;
+      failed(429, "quota");
+      return exhaustedResponse(provider.name, reset, s.now());
     }
     accountCount++;
     let credential: Credential;
@@ -331,7 +295,7 @@ export async function proxy(
     for (;;) {
       if (budget.signal.aborted) break;
       const up = provider.prepare(path, new Headers(headers), body, credential, json);
-      const attempt = attemptOn(account.id, decision.reason);
+      const attempt = telemetry.attempt(account.id, decision.reason);
       const elapsed = startTimer();
       const release = beginRoute(s, provider.name, account.id, session);
       let res: Response;
@@ -346,7 +310,7 @@ export async function proxy(
         attempt.status = 502;
         attempt.headersMs = Math.round(elapsed());
         attempt.failure = req.signal.aborted ? "cancelled" : budget.signal.aborted ? "budget" : "transient";
-        track(() => telemetry.saveAttempt(attempt));
+        telemetry.saveAttempt(attempt);
         if (!budget.signal.aborted) cool(s, account.id, "transient", s.now() + 15000);
         return error(
           req.signal.aborted ? 408 : 502,
@@ -377,7 +341,7 @@ export async function proxy(
         release();
         const failure = classify(provider, res.status, res.headers, text);
         attempt.failure = failure;
-        track(() => telemetry.saveAttempt(attempt));
+        telemetry.saveAttempt(attempt);
         if (res.status === 401) {
           if (!authRetried) {
             authRetried = true;
@@ -434,16 +398,12 @@ export async function proxy(
           tried.add(account.id);
           break;
         }
-        budget.close();
-        track(() => {
-          telemetry.headers(res.status);
-          telemetry.finish("failed", failure, "none");
-        });
+        failed(res.status, failure);
         return new Response(text, { status: res.status, headers: cleanHeaders(res.headers) });
       }
       if (!res.ok) attempt.failure = classify(provider, res.status, res.headers, "");
       if (attempt.failure === "transient") cool(s, account.id, "transient", s.now() + 15000);
-      track(() => telemetry.saveAttempt(attempt));
+      telemetry.saveAttempt(attempt);
       if (observed) observe(account.id, observed);
       if (res.ok && activeAccount.get(s, provider.name) !== account.id) {
         bestEffort("local state", () => activeAccount.set(s, provider.name, account.id));
