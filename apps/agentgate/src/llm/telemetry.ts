@@ -11,6 +11,7 @@ import {
 import { clamp, isRecord, safeJsonParse, startTimer } from "hanzio";
 import type { Data, Rec, Store } from "../store.ts";
 import type { ProviderName } from "./provider.ts";
+import { addTokenUsage } from "./token-history.ts";
 
 /** Bookkeeping on the proxy path (telemetry, local state, observed quota) is best-effort: a full disk or a busy store
  * must not fail a request the upstream can serve, least of all one it already accepted. Each kind of failure is logged
@@ -144,10 +145,7 @@ export class Telemetry {
     const now = this.s.now();
     const model = this.request.routedModel || this.request.requestedModel || "unknown";
     bestEffort("telemetry", () =>
-      this.s.db.run(
-        "insert into token_usage values (?,?,?,?,?,?,?) on conflict(hour, provider, model) do update set input=input+excluded.input, output=output+excluded.output, cache_read=cache_read+excluded.cache_read, cache_write=cache_write+excluded.cache_write",
-        [now - (now % 3600000), this.request.provider, model, t.input, t.output, t.cacheRead, t.cacheWrite],
-      ),
+      addTokenUsage(this.s, this.request.provider, [{ hour: now - (now % HOUR), model, ...t }]),
     );
   }
 

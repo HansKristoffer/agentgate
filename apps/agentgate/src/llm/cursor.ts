@@ -8,6 +8,7 @@ import { fetchHeaders, sleep, readText, readJson, fetchJson as fetchJsonAt, sha2
 import type { Store } from "../store.ts";
 import { fetchJson } from "./http.ts";
 import { jwtClaims, toTokens, upsertAccount, type Observation, type Provider } from "./provider.ts";
+import { addHour, type Hours } from "./token-history.ts";
 
 // Undocumented upstream details from the Cursor CLI and IDE bundles, kept in one place. Mutable so tests can point them at fakes.
 export const CURSOR = {
@@ -241,10 +242,6 @@ const DAY = 86400_000;
 const TOKENS_EVERY = 15 * 60_000;
 const LATE = 7 * 86400_000;
 
-type Hourly = Map<
-  string,
-  { hour: number; model: string; input: number; output: number; cacheRead: number; cacheWrite: number }
->;
 // Token counts are non-negative safe integers; anything else means Cursor changed its format.
 const count = (value: unknown) => {
   if (value === undefined || value === null) return 0;
@@ -254,38 +251,17 @@ const count = (value: unknown) => {
 };
 // Connect JSON sends int64 as a decimal string.
 const whole = (value: unknown) => count(typeof value === "string" && /^\d+$/.test(value) ? Number(value) : value);
-const includedKind = (kind: unknown) => {
-  const name =
-    typeof kind === "number"
-      ? { 3: "INCLUDED_IN_PRO", 4: "INCLUDED_IN_BUSINESS", 8: "INCLUDED_IN_PRO_PLUS", 9: "INCLUDED_IN_ULTRA" }[kind]
-      : typeof kind === "string"
-        ? kind.replace(/^USAGE_EVENT_KIND_/, "")
-        : undefined;
-  return (
-    name === "INCLUDED_IN_PRO" ||
-    name === "INCLUDED_IN_BUSINESS" ||
-    name === "INCLUDED_IN_PRO_PLUS" ||
-    name === "INCLUDED_IN_ULTRA"
-  );
+/** The usage-event kinds of a plan's included allowance, by enum number and by name. */
+const INCLUDED_KINDS: Record<number, string> = {
+  3: "INCLUDED_IN_PRO",
+  4: "INCLUDED_IN_BUSINESS",
+  8: "INCLUDED_IN_PRO_PLUS",
+  9: "INCLUDED_IN_ULTRA",
 };
-
-function addTokens(
-  hours: Hourly,
-  hour: number,
-  model: string,
-  input: number,
-  output: number,
-  cacheRead: number,
-  cacheWrite: number,
-) {
-  const key = `${hour}:${model}`;
-  const sum = hours.get(key) ?? { hour, model, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
-  sum.input += input;
-  sum.output += output;
-  sum.cacheRead += cacheRead;
-  sum.cacheWrite += cacheWrite;
-  hours.set(key, sum);
-}
+const includedKind = (kind: unknown) =>
+  typeof kind === "number"
+    ? kind in INCLUDED_KINDS
+    : typeof kind === "string" && Object.values(INCLUDED_KINDS).includes(kind.replace(/^USAGE_EVENT_KIND_/, ""));
 
 /** Tokens in the included allowance, per model per day. The usage-event list often omits them: included calls have no per-request breakdown, while the API pool does. */
 async function includedSpend(accessToken: string, since: number, until: number, signal: AbortSignal) {
@@ -310,11 +286,11 @@ async function includedSpend(accessToken: string, since: number, until: number, 
 /** Hourly token totals per model between `since` and `until`, from the usage history Cursor's dashboard shows.
  * That endpoint takes the session cookie the website sets, built from the same access token. Included-pool
  * tokens come from the daily spend series and are added on top of the per-request API pool. */
-async function usageHistory(accessToken: string, since: number, until: number, signal: AbortSignal): Promise<Hourly> {
+async function usageHistory(accessToken: string, since: number, until: number, signal: AbortSignal): Promise<Hours> {
   const userId = (text(jwtClaims(accessToken).sub) ?? "").split("|").at(-1);
   if (!userId || !/^[\w-]+$/.test(userId)) throw new Error("Cursor login did not identify the account");
   const cookie = `WorkosCursorSessionToken=${encodeURIComponent(`${userId}::${accessToken}`)}`;
-  const hours: Hourly = new Map();
+  const hours: Hours = new Map();
   const included = new Map<string, number>();
   let page = 1;
   // Pages are capped at 1000: a read that would need more is refused, not cut short.
@@ -355,7 +331,7 @@ async function usageHistory(accessToken: string, since: number, until: number, s
       const output = count(row.tokenUsage.outputTokens);
       const cacheRead = count(row.tokenUsage.cacheReadTokens);
       const cacheWrite = count(row.tokenUsage.cacheWriteTokens);
-      addTokens(hours, at - (at % HOUR), row.model, input, output, cacheRead, cacheWrite);
+      addHour(hours, at, row.model, { input, output, cacheRead, cacheWrite });
       if (includedKind(row.kind)) {
         const day = at - (at % DAY);
         const key = `${day}:${row.model}`;
@@ -378,7 +354,7 @@ async function usageHistory(accessToken: string, since: number, until: number, s
     const day = at - (at % DAY);
     // One total per model per day, kept on input. Included events that already had a breakdown are subtracted.
     const extra = whole(row.totalTokens ?? row.total_tokens) - (included.get(`${day}:${row.category}`) ?? 0);
-    if (extra > 0) addTokens(hours, at - (at % HOUR), row.category, extra, 0, 0, 0);
+    if (extra > 0) addHour(hours, at, row.category, { input: extra, output: 0, cacheRead: 0, cacheWrite: 0 });
   }
   return hours;
 }
@@ -389,7 +365,7 @@ function saveWindow(
   accountId: string,
   since: number,
   until: number,
-  hours: Hourly,
+  hours: Hours,
   key: string,
   coveredTo: number,
   readAt: number,

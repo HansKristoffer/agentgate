@@ -26,9 +26,11 @@ export const LOG_DIRS = {
   antigravity: [join(homedir(), ".gemini", "antigravity"), join(homedir(), ".gemini", "antigravity-cli")],
 };
 
-type Hours = Map<string, Tokens & { hour: number; model: string }>;
+type HourTokens = Tokens & { hour: number; model: string };
+export type Hours = Map<string, HourTokens>;
 
-function add(hours: Hours, at: number, model: string, t: Tokens) {
+/** Adds `t` to the total of `model` in the hour `at` falls in. No tokens add no row. */
+export function addHour(hours: Hours, at: number, model: string, t: Tokens) {
   if (!(t.input + t.output + t.cacheRead + t.cacheWrite)) return;
   const hour = at - (at % HOUR);
   const key = `${hour}\0${model}`;
@@ -38,6 +40,15 @@ function add(hours: Hours, at: number, model: string, t: Tokens) {
   sum.cacheRead += t.cacheRead;
   sum.cacheWrite += t.cacheWrite;
   hours.set(key, sum);
+}
+
+/** Adds hourly counts to this node's own `token_usage` rows. */
+export function addTokenUsage(s: Store, provider: string, rows: Iterable<HourTokens>) {
+  for (const h of rows)
+    s.db.run(
+      "insert into token_usage values (?,?,?,?,?,?,?) on conflict(hour, provider, model) do update set input=input+excluded.input, output=output+excluded.output, cache_read=cache_read+excluded.cache_read, cache_write=cache_write+excluded.cache_write",
+      [h.hour, provider, h.model, h.input, h.output, h.cacheRead, h.cacheWrite],
+    );
 }
 
 /** One session log's usage from before `before`. The parsers are tokenmaxxing's, shared through llm-usage-extraction;
@@ -53,7 +64,7 @@ async function logFile(provider: "claude" | "codex", path: string, before: numbe
       if (seen.has(key)) continue;
       seen.add(key);
     }
-    add(hours, e.timestamp, e.model, {
+    addHour(hours, e.timestamp, e.model, {
       input: e.inputTokens,
       output: e.outputTokens,
       cacheRead: e.cacheReadTokens,
@@ -88,11 +99,7 @@ export async function backfillTokens(
       }
     }
     s.transaction(() => {
-      for (const h of hours.values())
-        s.db.run(
-          "insert into token_usage values (?,?,?,?,?,?,?) on conflict(hour, provider, model) do update set input=input+excluded.input, output=output+excluded.output, cache_read=cache_read+excluded.cache_read, cache_write=cache_write+excluded.cache_write",
-          [h.hour, provider, h.model, h.input, h.output, h.cacheRead, h.cacheWrite],
-        );
+      addTokenUsage(s, provider, hours.values());
       s.setLocal(key, String(before));
       // Clearing the marker makes publishTokens send the backfilled hours.
       s.setLocal("tokens:published", undefined);
@@ -131,7 +138,7 @@ export async function collectAntigravity(s: Store, dirs = LOG_DIRS.antigravity) 
       const hours: Hours = new Map();
       for (const e of read.events)
         if (e.messageType !== "user")
-          add(hours, e.timestamp, e.model, {
+          addHour(hours, e.timestamp, e.model, {
             input: e.inputTokens,
             output: e.outputTokens,
             cacheRead: e.cacheReadTokens,
