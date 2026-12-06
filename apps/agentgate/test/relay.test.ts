@@ -973,13 +973,14 @@ test("API: pairing methods, single-field join, and loopback-only secrets", async
   expect((await call(handlerB, "/api/ops/join", { command: paired.command })).status).toBe(200);
   expect(b.get("account", "acc")).toBeDefined();
   expect((await call(handlerA, "/api/ops/relay%20rotate", {}, "tailnet")).status).toBe(403);
-  // A Tailscale join URL is an origin: it cannot be aimed at this daemon's own routes.
+  // A Tailscale join URL is an origin: it cannot be aimed at this daemon's own routes. Port 1 is closed, so a
+  // regression fails to connect instead of reaching a live daemon.
   for (const url of [
-    "http://127.0.0.1:7878/api/relay/rotate?x=",
-    "http://127.0.0.1:7878/api/relay/rotate#",
-    "http://127.0.0.1:7878/api",
+    "http://127.0.0.1:1/api/relay/rotate?x=",
+    "http://127.0.0.1:1/api/relay/rotate#",
+    "http://127.0.0.1:1/api",
   ])
-    await expect(join(a, url, "amber-anchor-apple-arrow-basil-beacon-birch", "http://127.0.0.1:7879")).rejects.toThrow(
+    await expect(join(a, url, "amber-anchor-apple-arrow-basil-beacon-birch", "http://127.0.0.1:2")).rejects.toThrow(
       "origin",
     );
   await sync(a);
