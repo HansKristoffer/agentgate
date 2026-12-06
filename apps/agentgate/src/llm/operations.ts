@@ -8,7 +8,7 @@ import { setAccount } from "../operations.ts";
 import { resetCooldown } from "./policy.ts";
 import { proxy } from "./pool.ts";
 import { modelErrors, modelSnapshots } from "./routing.ts";
-import type { Quotas } from "./quota.ts";
+import { coalesce, unchanged, type Quotas } from "./quota.ts";
 import type { Provider, ProviderName } from "./provider.ts";
 import { streamObserver } from "./telemetry.ts";
 
@@ -23,9 +23,7 @@ export class ProxyOperations {
   ) {}
 
   discover(id: string, signal: AbortSignal): Promise<string[]> {
-    const existing = this.discovery.get(id);
-    if (existing) return raceAbort(existing, signal);
-    const task = (async () => {
+    return coalesce(this.discovery, id, signal, async () => {
       const a = this.s.get("account", id);
       if (!a) throw new Error("Account does not exist");
       const adapter = this.providers[a.provider];
@@ -36,25 +34,16 @@ export class ProxyOperations {
         const models = getUniqueValues(await adapter.discoverModels(token, combined));
         combined.throwIfAborted();
         const snapshot = modelSnapshotSchema.parse({ at: this.s.now(), models });
-        if (this.s.closed || !this.s.get("account", id) || revision(this.s, "credential", id) !== before)
-          throw new Error("Account changed during discovery");
+        if (!unchanged(this.s, id, before)) throw new Error("Account changed during discovery");
         modelSnapshots.set(this.s, id, snapshot);
         modelErrors.set(this.s, id, undefined);
         return snapshot.models;
       } catch (error) {
-        if (
-          !this.s.closed &&
-          !signal.aborted &&
-          this.s.get("account", id) &&
-          revision(this.s, "credential", id) === before
-        )
+        if (!signal.aborted && unchanged(this.s, id, before))
           modelErrors.set(this.s, id, "Model discovery failed; previous results retained");
         throw error;
       }
-    })();
-    this.discovery.set(id, task);
-    void task.finally(() => this.discovery.delete(id)).catch(() => {});
-    return task;
+    });
   }
 
   async verify(
@@ -121,7 +110,7 @@ export class ProxyOperations {
           }, "Inference probe reached the requested account");
       }
     }
-    if (this.s.closed || !this.s.get("account", id) || revision(this.s, "credential", id) !== credentialRevision)
+    if (!unchanged(this.s, id, credentialRevision))
       for (const key of typedKeys(checks))
         checks[key] = { status: "obsolete", message: "Account changed; verify again" };
     return { accountId: id, at: this.s.now(), node: this.s.nodeId, checks };

@@ -1,12 +1,12 @@
 import { afterEach, expect, jest, test } from "bun:test";
-import { accountPatchSchema, aliasesSchema, settingsPatchSchema } from "@agentgate/protocol";
+import { accountPatchSchema, aliasesSchema, matchesQuotaWindow, settingsPatchSchema } from "@agentgate/protocol";
 import { patchSettings, revision } from "../src/configuration.ts";
 import { Credentials } from "../src/credentials.ts";
 import { saveAccount } from "../src/operations.ts";
 import { deleteAccount } from "../src/ops/accounts.ts";
 import { Store, exportBackup, importBackup } from "../src/store.ts";
 import { cool, cooldowns, resetCooldown } from "../src/llm/policy.ts";
-import { Quotas, exhausted, matchesWindow, recordUsage } from "../src/llm/quota.ts";
+import { Quotas, exhausted, recordUsage } from "../src/llm/quota.ts";
 import {
   beginRoute,
   continuationAccount,
@@ -126,7 +126,9 @@ test("family quotas use identifier boundaries and reset availability keeps the o
   now += 5001;
   expect(exhausted(s.get("usage", "a"), "claude-opus-4", now)).toBe(false);
   expect(s.get("usage", "a")!.windows[0]!.usedPct).toBe(100);
-  expect(matchesWindow({ name: "specific", usedPct: 50, scope: { kind: "model", model: "Opus" } }, "opus")).toBe(false);
+  expect(matchesQuotaWindow({ name: "specific", usedPct: 50, scope: { kind: "model", model: "Opus" } }, "opus")).toBe(
+    false,
+  );
 });
 
 test("late observations cannot clear active exhaustion and reset timing combines blockers", () => {

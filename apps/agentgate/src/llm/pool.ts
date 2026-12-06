@@ -1,4 +1,10 @@
-import { isModelReason, type AccountState, type AccountStatus, type Failure } from "@agentgate/protocol";
+import {
+  isModelReason,
+  normalizeQuotaWindow,
+  type AccountState,
+  type AccountStatus,
+  type Failure,
+} from "@agentgate/protocol";
 import { clamp, isRecord, raceAbort, safeJsonParse, startTimer, typedSwitch, typedSwitchGroup } from "hanzio";
 import { z } from "zod";
 import { type Credentials, NeedsLogin, refreshFailure } from "../credentials.ts";
@@ -9,7 +15,7 @@ import { sent, type Account, type Credential, type Data, type Store } from "../s
 import { Budget, cool, cooldowns, retryAfterMs } from "./policy.ts";
 import { PLACEHOLDER_TOKEN } from "../setup.ts";
 import { classify, type Provider, type ProviderName } from "./provider.ts";
-import { exhausted, recordUsage, normalizedWindow, quotaHealth, QUOTA_STALE, relevant } from "./quota.ts";
+import { exhausted, recordUsage, quotaHealth, QUOTA_STALE, relevant } from "./quota.ts";
 import {
   activeAccount,
   beginRoute,
@@ -24,7 +30,6 @@ import {
   route,
 } from "./routing.ts";
 import { Telemetry, bestEffort, streamObserver } from "./telemetry.ts";
-export { recordUsage } from "./quota.ts";
 
 /** Rate-limit waits up to this long retry the same account; longer ones move to the next account. */
 const SHORT_RATE_WAIT = 5000;
@@ -361,7 +366,7 @@ export async function proxy(
         }
         if (failure === "quota") {
           const windows = observed?.windows.filter((w) => w.usedPct >= 100) ?? [];
-          const global = windows.filter((w) => normalizedWindow(w).scope?.kind === "account");
+          const global = windows.filter((w) => normalizeQuotaWindow(w).scope?.kind === "account");
           const until = global.length
             ? Math.max(...global.map((w) => w.resetsAt ?? s.now() + Math.max(1000, retryAfterMs(res.headers))))
             : !windows.length
@@ -454,7 +459,7 @@ export function accountStatus(s: Store, account: Account): AccountStatus & { sta
     state,
     account: sent<Data<"account">>(account),
     windows: (u?.windows ?? []).map((w) => ({
-      ...normalizedWindow(w),
+      ...normalizeQuotaWindow(w),
       inferredReset: w.inferredReset || !!(w.resetsAt && w.resetsAt <= now),
     })),
     exhausted: isExhausted,
