@@ -7,17 +7,14 @@ import packageInfo from "../../../../package.json";
 import { filesErrors } from "../checkout-files.ts";
 import { localClaudeLogin } from "../claude-local.ts";
 import { patchSettings, revision } from "../configuration.ts";
-import { refreshFailure } from "../credentials.ts";
 import type { Ctx, Env } from "../daemon.ts";
 import { jsonInput as json } from "../http.ts";
 import { lag } from "../lag.ts";
 import { accountStatus, unknownQuota } from "../llm/pool.ts";
 import { providerCapabilities, providerLogins, providers } from "../llm/providers.ts";
 import { listLogins } from "../logins.ts";
-import { serverHealth } from "../mcp/gateway.ts";
-import { usesGcloud } from "../mcp/google.ts";
 import { shellVarsStatus } from "../shell-vars.ts";
-import { readableEndpoint } from "../mcp/templates.ts";
+import { serverStatus } from "../ops/servers.ts";
 import { relayStatus, via } from "../relay.ts";
 import { agentsMdPath } from "../skill-links.ts";
 import { skillRepoSummaries, skillSummaries } from "../skills.ts";
@@ -102,24 +99,7 @@ export function system(ctx: Ctx) {
       accounts: s.list("account").map((a) => accountStatus(s, a)),
       localClaudeLogin: claudeLogin,
       detected: detectedLogins(s, !!claudeLogin),
-      servers: s.list("mcp").map((i) => {
-        const health = serverHealth(s, i.id);
-        const cred = s.get("mcpCredential", i.id);
-        return {
-          id: i.id,
-          label: i.label,
-          template: i.template,
-          transport: i.transport,
-          mode: i.mode,
-          endpoint: readableEndpoint(i.url),
-          loggedIn: !!cred?.tokens,
-          needsLogin: !!cred?.needsLogin || !!health?.needsLogin,
-          gcloud: usesGcloud(i) || undefined,
-          available: health?.ok,
-          checkedAt: health?.at,
-          refreshError: refreshFailure(s, "mcpCredential", i.id) ? "Token refresh failed" : undefined,
-        };
-      }),
+      servers: s.list("mcp").map((i) => serverStatus(s, i)),
       projects: s.list("project").map((p) => shownProject(ctx, p)),
       skills: skillSummaries(s),
       skillConflicts: ctx.skills.conflicts(),

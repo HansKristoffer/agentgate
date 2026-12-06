@@ -8,8 +8,8 @@ import { skills } from "./api/skills.ts";
 import { system } from "./api/system.ts";
 import { t3 } from "./api/t3.ts";
 import type { Ctx, Env } from "./daemon.ts";
-import { serverTools } from "./mcp/gateway.ts";
 import { finishLogin } from "./mcp/oauth.ts";
+import { toolList } from "./ops/servers.ts";
 
 /** JSON control plane, one sub-app per family in api/. Provider/MCP credentials never appear in its status response. */
 export function management(ctx: Ctx) {
@@ -32,10 +32,10 @@ export function oauthCallback(ctx: Ctx) {
     if (error || !code || !state) return c.text("Login failed. Return to Agentgate and start again.", 400);
     try {
       const inst = ctx.s.get("mcp", await finishLogin(ctx.s, state, code, iss));
-      // Connect once signed in, so the server shows as available without a test; in the background, so this page
-      // answers at once, and tracked, so the daemon stops after it.
+      // Connect once signed in, so the server shows as available without a test, over the connection sessions will
+      // use; in the background, so this page answers at once, and tracked, so the daemon stops after it.
       if (inst) {
-        const check = serverTools(ctx.s, inst).then(
+        const check = toolList(ctx, inst).then(
           () => {},
           () => {},
         );

@@ -323,6 +323,7 @@ export interface SkillSearchResult {
   skill: string;
   installs: number;
 }
+/** A one-click server (`GET /api/presets`): a hosted MCP URL, or a local command. */
 export interface Preset {
   id: string;
   label: string;
@@ -330,7 +331,7 @@ export interface Preset {
   command?: string;
   args?: string[];
   note?: string;
-  /** A heading the app lists the preset under. */
+  /** A heading the app lists the preset under, e.g. a vendor with several servers. */
   group?: string;
 }
 const sharedLoginSchema = z.object({

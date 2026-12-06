@@ -1,8 +1,7 @@
 import { isTruthy } from "hanzio";
-import { serverHealth } from "../mcp/gateway.ts";
 import { startLogin } from "../mcp/oauth.ts";
-import { presets, readableEndpoint } from "../mcp/templates.ts";
-import { tuningNotes } from "../ops/servers.ts";
+import { presets } from "../mcp/templates.ts";
+import { serverStatus, tuningNotes } from "../ops/servers.ts";
 import { LOCAL_URL, store } from "../store.ts";
 import { cliCommand, die, initialized } from "./common.ts";
 
@@ -31,19 +30,17 @@ export const commands = [
 
       if (sub === "ls") {
         for (const server of s.list("mcp")) {
-          const health = serverHealth(s, server.id);
-          const state = !health
-            ? ""
-            : health.ok
+          const shown = serverStatus(s, server);
+          const state = shown.needsLogin
+            ? "  NEEDS LOGIN"
+            : shown.available
               ? "  available"
-              : health.needsLogin
-                ? "  NEEDS LOGIN"
-                : "  UNREACHABLE";
-          const endpoint = server.url
-            ? readableEndpoint(server.url)
-            : [server.command, ...(server.args ?? [])].join(" ");
+              : shown.available === false
+                ? "  UNREACHABLE"
+                : "";
+          const endpoint = server.url ? shown.endpoint : [server.command, ...(server.args ?? [])].join(" ");
           const label = server.label ? `${server.label}  ` : "";
-          const loggedIn = s.get("mcpCredential", server.id)?.tokens ? "  logged in" : "";
+          const loggedIn = shown.loggedIn ? "  logged in" : "";
           console.log(
             `${server.id.padEnd(20)} ${label}${endpoint.padEnd(48)} ${server.mode}${loggedIn}${state}${tuningNotes(server)}`,
           );
