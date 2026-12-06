@@ -66,6 +66,16 @@ test("deleting an account that does not exist fails with the same message from t
   expect(fromApp).toEqual(fromCli);
 });
 
+test("deleting an account leaves no node-local state about it", async () => {
+  const { s, words } = daemon();
+  const keys = ["refreshError:credential:", "refused:credential:", "rotated:credential:", "models:", "modelError:"];
+  for (const key of [...keys, "quotaHealth:"]) s.setLocal(`${key}work`, "{}");
+  s.setLocal("active:claude", "work");
+
+  expect((await words("accounts", "rm", "work")).status).toBe(200);
+  expect(s.db.query("select key from local where key like '%work%' or key like 'active:%'").all()).toEqual([]);
+});
+
 test("a login from the terminal clears the running daemon's backoff for that account", async () => {
   const home = tmp();
   const id = "codex-abcd1234";

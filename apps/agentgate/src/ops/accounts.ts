@@ -6,11 +6,10 @@ import { cancelLocalClaudeLogin, finishLocalClaudeLogin, startLocalClaudeLogin }
 import { checkRevision, revision } from "../configuration.ts";
 import { pkce } from "../credentials.ts";
 import * as cursor from "../llm/cursor.ts";
-import { resetCooldown } from "../llm/policy.ts";
 import { recordUsage } from "../llm/quota.ts";
 import { providerLogins } from "../llm/providers.ts";
-import { resetRouting } from "../llm/routing.ts";
-import { setAccount } from "../operations.ts";
+import { activeAccount } from "../llm/routing.ts";
+import { forgetAccount, setAccount } from "../operations.ts";
 import type { Account, Store } from "../store.ts";
 import { asUserError, controlOp, parseWords, UserError } from "./registry.ts";
 import { expandHome } from "../files.ts";
@@ -181,11 +180,8 @@ export function deleteAccount(s: Store, id: string) {
     for (const kind of ["account", "credential", "usage"] as const) s.del(kind, id);
 
     s.del("refreshRequest", `credential:${id}`);
-    s.setLocal(`refreshError:credential:${id}`, undefined);
-    for (const key of ["models", "modelError", "quotaHealth"]) s.setLocal(`${key}:${id}`, undefined);
-    resetCooldown(s, id);
-    resetRouting(s, id);
-    if (provider && s.local(`active:${provider}`) === id) s.setLocal(`active:${provider}`, undefined);
+    forgetAccount(s, id, true);
+    if (provider && activeAccount.get(s, provider) === id) activeAccount.set(s, provider, undefined);
   });
 }
 
@@ -343,8 +339,7 @@ controlOp({
   input: z.object({ id }).strict(),
   needs: "daemon",
   run(input, { s }) {
-    resetCooldown(s, input.id);
-    resetRouting(s, input.id);
+    forgetAccount(s, input.id);
     return null;
   },
 });

@@ -71,8 +71,8 @@ export function recordUsage(
   s.put("usage", id, next);
 }
 
-const health = defineLocal("quotaHealth:", quotaHealthSchema, { topic: "status" });
-export const quotaHealth = (s: Store, id: string) => health.get(s, id) ?? {};
+export const quotaHealthState = defineLocal("quotaHealth:", quotaHealthSchema, { topic: "status" });
+export const quotaHealth = (s: Store, id: string) => quotaHealthState.get(s, id) ?? {};
 
 const flights = new WeakMap<Store, Map<string, Promise<boolean>>>();
 
@@ -126,11 +126,15 @@ export class Quotas {
       if (s.closed || !s.get("account", id) || revision(s, "credential", id) !== credentialRev) return false;
       if (!result) throw new Error("Provider returned no recognizable quota windows");
       if (revision(s, "usage", id) === usageRev) recordUsage(s, id, result, undefined, "poll");
-      health.set(s, id, { attemptedAt, succeededAt: s.now() });
+      quotaHealthState.set(s, id, { attemptedAt, succeededAt: s.now() });
       return true;
     } catch (error) {
       if (!s.closed && !signal.aborted && s.get("account", id) && revision(s, "credential", id) === credentialRev)
-        health.set(s, id, { ...prior, attemptedAt, error: "Usage refresh failed; last observation retained" });
+        quotaHealthState.set(s, id, {
+          ...prior,
+          attemptedAt,
+          error: "Usage refresh failed; last observation retained",
+        });
       throw error;
     }
   }

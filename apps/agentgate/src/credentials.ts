@@ -59,6 +59,18 @@ const failures = defineLocal(
   z.object({ at: z.number(), tokenHash: z.string(), error: z.string().optional() }),
   { topic: "status" },
 );
+/** Per `<kind>:<id>`: the hash of a refresh token its provider refused, never sent again. */
+const refusedTokens = defineLocal("refused:", z.string());
+
+/** Forgets this node's state about a credential whose login was replaced: its failed refresh and refused token. Once
+ * the credential is `gone`, also the refresh tokens it rotated away, which guard it against a peer's older copy. */
+export function forgetCredential(s: Store, kind: OwnedKind, id: string, gone = false) {
+  const key = `${kind}:${id}`;
+  failures.set(s, key, undefined);
+  refusedTokens.set(s, key, undefined);
+  if (gone) rotations.set(s, key, undefined);
+}
+
 /** This node's last failed refresh of a credential, while the credential still has the tokens it failed with. Once
  * newer tokens arrive (another machine refreshed, or a new login), the failure is no longer this credential's. */
 export function refreshFailure(s: Store, kind: OwnedKind, id: string) {
@@ -169,7 +181,7 @@ export function refreshOwned<K extends OwnedKind>(
       const original = c;
       try {
         // Refused once already: sending it again only tells the provider a revoked token is in use.
-        if (s.local(`refused:${key}`) === tokenHash(original)) throw new InvalidGrant("refresh token was refused");
+        if (refusedTokens.get(s, key) === tokenHash(original)) throw new InvalidGrant("refresh token was refused");
         const next = await refresh(original);
         return s.transaction(() => {
           const current = owned(s, kind, id);
@@ -189,7 +201,7 @@ export function refreshOwned<K extends OwnedKind>(
           const requested = s.get("refreshRequest", key);
           if (requested?.tokenHash === tokenHash(original)) s.del("refreshRequest", key);
           failures.set(s, key, undefined);
-          s.setLocal(`refused:${key}`, undefined);
+          refusedTokens.set(s, key, undefined);
           s.event(
             label(s, kind, id),
             id,
@@ -208,13 +220,13 @@ export function refreshOwned<K extends OwnedKind>(
         // one has been awake for two minutes without hearing from them.
         const refused = e instanceof InvalidGrant;
         if (refused && (synced || awakeFor(s) >= 2 * MIN)) {
-          s.setLocal(`refused:${key}`, undefined);
+          refusedTokens.set(s, key, undefined);
           save(s, kind, id, { ...current, needsLogin: true });
           s.event(label(s, kind, id), id, "invalid_grant; needs login");
           throw new NeedsLogin(id);
         }
-        const first = !refused || s.local(`refused:${key}`) !== tokenHash(original);
-        if (refused) s.setLocal(`refused:${key}`, tokenHash(original));
+        const first = !refused || refusedTokens.get(s, key) !== tokenHash(original);
+        if (refused) refusedTokens.set(s, key, tokenHash(original));
         failures.set(s, key, {
           at: s.now(),
           tokenHash: tokenHash(original),

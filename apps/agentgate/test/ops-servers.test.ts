@@ -97,6 +97,15 @@ test("the tools preview of a local command uses the connection sessions share in
   expect(await starts()).toBe(1);
 });
 
+test("removing a server leaves no node-local state about it", async () => {
+  const { ctx, control } = daemon();
+  for (const key of ["refreshError:mcpCredential:", "refused:mcpCredential:", "rotated:mcpCredential:", "mcpHealth:"])
+    ctx.s.setLocal(`${key}fs`, "{}");
+
+  expect((await control("mcp rm", { id: "fs" })).status).toBe(200);
+  expect(ctx.s.db.query("select key from local where key like '%fs%'").all()).toEqual([]);
+});
+
 test("removing a server that does not exist is refused with its name", async () => {
   const { control } = daemon();
 

@@ -11,7 +11,15 @@ import type { ControlOps } from "@agentgate/protocol/control";
 import { getUniqueValues } from "hanzio";
 import { z } from "zod";
 import type { Ctx } from "../daemon.ts";
-import { canonicalProject, definitionChars, listAllTools, needsLogin, serverTools } from "../mcp/gateway.ts";
+import { forgetCredential } from "../credentials.ts";
+import {
+  canonicalProject,
+  definitionChars,
+  listAllTools,
+  needsLogin,
+  recordHealth,
+  serverTools,
+} from "../mcp/gateway.ts";
 import { GCLOUD_SIGN_IN, loginCommand, usesGcloud } from "../mcp/google.ts";
 import { fromPreset, newInstance, parseHeaders, preset, validId } from "../mcp/templates.ts";
 import { saveProject } from "../operations.ts";
@@ -136,12 +144,18 @@ function tuneTool(s: Store, id: string, tool: string, change: NonNullable<McpIns
 const unmap = (s: Store, p: Project, id: string) =>
   s.put("project", p.id, { ...p, mcp: Object.fromEntries(Object.entries(p.mcp).filter(([, v]) => v !== id)) });
 
+/** Forgets this node's state about a server that is gone: its credential's and its last health check. */
+function forgetServer(s: Store, id: string) {
+  forgetCredential(s, "mcpCredential", id, true);
+  recordHealth(s, id, undefined);
+}
+
 export function deleteInstance(s: Store, id: string) {
   s.transaction(() => {
     s.del("mcp", id);
     s.del("mcpCredential", id);
     s.del("refreshRequest", `mcpCredential:${id}`);
-    s.setLocal(`refreshError:mcpCredential:${id}`, undefined);
+    forgetServer(s, id);
     for (const p of s.list("project")) {
       if (Object.values(p.mcp).includes(id)) unmap(s, p, id);
     }
@@ -204,6 +218,7 @@ export function renameInstance(s: Store, from: string, to: string) {
     s.del("mcp", from);
     s.del("mcpCredential", from);
     s.del("refreshRequest", `mcpCredential:${from}`);
+    forgetServer(s, from);
   });
 }
 
