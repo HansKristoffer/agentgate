@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
 import { type Credentials, InvalidGrant, pkce, type Tokens } from "../credentials.ts";
-import { fetchHeaders, readBody, sleep } from "../runtime.ts";
+import { fetchHeaders, sleep, readText, readJson, fetchJson as fetchJsonAt } from "../runtime.ts";
 import type { Store } from "../store.ts";
 import { fetchJson } from "./http.ts";
 import { jwtClaims, toTokens, upsertAccount, type Observation, type Provider } from "./provider.ts";
@@ -135,13 +135,14 @@ export const cursor: Provider = {
   classify429: () => "rate",
 
   async refresh(refreshToken) {
+    const deadline = AbortSignal.timeout(30_000);
     const res = await fetch(`${CURSOR.api}/oauth/token`, {
       method: "POST",
       headers: { "content-type": "application/json", accept: "application/json" },
       body: JSON.stringify({ grant_type: "refresh_token", client_id: CURSOR.clientId, refresh_token: refreshToken }),
-      signal: AbortSignal.timeout(30_000),
+      signal: deadline,
     });
-    const raw = new TextDecoder().decode(await readBody(res.body, 1024 * 1024, AbortSignal.timeout(30_000)));
+    const raw = await readText(res.body, 1024 * 1024, deadline);
     const body = safeJsonParse<{ access_token?: unknown; shouldLogout?: unknown }>(raw).data ?? {};
     if (body.shouldLogout === true) throw new InvalidGrant("Cursor ended this login");
     if (!res.ok || typeof body.access_token !== "string" || !body.access_token)
@@ -175,9 +176,7 @@ export async function finish(
       10000,
     );
     if (res.ok) {
-      const poll = pollResponse.parse(
-        JSON.parse(new TextDecoder().decode(await readBody(res.body, 64 * 1024, signal))),
-      );
+      const poll = pollResponse.parse(await readJson(res.body, 64 * 1024, signal));
       return save(s, toTokens(poll.accessToken, poll.refreshToken), label);
     }
     await res.body?.cancel();
@@ -320,22 +319,14 @@ async function usageHistory(accessToken: string, since: number, until: number, s
   let page = 1;
   // Pages are capped at 1000: a read that would need more is refused, not cut short.
   for (; page <= 1000; page++) {
-    const res = await fetchHeaders(
-      CURSOR.usageEvents,
-      {
-        method: "POST",
-        redirect: "error",
-        signal,
-        headers: { "content-type": "application/json", origin: "https://cursor.com", cookie },
-        body: JSON.stringify({ startDate: String(since), endDate: String(until), page, pageSize: CURSOR.usagePage }),
-      },
-      30_000,
-    );
-    if (!res.ok) {
-      await res.body?.cancel();
-      throw new Error(`Cursor usage history returned ${res.status}`);
-    }
-    const body = JSON.parse(new TextDecoder().decode(await readBody(res.body, 16 * 1024 * 1024, signal))) as {
+    const body = (await fetchJsonAt(CURSOR.usageEvents, (status) => `Cursor usage history returned ${status}`, {
+      method: "POST",
+      redirect: "error",
+      signal,
+      headers: { "content-type": "application/json", origin: "https://cursor.com", cookie },
+      body: JSON.stringify({ startDate: String(since), endDate: String(until), page, pageSize: CURSOR.usagePage }),
+      maxBytes: 16 * 1024 * 1024,
+    })) as {
       usageEventsDisplay?: unknown;
       totalUsageEventsCount?: unknown;
     };

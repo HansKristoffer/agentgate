@@ -13,7 +13,7 @@ import {
   type Keys,
 } from "./relay.ts";
 import { RelaySocket } from "./relay-socket.ts";
-import { fetchHeaders, readBody } from "./runtime.ts";
+import { fetchHeaders, readText } from "./runtime.ts";
 import type { Store } from "./store.ts";
 
 /**
@@ -109,6 +109,8 @@ export async function relayCall(
     init.body ?? new Uint8Array(),
   );
 
+  // One deadline for the headers and the body.
+  const deadline = AbortSignal.timeout(init.timeout);
   let res: Response;
   try {
     res = await fetchHeaders(
@@ -116,7 +118,7 @@ export async function relayCall(
       {
         method: "POST",
         redirect: "manual",
-        signal: AbortSignal.timeout(init.timeout),
+        signal: deadline,
         headers: { ...relayHeaders(g.keys.authToken, g.serviceKey), "content-type": "text/plain" },
         body: JSON.stringify({ v: 1, from: s.nodeId, id, ts, box }),
       },
@@ -125,9 +127,7 @@ export async function relayCall(
   } catch {
     throw new ChannelError("could not reach the relay");
   }
-  const text = new TextDecoder().decode(
-    await readBody(res.body, CHANNEL_LIMITS.bodyBytes + 64 * 1024, AbortSignal.timeout(init.timeout)),
-  );
+  const text = await readText(res.body, CHANNEL_LIMITS.bodyBytes + 64 * 1024, deadline);
   if (res.status !== 200) throw relayFailure(res.status, text, node);
 
   let reply;

@@ -4,7 +4,7 @@ import { join, resolve } from "node:path";
 import type { T3NodeState, T3PairingLink } from "@agentgate/protocol";
 import { z } from "zod";
 import { defineLocal } from "../local-state.ts";
-import { fetchHeaders, readBody, runProcess } from "../runtime.ts";
+import { fetchHeaders, runProcess, readText } from "../runtime.ts";
 import type { Store } from "../store.ts";
 import type { SessionDriver } from "./session.ts";
 
@@ -156,7 +156,7 @@ export class T3 {
     }).catch(() => {
       throw new T3Error(`T3 Code on ${this.node} is not reachable at ${this.url}`);
     });
-    const text = new TextDecoder().decode(await readBody(res.body, 64 * 1024 * 1024, signal));
+    const text = await readText(res.body, 64 * 1024 * 1024, signal);
 
     if (res.status === 426 || text.includes("orchestration_protocol_incompatible")) {
       throw new T3Error(`T3 Code on ${this.node} uses a newer protocol; update agentgate`);
@@ -477,9 +477,10 @@ export const t3Local = defineLocal("t3:", z.string(), { topic: "threads" });
 export async function connectT3(s: Store, input: { url: string; token: string }, mintedBy?: string) {
   const url = loopback(input.url);
 
+  const deadline = AbortSignal.timeout(15_000);
   const res = await fetchHeaders(`${url}/oauth/token`, {
     method: "POST",
-    signal: AbortSignal.timeout(15_000),
+    signal: deadline,
     headers: { "content-type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams({
       grant_type: "urn:ietf:params:oauth:grant-type:token-exchange",
@@ -491,7 +492,7 @@ export async function connectT3(s: Store, input: { url: string; token: string },
   }).catch(() => {
     throw new T3Error(`T3 Code is not reachable at ${url}`);
   });
-  const text = new TextDecoder().decode(await readBody(res.body, 1024 * 1024, AbortSignal.timeout(15_000)));
+  const text = await readText(res.body, 1024 * 1024, deadline);
   if (res.status === 400 || res.status === 401)
     throw new T3Error(
       mintedBy

@@ -4,7 +4,7 @@ import { safeEqual } from "hanzio/crypto";
 import { z } from "zod";
 import { PEER_TOPICS, type Changes, type PeerTopic } from "./changes.ts";
 import { defineLocal } from "./local-state.ts";
-import { MAX_BODY, fetchHeaders, readBody, runProcess } from "./runtime.ts";
+import { MAX_BODY, fetchHeaders, readBody, runProcess, readJson, fetchJson } from "./runtime.ts";
 import { isRetired, parseEnvelope, PORT, type Rec, type Store } from "./store.ts";
 
 export const PULL_INTERVAL = 15_000;
@@ -83,19 +83,13 @@ export async function join(s: Store, url: string, code: string, selfUrl: string)
   url = trimTrailingSlash(url);
   peerUrl.parse(url);
   peerUrl.parse(selfUrl);
-  const res = await fetchHeaders(`${url}/peer/join`, {
+  const response = await fetchJson(`${url}/peer/join`, (status) => `join failed: ${status}`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ code, node: s.nodeId, url: selfUrl, protocol: SYNC_PROTOCOL }),
-    signal: AbortSignal.timeout(10_000),
+    timeoutMs: 10_000,
+    maxBytes: 1024 * 1024,
   });
-  if (!res.ok) {
-    await res.body?.cancel();
-    throw new Error(`join failed: ${res.status}`);
-  }
-  const response = JSON.parse(
-    new TextDecoder().decode(await readBody(res.body, 1024 * 1024, AbortSignal.timeout(10_000))),
-  );
   const { node, token } = z
     .object({ node: z.string().min(1), token: z.string().min(32), protocol: z.literal(SYNC_PROTOCOL) })
     .parse(response);
@@ -179,16 +173,12 @@ async function doPull(s: Store, requested: Peer): Promise<number> {
   for (let page = 0; page < 16; page++) {
     const p = peers(s).find((peer) => peer.node === requested.node);
     if (!p || p.token !== requested.token || p.url !== requested.url) return total;
-    const res = await fetchHeaders(`${p.url}/peer/changes?since=${p.cursor}`, {
-      headers: { authorization: `Bearer ${p.token}` },
-      signal,
-    });
-    if (!res.ok) {
-      await res.body?.cancel();
-      throw new Error(`pull ${p.node}: ${res.status}`);
-    }
     const body = batchSchema.parse(
-      JSON.parse(new TextDecoder().decode(await readBody(res.body, 16 * 1024 * 1024, signal))),
+      await fetchJson(`${p.url}/peer/changes?since=${p.cursor}`, (status) => `pull ${p.node}: ${status}`, {
+        headers: { authorization: `Bearer ${p.token}` },
+        signal,
+        maxBytes: 16 * 1024 * 1024,
+      }),
     );
     // Only the envelope here: `merge` parses a record's data once it knows the record wins. A kind the factory wrote
     // (an older peer still sends them) keeps its place in the sequence but is never merged.
@@ -317,8 +307,7 @@ export function followPeers(
           await res.body?.cancel();
           throw new Error(`topics ${node}: ${res.status}`);
         }
-        const body = await readBody(res.body, 64 * 1024, deadline);
-        const next = topicsAnswer.parse(JSON.parse(new TextDecoder().decode(body)));
+        const next = topicsAnswer.parse(await readJson(res.body, 64 * 1024, deadline));
         if (last) {
           for (const topic of PEER_TOPICS) {
             if (next.versions[topic] !== last.versions[topic]) onMove(node, topic);

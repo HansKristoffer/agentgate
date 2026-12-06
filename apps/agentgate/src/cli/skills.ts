@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { controlOps, shownError } from "../ops/index.ts";
 import { previewLines, sourceFrom } from "../ops/skills.ts";
-import { LOCAL_URL, store, type Store } from "../store.ts";
+import { store, type Store } from "../store.ts";
 import { die, initialized, management, noDaemon, showHelp, stringOption, type Run } from "./common.ts";
 
 /**
@@ -42,20 +42,11 @@ export const run: Run = async (_cmd, [sub, ...rest], opts) => {
     const projects = (opts.project as string[] | undefined) ?? [];
     if (projects.length > 1) die("skills prepare accepts one --project");
     const path = resolve((rest[0] ?? process.cwd()).replace(/^~(?=\/|$)/, homedir()));
-    const { fetchHeaders, readBody } = await import("../runtime.ts");
-    const signal = AbortSignal.timeout(30_000);
-    const response = await fetchHeaders(`${LOCAL_URL}/api/checkout`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ path, project: projects[0] }),
-      signal,
-    });
-    const result = JSON.parse(new TextDecoder().decode(await readBody(response.body, 1024 * 1024, signal))) as {
-      checkout?: string;
-      error?: string;
-      errors?: { path: string; message: string }[];
-    };
-    if (!response.ok) die(result.error ?? "Could not prepare checkout");
+    const result = await management<{ checkout?: string; errors?: { path: string; message: string }[] }>(
+      "/checkout",
+      "POST",
+      { path, project: projects[0] },
+    );
     if (!result.checkout) {
       die("No repository/project found. Supply --project owner/repo for a repository without an origin.");
     }

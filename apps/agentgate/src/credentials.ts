@@ -2,7 +2,7 @@ import { isHeldLogin, type HeldLoginId, type LoginRecord } from "@agentgate/prot
 import { z } from "zod";
 import { encodeBase64Url, randomToken, sha256 } from "hanzio/crypto";
 import type { ProviderName } from "./llm/provider.ts";
-import { readBody, sleep, Unavailable } from "./runtime.ts";
+import { sleep, Unavailable, readText } from "./runtime.ts";
 import { defineLocal } from "./local-state.ts";
 import { refreshHash, rotatedAway, rotations, type Credential, type Data, type Store, type Stored } from "./store.ts";
 import { awakeFor, lastSeen, listeningFor } from "./sync.ts";
@@ -310,6 +310,9 @@ const tokenResponse = z.object({
 
 /** POST a token request; maps OAuth errors that mean "this refresh token is dead" to InvalidGrant. */
 export async function tokenRequest(url: string, body: Record<string, string>, form = false) {
+  // One deadline for the headers and the body. A stall throws TimeoutError, never Unavailable: refresh bookkeeping
+  // (refreshCredential) tells the two apart.
+  const deadline = AbortSignal.timeout(30_000);
   const res = await fetch(url, {
     method: "POST",
     headers: {
@@ -317,9 +320,9 @@ export async function tokenRequest(url: string, body: Record<string, string>, fo
       accept: "application/json",
     },
     body: form ? new URLSearchParams(body).toString() : JSON.stringify(body),
-    signal: AbortSignal.timeout(30_000),
+    signal: deadline,
   });
-  const text = new TextDecoder().decode(await readBody(res.body, 1024 * 1024, AbortSignal.timeout(30000)));
+  const text = await readText(res.body, 1024 * 1024, deadline);
   if (res.ok) return tokenResponse.parse(JSON.parse(text));
   // The wording providers use for a refresh token that can no longer be used.
   if (/invalid_grant|refresh_token_(reused|expired|invalidated)/.test(text)) {

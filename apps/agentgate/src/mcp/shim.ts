@@ -2,7 +2,7 @@ import { Client, StreamableHTTPClientTransport, type CallToolResult } from "@mod
 import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
 import { exponentialBackoff } from "hanzio";
 import { z } from "zod";
-import { fetchHeaders, readBody, runProcess } from "../runtime.ts";
+import { fetchHeaders, runProcess, readJson } from "../runtime.ts";
 import { LOCAL_URL, schemas, type McpInstance } from "../store.ts";
 import {
   SHIM_CLIENT_NAME,
@@ -96,9 +96,7 @@ export async function buildShim(
     const config = z
       .array(z.object({ alias: z.string(), instance: schemas.mcp }))
       .max(256)
-      .parse(
-        JSON.parse(new TextDecoder().decode(await readBody(res.body, 4 * 1024 * 1024, AbortSignal.timeout(5000)))),
-      );
+      .parse(await readJson(res.body, 4 * 1024 * 1024, AbortSignal.timeout(5000)));
     if (closed) return;
     const names = new Set(config.map((v) => v.alias));
     for (const alias of failed.keys()) if (!names.has(alias)) failed.delete(alias);

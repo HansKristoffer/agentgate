@@ -14,7 +14,7 @@ import { bytesToHex, encodeBase64Url, randomToken } from "hanzio/crypto";
 import { exponentialBackoff, isTruthy, trimTrailingSlash } from "hanzio";
 import { z } from "zod";
 import { defineLocal } from "./local-state.ts";
-import { fetchHeaders, readBody } from "./runtime.ts";
+import { fetchHeaders, readJson } from "./runtime.ts";
 import { isRetired, parseEnvelope, type Rec, type Store } from "./store.ts";
 import { lastSeen, noteSyncRound, peers, pullAll, SYNC_PROTOCOL } from "./sync.ts";
 
@@ -397,7 +397,7 @@ async function call(
   }
   let json: unknown;
   try {
-    json = JSON.parse(new TextDecoder().decode(await readBody(res.body, RELAY_LIMITS.messageBytes + 64 * 1024, both)));
+    json = await readJson(res.body, RELAY_LIMITS.messageBytes + 64 * 1024, both);
   } catch (e) {
     if (signal.aborted) throw e;
     throw new RelayError(`The relay returned an unreadable response (${res.status})`, res.status);

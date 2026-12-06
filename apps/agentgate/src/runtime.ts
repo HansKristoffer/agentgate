@@ -47,6 +47,45 @@ export async function readBody(
   }
 }
 
+/** A body as text, capped and read under `signal`. */
+export async function readText(body: ReadableStream<Uint8Array> | null, maxBytes: number, signal?: AbortSignal) {
+  return new TextDecoder().decode(await readBody(body, maxBytes, signal));
+}
+/** A body parsed as JSON, capped and read under `signal`. */
+export async function readJson(
+  body: ReadableStream<Uint8Array> | null,
+  maxBytes: number,
+  signal?: AbortSignal,
+): Promise<unknown> {
+  return JSON.parse(await readText(body, maxBytes, signal));
+}
+
+/**
+ * JSON from an endpoint that answers 2xx with it. `timeoutMs` covers the headers and the body together; without it the
+ * caller's `signal` bounds the whole call (several pages share one), and headers still get 30 s. The body is capped,
+ * and a refused response is cancelled unread and thrown as `refused(status)`, so its text (which may echo a token)
+ * never reaches an error. Network errors pass through unwrapped for the caller to word.
+ */
+export async function fetchJson(
+  url: string,
+  refused: (status: number) => string,
+  {
+    signal,
+    timeoutMs,
+    maxBytes = 256 * 1024,
+    ...init
+  }: Omit<RequestInit, "signal"> & { signal?: AbortSignal; timeoutMs?: number; maxBytes?: number } = {},
+): Promise<unknown> {
+  // One clock for the whole call, started before the request: fetchHeaders' own timer bounds the headers, this the body.
+  const deadline = timeoutMs === undefined ? signal : anySignal(signal, AbortSignal.timeout(timeoutMs));
+  const res = await fetchHeaders(url, { ...init, signal }, timeoutMs);
+  if (!res.ok) {
+    await res.body?.cancel();
+    throw new Error(refused(res.status));
+  }
+  return readJson(res.body, maxBytes, deadline);
+}
+
 /** Stop waiting for headers while allowing an established response stream to continue. */
 export async function fetchHeaders(
   url: string | URL | Request,

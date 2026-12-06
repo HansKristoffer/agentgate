@@ -3,7 +3,7 @@ import { createCache, startTimer } from "hanzio";
 import { join } from "node:path";
 import { z } from "zod";
 import type { HandoffJob, HandoffTiming } from "@agentgate/protocol";
-import { fetchHeaders, killGroup, readBody, serialTask } from "../runtime.ts";
+import { fetchHeaders, killGroup, serialTask, readText } from "../runtime.ts";
 import type { Store } from "../store.ts";
 import { peers } from "../sync.ts";
 import { relayInvite, via } from "../relay.ts";
@@ -130,6 +130,8 @@ export async function peerCall(
   const type = init.json !== undefined ? "application/json" : init.body ? "application/gzip" : undefined;
   const body = init.json !== undefined ? new TextEncoder().encode(JSON.stringify(init.json)) : init.body;
   const p = peers(s).find((peer) => peer.node === node);
+  // One deadline for the headers and the body. A relayed answer is already in memory.
+  const deadline = p ? AbortSignal.timeout(timeout) : undefined;
   let res: Response;
   if (p) {
     res = await fetchHeaders(
@@ -137,7 +139,7 @@ export async function peerCall(
       {
         method,
         body,
-        signal: AbortSignal.timeout(timeout),
+        signal: deadline,
         headers: { authorization: `Bearer ${p.token}`, ...(type && { "content-type": type }) },
       },
       timeout,
@@ -148,7 +150,7 @@ export async function peerCall(
     res = await relayCall(s, node, path, { method, body, type, timeout });
   } else throw new Error(`${node} is not paired with ${s.nodeId} over Tailscale or a relay`);
 
-  const text = new TextDecoder().decode(await readBody(res.body, 16 * 1024 * 1024, AbortSignal.timeout(timeout)));
+  const text = await readText(res.body, 16 * 1024 * 1024, deadline);
   let data: Record<string, unknown> = {};
   try {
     data = JSON.parse(text);

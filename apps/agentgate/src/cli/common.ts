@@ -1,4 +1,4 @@
-import { fetchHeaders, readBody } from "../runtime.ts";
+import { fetchHeaders, readJson } from "../runtime.ts";
 import { LOCAL_URL, type Store } from "../store.ts";
 
 /** What every command family in this folder shares with `cli.ts`. */
@@ -51,7 +51,7 @@ export async function management<T>(path: string, method = "GET", body?: unknown
     },
     DAEMON_TIMEOUT_MS,
   );
-  const result = JSON.parse(new TextDecoder().decode(await readBody(res.body, 2 * 1024 * 1024, signal)));
+  const result = (await readJson(res.body, 2 * 1024 * 1024, signal)) as T & { error?: string };
   if (!res.ok) throw new Error(result.error ?? "Daemon rejected the operation");
   return result;
 }

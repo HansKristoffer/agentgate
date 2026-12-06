@@ -22,7 +22,7 @@ import { homedir, tmpdir } from "node:os";
 import { basename, join, sep } from "node:path";
 import { z } from "zod";
 import { UserError } from "./ops/registry.ts";
-import { fetchHeaders, OutputTooLarge, readBody, runProcess } from "./runtime.ts";
+import { OutputTooLarge, runProcess, fetchJson } from "./runtime.ts";
 import type { Data } from "./store.ts";
 
 export const SKILLS_CLI_VERSION = "1.7.0";
@@ -305,14 +305,11 @@ export const fetchRepo: RepoFetcher = async (url, since, signal) => {
 };
 
 export async function searchSkills(query: string, signal?: AbortSignal): Promise<SkillSearchResult[]> {
-  const bounded = timeoutSignal(10_000, signal);
-  const res = await fetchHeaders(`https://skills.sh/api/search?q=${encodeURIComponent(query)}&limit=30`, {
-    signal: bounded,
-  });
-  if (!res.ok) {
-    await res.body?.cancel();
-    throw new Error(`skills.sh search failed (${res.status})`);
-  }
+  const json = await fetchJson(
+    `https://skills.sh/api/search?q=${encodeURIComponent(query)}&limit=30`,
+    (status) => `skills.sh search failed (${status})`,
+    { signal, timeoutMs: 10_000, maxBytes: 1024 * 1024 },
+  );
   const body = z
     .object({
       skills: z
@@ -325,7 +322,7 @@ export async function searchSkills(query: string, signal?: AbortSignal): Promise
         )
         .max(100),
     })
-    .parse(JSON.parse(new TextDecoder().decode(await readBody(res.body, 1024 * 1024, bounded))));
+    .parse(json);
   return body.skills.map((s) => ({ source: s.source, skill: s.skillId, installs: s.installs }));
 }
 
