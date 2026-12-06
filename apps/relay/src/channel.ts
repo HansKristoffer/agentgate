@@ -1,6 +1,7 @@
 import { CHANNEL_LIMITS, MiB, channelResponseFrame, relayNode } from "@agentgate/protocol/relay";
 import { safeEqual } from "hanzio/crypto";
 import { readBounded } from "./body.ts";
+import { Forwarder, json } from "./forward.ts";
 import { Window } from "./group.ts";
 
 /**
@@ -28,39 +29,16 @@ interface ChannelDeps {
   limits: ChannelLimits;
   now?: () => number;
 }
-interface Pending {
-  socket: ChannelSocket;
-  resolve: (r: Response) => void;
-  timer: ReturnType<typeof setTimeout>;
-}
-
-const json = (status: number, body: unknown, headers: Record<string, string> = {}) =>
-  new Response(JSON.stringify(body), {
-    status,
-    headers: { "content-type": "application/json", "cache-control": "no-store", ...headers },
-  });
-
-/** Bytes per minute, like Window counts requests. */
-class Budget {
-  private start = 0;
-  private used = 0;
-  take(bytes: number, limit: number, now: number): number | undefined {
-    if (now - this.start >= 60_000) {
-      this.start = now;
-      this.used = 0;
-    }
-    if (this.used + bytes > limit) return Math.max(1, Math.ceil((this.start + 60_000 - now) / 1000));
-    this.used += bytes;
-    return undefined;
-  }
-}
-
 export class ChannelCore {
   private authHash?: string;
-  private pending = new Map<string, Pending>();
+  private calls = new Forwarder<ChannelSocket>(CHANNEL_LIMITS.timeoutMs, {
+    timeout: () => json(504, { error: "that machine did not answer in time", code: "timeout" }),
+    cancelled: () => json(499, { error: "caller closed the call" }),
+    offline: () => json(502, { error: "that machine disconnected", code: "offline" }),
+  });
   private requests = new Window();
   private failures = new Window();
-  private bytes = new Budget();
+  private bytes = new Window();
 
   constructor(private deps: ChannelDeps) {}
   private now() {
@@ -103,41 +81,16 @@ export class ChannelCore {
     if (!relayNode.safeParse(target).success) return json(400, { error: "invalid node", code: "shape" });
     const socket = this.socket(target);
     if (!socket) return json(503, { error: "that machine is not connected to the relay", code: "offline" });
-    const inFlight = [...this.pending.values()].filter((p) => p.socket === socket).length;
-    if (inFlight >= CHANNEL_LIMITS.inFlight)
+    if (this.calls.inFlight(socket) >= CHANNEL_LIMITS.inFlight)
       return json(503, { error: "too many calls in flight", code: "busy" }, { "retry-after": "1" });
 
     const bytes = await readBounded(req, CHANNEL_LIMITS.bodyBytes);
     if (!bytes) return json(413, { error: "call too large", code: "size" });
     const body = new TextDecoder().decode(bytes);
-    const budget = this.bytes.take(body.length, this.deps.limits.mibPerMinute * MiB, now);
+    const budget = this.bytes.hit(this.deps.limits.mibPerMinute * MiB, now, body.length);
     if (budget)
       return json(429, { error: "too much data for this group", code: "rate" }, { "retry-after": String(budget) });
-
-    const id = crypto.randomUUID();
-    const response = new Promise<Response>((resolve) => {
-      // Never replayed after a timeout or a dropped socket: the target may already have acted on it.
-      const timer = setTimeout(
-        () => this.settle(id, json(504, { error: "that machine did not answer in time", code: "timeout" })),
-        CHANNEL_LIMITS.timeoutMs,
-      );
-      this.pending.set(id, { socket, resolve, timer });
-    });
-    req.signal.addEventListener("abort", () => {
-      if (!this.pending.has(id)) return;
-      try {
-        socket.send(JSON.stringify({ t: "cancel", id }));
-      } catch {
-        // The socket is already gone; its close fails the call.
-      }
-      this.settle(id, json(499, { error: "caller closed the call" }));
-    });
-    try {
-      socket.send(JSON.stringify({ t: "req", id, body }));
-    } catch {
-      this.settle(id, json(502, { error: "that machine disconnected", code: "offline" }));
-    }
-    return response;
+    return this.calls.forward(req, socket, { body });
   }
 
   /** A frame from a node's socket. False when the socket must be closed. */
@@ -150,16 +103,15 @@ export class ChannelCore {
     } catch {
       return false;
     }
-    const p = this.pending.get(frame.id);
-    if (!p || p.socket !== socket) return true; // late, cancelled, or answered on another socket
-    if (this.bytes.take(frame.body.length, this.deps.limits.mibPerMinute * MiB, this.now())) {
-      this.settle(
+    if (!this.calls.awaits(frame.id, socket)) return true;
+    if (this.bytes.hit(this.deps.limits.mibPerMinute * MiB, this.now(), frame.body.length)) {
+      this.calls.settle(
         frame.id,
         json(429, { error: "too much data for this group", code: "rate" }, { "retry-after": "60" }),
       );
       return true;
     }
-    this.settle(
+    this.calls.settle(
       frame.id,
       new Response(frame.body, { status: 200, headers: { "content-type": "text/plain", "cache-control": "no-store" } }),
     );
@@ -167,16 +119,6 @@ export class ChannelCore {
   }
 
   closed(socket: ChannelSocket) {
-    for (const [id, p] of this.pending) {
-      if (p.socket === socket) this.settle(id, json(502, { error: "that machine disconnected", code: "offline" }));
-    }
-  }
-
-  private settle(id: string, res: Response) {
-    const p = this.pending.get(id);
-    if (!p) return;
-    clearTimeout(p.timer);
-    this.pending.delete(id);
-    p.resolve(res);
+    this.calls.fail(socket);
   }
 }
