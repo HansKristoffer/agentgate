@@ -660,10 +660,9 @@ test("the app's status schema keeps the relay and how each machine is reached", 
   expect(parsed.nodes.find((n) => n.id === "b")?.via).toEqual(["relay"]);
 });
 
-test("thread handoff routes: T3 connection state, cross-node listing, and connect only from this machine", async () => {
+test("thread handoff routes: cross-node listing, and connect only from this machine", async () => {
   const { s, call } = fixture();
   s.put("node", "test", { id: "test", alwaysOn: false });
-  expect(await (await call("/api/t3")).json()).toEqual({ connected: false });
   expect(
     (
       await call("/api/t3/connect", "POST", { url: "http://127.0.0.1:1", token: "x" }, "tailnet", {

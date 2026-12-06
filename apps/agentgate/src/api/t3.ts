@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import { z } from "zod";
 import type { Ctx, Env } from "../daemon.ts";
-import { connectInput, pairingLinkInput, t3State } from "../handoff/t3.ts";
+import { connectInput, pairingLinkInput } from "../handoff/t3.ts";
 import {
   allNodes,
   cancelHandoffOn,
@@ -17,9 +17,7 @@ import { inputAsync, local, required } from "./http.ts";
 /** T3 Code connections, threads and handoffs. Connecting takes a T3 pairing token, and a pairing link is a credential,
  * so both routes take local callers only. */
 export function t3(ctx: Ctx) {
-  const { s } = ctx;
   const app = new Hono<Env>();
-  app.get("/t3", (c) => c.json(t3State(s)));
   app.post("/t3/connect", async (c) => {
     local(c.env.listener);
     const node = c.req.query("node");

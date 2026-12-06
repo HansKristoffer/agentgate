@@ -32,20 +32,10 @@ async function shown<T>(fn: () => Promise<T>): Promise<T> {
   }
 }
 
-/** The registered control operations (ops/): a list for help, a typed call for the app, and the CLI's words. */
+/** The registered control operations (ops/): a typed call for the app, and the CLI's words. */
 export function ops(ctx: Ctx) {
   const { s } = ctx;
   const app = new Hono<Env>();
-  app.get("/ops", (c) =>
-    c.json(
-      [...controlOps.values()].map((op) => ({
-        name: op.name,
-        usage: op.terminal?.usage,
-        summary: op.summary,
-        needs: op.needs,
-      })),
-    ),
-  );
   app.post("/ops/:name", async (c) => {
     const op = controlOps.get(c.req.param("name"));
     if (!op) throw new HTTPException(404, { message: "No such operation" });
