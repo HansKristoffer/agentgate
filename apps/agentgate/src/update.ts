@@ -6,7 +6,7 @@ import { z } from "zod";
 import packageInfo from "../../../package.json";
 import { PeerError, peerCall } from "./handoff/jobs.ts";
 import { defineLocal } from "./local-state.ts";
-import { killGroup } from "./runtime.ts";
+import { runProcess } from "./runtime.ts";
 import { isServiceProcess, serviceRuns } from "./service.ts";
 import { routeHere, selfCommand } from "./setup.ts";
 import { CONFIG_DIR, liveOnly, type Store } from "./store.ts";
@@ -245,13 +245,7 @@ const globalPath = () =>
  * its own group, which goes at the deadline. A seam for tests. */
 export const pathCopyHost = {
   async install(command: string[]) {
-    const child = Bun.spawn(command, {
-      stdio: ["ignore", "ignore", "ignore"],
-      env: { ...process.env, PATH: globalPath() },
-      detached: true,
-    });
-    const timer = setTimeout(() => killGroup(child), 3 * 60_000);
-    return (await child.exited.finally(() => clearTimeout(timer))) === 0;
+    return (await runProcess(command, { env: { PATH: globalPath() }, detached: true, timeoutMs: 3 * 60_000 })).ok;
   },
 };
 

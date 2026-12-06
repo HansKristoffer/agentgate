@@ -1,9 +1,10 @@
-import { createHash } from "node:crypto";
 import { clamp, isRecord } from "hanzio";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
 import { join } from "node:path";
 import { tokenRequest, type Tokens } from "../credentials.ts";
+import { claudeJsonIn, keychainNames } from "../claude-local.ts";
+import { keychainPassword, runProcess } from "../runtime.ts";
 import type { Store } from "../store.ts";
 import { fetchJson } from "./http.ts";
 import { loginInTempDir, toTokens, upsertAccount, type Provider, type Window } from "./provider.ts";
@@ -233,17 +234,10 @@ async function enrich(s: Store, id: string) {
   });
 }
 
-/** Claude Code names its keychain item after a short hash of its config dir; the default dir uses the plain name. */
-const keychainNames = (dir: string) => [
-  `Claude Code-credentials-${createHash("sha256").update(dir).digest("hex").slice(0, 8)}`,
-  "Claude Code-credentials",
-];
-
 /** Who Claude Code itself is signed in as on this machine. Reads only ~/.claude.json, never the keychain or tokens. */
 export function detect(dir = join(homedir(), ".claude")): { email: string; plan?: string } | undefined {
-  const file = dir === join(homedir(), ".claude") ? join(homedir(), ".claude.json") : join(dir, ".claude.json");
   try {
-    const a = JSON.parse(readFileSync(file, "utf8")).oauthAccount;
+    const a = JSON.parse(readFileSync(claudeJsonIn(dir), "utf8")).oauthAccount;
     return typeof a?.emailAddress === "string"
       ? { email: a.emailAddress, plan: typeof a.organizationType === "string" ? a.organizationType : undefined }
       : undefined;
@@ -261,14 +255,11 @@ export async function importFrom(s: Store, dir: string, label?: string, cleanupK
   else if (process.platform === "darwin") {
     const isDefault = dir === join(homedir(), ".claude");
     for (const name of isDefault ? keychainNames(dir).slice(1) : keychainNames(dir).slice(0, 1)) {
-      const r = Bun.spawnSync(["security", "find-generic-password", "-a", userInfo().username, "-s", name, "-w"], {
-        timeout: 10000,
-      });
-      if (r.exitCode === 0) {
-        raw = r.stdout.toString().trim();
-        if (cleanupKeychain) cleanupName = name;
-        break;
-      }
+      // Up to 10 s: the Keychain may ask the user to allow the read.
+      raw = await keychainPassword(name, { account: userInfo().username, timeoutMs: 10_000 });
+      if (raw === undefined) continue;
+      if (cleanupKeychain) cleanupName = name;
+      break;
     }
   }
   const o = raw && JSON.parse(raw).claudeAiOauth;
@@ -287,8 +278,8 @@ export async function importFrom(s: Store, dir: string, label?: string, cleanupK
   const id = save(s, tokens, who, label);
   // The login came from a throwaway config dir, so its Keychain copy goes too.
   if (cleanupName)
-    Bun.spawnSync(["security", "delete-generic-password", "-a", userInfo().username, "-s", cleanupName], {
-      timeout: 10000,
+    await runProcess(["security", "delete-generic-password", "-a", userInfo().username, "-s", cleanupName], {
+      timeoutMs: 10_000,
     });
   if (!who.uuid) await enrich(s, id);
   return id;

@@ -24,7 +24,7 @@ import { worktrees } from "./handoff/code.ts";
 import { defineLocal } from "./local-state.ts";
 import { canonicalProject } from "./mcp/gateway.ts";
 import { CONFIG_DIR, DEV, nodesBelow, sqliteDetail, timerSync, type Store, type Stored } from "./store.ts";
-import { killGroup } from "./runtime.ts";
+import { runProcess } from "./runtime.ts";
 import { checkoutTrees, registeredCheckouts } from "./skill-links.ts";
 
 /** Checkout files (docs/internals/checkout-files.md): buncargo's per-machine file store of a repository's gitignored
@@ -44,9 +44,8 @@ const sha256 = (data: Uint8Array | string) => new Bun.CryptoHasher("sha256").upd
 const iso = (ms: number) => new Date(ms).toISOString();
 
 async function git(cwd: string, ...args: string[]) {
-  const child = Bun.spawn(["git", ...args], { cwd, stdout: "pipe", stderr: "ignore", stdin: "ignore" });
-  const [out, code] = await Promise.all([new Response(child.stdout).text(), child.exited]);
-  return code === 0 ? out.trim() : undefined;
+  const r = await runProcess(["git", ...args], { cwd, timeoutMs: 10_000 });
+  return r.ok ? r.out.trim() : undefined;
 }
 
 /** The store key of a remote URL: `host/path`, lowercase, without user, port or `.git`; undefined when it is not one. */
@@ -502,7 +501,8 @@ export class CheckoutFiles {
     this.closed = true;
     for (const t of this.timers) clearTimeout(t);
     this.watcher?.close();
-    for (const child of runningBuncargo) killGroup(child);
+    stopBuncargo.abort(new Error("the daemon is stopping"));
+    stopBuncargo = new AbortController();
   }
 }
 
@@ -527,29 +527,23 @@ function buncargoBin(cwd: string): string | undefined {
 /** A checkout that uses buncargo: `dev.config.ts` and buncargo installed. Buncargo then owns its checkout files. */
 const usesBuncargo = (cwd: string) => existsSync(join(cwd, "dev.config.ts")) && !!buncargoBin(cwd);
 
-const runningBuncargo = new Set<Bun.Subprocess>();
+/** Aborted by `CheckoutFiles.close`, which stops every buncargo still running, whoever started it. */
+let stopBuncargo = new AbortController();
 
 /** The checkout's buncargo, with the HOME whose store `root` is. Never reports output: it may hold values. It can start
  * children of its own, so it runs in its own process group, which `CheckoutFiles.close` stops. */
 async function buncargo(root: string, cwd: string, args: string[]): Promise<string> {
   const bin = buncargoBin(cwd);
   if (!bin) throw new Error("buncargo is not installed in this checkout");
-  const child = Bun.spawn(["bun", bin, ...args], {
+  const r = await runProcess(["bun", bin, ...args], {
     cwd,
-    stdin: "ignore",
-    stdout: "pipe",
-    stderr: "ignore",
     detached: true,
-    env: { ...process.env, HOME: dirname(dirname(root)) },
+    timeoutMs: 120_000,
+    signal: stopBuncargo.signal,
+    env: { HOME: dirname(dirname(root)) },
   });
-  runningBuncargo.add(child);
-  const timer = setTimeout(() => killGroup(child), 120_000);
-  const [out, code] = await Promise.all([new Response(child.stdout).text(), child.exited]).finally(() => {
-    clearTimeout(timer);
-    runningBuncargo.delete(child);
-  });
-  if (code !== 0) throw new Error(`buncargo ${args.slice(0, 2).join(" ")} failed (exit ${code})`);
-  return out;
+  if (!r.ok) throw new Error(`buncargo ${args.slice(0, 2).join(" ")} failed (exit ${r.code})`);
+  return r.out;
 }
 
 /** The store's files into a checkout: buncargo's pull where the checkout uses it, else each missing file (of `only`,

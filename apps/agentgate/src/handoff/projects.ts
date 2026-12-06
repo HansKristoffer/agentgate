@@ -47,7 +47,7 @@ async function t3Projects(t3: T3) {
 async function originOf(path: string) {
   if (!existsSync(path)) return "";
   const config = join(path, ".git", "config");
-  if (!existsSync(config)) return (await run(path, ["config", "--get", "remote.origin.url"])).out;
+  if (!existsSync(config)) return (await run(path, ["config", "--get", "remote.origin.url"])).out.trim();
   const url = readFileSync(config, "utf8").match(/\[remote "origin"\][^[]*?\burl\s*=\s*(.+)/)?.[1];
   return url?.trim() ?? "";
 }

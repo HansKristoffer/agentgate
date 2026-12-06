@@ -4,7 +4,7 @@ import { join, resolve } from "node:path";
 import type { T3NodeState, T3PairingLink } from "@agentgate/protocol";
 import { z } from "zod";
 import { defineLocal } from "../local-state.ts";
-import { fetchHeaders, readBody } from "../runtime.ts";
+import { fetchHeaders, readBody, runProcess } from "../runtime.ts";
 import type { Store } from "../store.ts";
 import type { SessionDriver } from "./session.ts";
 
@@ -410,7 +410,7 @@ async function pair(s: Store, options: PairOptions) {
     throw new T3Error(
       `T3 Code's t3 command is not installed on ${s.nodeId}; open T3 Code there once, or create a pairing link in its Settings → Connections`,
     );
-  const child = Bun.spawn(
+  const r = await runProcess(
     [
       bin,
       "pair",
@@ -423,23 +423,18 @@ async function pair(s: Store, options: PairOptions) {
     {
       // Run inside a T3 worktree, `t3 pair` looks for a server in the worktree's own `.t3` and finds none.
       cwd: homedir(),
-      stdin: "ignore",
-      stdout: "pipe",
-      stderr: "pipe",
-      timeout: 60_000,
+      timeoutMs: 60_000,
     },
   );
-  const [out, err, code] = await Promise.all([
-    new Response(child.stdout).text(),
-    new Response(child.stderr).text(),
-    child.exited,
-  ]);
+  const { out, err, code } = r;
   const line = (key: string) => out.match(new RegExp(`^${key}: (.+)$`, "m"))?.[1]?.trim();
   const url = line("Pairing URL");
   // stdout holds the token; only stderr may go into an error. The binary is named so that a `t3` that is not the
   // running server's shows: an older one prints its usage for a flag it does not know.
-  if (code !== 0 || !url) {
-    const why = err.trim().split("\n").at(-1)?.slice(0, 300) || (code ? `exit ${code}` : "it printed no pairing link");
+  if (!r.ok || !url) {
+    const why =
+      err.trim().split("\n").at(-1)?.slice(0, 300) ||
+      (r.timedOut ? "it did not finish in time" : code ? `exit ${code}` : "it printed no pairing link");
     throw new T3Error(`t3 pair failed on ${s.nodeId} (${bin}): ${why}`);
   }
   return {

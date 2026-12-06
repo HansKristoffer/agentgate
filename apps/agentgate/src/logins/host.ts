@@ -2,33 +2,10 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
-import { killGroup } from "../runtime.ts";
+import { keychainPassword, runProcess } from "../runtime.ts";
 import { liveOnly } from "../store.ts";
 
 /** The processes, files and services every login adapter reaches, and the seams tests replace. */
-
-/** What a `gh` run came to. `exit` and `err` let a caller tell why it failed; `err` is absent when gh printed none. */
-interface GhAnswer {
-  ok: boolean;
-  out: string;
-  exit?: number;
-  err?: string;
-}
-
-/**
- * A finished `gh` run as its callers see it: trimmed stdout, and of stderr only the first line. gh prints its reason
- * there (`gh: Not Found (HTTP 404)`, a dial error), never its arguments or environment; the line is still capped, and
- * anything shaped like a GitHub token or a URL's credentials is taken out, so it can go into an error message.
- */
-function ghAnswer(run: { exit: number; stdout: string; stderr: string }): GhAnswer {
-  const line = run.stderr.split("\n").find((l) => l.trim()) ?? "";
-  const err = line
-    .trim()
-    .replace(/\b(?:gh[a-z]_|github_pat_)\w+/g, "[redacted]")
-    .replace(/:\/\/[^/\s@]*@/g, "://")
-    .slice(0, 200);
-  return { ok: run.exit === 0, out: run.stdout.trim(), exit: run.exit, ...(err && { err }) };
-}
 
 export type CliOptions = {
   terminal?: boolean;
@@ -74,24 +51,13 @@ export const host = {
   home: homedir(),
   platform: process.platform as string,
   /** A macOS Keychain password, or undefined when there is none. */
-  async keychain(service: string, account: string) {
-    const child = Bun.spawn(["security", "find-generic-password", "-s", service, "-a", account, "-w"], {
-      stdout: "pipe",
-      stderr: "ignore",
-      timeout: 5_000,
-    });
-    const [text, exit] = await Promise.all([new Response(child.stdout).text(), child.exited]);
-    return exit === 0 ? text.trim() : undefined;
-  },
+  keychain: (service: string, account: string) => keychainPassword(service, { account, timeoutMs: 5_000 }),
   /** Saves a macOS Keychain password the way go-keyring does: `security -i` reads it from stdin, out of the process list. */
   async setKeychain(service: string, account: string, password: string) {
-    const child = Bun.spawn(["security", "-i"], {
-      stdin: new TextEncoder().encode(`add-generic-password -U -s ${service} -a ${account} -w ${password}\n`),
-      stdout: "ignore",
-      stderr: "ignore",
-      timeout: 5_000,
+    await runProcess(["security", "-i"], {
+      input: `add-generic-password -U -s ${service} -a ${account} -w ${password}\n`,
+      timeoutMs: 5_000,
     });
-    await child.exited;
   },
   /** Whether agy is installed, where its installer puts it or on the PATH. */
   hasAgy: () => !!Bun.which("agy") || existsSync(join(host.home, ".local", "bin", "agy")),
@@ -104,37 +70,28 @@ export const host = {
       .then((r) => (r.ok ? r.text() : undefined))
       .catch(() => undefined);
     if (!script) return false;
-    const child = Bun.spawn(["bash", "-s"], {
-      stdin: new TextEncoder().encode(script),
-      stdout: "ignore",
-      stderr: "ignore",
-      env: { ...process.env, HOME: host.home },
+    const run = await runProcess(["bash", "-s"], {
+      input: script,
+      env: { HOME: host.home },
       cwd: host.home,
       detached: true,
+      timeoutMs: 10 * 60_000,
     });
-    const timer = setTimeout(() => killGroup(child), 10 * 60_000);
-    const exit = await child.exited.finally(() => clearTimeout(timer));
-    return exit === 0;
+    return run.ok;
   },
   infisical: (args: string[], o?: CliOptions) => runCli("infisical", args, o),
   /** The Vercel CLI, which refreshes its own login when it runs. */
   vercel: (args: string[]) => runCli("vercel", args, { timeout: 60_000 }),
   gcloud: (args: string[], o?: CliOptions) => runCli("gcloud", args, o),
-  async gh(args: string[], stdin?: string): Promise<GhAnswer | undefined> {
+  /** gh with trimmed stdout. */
+  async gh(args: string[], stdin?: string): Promise<{ ok: boolean; out: string } | undefined> {
     if (!Bun.which("gh")) return undefined;
-    const child = Bun.spawn(["gh", ...args], {
-      stdin: stdin === undefined ? "ignore" : new TextEncoder().encode(stdin),
-      stdout: "pipe",
-      stderr: "pipe",
-      env: { ...process.env, GH_PROMPT_DISABLED: "1" },
-      timeout: 30_000,
+    const run = await runProcess(["gh", ...args], {
+      input: stdin,
+      env: { GH_PROMPT_DISABLED: "1" },
+      timeoutMs: 30_000,
     });
-    const [stdout, stderr, exit] = await Promise.all([
-      new Response(child.stdout).text(),
-      new Response(child.stderr).text(),
-      child.exited,
-    ]);
-    return ghAnswer({ exit, stdout, stderr });
+    return { ok: run.ok, out: run.out.trim() };
   },
   /**
    * Runs OpenCode's CLI with a private server (`--standalone`), so agentgate never starts or needs OpenCode's background
@@ -145,17 +102,8 @@ export const host = {
     const bin = Bun.which("opencode") ?? [join(host.home, ".opencode", "bin", "opencode")].find((f) => existsSync(f));
     if (!bin) return undefined;
     // The private server is OpenCode's own process, so its whole group goes at the deadline.
-    const child = Bun.spawn([bin, ...args, "--standalone"], {
-      stdin: stdin === undefined ? "ignore" : new TextEncoder().encode(stdin),
-      stdout: "pipe",
-      stderr: "ignore",
-      detached: true,
-    });
-    const timer = setTimeout(() => killGroup(child), 60_000);
-    const [out, exit] = await Promise.all([new Response(child.stdout).text(), child.exited]).finally(() =>
-      clearTimeout(timer),
-    );
-    return { ok: exit === 0, out: out.trim() };
+    const run = await runProcess([bin, ...args, "--standalone"], { input: stdin, detached: true, timeoutMs: 60_000 });
+    return { ok: run.ok, out: run.out.trim() };
   },
 };
 

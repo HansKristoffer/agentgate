@@ -8,7 +8,6 @@ import {
   type SkillSearchResult,
 } from "@agentgate/protocol";
 import { getErrorMessage, raceAbort, sumBy, timeoutSignal } from "hanzio";
-import { spawn } from "node:child_process";
 import {
   existsSync,
   lstatSync,
@@ -23,7 +22,7 @@ import { homedir, tmpdir } from "node:os";
 import { basename, join, sep } from "node:path";
 import { z } from "zod";
 import { UserError } from "./ops/registry.ts";
-import { fetchHeaders, readBody } from "./runtime.ts";
+import { fetchHeaders, OutputTooLarge, readBody, runProcess } from "./runtime.ts";
 import type { Data } from "./store.ts";
 
 export const SKILLS_CLI_VERSION = "1.7.0";
@@ -144,77 +143,24 @@ export function parseSkillOutput(out: string) {
   return parsed.data;
 }
 
-/** A detached process group lets cancellation reach npm's CLI and Git descendants too. */
-export function runSkillCommand(
-  argv: string[],
-  cwd: string,
-  signal: AbortSignal,
-  outputLimit = 1024 * 1024,
-): Promise<{ out: string; err: string; code: number | null }> {
-  signal.throwIfAborted();
-  return new Promise((resolve, reject) => {
-    const child = spawn(argv[0]!, argv.slice(1), {
+/** The skills CLI and git for skill repositories. A detached process group lets cancellation reach npm's CLI and git's
+ * children too. */
+async function runSkillCommand(argv: string[], cwd: string, signal: AbortSignal, timeoutMs: number) {
+  try {
+    return await runProcess(argv, {
       cwd,
-      detached: process.platform !== "win32",
-      stdio: ["ignore", "pipe", "pipe"],
-      env: { ...process.env, DISABLE_TELEMETRY: "1", GIT_TERMINAL_PROMPT: "0" },
+      signal,
+      timeoutMs,
+      detached: true,
+      maxOutput: 1024 * 1024,
+      env: { DISABLE_TELEMETRY: "1", GIT_TERMINAL_PROMPT: "0" },
     });
-    const out: Buffer[] = [];
-    const err: Buffer[] = [];
-    let outBytes = 0;
-    let errBytes = 0;
-    let stopped = false;
-    let reason: unknown;
-    let escalation: ReturnType<typeof setTimeout> | undefined;
-    let deadline: ReturnType<typeof setTimeout> | undefined;
-    const kill = (sig: "SIGTERM" | "SIGKILL") => {
-      try {
-        if (process.platform !== "win32" && child.pid) process.kill(-child.pid, sig);
-        else child.kill(sig);
-      } catch {
-        child.kill(sig);
-      }
-    };
-    const finish = (error?: unknown, code: number | null = null) => {
-      if (stopped) return;
-      stopped = true;
-      clearTimeout(escalation);
-      clearTimeout(deadline);
-      signal.removeEventListener("abort", abort);
-      child.stdout?.destroy();
-      child.stderr?.destroy();
-      if (error !== undefined) reject(error);
-      else resolve({ out: Buffer.concat(out).toString(), err: Buffer.concat(err).toString(), code });
-    };
-    const cancel = (error: unknown) => {
-      if (reason !== undefined || stopped) return;
-      reason = error;
-      kill("SIGTERM");
-      escalation = setTimeout(() => kill("SIGKILL"), 250);
-      deadline = setTimeout(() => {
-        kill("SIGKILL");
-        finish(reason);
-      }, 1000);
-    };
-    const abort = () => cancel(signal.reason ?? new Error("skill import cancelled"));
-    child.stdout?.on("data", (chunk: Buffer) => {
-      outBytes += chunk.length;
-      if (outBytes > outputLimit) cancel(new UserError("skills CLI output exceeds its limit"));
-      else out.push(chunk);
-    });
-    child.stderr?.on("data", (chunk: Buffer) => {
-      errBytes += chunk.length;
-      if (errBytes > outputLimit) cancel(new UserError("skills CLI diagnostics exceed their limit"));
-      else err.push(chunk);
-    });
-    child.on("error", (error) => finish(error));
-    child.on("close", (code) => {
-      if (reason !== undefined) kill("SIGKILL");
-      finish(reason, code);
-    });
-    signal.addEventListener("abort", abort, { once: true });
-    if (signal.aborted) abort();
-  });
+  } catch (e) {
+    if (!(e instanceof OutputTooLarge)) throw e;
+    throw new UserError(
+      e.stream === "stdout" ? "skills CLI output exceeds its limit" : "skills CLI diagnostics exceed their limit",
+    );
+  }
 }
 
 export async function fetchSkills(source: string, selector = "*", signal?: AbortSignal): Promise<FetchedSkill[]> {
@@ -226,7 +172,7 @@ export async function fetchSkills(source: string, selector = "*", signal?: Abort
   const dir = mkdtempSync(join(tmpdir(), "agentgate-skills-"));
   const bounded = timeoutSignal(100_000, signal);
   try {
-    const { out, err, code } = await runSkillCommand(
+    const { ok, out, err, code } = await runSkillCommand(
       [
         ...runner,
         `skills@${SKILLS_CLI_VERSION}`,
@@ -242,8 +188,9 @@ export async function fetchSkills(source: string, selector = "*", signal?: Abort
       ],
       dir,
       bounded,
+      100_000,
     );
-    if (code !== 0) throw new UserError(`skills add failed: ${plain(err) || plain(out) || `exit ${code}`}`);
+    if (!ok) throw new UserError(`skills add failed: ${plain(err) || plain(out) || `exit ${code}`}`);
     const rows = parseSkillOutput(out);
     const root = realpathSync(dir) + sep;
     return validateFetched(
@@ -330,8 +277,13 @@ export const fetchRepo: RepoFetcher = async (url, since, signal) => {
   const dir = mkdtempSync(join(tmpdir(), "agentgate-repo-"));
   const bounded = timeoutSignal(120_000, signal);
   const git = async (cwd: string, ...args: string[]) => {
-    const { out, err, code } = await runSkillCommand([bin, "-c", "credential.helper=", ...args], cwd, bounded);
-    if (code !== 0) {
+    const { ok, out, err, code } = await runSkillCommand(
+      [bin, "-c", "credential.helper=", ...args],
+      cwd,
+      bounded,
+      120_000,
+    );
+    if (!ok) {
       const message =
         args[0] === "ls-remote"
           ? `${url} was not found or is not public${err.trim() ? ` (${plain(err)})` : ""}`

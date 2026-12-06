@@ -1,8 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { join } from "node:path";
-import { tmpdir } from "node:os";
-import { SkillImports, runSkillCommand, parseSkillOutput, type FetchedSkill } from "../src/skill-import.ts";
+import { SkillImports, parseSkillOutput, type FetchedSkill } from "../src/skill-import.ts";
 
 const pack = (id = "x", text = "instructions"): FetchedSkill[] => [
   { id, description: id, files: [{ path: "SKILL.md", data: Buffer.from(text).toString("base64") }] },
@@ -116,36 +113,6 @@ test("the importer rejects excess concurrency and malformed packs", async () => 
   await a;
   imports.close();
   await imports.drain();
-});
-
-test("CLI output and cancellation deadlines terminate subprocess groups", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "agentgate-command-test-"));
-  try {
-    await expect(
-      runSkillCommand([process.execPath, "-e", "console.log('x'.repeat(10000))"], dir, AbortSignal.timeout(5000), 100),
-    ).rejects.toThrow(/limit/);
-    const started = Date.now();
-    await expect(
-      runSkillCommand([process.execPath, "-e", "setInterval(() => {}, 1000)"], dir, AbortSignal.timeout(50)),
-    ).rejects.toThrow();
-    expect(Date.now() - started).toBeLessThan(2000);
-    await expect(
-      runSkillCommand(
-        [
-          process.execPath,
-          "-e",
-          "import {spawn} from 'node:child_process'; spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {stdio:'inherit'}); process.exit(0)",
-        ],
-        dir,
-        AbortSignal.timeout(100),
-      ),
-    ).rejects.toThrow();
-    const good = await runSkillCommand([process.execPath, "-e", "console.log('[]')"], dir, AbortSignal.timeout(5000));
-    expect(good.code).toBe(0);
-    expect(JSON.parse(good.out)).toEqual([]);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
 });
 
 test("the pinned CLI JSON contract reports invalid and incompatible output clearly", () => {

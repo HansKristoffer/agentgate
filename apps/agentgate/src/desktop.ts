@@ -4,6 +4,7 @@ import { Database } from "bun:sqlite";
 import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
 import { join } from "node:path";
+import { claudeJsonIn } from "./claude-local.ts";
 import { atomicWrite } from "./files.ts";
 import { antigravityMcpEnabled, claudeStatus, CURSOR_MCP_FILE, mcpFileEnabled, PRIMARY_CLAUDE_DIR } from "./setup.ts";
 import { CONFIG_DIR, liveOnly, LOCAL_URL, type Store } from "./store.ts";
@@ -51,19 +52,13 @@ const appVersion = unlessChanged(
     return r.exitCode === 0 ? r.stdout.toString().trim() : undefined;
   },
 );
-// The files claudeStatus reads: ~/.claude.json sits beside ~/.claude, not in it (claudeJsonIn in setup.ts).
-const claudeCode = unlessChanged(
-  (dir) => [
-    join(dir, "settings.json"),
-    dir === PRIMARY_CLAUDE_DIR ? join(homedir(), ".claude.json") : join(dir, ".claude.json"),
-  ],
-  claudeStatus,
-);
+// The files claudeStatus reads.
+const claudeCode = unlessChanged((dir) => [join(dir, "settings.json"), claudeJsonIn(dir)], claudeStatus);
 
 /** Process control, replaced in tests. */
 export const host = {
   installed: () => process.platform === "darwin" && existsSync(DESKTOP.app),
-  running: () => Bun.spawnSync(["/usr/bin/pgrep", "-x", "Claude"]).exitCode === 0,
+  running: () => Bun.spawnSync(["/usr/bin/pgrep", "-x", "Claude"], { timeout: 5_000 }).exitCode === 0,
   async quit() {
     // Not spawnSync: AppleScript waits for Desktop's answer, up to two minutes when it asks about unsaved work, and the
     // daemon would stop serving meanwhile.

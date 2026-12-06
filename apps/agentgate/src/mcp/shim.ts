@@ -2,7 +2,7 @@ import { Client, StreamableHTTPClientTransport, type CallToolResult } from "@mod
 import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
 import { exponentialBackoff } from "hanzio";
 import { z } from "zod";
-import { fetchHeaders, readBody } from "../runtime.ts";
+import { fetchHeaders, readBody, runProcess } from "../runtime.ts";
 import { LOCAL_URL, schemas, type McpInstance } from "../store.ts";
 import {
   SHIM_CLIENT_NAME,
@@ -28,16 +28,12 @@ export const DAEMON_DOWN =
   "agentgate daemon is not running on this machine (run `agentgate service start`). Tools reconnect automatically when the daemon becomes available.";
 
 /** AGENTGATE_PROJECT, else the git origin as owner/repo, else only the `*` defaults apply. */
-function detectProject(cwd: string, env = process.env): string {
+async function detectProject(cwd: string, env = process.env): Promise<string> {
   if (env.AGENTGATE_PROJECT) return env.AGENTGATE_PROJECT;
   // Claude Desktop starts MCP servers with a reduced PATH.
   const git = Bun.which("git", { PATH: env.PATH ?? "" }) ?? (process.platform === "darwin" ? "/usr/bin/git" : "git");
-  try {
-    const r = Bun.spawnSync([git, "remote", "get-url", "origin"], { cwd, stderr: "ignore" });
-    return (r.exitCode === 0 && parseRemote(r.stdout.toString())) || "*";
-  } catch {
-    return "*";
-  }
+  const r = await runProcess([git, "remote", "get-url", "origin"], { cwd, timeoutMs: 5000 }).catch(() => undefined);
+  return (r?.ok && parseRemote(r.out)) || "*";
 }
 
 /** The shim: an MCP client toward the local daemon, an MCP server toward Claude Code, Codex, or Cursor. */
@@ -49,7 +45,7 @@ export async function buildShim(
 ) {
   // The handshake and session reads fail fast, so a hung daemon costs the session its tools, not its start.
   const handshake = options.handshakeMs ?? 5000;
-  const project = detectProject(cwd, env);
+  const project = await detectProject(cwd, env);
   const q = `project=${encodeURIComponent(project)}`;
   // Too late for this session's skills (agents read them before starting MCP servers), but it lets the
   // daemon link project skills into this repo's worktrees ahead of the next session.

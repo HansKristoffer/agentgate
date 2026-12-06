@@ -4,7 +4,7 @@ import { safeEqual } from "hanzio/crypto";
 import { z } from "zod";
 import { PEER_TOPICS, type Changes, type PeerTopic } from "./changes.ts";
 import { defineLocal } from "./local-state.ts";
-import { MAX_BODY, fetchHeaders, readBody } from "./runtime.ts";
+import { MAX_BODY, fetchHeaders, readBody, runProcess } from "./runtime.ts";
 import { isRetired, parseEnvelope, PORT, type Rec, type Store } from "./store.ts";
 
 export const PULL_INTERVAL = 15_000;
@@ -441,16 +441,9 @@ export function unpair(s: Store, node: string) {
 export async function tailscale(): Promise<{ ip: string; url: string } | undefined> {
   const bin = Bun.which("tailscale") ?? "/Applications/Tailscale.app/Contents/MacOS/Tailscale";
   try {
-    const child = Bun.spawn([bin, "status", "--json"], { stdout: "pipe", stderr: "ignore" });
-    const timeout = setTimeout(() => child.kill(), 5000);
-    let out;
-    try {
-      const text = await new Response(child.stdout).text();
-      if ((await child.exited) !== 0) return undefined;
-      out = JSON.parse(text);
-    } finally {
-      clearTimeout(timeout);
-    }
+    const r = await runProcess([bin, "status", "--json"], { timeoutMs: 5000 });
+    if (!r.ok) return undefined;
+    const out = JSON.parse(r.out);
     const ip = (out.Self?.TailscaleIPs as string[] | undefined)?.find((a) => a.includes("."));
     if (!ip) return undefined;
     const host = (out.Self?.DNSName as string | undefined)?.replace(/\.$/, "") || ip;

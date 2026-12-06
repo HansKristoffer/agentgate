@@ -162,6 +162,113 @@ export function killGroup(child: { pid: number; kill(signal?: number | NodeJS.Si
   }
 }
 
+/** A finished child process. `ok` is false after a deadline kill even when the process itself exited 0. */
+export interface ProcessResult {
+  ok: boolean;
+  code: number | null;
+  out: string;
+  err: string;
+  timedOut: boolean;
+}
+/** More output on one stream than `maxOutput` allows; the caller words it. */
+export class OutputTooLarge extends Error {
+  constructor(readonly stream: "stdout" | "stderr") {
+    super(`the command's ${stream} exceeds its limit`);
+  }
+}
+
+export interface ProcessOptions {
+  /** Every caller picks its own deadline: a Keychain read, a clone and an installer need very different ones. */
+  timeoutMs: number;
+  cwd?: string;
+  /** Merged over this process's environment. */
+  env?: Record<string, string>;
+  /** stdin; without it stdin is closed, never inherited. Secrets go here rather than in argv. */
+  input?: string | Uint8Array;
+  /** Aborting kills the process and rejects with the signal's reason. */
+  signal?: AbortSignal;
+  /** The most bytes each of stdout and stderr may hold; past it the process is killed and the run rejects with
+   * `OutputTooLarge`. No cap without it. */
+  maxOutput?: number;
+  /** Its own process group, so a deadline or abort also kills what it started (git's ssh, npm's children). Only for
+   * processes without the terminal: a detached child cannot read it and never sees the user's Ctrl-C. */
+  detached?: boolean;
+}
+
+/** Runs a command to completion and returns its raw output. The process must already be found: `Bun.spawn` throws for
+ * a missing one. This function's own errors never carry argv, input or output. */
+export async function runProcess(argv: string[], o: ProcessOptions): Promise<ProcessResult> {
+  o.signal?.throwIfAborted();
+  const child = Bun.spawn(argv, {
+    cwd: o.cwd,
+    env: o.env && { ...process.env, ...o.env },
+    stdin: typeof o.input === "string" ? new TextEncoder().encode(o.input) : (o.input ?? "ignore"),
+    stdout: "pipe",
+    stderr: "pipe",
+    detached: o.detached,
+  });
+  let failure: unknown;
+  let timedOut = false;
+  let grace: ReturnType<typeof setTimeout> | undefined;
+  let giveUp!: () => void;
+  const gaveUp = new Promise<undefined>((resolve) => (giveUp = () => resolve(undefined)));
+  const kill = () => {
+    if (grace) return;
+    if (o.detached) killGroup(child);
+    else child.kill("SIGKILL");
+    // A helper that left the group can hold the pipes open forever: stop waiting for them a second after the kill.
+    grace = setTimeout(giveUp, 1000);
+  };
+  const timer = setTimeout(() => {
+    timedOut = true;
+    kill();
+  }, o.timeoutMs);
+  const abort = () => {
+    failure ??= o.signal!.reason;
+    kill();
+  };
+  o.signal?.addEventListener("abort", abort, { once: true });
+  const readers = [child.stdout.getReader(), child.stderr.getReader()] as const;
+  const read = async (reader: (typeof readers)[number], stream: OutputTooLarge["stream"]) => {
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) return Buffer.concat(chunks).toString();
+      size += value.byteLength;
+      if (o.maxOutput !== undefined && size > o.maxOutput) {
+        failure ??= new OutputTooLarge(stream);
+        kill();
+        return "";
+      }
+      chunks.push(value);
+    }
+  };
+  try {
+    const finished = await Promise.race([
+      Promise.all([read(readers[0], "stdout"), read(readers[1], "stderr"), child.exited]),
+      gaveUp,
+    ]);
+    if (failure !== undefined) throw failure;
+    const [out, err, code] = finished ?? ["", "", null];
+    return { ok: code === 0 && !timedOut, code, out, err, timedOut };
+  } finally {
+    clearTimeout(timer);
+    clearTimeout(grace);
+    o.signal?.removeEventListener("abort", abort);
+    for (const reader of readers) void reader.cancel().catch(() => {});
+  }
+}
+
+/** A macOS Keychain password, trimmed, or undefined when there is none or `security` gives no answer in time. */
+export async function keychainPassword(service: string, o: { account?: string; timeoutMs: number }) {
+  const account = o.account === undefined ? [] : ["-a", o.account];
+  const r = await runProcess(["security", "find-generic-password", "-s", service, ...account, "-w"], {
+    timeoutMs: o.timeoutMs,
+  }).catch(() => undefined);
+  return r?.ok ? r.out.trim() : undefined;
+}
+
 export function serialTask(task: () => Promise<unknown>): () => Promise<void> {
   let running: Promise<void> | undefined;
   let again = false;

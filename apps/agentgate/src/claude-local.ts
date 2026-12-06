@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { localClaudeLoginSchema } from "@agentgate/protocol";
 import { z } from "zod";
 import { defineLocal } from "./local-state.ts";
-import { killGroup } from "./runtime.ts";
+import { keychainPassword, killGroup } from "./runtime.ts";
 import { DEV, liveOnly, type Store } from "./store.ts";
 
 const credentials = z.object({
@@ -15,18 +15,22 @@ const credentials = z.object({
   }),
 });
 
+/** Claude Code's `.claude.json` for a config dir: beside `~/.claude` for the primary dir, inside any other
+ * (`CLAUDE_CONFIG_DIR`). */
+export const claudeJsonIn = (dir: string, home = homedir()) =>
+  dir === join(home, ".claude") ? join(home, ".claude.json") : join(dir, ".claude.json");
+
+/** Claude Code's Keychain items for a config dir: suffixed with a short hash of the dir, then the plain name the
+ * primary dir uses. */
+export const keychainNames = (dir: string) => [
+  `Claude Code-credentials-${createHash("sha256").update(dir).digest("hex").slice(0, 8)}`,
+  "Claude Code-credentials",
+];
+
 /** Claude Code owns these files and Keychain entries. Read only; never refresh its tokens. */
 export const host = {
   home: homedir(),
-  async keychain(service: string) {
-    const child = Bun.spawn(["security", "find-generic-password", "-s", service, "-w"], {
-      stdout: "pipe",
-      stderr: "ignore",
-      timeout: 2_000,
-    });
-    const [text, exit] = await Promise.all([new Response(child.stdout).text(), child.exited]);
-    return exit === 0 ? text : undefined;
-  },
+  keychain: (service: string) => keychainPassword(service, { timeoutMs: 2_000 }),
   async signIn(signal: AbortSignal, onUrl: (url: string) => void, code: Promise<string>) {
     const bin = [join(host.home, ".local/bin/claude"), Bun.which("claude")].find((path) => path && existsSync(path));
     if (!bin) throw new Error("Claude Code is not installed");
@@ -93,7 +97,7 @@ export const host = {
 export async function readClaudeLogin(dir: string, now: number) {
   if (DEV && dir === join(homedir(), ".claude")) return undefined;
   const primary = dir === join(host.home, ".claude");
-  const configFile = primary ? join(host.home, ".claude.json") : join(dir, ".claude.json");
+  const configFile = claudeJsonIn(dir, host.home);
   let email: string | undefined;
   try {
     const config = JSON.parse(readFileSync(configFile, "utf8"));
@@ -106,11 +110,7 @@ export async function readClaudeLogin(dir: string, now: number) {
     const file = join(dir, ".credentials.json");
     let raw = existsSync(file) ? readFileSync(file, "utf8") : undefined;
     if (!raw && process.platform === "darwin") {
-      // Claude Code suffixes its Keychain item with a hash of the config folder.
-      const hash = createHash("sha256").update(dir).digest("hex").slice(0, 8);
-      raw =
-        (await host.keychain(`Claude Code-credentials-${hash}`)) ??
-        (primary ? await host.keychain("Claude Code-credentials") : undefined);
+      for (const name of keychainNames(dir).slice(0, primary ? 2 : 1)) raw ||= await host.keychain(name);
     }
 
     const oauth = raw ? credentials.safeParse(JSON.parse(raw)).data?.claudeAiOauth : undefined;

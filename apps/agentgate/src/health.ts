@@ -9,6 +9,7 @@ import os from "node:os";
 import { join } from "node:path";
 import { t3State } from "./handoff/t3.ts";
 import { lag } from "./lag.ts";
+import { runProcess } from "./runtime.ts";
 import type { Store } from "./store.ts";
 
 const GB = 1024 ** 3;
@@ -240,18 +241,8 @@ export function dockerDisk(text: string) {
 async function output(argv: string[], deadline: number) {
   const bin = Bun.which(argv[0]!);
   if (!bin) return "";
-  try {
-    const child = Bun.spawn([bin, ...argv.slice(1)], { stdout: "pipe", stderr: "ignore", stdin: "ignore" });
-    const timer = setTimeout(() => child.kill(), deadline);
-    try {
-      const text = await new Response(child.stdout).text();
-      return (await child.exited) === 0 ? text : "";
-    } finally {
-      clearTimeout(timer);
-    }
-  } catch {
-    return "";
-  }
+  const r = await runProcess([bin, ...argv.slice(1)], { timeoutMs: deadline }).catch(() => undefined);
+  return r?.ok ? r.out : "";
 }
 
 /** Whether something answers at a URL, within two seconds: any response counts. */

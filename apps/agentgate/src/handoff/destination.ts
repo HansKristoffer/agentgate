@@ -372,7 +372,7 @@ async function findProject(h: Handoffs, remoteUrl: string) {
 /** Whether the checkout at `dir` has `remoteUrl`'s repository as its origin. */
 async function sameRepo(dir: string, remoteUrl: string) {
   const want = parseRemote(remoteUrl)?.toLowerCase();
-  const origin = (await run(dir, ["config", "--get", "remote.origin.url"])).out;
+  const origin = (await run(dir, ["config", "--get", "remote.origin.url"])).out.trim();
   return !!want && parseRemote(origin)?.toLowerCase() === want;
 }
 

@@ -14,7 +14,7 @@ import { homedir } from "node:os";
 import { dirname, join, sep } from "node:path";
 import { z } from "zod";
 import { atomicWrite } from "./files.ts";
-import { readClaudeLogin } from "./claude-local.ts";
+import { claudeJsonIn, readClaudeLogin } from "./claude-local.ts";
 import { CONFIG_DIR, liveOnly, LOCAL_URL, PORT, type Store } from "./store.ts";
 
 export const CLAUDE_DIR = join(CONFIG_DIR, "claude");
@@ -425,10 +425,6 @@ export function primaryState(claudeDir = PRIMARY_CLAUDE_DIR, codexDir = PRIMARY_
       ) === "agentgate",
   };
 }
-
-// Claude Code keeps MCP servers in ~/.claude.json by default, or inside CLAUDE_CONFIG_DIR when set.
-const claudeJsonIn = (dir: string) =>
-  dir === join(homedir(), ".claude") ? join(homedir(), ".claude.json") : join(dir, ".claude.json");
 
 function mcpFile(file: string): { root: Record<string, unknown>; servers: Record<string, unknown> } {
   // agy ships an empty mcp_config.json.

@@ -355,7 +355,7 @@ setInterval(() => {}, 1000);
   const pids = readFileSync(pidsFile, "utf8").split(" ").map(Number);
   try {
     files(node("mac")).close();
-    await expect(pull).rejects.toThrow("buncargo files pull failed");
+    await expect(pull).rejects.toThrow("the daemon is stopping");
     // The orphaned child is gone once init reaps it, shortly after the kill.
     while (pids.some(alive)) await Bun.sleep(10);
   } finally {

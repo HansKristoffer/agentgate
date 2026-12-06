@@ -1,6 +1,14 @@
 import { expect, test } from "bun:test";
 import { retryAfterMs } from "../src/llm/policy.ts";
-import { BodyTooLarge, fetchHeaders, readBody, serialTask, streamBody } from "../src/runtime.ts";
+import {
+  BodyTooLarge,
+  OutputTooLarge,
+  fetchHeaders,
+  readBody,
+  runProcess,
+  serialTask,
+  streamBody,
+} from "../src/runtime.ts";
 
 test("Retry-After remains finite and is not shortened below the upstream minimum", () => {
   for (const value of ["NaN", "-5", "garbage", "Infinity"])
@@ -94,4 +102,34 @@ test("a background task call that arrives while the last run is finishing is not
     await late;
     expect(runs).toBe(2);
   }
+});
+
+test("child processes meet their output cap, deadline and abort, even when a grandchild holds the pipes", async () => {
+  const bun = (code: string) => [process.execPath, "-e", code];
+  // Exits 0 at once while a child that left its process group keeps stdout and stderr open for three seconds.
+  const orphan = ["perl", "-MPOSIX", "-e", "exit 0 if fork; POSIX::setsid(); sleep 3"];
+  await expect(
+    runProcess(bun("console.log('x'.repeat(10000))"), { timeoutMs: 5000, maxOutput: 100, detached: true }),
+  ).rejects.toBeInstanceOf(OutputTooLarge);
+
+  let started = Date.now();
+  expect(await runProcess(bun("setInterval(() => {}, 1000)"), { timeoutMs: 50, detached: true })).toMatchObject({
+    ok: false,
+    timedOut: true,
+  });
+  expect(Date.now() - started).toBeLessThan(1000);
+
+  started = Date.now();
+  expect(await runProcess(orphan, { timeoutMs: 100, detached: true })).toMatchObject({ ok: false, timedOut: true });
+  expect(Date.now() - started).toBeLessThan(2500);
+
+  const reason = new Error("stopping");
+  await expect(runProcess(orphan, { timeoutMs: 5000, signal: AbortSignal.abort(reason) })).rejects.toBe(reason);
+  const stop = new AbortController();
+  setTimeout(() => stop.abort(reason), 50);
+  await expect(runProcess(orphan, { timeoutMs: 5000, detached: true, signal: stop.signal })).rejects.toBe(reason);
+
+  const good = await runProcess(bun("console.log(await Bun.stdin.text())"), { timeoutMs: 5000, input: "[]" });
+  expect(good).toMatchObject({ ok: true, code: 0, timedOut: false });
+  expect(JSON.parse(good.out)).toEqual([]);
 });

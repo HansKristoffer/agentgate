@@ -26,6 +26,7 @@ import { bindInfisicalRepo } from "../logins.ts";
 import { saveProject } from "../operations.ts";
 import { setSetupScript } from "../t3-scripts.ts";
 import { deleteProject, disableRemote, enableRemote, regenerate, rotateSecret } from "../remote.ts";
+import { runProcess } from "../runtime.ts";
 import type { Store } from "../store.ts";
 import { asUserError, controlOp, onOff, UserError } from "./registry.ts";
 import { toolList } from "./servers.ts";
@@ -45,9 +46,8 @@ const shown = <T>(fn: () => T) =>
 
 /** A git command's output, or undefined when it fails or runs past its deadline. */
 async function git(cwd: string, ...args: string[]) {
-  const child = Bun.spawn(["git", ...args], { cwd, stdin: "ignore", stdout: "pipe", stderr: "ignore", timeout: 5000 });
-  const [out, code] = await Promise.all([new Response(child.stdout).text(), child.exited]);
-  return code === 0 ? out.trim() : undefined;
+  const r = await runProcess(["git", ...args], { cwd, timeoutMs: 5000 });
+  return r.ok ? r.out.trim() : undefined;
 }
 
 /** The checkout a path is in, as its real path. */
