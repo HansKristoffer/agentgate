@@ -620,6 +620,11 @@ function SharedLogins({ data, connection, perform, local }: ViewProps) {
                   {p.node}: {p.problem}
                 </small>
               ))}
+              {!!login?.waiting.length && (
+                <small className="muted">
+                  {login.waiting.join(", ")} {login.waiting.length === 1 ? "has" : "have"} not picked up this login yet
+                </small>
+              )}
             </div>
             {signIn && login?.problems.length ? (
               <Button size="sm" variant="tertiary" isDisabled={!local} onPress={signIn}>

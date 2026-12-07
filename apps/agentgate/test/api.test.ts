@@ -567,7 +567,7 @@ test("shared logins show in status without their secrets, share only locally and
   const res = await call("/api/status");
   expect(await res.clone().text()).not.toContain("gho_private");
   expect(((await res.json()) as Status).logins).toEqual([
-    { id: "github", account: "octocat", from: "mac", signedIn: false, problems: [] },
+    { id: "github", account: "octocat", from: "mac", signedIn: false, problems: [], waiting: [] },
   ]);
   const auth = { authorization: "Bearer admin-secret" };
   expect((await call("/api/ops/logins%20share", "POST", {}, "tailnet", auth)).status).toBe(403);

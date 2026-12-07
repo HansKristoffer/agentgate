@@ -57,7 +57,7 @@ test("needs attention lists what the user must fix and leaves out what clears on
     ],
     // A shared session expires on every machine at once; one row names them all, and signing in again fixes it.
     logins: [
-      { id: "github", account: "octocat", from: "laptop", signedIn: true, problems: [] },
+      { id: "github", account: "octocat", from: "laptop", signedIn: true, problems: [], waiting: [] },
       {
         id: "infisical",
         account: "me@example.com",
@@ -67,6 +67,7 @@ test("needs attention lists what the user must fix and leaves out what clears on
           { node: "laptop", problem: "the Infisical session expired on 2026-10-27" },
           { node: "server", problem: "the Infisical session expired on 2026-10-27" },
         ],
+        waiting: [],
       },
     ],
   });
@@ -160,6 +161,7 @@ test("an Infisical login with profiles names the profiles that need a sign-in", 
           { node: "laptop", problem: why },
           { node: "server", problem: why },
         ],
+        waiting: [],
       },
     ],
   });
