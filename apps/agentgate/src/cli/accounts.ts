@@ -254,6 +254,7 @@ export const commands = [
         for (const p of l.problems.filter((p) => p.node !== s.nodeId)) {
           console.log(`${"".padEnd(10)} not working on ${p.node}: ${p.problem}`);
         }
+        if (l.waiting.length) console.log(`${"".padEnd(10)} not picked up yet on ${l.waiting.join(", ")}`);
         if (isSignInLogin(l.id) && l.problems.length) {
           const profile = l.id === "infisical" ? " [profile]" : "";
           console.log(

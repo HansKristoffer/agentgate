@@ -653,7 +653,15 @@ test("an Infisical machine identity is checked, written on every machine, and re
     await syncLogins(b);
     expect(JSON.parse(readFileSync(file(homeB), "utf8"))).toEqual(written);
     expect(listLogins(b)).toEqual([
-      { id: "infisical-identity", account: "client-1", from: "a", signedIn: true, error: undefined, problems: [] },
+      {
+        id: "infisical-identity",
+        account: "client-1",
+        from: "a",
+        signedIn: true,
+        error: undefined,
+        problems: [],
+        waiting: [],
+      },
     ]);
 
     on(homeA);
@@ -1125,11 +1133,15 @@ test("gcloud's application-default login reaches every machine, shows when Googl
     };
     expect(await signInLogin(a, "gcloud", { url: (u) => (opened = u) })).toBe("hk@example.com");
     expect(opened).toBe("https://accounts.google.com/o/oauth2/auth?x=1");
+    // b's problem was with the old login, so until b (offline) checks the new one it is waiting, not broken.
+    expect(listLogins(a)[0]).toMatchObject({ problems: [], waiting: ["b"] });
     copyRecords(a, b);
     on(homeB);
     await syncLogins(b);
     expect(readFileSync(adcPath(homeB), "utf8")).toBe(adc("1//r2"));
     expect(listLogins(b)[0]!.problems).toEqual([]);
+    copyRecords(b, a);
+    expect(listLogins(a)[0]).toMatchObject({ problems: [], waiting: [] });
   } finally {
     globalThis.fetch = before;
   }

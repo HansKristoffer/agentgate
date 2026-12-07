@@ -117,14 +117,21 @@ export function forgetLogin(s: Store, id: LoginId) {
 /** This node's login problems on its own node record, so every machine shows where a shared login does not work. */
 function publish(s: Store) {
   const problems: Record<string, string> = {};
+  const checked: Record<string, number> = {};
   for (const l of s.list("login")) {
     const { error, problem } = loginState(s, l.id);
-    if (error ?? problem) problems[l.id] = (error ?? problem)!;
+    if (!(error ?? problem)) continue;
+    problems[l.id] = (error ?? problem)!;
+    checked[l.id] = s.record("login", l.id)!.rev;
   }
   const me = s.get("node", s.nodeId);
-  const next = Object.keys(problems).length ? problems : undefined;
-  if (me && JSON.stringify(me.loginProblems) !== JSON.stringify(next)) {
-    s.put("node", s.nodeId, { ...me, loginProblems: next });
+  const any = Object.keys(problems).length > 0;
+  const next = { loginProblems: any ? problems : undefined, loginChecked: any ? checked : undefined };
+  if (
+    me &&
+    JSON.stringify([me.loginProblems, me.loginChecked]) !== JSON.stringify([next.loginProblems, next.loginChecked])
+  ) {
+    s.put("node", s.nodeId, { ...me, ...next });
   }
 }
 
@@ -245,9 +252,16 @@ export function listLogins(s: Store) {
   return logins.map((l) => {
     const local = loginState(s, l.id);
     const signedIn = !local.error && local.hash === hash(l);
-    const problems = nodes.flatMap((n) =>
-      n.loginProblems?.[l.id] ? [{ node: n.id, problem: n.loginProblems[l.id]! }] : [],
-    );
+    // A problem a machine found with an older version of the login says nothing about this one; that machine has not
+    // checked this one yet, usually because it is offline. Older daemons do not say which version they checked.
+    const rev = s.record("login", l.id)!.rev;
+    const reported = nodes.flatMap((n) => {
+      const problem = n.loginProblems?.[l.id];
+      const checked = n.loginChecked?.[l.id];
+      return problem ? [{ node: n.id, problem, current: checked === undefined || checked >= rev }] : [];
+    });
+    const problems = reported.filter((p) => p.current).map(({ node, problem }) => ({ node, problem }));
+    const waiting = reported.filter((p) => !p.current).map((p) => p.node);
     const profiles = l.id === "infisical" && l.sessions ? profileList(l, local.expired) : undefined;
     return {
       id: l.id,
@@ -259,6 +273,7 @@ export function listLogins(s: Store) {
       signedIn,
       error: local.error,
       problems,
+      waiting,
     };
   });
 }

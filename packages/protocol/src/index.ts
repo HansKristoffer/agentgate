@@ -150,6 +150,9 @@ export const nodeSchema = z.object({
   routing: z.object({ claude: z.boolean(), codex: z.boolean() }).optional(),
   /** Shared logins that do not work on this node, by login id, and why. Written only by that node. */
   loginProblems: z.record(z.string(), z.string().max(1000)).optional(),
+  /** The revision of each login in loginProblems that the problem was found with, so a problem with a login since
+   * replaced (signed in again elsewhere) is not taken for one with the new login. Absent on older daemons. */
+  loginChecked: z.record(z.string(), z.number().int()).optional(),
   /** Whether this node's agentgate is connected to its T3 Code. Absent when the node has no T3 Code, or on older
    * daemons. Written only by that node (publishT3). */
   t3: z.boolean().optional(),
@@ -355,6 +358,9 @@ const sharedLoginSchema = z.object({
   error: z.string().optional(),
   /** Machines, this one included, where the login is in place but does not work, e.g. an expired Infisical session. */
   problems: z.array(z.object({ node: z.string(), problem: z.string() })).default([]),
+  /** Machines whose last problem was with an older version of this login, which they have not checked since, such as
+   * an offline laptop after a sign-in elsewhere. */
+  waiting: z.array(z.string()).default([]),
 });
 export type SharedLogin = z.infer<typeof sharedLoginSchema>;
 /** A shell variable's name: what POSIX shells accept, which every machine exports. */
