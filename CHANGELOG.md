@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.55.2](https://github.com/HansKristoffer/agentgate/compare/v0.55.1...v0.55.2) (2026-12-07)
+
+
+### Bug Fixes
+
+* **logins:** signing in again clears warnings from machines that have not checked the new login yet ([#231](https://github.com/HansKristoffer/agentgate/issues/231)) ([b389ac9](https://github.com/HansKristoffer/agentgate/commit/b389ac9974a95008ded0340c473ae44054601910))
+
 ## [0.55.1](https://github.com/HansKristoffer/agentgate/compare/v0.55.0...v0.55.1) (2026-12-06)
 
 
