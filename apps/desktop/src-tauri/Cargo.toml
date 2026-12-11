@@ -1,6 +1,6 @@
 [package]
 name = "agentgate-desktop"
-version = "0.55.3"
+version = "0.55.4"
 description = "Native control app for Agentgate"
 authors = ["Hans Kristoffer"]
 edition = "2021"
