@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.55.4](https://github.com/HansKristoffer/agentgate/compare/v0.55.3...v0.55.4) (2026-12-11)
+
+
+### Bug Fixes
+
+* **logins:** an old machine that is offline no longer holds back a Gemini Enterprise agy login ([#235](https://github.com/HansKristoffer/agentgate/issues/235)) ([ec6fd19](https://github.com/HansKristoffer/agentgate/commit/ec6fd19866486f6172eb2e6e9dd190b3ad3de173))
+
 ## [0.55.3](https://github.com/HansKristoffer/agentgate/compare/v0.55.2...v0.55.3) (2026-12-11)
 
 
