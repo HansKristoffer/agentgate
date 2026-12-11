@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.55.5](https://github.com/HansKristoffer/agentgate/compare/v0.55.4...v0.55.5) (2026-12-11)
+
+
+### Bug Fixes
+
+* **logins:** T3 Code's own copy of the agy login gets the shared login on Linux ([#237](https://github.com/HansKristoffer/agentgate/issues/237)) ([cc29f7a](https://github.com/HansKristoffer/agentgate/commit/cc29f7a521d577dfb31b1e83693ebadb1ac2bb85))
+
 ## [0.55.4](https://github.com/HansKristoffer/agentgate/compare/v0.55.3...v0.55.4) (2026-12-11)
 
 
