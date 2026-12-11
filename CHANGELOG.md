@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.55.3](https://github.com/HansKristoffer/agentgate/compare/v0.55.2...v0.55.3) (2026-12-11)
+
+
+### Bug Fixes
+
+* **logins:** Gemini Enterprise Antigravity logins work on every machine ([#233](https://github.com/HansKristoffer/agentgate/issues/233)) ([5c0fc5a](https://github.com/HansKristoffer/agentgate/commit/5c0fc5ad5851abb7193455448fe8e443e8aeb8a4))
+
 ## [0.55.2](https://github.com/HansKristoffer/agentgate/compare/v0.55.1...v0.55.2) (2026-12-07)
 
 
