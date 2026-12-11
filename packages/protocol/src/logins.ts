@@ -122,6 +122,13 @@ export const LOGIN_KINDS = defineLogins({
       account: z.string().max(320),
       refreshToken: z.string().min(1).max(4096),
       authMethod: z.string().max(64),
+      /** The rest of agy's saved login besides its token, such as a Gemini Enterprise (Business) sign-in's Google Cloud
+       * project and tier, without which agy treats that login as signed out. Written once every node runs node
+       * protocol 18, since older daemons drop it (SAVED_PROTOCOL in logins/antigravity.ts). */
+      saved: z
+        .record(z.string(), z.unknown())
+        .refine((r) => JSON.stringify(r).length <= 64 * 1024, "agy's saved login is over 64 KiB")
+        .optional(),
     }),
   },
   vercel: {
