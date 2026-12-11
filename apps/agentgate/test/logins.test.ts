@@ -970,6 +970,53 @@ test("a Gemini Enterprise agy login keeps its project and tier on every machine,
   });
 });
 
+test("an old machine that has been away for a day does not hold back a Gemini Enterprise agy login", async () => {
+  const a = node("a"),
+    b = node("b"),
+    homeA = join(temp, "agy-away-a"),
+    homeB = join(temp, "agy-away-b");
+  const tokenFile = (home: string) => join(home, ".gemini/antigravity-cli/antigravity-oauth-token");
+  const business = { project_id: "acme-gemini", user_tier: "standard-tier" };
+  host.platform = "linux";
+  host.hasAgy = () => true;
+  for (const s of [a, b]) {
+    for (const id of ["a", "b"]) s.put("node", id, { id, protocol: 18 });
+    s.put("node", "c", { id: "c", protocol: 17 });
+  }
+  on(homeA);
+  mkdirSync(join(tokenFile(homeA), ".."), { recursive: true });
+  writeFileSync(
+    tokenFile(homeA),
+    JSON.stringify({ token: { refresh_token: "1//work" }, auth_method: "gcp", ...business }),
+  );
+
+  // c, still on the old release, was last heard from two days ago: it does not count.
+  a.setLocal("seen:c", String(a.now() - 2 * 86_400_000));
+  await shareLogins(a, "antigravity");
+  expect(a.get("login", "antigravity")).toMatchObject({ saved: business });
+  copyRecords(a, b);
+  on(homeB);
+  await syncLogins(b);
+  const full = readFileSync(tokenFile(homeB), "utf8");
+  expect(JSON.parse(full)).toMatchObject(business);
+
+  // c comes back still old: the login goes out without the project again, and b keeps the copy that works.
+  a.setLocal("seen:c", String(a.now()));
+  on(homeA);
+  await syncLogins(a);
+  expect(a.get("login", "antigravity")).not.toHaveProperty("saved");
+  copyRecords(a, b);
+  on(homeB);
+  await syncLogins(b);
+  expect(readFileSync(tokenFile(homeB), "utf8")).toBe(full);
+
+  // Once c updates, a new revision carries the project again, so c gets it too.
+  a.put("node", "c", { id: "c", protocol: 18 });
+  on(homeA);
+  await syncLogins(a);
+  expect(a.get("login", "antigravity")).toMatchObject({ saved: business });
+});
+
 const protocol15 = (...stores: Store[]) => {
   for (const s of stores) for (const id of ["a", "b", "c"]) s.put("node", id, { id, protocol: 15 });
 };

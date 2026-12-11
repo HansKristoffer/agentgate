@@ -3,6 +3,7 @@ import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { atomicWrite, readText } from "../files.ts";
 import { nodesBelow } from "../store.ts";
+import { lastSeen } from "../sync.ts";
 import { googleEmail, host } from "./host.ts";
 import { defineLogin } from "./kind.ts";
 
@@ -15,6 +16,7 @@ const AGY = { service: "gemini", account: "antigravity", prefix: "go-keyring-bas
 const agyFile = () => join(host.home, ".gemini", "antigravity-cli", "antigravity-oauth-token");
 /** The node protocol that keeps the `saved` part of the login (see NODE_PROTOCOL in store.ts). */
 const SAVED_PROTOCOL = 18;
+const OLD_NODE_GONE = 86_400_000;
 const agyToken = z.looseObject({
   token: z.object({ access_token: z.string().optional(), refresh_token: z.string().min(1) }),
   auth_method: z.string().optional(),
@@ -51,8 +53,12 @@ export const antigravity = defineLogin("antigravity", {
     const shared = s.get("login", "antigravity");
     const known = shared?.id === "antigravity" && shared.refreshToken === refreshToken ? shared.account : undefined;
     const account = login.id_token_email ?? (known || (await googleEmail(token.access_token))) ?? "";
-    // Until every node keeps `saved`, an Enterprise sign-in reaches the others signed out, as before.
-    const keep = Object.keys(saved).length > 0 && !nodesBelow(s, SAVED_PROTOCOL).length;
+    // An older node drops `saved`, so while one is around an Enterprise sign-in reaches the others signed out, as
+    // before. One not seen for a day does not hold the rest back: when it returns still old, this goes out without
+    // `saved` again (a machine with a working copy keeps it, see apply), and once it updates, with it, which reaches it
+    // as a new revision.
+    const old = nodesBelow(s, SAVED_PROTOCOL).filter((n) => s.now() - lastSeen(s, n) < OLD_NODE_GONE);
+    const keep = Object.keys(saved).length > 0 && !old.length;
     return {
       id: "antigravity",
       from: s.nodeId,
