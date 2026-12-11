@@ -1,6 +1,8 @@
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { atomicWrite, readText } from "../files.ts";
+import { nodesBelow } from "../store.ts";
 import { googleEmail, host } from "./host.ts";
 import { defineLogin } from "./kind.ts";
 
@@ -11,7 +13,9 @@ import { defineLogin } from "./kind.ts";
  */
 const AGY = { service: "gemini", account: "antigravity", prefix: "go-keyring-base64:" };
 const agyFile = () => join(host.home, ".gemini", "antigravity-cli", "antigravity-oauth-token");
-const agyToken = z.object({
+/** The node protocol that keeps the `saved` part of the login (see NODE_PROTOCOL in store.ts). */
+const SAVED_PROTOCOL = 18;
+const agyToken = z.looseObject({
   token: z.object({ access_token: z.string().optional(), refresh_token: z.string().min(1) }),
   auth_method: z.string().optional(),
   id_token_email: z.string().optional(),
@@ -34,17 +38,29 @@ async function antigravityToken() {
 }
 
 /** The Antigravity CLI's (agy) login. Only the refresh token is shared: Google keeps it valid while each machine fetches
- * its own access tokens, and the record stays the same until the user signs in again. */
+ * its own access tokens, and the record stays the same until the user signs in again. The rest of the saved login goes
+ * along as is: a Gemini Enterprise (Business) sign-in keeps its Google Cloud project and tier there, and agy treats
+ * one without them as signed out. */
 export const antigravity = defineLogin("antigravity", {
   async read(s) {
     const login = await antigravityToken();
     if (!login) return "the Antigravity CLI is not logged in (run agy and sign in)";
-    const refreshToken = login.token.refresh_token;
+    const { token, auth_method, ...saved } = login;
+    const refreshToken = token.refresh_token;
     // Looking up the account once per login is enough.
     const shared = s.get("login", "antigravity");
     const known = shared?.id === "antigravity" && shared.refreshToken === refreshToken ? shared.account : undefined;
-    const account = login.id_token_email ?? (known || (await googleEmail(login.token.access_token))) ?? "";
-    return { id: "antigravity", from: s.nodeId, account, refreshToken, authMethod: login.auth_method ?? "consumer" };
+    const account = login.id_token_email ?? (known || (await googleEmail(token.access_token))) ?? "";
+    // Until every node keeps `saved`, an Enterprise sign-in reaches the others signed out, as before.
+    const keep = Object.keys(saved).length > 0 && !nodesBelow(s, SAVED_PROTOCOL).length;
+    return {
+      id: "antigravity",
+      from: s.nodeId,
+      account,
+      refreshToken,
+      authMethod: auth_method ?? "consumer",
+      ...(keep && { saved }),
+    };
   },
   async apply(l) {
     // The user shared it to use it everywhere, so a machine without agy gets it.
@@ -53,14 +69,18 @@ export const antigravity = defineLogin("antigravity", {
         "installing the Antigravity CLI failed; install it with curl -fsSL https://antigravity.google/cli/install.sh | bash",
       );
     }
-    if ((await antigravityToken())?.token.refresh_token === l.refreshToken) return;
+    const local = await antigravityToken();
+    const saved = l.saved ?? {};
+    const same = Object.entries(saved).every(([key, value]) => isDeepStrictEqual(local?.[key], value));
+    if (local?.token.refresh_token === l.refreshToken && same) return;
     // agy fetches an access token with the refresh token the first time it runs.
-    const saved = JSON.stringify({
+    const login = JSON.stringify({
+      ...saved,
       token: { refresh_token: l.refreshToken, token_type: "Bearer" },
       auth_method: l.authMethod,
     });
-    if (host.platform !== "darwin") return atomicWrite(agyFile(), saved);
-    await host.setKeychain(AGY.service, AGY.account, AGY.prefix + Buffer.from(saved).toString("base64"));
+    if (host.platform !== "darwin") return atomicWrite(agyFile(), login);
+    await host.setKeychain(AGY.service, AGY.account, AGY.prefix + Buffer.from(login).toString("base64"));
     if ((await antigravityToken())?.token.refresh_token !== l.refreshToken) {
       throw new Error("the Antigravity login could not be saved in the Keychain");
     }

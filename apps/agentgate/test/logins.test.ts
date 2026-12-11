@@ -933,6 +933,43 @@ test("agy's login goes from a Mac's Keychain to a server's token file, installin
   });
 });
 
+test("a Gemini Enterprise agy login keeps its project and tier on every machine, once every machine can", async () => {
+  const a = node("a"),
+    b = node("b"),
+    homeA = join(temp, "agy-ent-a"),
+    homeB = join(temp, "agy-ent-b");
+  const tokenFile = (home: string) => join(home, ".gemini/antigravity-cli/antigravity-oauth-token");
+  const business = { project_id: "acme-gemini", user_tier: "standard-tier", id_token_email: "me@acme.com" };
+  host.platform = "linux";
+  host.hasAgy = () => true;
+  on(homeA);
+  mkdirSync(join(tokenFile(homeA), ".."), { recursive: true });
+  writeFileSync(
+    tokenFile(homeA),
+    JSON.stringify({ token: { access_token: "ya29.x", refresh_token: "1//work" }, auth_method: "gcp", ...business }),
+  );
+
+  // b runs an older agentgate, which would drop the Enterprise part: the login goes as before.
+  await shareLogins(a, "antigravity");
+  expect(a.get("login", "antigravity")).toMatchObject({ account: "me@acme.com", authMethod: "gcp" });
+  expect(a.get("login", "antigravity")).not.toHaveProperty("saved");
+
+  // Once b updates, a's next round shares it whole, and b gets a login agy can use, fixing the one it had.
+  for (const s of [a, b]) for (const id of ["a", "b"]) s.put("node", id, { id, protocol: 18 });
+  await syncLogins(a);
+  expect(JSON.stringify(a.get("login", "antigravity"))).not.toContain("ya29");
+  copyRecords(a, b);
+  on(homeB);
+  mkdirSync(join(tokenFile(homeB), ".."), { recursive: true });
+  writeFileSync(tokenFile(homeB), JSON.stringify({ token: { refresh_token: "1//work" }, auth_method: "gcp" }));
+  await syncLogins(b);
+  expect(JSON.parse(readFileSync(tokenFile(homeB), "utf8"))).toEqual({
+    ...business,
+    token: { refresh_token: "1//work", token_type: "Bearer" },
+    auth_method: "gcp",
+  });
+});
+
 const protocol15 = (...stores: Store[]) => {
   for (const s of stores) for (const id of ["a", "b", "c"]) s.put("node", id, { id, protocol: 15 });
 };
