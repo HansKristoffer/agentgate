@@ -1017,6 +1017,36 @@ test("an old machine that has been away for a day does not hold back a Gemini En
   expect(a.get("login", "antigravity")).toMatchObject({ saved: business });
 });
 
+test("on Linux the shared agy login also reaches the data folder T3 Code runs agy with", async () => {
+  const a = node("a"),
+    b = node("b"),
+    homeA = join(temp, "agy-t3-a"),
+    homeB = join(temp, "agy-t3-b");
+  const ownFile = (home: string) => join(home, ".gemini/antigravity-cli/antigravity-oauth-token");
+  const t3File = join(homeB, ".t3/userdata/providers/antigravity/abc/antigravity-acp/antigravity-oauth-token");
+  const business = { project_id: "acme-gemini", user_tier: "standard-tier" };
+  host.platform = "linux";
+  host.hasAgy = () => true;
+  for (const s of [a, b]) for (const id of ["a", "b"]) s.put("node", id, { id, protocol: 18 });
+  on(homeA);
+  mkdirSync(join(ownFile(homeA), ".."), { recursive: true });
+  writeFileSync(
+    ownFile(homeA),
+    JSON.stringify({ token: { refresh_token: "1//work" }, auth_method: "gcp", ...business }),
+  );
+  await shareLogins(a, "antigravity");
+
+  // T3 on b signed agy in with a personal login of its own.
+  mkdirSync(join(t3File, ".."), { recursive: true });
+  writeFileSync(t3File, JSON.stringify({ token: { refresh_token: "1//personal" }, auth_method: "consumer" }));
+  copyRecords(a, b);
+  on(homeB);
+  await syncLogins(b);
+  const shared = { ...business, token: { refresh_token: "1//work", token_type: "Bearer" }, auth_method: "gcp" };
+  expect(JSON.parse(readFileSync(ownFile(homeB), "utf8"))).toEqual(shared);
+  expect(JSON.parse(readFileSync(t3File, "utf8"))).toEqual(shared);
+});
+
 const protocol15 = (...stores: Store[]) => {
   for (const s of stores) for (const id of ["a", "b", "c"]) s.put("node", id, { id, protocol: 15 });
 };

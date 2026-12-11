@@ -1,4 +1,5 @@
-import { join } from "node:path";
+import { existsSync, readdirSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { atomicWrite, readText } from "../files.ts";
@@ -14,6 +15,20 @@ import { defineLogin } from "./kind.ts";
  */
 const AGY = { service: "gemini", account: "antigravity", prefix: "go-keyring-base64:" };
 const agyFile = () => join(host.home, ".gemini", "antigravity-cli", "antigravity-oauth-token");
+/** T3 Code runs agy with a data folder of its own per provider instance, and agy on Linux keeps the login there instead.
+ * ponytail: T3's default home only; a T3 home moved elsewhere is not found. */
+function t3AgyFiles() {
+  const root = join(host.home, ".t3", "userdata", "providers", "antigravity");
+  let instances: string[];
+  try {
+    instances = readdirSync(root);
+  } catch {
+    return [];
+  }
+  return instances
+    .map((i) => join(root, i, "antigravity-acp", "antigravity-oauth-token"))
+    .filter((f) => existsSync(dirname(f)));
+}
 /** The node protocol that keeps the `saved` part of the login (see NODE_PROTOCOL in store.ts). */
 const SAVED_PROTOCOL = 18;
 const OLD_NODE_GONE = 86_400_000;
@@ -23,20 +38,21 @@ const agyToken = z.looseObject({
   id_token_email: z.string().optional(),
 });
 
-/** agy's saved login on this machine, or undefined when it has none it can use. */
-async function antigravityToken() {
-  let raw: string | undefined;
-  if (host.platform === "darwin") {
-    raw = await host.keychain(AGY.service, AGY.account);
-    if (raw?.startsWith(AGY.prefix)) raw = Buffer.from(raw.slice(AGY.prefix.length), "base64").toString("utf8");
-  } else {
-    raw = readText(agyFile());
-  }
+function parseLogin(raw: string | undefined) {
   try {
     return raw ? agyToken.parse(JSON.parse(raw)) : undefined;
   } catch {
     return undefined;
   }
+}
+
+/** agy's saved login on this machine, or undefined when it has none it can use. */
+async function antigravityToken() {
+  if (host.platform !== "darwin") return parseLogin(readText(agyFile()));
+  const raw = await host.keychain(AGY.service, AGY.account);
+  return parseLogin(
+    raw?.startsWith(AGY.prefix) ? Buffer.from(raw.slice(AGY.prefix.length), "base64").toString("utf8") : raw,
+  );
 }
 
 /** The Antigravity CLI's (agy) login. Only the refresh token is shared: Google keeps it valid while each machine fetches
@@ -75,17 +91,23 @@ export const antigravity = defineLogin("antigravity", {
         "installing the Antigravity CLI failed; install it with curl -fsSL https://antigravity.google/cli/install.sh | bash",
       );
     }
-    const local = await antigravityToken();
     const saved = l.saved ?? {};
-    const same = Object.entries(saved).every(([key, value]) => isDeepStrictEqual(local?.[key], value));
-    if (local?.token.refresh_token === l.refreshToken && same) return;
+    const current = (local: z.infer<typeof agyToken> | undefined) =>
+      local?.token.refresh_token === l.refreshToken &&
+      Object.entries(saved).every(([key, value]) => isDeepStrictEqual(local[key], value));
     // agy fetches an access token with the refresh token the first time it runs.
     const login = JSON.stringify({
       ...saved,
       token: { refresh_token: l.refreshToken, token_type: "Bearer" },
       auth_method: l.authMethod,
     });
-    if (host.platform !== "darwin") return atomicWrite(agyFile(), login);
+    if (host.platform !== "darwin") {
+      for (const file of [agyFile(), ...t3AgyFiles()]) {
+        if (!current(parseLogin(readText(file)))) atomicWrite(file, login);
+      }
+      return;
+    }
+    if (current(await antigravityToken())) return;
     await host.setKeychain(AGY.service, AGY.account, AGY.prefix + Buffer.from(login).toString("base64"));
     if ((await antigravityToken())?.token.refresh_token !== l.refreshToken) {
       throw new Error("the Antigravity login could not be saved in the Keychain");
