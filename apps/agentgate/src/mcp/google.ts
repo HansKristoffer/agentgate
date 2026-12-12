@@ -1,6 +1,6 @@
 import { NeedsLogin } from "../credentials.ts";
-import { googleToken, localAdc } from "../logins/gcloud.ts";
-import { Unavailable } from "../runtime.ts";
+import { googleToken, googleTokenRefused, localAdc } from "../logins/gcloud.ts";
+import { sha256Hex, Unavailable } from "../runtime.ts";
 import type { McpInstance, Store } from "../store.ts";
 import { mcpFetch } from "./oauth.ts";
 import { resolve } from "./templates.ts";
@@ -17,40 +17,29 @@ const SIGN_IN = `needs a login: sign in to gcloud under Shared logins (${GCLOUD_
 
 type Adc = NonNullable<ReturnType<typeof localAdc>>;
 type Token = { token: string; expiresAt: number };
-/** The access token per refresh token, shared by concurrent callers, reused until a minute before it expires. */
-const tokens = new Map<string, Promise<Token>>();
-/** Refresh tokens Google refused, which are never sent again. */
-const refused = new Set<string>();
+/** The access token per login, reused until a minute before it expires. googleToken shares pending exchanges. */
+const tokens = new Map<string, Token>();
 
-/** Starts one exchange of the refresh token; every caller waiting on it gets its answer, a failure included. */
-function mint(adc: Adc, now: number) {
-  const key = adc.refresh_token;
-  const next = (async () => {
-    if (refused.has(key)) throw new NeedsLogin(SIGN_IN);
-    const answer = await googleToken(adc);
-    if (answer.token) return { token: answer.token, expiresAt: now + ((answer.expiresIn ?? 3600) - 60) * 1000 };
-    if (answer.status === 400 && /^invalid_(grant|rapt)$/.test(answer.error ?? "")) {
-      refused.add(key);
-      throw new NeedsLogin(SIGN_IN);
-    }
-    throw new Unavailable("Google's token endpoint did not answer");
-  })();
-  tokens.set(key, next);
-  // A failed exchange is not kept: the next request asks again (a refused refresh token stops in `refused`).
-  next.catch(() => {
-    if (tokens.get(key) === next) tokens.delete(key);
-  });
-  return next;
+/** A shared sign-in can be replaced while Google is answering. The pending call belongs to the old login. */
+function checkLogin(adc: Adc, s?: Store) {
+  const current = localAdc(s);
+  if (current?.refresh_token !== adc.refresh_token || current.quota_project_id !== adc.quota_project_id)
+    throw new Unavailable("The gcloud login changed. List tools again.");
 }
 
 /** An access token, never `rejected` (one the server just answered 401 to). */
-async function accessToken(adc: Adc, now: number, rejected?: string) {
-  const cached = tokens.get(adc.refresh_token);
-  const current = await (cached ?? mint(adc, now));
-  if (current.expiresAt > now && current.token !== rejected) return current.token;
-  // Whoever resumes first replaces it; the others take that replacement.
-  const latest = tokens.get(adc.refresh_token);
-  return (await (latest && latest !== cached ? latest : mint(adc, now))).token;
+async function accessToken(adc: Adc, key: string, s?: Store, rejected?: string) {
+  const now = s?.now() ?? Date.now();
+  const cached = tokens.get(key);
+  if (cached && cached.expiresAt > now && cached.token !== rejected && !googleTokenRefused(adc, s)) return cached.token;
+  tokens.delete(key);
+  const answer = await googleToken(adc, s);
+  checkLogin(adc, s);
+  if (answer.refused) throw new NeedsLogin(SIGN_IN);
+  if (!answer.token) throw new Unavailable("Google's token endpoint did not answer");
+  if (answer.token === rejected) throw new Unavailable("Google did not replace the refused access token");
+  tokens.set(key, { token: answer.token, expiresAt: now + ((answer.expiresIn ?? 3600) - 60) * 1000 });
+  return answer.token;
 }
 
 /** Whether the gcloud login signs in to this server: a Google API the user gave no credential header of their own. */
@@ -80,10 +69,9 @@ export const loginCommand = (inst: McpInstance) =>
 
 /** Sends each request with an access token from the gcloud login, and the project Google bills for it. */
 export function gcloudFetch(s?: Store) {
-  const now = () => s?.now() ?? Date.now();
   return async (url: string | URL, init: RequestInit = {}) => {
     const adc = localAdc(s);
-    if (!adc || refused.has(adc.refresh_token)) throw new NeedsLogin(SIGN_IN);
+    if (!adc) throw new NeedsLogin(SIGN_IN);
     const send = (token: string) => {
       const headers = new Headers(init.headers);
       headers.set("authorization", `Bearer ${token}`);
@@ -92,15 +80,16 @@ export function gcloudFetch(s?: Store) {
         headers.set("x-goog-user-project", adc.quota_project_id);
       return mcpFetch(url, { ...init, headers }, 30_000);
     };
-    const first = await accessToken(adc, now());
+    const key = sha256Hex(adc.refresh_token);
+    const first = await accessToken(adc, key, s);
     const res = await send(first);
     if (res.status !== 401) return res;
     await res.body?.cancel();
-    const second = await accessToken(adc, now(), first);
+    checkLogin(adc, s);
+    const second = await accessToken(adc, key, s, first);
     const retried = await send(second); // 401 guarantees the operation was not accepted
     // A replacement the server refused as well is dropped, so it is not sent again.
-    if (retried.status === 401 && (await tokens.get(adc.refresh_token)?.catch(() => undefined))?.token === second)
-      tokens.delete(adc.refresh_token);
+    if (retried.status === 401 && tokens.get(key)?.token === second) tokens.delete(key);
     return retried;
   };
 }

@@ -224,6 +224,8 @@ export interface ProcessOptions {
   env?: Record<string, string>;
   /** stdin; without it stdin is closed, never inherited. Secrets go here rather than in argv. */
   input?: string | Uint8Array;
+  /** A browser login prints the URL to open on stderr, then waits for the user before it exits. */
+  onStderr?: (chunk: string) => void;
   /** Aborting kills the process and rejects with the signal's reason. */
   signal?: AbortSignal;
   /** The most bytes each of stdout and stderr may hold; past it the process is killed and the run rejects with
@@ -270,6 +272,7 @@ export async function runProcess(argv: string[], o: ProcessOptions): Promise<Pro
   const readers = [child.stdout.getReader(), child.stderr.getReader()] as const;
   const read = async (reader: (typeof readers)[number], stream: OutputTooLarge["stream"]) => {
     const chunks: Uint8Array[] = [];
+    const decoder = stream === "stderr" && o.onStderr ? new TextDecoder() : undefined;
     let size = 0;
     for (;;) {
       const { value, done } = await reader.read();
@@ -280,6 +283,7 @@ export async function runProcess(argv: string[], o: ProcessOptions): Promise<Pro
         kill();
         return "";
       }
+      if (decoder) o.onStderr!(decoder.decode(value, { stream: true }));
       chunks.push(value);
     }
   };
@@ -291,6 +295,9 @@ export async function runProcess(argv: string[], o: ProcessOptions): Promise<Pro
     if (failure !== undefined) throw failure;
     const [out, err, code] = finished ?? ["", "", null];
     return { ok: code === 0 && !timedOut, code, out, err, timedOut };
+  } catch (e) {
+    kill();
+    throw e;
   } finally {
     clearTimeout(timer);
     clearTimeout(grace);

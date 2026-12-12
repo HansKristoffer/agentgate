@@ -112,7 +112,8 @@ export function skillSummaries(s: Store): SkillSummary[] {
       hash: r.hash ?? undefined,
       contentHash: r.contentHash ?? undefined,
     }));
-  summaryCache.set(s, { key, list });
+  // An enclosing transaction may roll back and reuse this sequence for a different bundle.
+  if (!s.db.inTransaction) summaryCache.set(s, { key, list });
   return list;
 }
 
@@ -356,6 +357,15 @@ const repoSkills = (s: Store, url: string) =>
   skillSummaries(s)
     .filter((k) => k.source === url)
     .map((k) => k.id);
+// A peer can replace a bundle without changing the set of names or this node's last fetched commit.
+const repoStamp = (s: Store, url: string) =>
+  sha256Hex(
+    JSON.stringify(
+      skillSummaries(s)
+        .filter((k) => k.source === url)
+        .map((k) => [k.id, k.contentHash ?? k.updatedAt]),
+    ),
+  );
 // Each connected repository's last sync, shown in `/status`.
 const repoStates = defineLocal(
   "skillRepo:",
@@ -363,7 +373,7 @@ const repoStates = defineLocal(
     commit: z.string().optional(),
     syncedAt: z.number().optional(),
     error: z.string().optional(),
-    skills: z.array(z.string()).optional(),
+    stamp: z.string().optional(),
     skipped: z.array(z.string()).optional(),
     /** Skills skipped because another source has the name, which `takeRepoSkill` resolves. */
     conflicts: z.array(z.string()).optional(),
@@ -408,7 +418,8 @@ export function setSkillRepoProjects(s: Store, input: string, projects: string[]
 
     for (const target of targets) {
       const p = s.get("project", target) ?? s.put("project", target, { id: target });
-      if (!p.skillRepos.includes(url)) s.put("project", target, { ...p, skillRepos: [...p.skillRepos, url] });
+      if (p.skillRepos.includes(url)) continue; // keep individual skills the user unlinked here
+      s.put("project", target, { ...p, skillRepos: [...p.skillRepos, url] });
       for (const id of ids) assign(s, target, id, true);
     }
     if (!targets.length) {
@@ -442,9 +453,13 @@ export async function connectSkillRepo(
 ) {
   const url = repoUrl(input);
   if (!projects.length) throw new UserError("Choose every session or at least one project");
+  // Adding a connected repo also replaces its project list. A newer add, move or disconnect wins.
+  const version = () => JSON.stringify([repoProjects(s, url), repoState(s, url).commit, repoStamp(s, url)]);
+  const before = version();
   const fetched = (await fetch(url, undefined, signal))!;
   signal?.throwIfAborted();
   s.transaction(() => {
+    if (version() !== before) throw new ConfigurationConflict("The skill repository changed. Refresh and try again.");
     setSkillRepoProjects(s, url, projects);
     applyRepo(s, url, fetched);
   });
@@ -460,7 +475,7 @@ function applyRepo(s: Store, url: string, fetched: RepoFetch, take?: string) {
     const before = s.seq();
     const skipped = [...fetched.skipped];
     const conflicts: string[] = [];
-    const applied: string[] = [];
+    const present = new Set(fetched.unreadable);
     for (const f of fetched.skills) {
       const prev = s.get("skill", f.id);
       const taken = !!prev && prev.source !== url;
@@ -476,12 +491,12 @@ function applyRepo(s: Store, url: string, fetched: RepoFetch, take?: string) {
       if (!prev || taken) {
         for (const p of targets) assign(s, p, f.id, true);
       }
-      applied.push(f.id);
+      present.add(f.id);
     }
     for (const id of repoSkills(s, url)) {
-      if (!applied.includes(id)) removeSkill(s, id);
+      if (!present.has(id)) removeSkill(s, id);
     }
-    repoStates.set(s, url, { commit: fetched.commit, syncedAt: s.now(), skills: applied, skipped, conflicts });
+    repoStates.set(s, url, { commit: fetched.commit, syncedAt: s.now(), stamp: repoStamp(s, url), skipped, conflicts });
     return s.seq() !== before;
   });
 }
@@ -496,15 +511,21 @@ export async function takeRepoSkill(
 ) {
   const url = repoUrl(input);
   if (!repoProjects(s, url).length) throw new UserError(`${url} is not connected`);
+  const before = skillRevision(s, id);
+  const stamp = repoStamp(s, url);
   const fetched = (await fetch(url, undefined, signal))!;
   signal?.throwIfAborted();
   if (!fetched.skills.some((f) => f.id === id)) throw new UserError(`${url} has no skill ${id}`);
-  applyRepo(s, url, fetched, id);
+  s.transaction(() => {
+    if (!repoProjects(s, url).length || skillRevision(s, id) !== before || stamp !== repoStamp(s, url))
+      throw changedMeanwhile();
+    applyRepo(s, url, fetched, id);
+  });
   return url;
 }
 
 const repoFlight = singleFlight<boolean>();
-/** Refetches only when HEAD moved, a skill it installed went missing or a skipped name is free. Resolves whether anything
+/** Refetches only when HEAD moved, installed skills changed or a skipped name is free. Resolves whether anything
  * changed. */
 export function syncSkillRepo(
   s: Store,
@@ -516,23 +537,27 @@ export function syncSkillRepo(
   return repoFlight(s, url, async () => {
     if (!repoProjects(s, url).length) throw new UserError(`${url} is not connected`);
     const state = repoState(s, url);
-    const present = repoSkills(s, url);
-    // Fetch again, even at the same commit, when a skill went missing or a name it was skipped for is free again
-    // (removed, or taken for this repository on another machine).
+    const stamp = repoStamp(s, url);
     const free = (id: string) => {
       const skill = s.get("skill", id);
       return !skill || skill.source === url;
     };
-    const stale = !state.skills?.every((id) => present.includes(id)) || state.conflicts?.some(free);
+    const stale = state.stamp !== stamp || state.conflicts?.some(free);
     const since = stale ? undefined : state.commit;
+    const current = () =>
+      repoProjects(s, url).length && repoState(s, url).commit === state.commit && repoStamp(s, url) === stamp;
     try {
       const fetched = await fetch(url, since, signal);
       signal?.throwIfAborted();
-      if (fetched) return applyRepo(s, url, fetched);
-      if (repoProjects(s, url).length) repoStates.set(s, url, { ...state, syncedAt: s.now(), error: undefined });
-      return false;
+      return s.transaction(() => {
+        // A peer or a newer install got here first. The next round will compare against those files.
+        if (!current()) return false;
+        if (fetched) return applyRepo(s, url, fetched);
+        repoStates.set(s, url, { ...state, syncedAt: s.now(), error: undefined });
+        return false;
+      });
     } catch (error) {
-      if (repoProjects(s, url).length) repoStates.set(s, url, { ...state, error: getErrorMessage(error) });
+      if (current()) repoStates.set(s, url, { ...state, error: getErrorMessage(error) });
       throw error;
     }
   });

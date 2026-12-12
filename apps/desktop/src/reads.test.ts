@@ -62,14 +62,27 @@ describe("reuse", () => {
 });
 
 describe("moved", () => {
+  const snapshot = (versions: Record<string, number>, token = "boot.1") => ({ versions, token });
+
   test("only the topics whose counter changed move, and unknown topics are ignored", () => {
     const before = { status: 1, desktop: 1, threads: 1, activity: 1, someday: 1 };
-    expect(moved(before, { ...before, threads: 2, someday: 2 })).toEqual(["threads"]);
-    expect(moved(before, { ...before, someday: 2 })).toEqual([]);
+    expect(moved(snapshot(before), snapshot({ ...before, threads: 2, someday: 2 }, "boot.3"))).toEqual(["threads"]);
+    expect(moved(snapshot(before), snapshot({ ...before, someday: 2 }, "boot.2"))).toEqual([]);
+  });
+
+  test("a daemon restart refreshes every view even if the counters match", () => {
+    const versions = { status: 1, desktop: 0, threads: 0, activity: 0 };
+    expect(moved(snapshot(versions), snapshot(versions, "restarted.1"))).toEqual([
+      "status",
+      "desktop",
+      "threads",
+      "activity",
+    ]);
   });
 
   test("a topic the daemon does not report always moves", () => {
     const before = { status: 1, desktop: 1, threads: 1 };
-    expect(moved(before, { ...before, status: 2 })).toEqual(["status", "activity"]);
+    expect(moved(snapshot(before), snapshot({ ...before, status: 2 }, "boot.2"))).toEqual(["status", "activity"]);
+    expect(moved(snapshot(before), snapshot(before))).toEqual([]);
   });
 });

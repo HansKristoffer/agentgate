@@ -2,6 +2,8 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
 import { atomicWrite, backupOriginal, readText } from "../files.ts";
+import { defineLocal } from "../local-state.ts";
+import { sha256Hex } from "../runtime.ts";
 import type { Store } from "../store.ts";
 import { browserLogin, googleEmail, host, realHome } from "./host.ts";
 import { defineLogin } from "./kind.ts";
@@ -48,8 +50,37 @@ export function localAdc(s?: Store) {
   const shared = s?.get("login", "gcloud");
   return adc(own) ?? adc(shared?.id === "gcloud" ? shared.credentials : undefined);
 }
-/** What Google's token endpoint answers to an application-default refresh token: an access token, or why not. */
-export async function googleToken(c: z.infer<typeof adcSchema>) {
+
+type Adc = z.infer<typeof adcSchema>;
+// The account lookup, health check and MCP can all ask at once. A definitive refusal applies to every use of
+// this refresh token, including after a restart. A standalone shim has no store.
+const exchanges = new Map<string, ReturnType<typeof exchange>>();
+const refused = defineLocal("gcloud:refused:", z.boolean());
+const shimRefusals = new Set<string>();
+
+export function googleTokenRefused(c: Adc, s?: Store) {
+  const key = sha256Hex(c.refresh_token);
+  return s ? refused.get(s, key) : shimRefusals.has(key);
+}
+
+export async function googleToken(c: Adc, s?: Store) {
+  if (googleTokenRefused(c, s)) return { refused: true, token: undefined, expiresIn: undefined };
+  const key = sha256Hex(c.refresh_token);
+  const pending = exchanges.get(key) ?? exchange(c);
+  exchanges.set(key, pending);
+  try {
+    const answer = await pending;
+    if (answer.refused) {
+      if (s) refused.set(s, key, true);
+      else shimRefusals.add(key);
+    }
+    return answer;
+  } finally {
+    if (exchanges.get(key) === pending) exchanges.delete(key);
+  }
+}
+
+async function exchange(c: Adc) {
   const res = await fetch("https://oauth2.googleapis.com/token", {
     method: "POST",
     headers: { "content-type": "application/x-www-form-urlencoded" },
@@ -65,10 +96,9 @@ export async function googleToken(c: z.infer<typeof adcSchema>) {
     .object({ access_token: z.string().optional(), expires_in: z.number().optional(), error: z.string().optional() })
     .safeParse(await res?.json().catch(() => undefined)).data;
   return {
-    status: res?.status,
+    refused: res?.status === 400 && /^invalid_(grant|rapt)$/.test(body?.error ?? ""),
     token: res?.ok ? body?.access_token : undefined,
     expiresIn: body?.expires_in,
-    error: body?.error,
   };
 }
 
@@ -81,7 +111,8 @@ export const gcloud = defineLogin("gcloud", {
     }
     const shared = s.get("login", "gcloud");
     const same = shared?.id === "gcloud" && adc(shared.credentials)?.refresh_token === login.refresh_token;
-    const account = login.account || (same && shared.account) || (await googleEmail((await googleToken(login)).token));
+    const account =
+      login.account || (same && shared.account) || (await googleEmail((await googleToken(login, s)).token));
     return { id: "gcloud", from: s.nodeId, account: account || "", credentials };
   },
   apply(l) {
@@ -90,10 +121,9 @@ export const gcloud = defineLogin("gcloud", {
     backupOriginal(file);
     atomicWrite(file, l.credentials);
   },
-  async check(l) {
+  async check(l, s) {
     const login = adc(l.credentials);
-    const answer = login ? await googleToken(login) : undefined;
-    return answer?.status === 400 && /^invalid_(grant|rapt)$/.test(answer.error ?? "")
+    return login && (await googleToken(login, s)).refused
       ? {
           problem:
             "Google ended the gcloud application-default login; run agentgate logins signin gcloud on a machine with a browser",

@@ -15,7 +15,7 @@ import { exponentialBackoff, isTruthy, trimTrailingSlash } from "hanzio";
 import { z } from "zod";
 import { defineLocal } from "./local-state.ts";
 import { fetchHeaders, readJson } from "./runtime.ts";
-import { isRetired, parseEnvelope, type Rec, type Store } from "./store.ts";
+import { InvalidRecordData, isRetired, parseEnvelope, type Rec, type Store } from "./store.ts";
 import { lastSeen, noteSyncRound, peers, pullAll, SYNC_PROTOCOL } from "./sync.ts";
 
 /**
@@ -272,6 +272,7 @@ interface Runtime {
   started: Set<string>;
   backoff: Map<string, { until: number; failures: number }>;
   lastTurn: number;
+  completedPulls: number;
   /** Per target, the version of each of this node's entries the full read found on the relay, by entry key, so the
    * upload after it skips what is already there. `group` is `<groupId>|<generation>`: another group has none of them. */
   relayHas: Map<Target, { group: string; versions: Map<string, string> }>;
@@ -291,6 +292,7 @@ function rt(s: Store): Runtime {
         started: new Set(),
         backoff: new Map(),
         lastTurn: 0,
+        completedPulls: 0,
         relayHas: new Map(),
       }),
     );
@@ -514,7 +516,8 @@ async function pullPage(s: Store, t: Target, c: Conn, signal: AbortSignal, full:
       if (d.pusherSeq <= counter(s, c.keys.groupId, generation, d.node, d.key)) continue;
       try {
         s.merge(d.rec!);
-      } catch {
+      } catch (e) {
+        if (!(e instanceof InvalidRecordData)) throw e;
         // Invalid data; `merge` rolled back its own savepoint, so the rest of the page still commits.
         skipped++;
         continue;
@@ -524,9 +527,10 @@ async function pullPage(s: Store, t: Target, c: Conn, signal: AbortSignal, full:
     put(s, t, full ? "readCursor" : "cursor", page.data.nextCursor);
     noteSkipped(s, t, skipped);
     noteSeen(s, page.data.seen);
-    noteSyncRound(s);
+    if (t === "active" && !page.data.more) noteSyncRound(s);
     put(s, t, "pullError", undefined);
   });
+  if (t === "active" && !page.data.more) rt(s).completedPulls++;
   if (full) {
     const r = rt(s);
     const group = `${c.keys.groupId}|${generation}`;
@@ -933,11 +937,14 @@ export function relaySync(s: Store, want: { push?: boolean; pull?: boolean; forc
 
 /** Tailscale pulls and the relay, with independent errors. Used for credential recovery too. */
 export async function syncAll(s: Store): Promise<string[]> {
+  const before = rt(s).completedPulls;
   const [tailnet, relay] = await Promise.allSettled([pullAll(s), relaySync(s, { push: false })]);
   const errors = tailnet.status === "fulfilled" ? tailnet.value : [String(tailnet.reason)];
   if (relay.status === "rejected") errors.push(message(relay.reason));
   const pullError = get(s, "active", "pullError");
   if (pullError) errors.push(pullError);
+  // A busy lease, backoff or a partial read can leave no error and still tell us nothing about newer tokens.
+  else if (relayInvite(s) && rt(s).completedPulls === before) errors.push("Relay pull incomplete");
   return errors;
 }
 

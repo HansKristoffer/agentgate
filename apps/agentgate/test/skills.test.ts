@@ -705,6 +705,80 @@ test("a connected repository installs, links, updates and removes its skills, an
   await expect(syncSkillRepo(s, url, fetch)).rejects.toThrow(/not connected/);
 });
 
+test("a skipped repository skill keeps its last working files and assignments while a real deletion propagates", async () => {
+  const { s, dir, links, global } = setup();
+  await connectSkillRepo(s, "owner/pack", ["*"], async () => ({
+    commit: "one",
+    skills: [fetched("good"), fetched("broken"), fetched("gone")],
+    skipped: [],
+  }));
+  links.sync();
+  const original = skillRevision(s, "broken");
+  const root = join(dir, "pack");
+  for (const id of ["good", "broken"]) {
+    const path = join(root, ".agents", "skills", id);
+    mkdirSync(path, { recursive: true });
+    writeFileSync(join(path, "SKILL.md"), md(id, "changed"));
+  }
+  symlinkSync("SKILL.md", join(root, ".agents/skills/broken/link"));
+  await syncSkillRepo(s, "owner/pack", async () => ({ commit: "two", ...readRepoSkills(root) }));
+  links.sync();
+  expect(skillRevision(s, "broken")).toBe(original);
+  expect(readFileSync(join(global, "broken/SKILL.md"), "utf8")).toContain("Do it.");
+  expect(readFileSync(join(global, "good/SKILL.md"), "utf8")).toContain("changed");
+  expect(s.has("skill", "gone")).toBe(false);
+  expect(skillRepoSummaries(s)[0]?.skipped).toHaveLength(1);
+});
+
+test("adding another project keeps individual opt-outs in projects already using the repository", async () => {
+  const { s } = setup();
+  await connectSkillRepo(s, "owner/pack", ["owner/one"], async () => ({
+    commit: "one",
+    skills: [fetched("alpha"), fetched("beta")],
+    skipped: [],
+  }));
+  setSkillProjects(s, "beta", []);
+  setSkillRepoProjects(s, "owner/pack", ["owner/one", "owner/two"]);
+  expect(s.get("project", "owner/one")?.skills).toEqual(["alpha"]);
+  expect(s.get("project", "owner/two")?.skills).toEqual(["alpha", "beta"]);
+});
+
+test("a slow add cannot reconnect a skill repository removed while it was fetching", async () => {
+  const { s } = setup();
+  const pack = { commit: "one", skills: [fetched("alpha")], skipped: [] };
+  await connectSkillRepo(s, "owner/pack", ["*"], async () => pack);
+  const pending = Promise.withResolvers<RepoFetch>();
+  const adding = connectSkillRepo(s, "owner/pack", ["owner/web"], () => pending.promise);
+  setSkillRepoProjects(s, "owner/pack", []);
+  pending.resolve(pack);
+  await expect(adding).rejects.toBeInstanceOf(ConfigurationConflict);
+  expect(s.has("skill", "alpha")).toBe(false);
+  expect(skillRepoSummaries(s)).toEqual([]);
+});
+
+test("a late repository fetch cannot undo a peer's update, and the next sync checks the new contents", async () => {
+  const { s } = setup();
+  const url = "https://github.com/owner/pack";
+  const pack = (commit: string) => ({ commit, skills: [fetched("alpha", commit)], skipped: [] });
+  await connectSkillRepo(s, url, ["*"], async () => pack("first"));
+  const pending = Promise.withResolvers<RepoFetch>();
+  const syncing = syncSkillRepo(s, url, () => pending.promise);
+  const peer = setup().s;
+  for (const row of s.changePage(0).records) peer.merge(row);
+  await syncSkillRepo(peer, url, async () => pack("latest"));
+  for (const row of peer.changePage(0).records) s.merge(row);
+  pending.resolve(pack("older"));
+  await syncing;
+  expect(s.get("skill", "alpha")).toEqual(peer.get("skill", "alpha"));
+  const since: (string | undefined)[] = [];
+  await syncSkillRepo(s, url, async (_, known) => {
+    since.push(known);
+    return pack("latest");
+  });
+  expect(since).toEqual([undefined]);
+  expect(skillRepoSummaries(s)[0]?.commit).toBe("latest");
+});
+
 test("a repository skill skipped for a name clash can replace the other skill, and is picked up once the name is free", async () => {
   const { s } = setup();
   const url = "https://github.com/owner/pack";

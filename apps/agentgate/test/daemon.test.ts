@@ -1,5 +1,6 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { serve } from "../src/daemon.ts";
+import { Credentials, tokenHash } from "../src/credentials.ts";
 import { Store } from "../src/store.ts";
 import { prepare } from "../src/handoff/destination.ts";
 import { connectT3 } from "../src/handoff/t3.ts";
@@ -113,8 +114,50 @@ test("a native login attempt cannot finish once cancelled or expired", async () 
   expect(s.list("account")).toEqual([]);
 });
 
+test("a peer's refresh request wakes the holder immediately and only for the matching login", async () => {
+  const s = new Store(":memory:");
+  s.setLocal("node", "n");
+  const daemon = await startDaemon(s);
+  const started = Promise.withResolvers<string>();
+  const calls: string[] = [];
+  daemon.ctx.creds = new Credentials(
+    s,
+    async (_, rt) => {
+      calls.push(rt);
+      started.resolve(rt);
+      return { accessToken: "fresh", refreshToken: "next", expiresAt: s.now() + 3600000 };
+    },
+    async () => {},
+  );
+  try {
+    for (const id of ["old", "current"]) {
+      s.put("account", id, { id, provider: "claude", label: id });
+      const login = s.put("credential", id, {
+        accountId: id,
+        holder: "n",
+        accessToken: id,
+        refreshToken: id,
+        expiresAt: s.now() + 3600000,
+      });
+      s.put("refreshRequest", `credential:${id}`, {
+        targetKind: "credential",
+        targetId: id,
+        tokenHash: id === "old" ? "previous" : tokenHash(login),
+        requestedAt: s.now(),
+      });
+    }
+    expect(await Promise.race([started.promise, Bun.sleep(0).then(() => "timer")])).toBe("current");
+    await daemon.stop();
+    expect(calls).toEqual(["current"]);
+    expect(s.get("credential", "current")?.accessToken).toBe("fresh");
+    expect(s.has("refreshRequest", "credential:current")).toBe(false);
+  } finally {
+    await daemon.stop();
+    s.close();
+  }
+});
+
 test("shutdown waits for an already-issued refresh to persist before the store can close", async () => {
-  const { Credentials } = await import("../src/credentials.ts");
   const { CLAUDE } = await import("../src/llm/claude.ts");
   const originalApi = CLAUDE.api;
   const s = new Store(":memory:");

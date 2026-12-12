@@ -3,9 +3,9 @@ import { safeEqual } from "hanzio/crypto";
 import { getErrorMessage } from "hanzio";
 import { HTTPException } from "hono/http-exception";
 import { z, ZodError } from "zod";
-import { projectIdSchema, ConfigurationConflict } from "@agentgate/protocol";
+import { projectIdSchema, ConfigurationConflict, loginIds, type LoginId } from "@agentgate/protocol";
 import packageInfo from "../../../package.json";
-import { Credentials, drainRefresh } from "./credentials.ts";
+import { Credentials, drainRefresh, requestedRefreshes } from "./credentials.ts";
 import { proxy } from "./llm/pool.ts";
 import { providers } from "./llm/providers.ts";
 import { pollTokens } from "./llm/cursor.ts";
@@ -14,7 +14,7 @@ import { Quotas } from "./llm/quota.ts";
 import { interruptPending } from "./llm/telemetry.ts";
 import { ProxyOperations } from "./llm/operations.ts";
 import { Gateway, aliasesFor, gcloudLoginChanged } from "./mcp/gateway.ts";
-import { expireLogins, tickMcp } from "./mcp/oauth.ts";
+import { expireLogins, refreshMcp, tickMcp } from "./mcp/oauth.ts";
 import { BodyTooLarge, MAX_PROXY_BODY, serialTask } from "./runtime.ts";
 import { desktopState, pollDesktopLogin } from "./desktop.ts";
 import { Changes } from "./changes.ts";
@@ -39,7 +39,7 @@ import { HealthSampler, healthPeerRoutes } from "./health.ts";
 import { SkillImports } from "./skill-import.ts";
 import { relaySync, stopRelay, syncAll } from "./relay.ts";
 import { RemoteEndpoints } from "./remote.ts";
-import { bindCheckouts, syncLogins, tickLogins } from "./logins.ts";
+import { bindCheckouts, refreshLogin, syncLogins, tickLogins } from "./logins.ts";
 import { autoSetupShell, noteStaleServices, writeShellEnv } from "./shell-vars.ts";
 import { appOwned, refreshPathCopyRetrying } from "./update.ts";
 import { keepMcp, publishRouting } from "./setup.ts";
@@ -290,7 +290,12 @@ export async function serve(
   const timers: ReturnType<typeof setInterval>[] = [];
   const jobs = new Set<Promise<unknown>>();
   // Signing in changes this machine's gh and Infisical setup, which a checkout's dev daemon must not do.
-  const logins = DEV ? async () => {} : serialTask(() => syncLogins(s));
+  const logins = DEV ? async () => {} : (ids?: LoginId[]) => syncLogins(s, ids);
+  const lastLogins = new Map(loginIds.map((id) => [id, s.get("login", id)]));
+  const track = (job: Promise<unknown>) => {
+    jobs.add(job);
+    void job.finally(() => jobs.delete(job));
+  };
   const shellEnv = () => {
     if (s.db.filename === ":memory:") return;
     try {
@@ -309,19 +314,32 @@ export async function serve(
     const any = (...of: Kind[]) => of.some((k) => kinds.has(k));
     poke(s);
     void relaySync(s, { pull: false });
-    if (any("mcp", "mcpCredential", "project")) ctx.gateway.toolsChanged();
+    if (any("refreshRequest")) {
+      // Use the ordinary refresh path, including its lease and shutdown drain, as soon as a peer asks.
+      for (const { targetKind, targetId } of requestedRefreshes(s)) {
+        if (targetKind === "credential") void ctx.creds.token(targetId).catch(() => {});
+        else if (targetKind === "mcpCredential") void refreshMcp(s, targetId).catch(() => {});
+        else void refreshLogin(s, targetId).catch(() => {});
+      }
+    }
+    if (any("login")) {
+      // The store reuses a record until its sequence changes. One token rotation needn't check every CLI again.
+      const changed = loginIds.filter((id) => {
+        const current = s.get("login", id);
+        if (lastLogins.get(id) === current) return false;
+        lastLogins.set(id, current);
+        return true;
+      });
+      track(logins(changed).catch(() => {}));
+      if (changed.includes("gcloud")) gcloudLoginChanged(s);
+    }
+    if (any("mcp", "mcpCredential", "project", "login")) ctx.gateway.toolsChanged();
     if (any("skill", "project")) ctx.skills.soon();
     if (any("project")) ctx.remote.reconcile();
     // A store arrived from another machine.
     if (any("project")) ctx.files.soon();
     // A project another machine's T3 Code has, or the sync switch, arrived: add it now rather than next round.
     if (any("project", "setting")) void ctx.handoffs.syncProjects().catch(() => {});
-    if (any("login"))
-      void logins()
-        .catch(() => {})
-        .then(() => {
-          if (gcloudLoginChanged(s)) ctx.gateway.toolsChanged();
-        });
     if (any("shellVar")) shellEnv();
   });
   const listen = (hostname: string, listener: Listener, port: number) =>
@@ -358,9 +376,7 @@ export async function serve(
     });
     const run = () => {
       if (stopped) return;
-      const job = serial().catch((e) => console.error(`background task: ${e?.name ?? "failed"}`));
-      jobs.add(job);
-      void job.finally(() => jobs.delete(job));
+      track(serial().catch((e) => console.error(`background task: ${e?.name ?? "failed"}`)));
     };
     timers.push(setInterval(run, interval));
     run();
@@ -418,7 +434,7 @@ export async function serve(
   schedule(() => syncSkillRepos(s, undefined, ctx.abort.signal, skillBackoff), 10 * 60_000);
   // ponytail: refetches every installed skill through `npx skills` hourly; group by source if that gets heavy.
   schedule(() => updateSkills(s, undefined, ctx.abort.signal, skillBackoff), 3_600_000);
-  // Pulls that get an answer mark sync rounds themselves. A node with no peers and no relay has no one to wait for.
+  // Completed pulls mark sync rounds themselves. A node with no peers and no relay has no one to wait for.
   // Tailscale and the relay run apart, and each peer's pull on its own, so a sleeping machine whose connection hangs
   // delays nobody else.
   schedule(async () => {

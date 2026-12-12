@@ -101,6 +101,21 @@ test("a background task call that arrives while the last run is finishing is not
   }
 });
 
+test("a browser login reports its address while waiting and stops on cancellation", async () => {
+  const cancel = new AbortController();
+  let printed = "";
+  const login = runProcess([process.execPath, "-e", 'console.error("ready"); setInterval(() => {}, 1000);'], {
+    timeoutMs: 2000,
+    detached: true,
+    signal: cancel.signal,
+    onStderr(chunk) {
+      printed += chunk;
+      if (printed.includes("ready")) cancel.abort(new Error("login cancelled"));
+    },
+  });
+  await expect(login).rejects.toThrow("login cancelled");
+});
+
 test("child processes meet their output cap, deadline and abort, even when a grandchild holds the pipes", async () => {
   const bun = (code: string) => [process.execPath, "-e", code];
   // Exits 0 at once while a child that left its process group keeps stdout and stderr open for three seconds.

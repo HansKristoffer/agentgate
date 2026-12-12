@@ -14,7 +14,7 @@ import {
 } from "@agentgate/protocol";
 import { getErrorMessage, getUniqueValues, isTruthy, partition } from "hanzio";
 import type { Store } from "../store.ts";
-import { lastSeen } from "../sync.ts";
+import { isOnline } from "../sync.ts";
 import { defaultHome, peerCall, transport, type Handoffs } from "./jobs.ts";
 import { SESSION_DRIVERS } from "./session.ts";
 import { cancelHandoff, startHandoff } from "./source.ts";
@@ -199,8 +199,7 @@ export function forgetView(h: Handoffs, node: string) {
 
 /** Another node's view through `GET /peer/threads`, or why it cannot be read. */
 async function peerView(h: Handoffs, n: { id: string; alwaysOn: boolean }): Promise<NodeThreads> {
-  // A node heard from within the last minute counts as online.
-  const online = h.s.now() - lastSeen(h.s, n.id) < 60_000;
+  const online = isOnline(h.s, n.id);
   const base = { node: n.id, server: n.alwaysOn, online, threads: [], jobs: [] };
   if (!transport(h.s, n.id)) return { ...base, error: "not paired with this machine over Tailscale or a relay" };
   if (!online) return { ...base, error: "offline" };

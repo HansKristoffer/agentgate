@@ -351,7 +351,12 @@ export async function proxy(
           if (!authRetried) {
             authRetried = true;
             try {
-              const next = await raceAbort(creds.refresh(account.id), budget.signal);
+              // A peer or another request may already have replaced the rejected token.
+              const current = s.get("credential", account.id);
+              const next = await raceAbort(
+                current?.accessToken === credential.accessToken ? creds.refresh(account.id) : creds.token(account.id),
+                budget.signal,
+              );
               if (next.accessToken !== credential.accessToken) {
                 credential = next;
                 continue;

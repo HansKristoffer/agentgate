@@ -309,6 +309,20 @@ test("a write from another process on the same file, as the CLI makes, is seen b
   rmSync(dir, { recursive: true, force: true });
 });
 
+test("a rolled-back write cannot poison the cache when its sequence is reused", () => {
+  const s = new Store(":memory:");
+  expect(() =>
+    s.transaction(() => {
+      s.put("project", "org/web", { id: "org/web", skills: ["discarded"] });
+      s.list("project");
+      throw new Error("cancel");
+    }),
+  ).toThrow("cancel");
+  s.put("project", "org/web", { id: "org/web", skills: ["saved"] });
+  expect(s.get("project", "org/web")?.skills).toEqual(["saved"]);
+  s.close();
+});
+
 test("a record read from the store cannot be changed, since later reads share it", () => {
   const s = new Store(":memory:");
   s.put("project", "acme/web", { id: "acme/web", skills: ["a"] });

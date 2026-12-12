@@ -8,6 +8,7 @@ import {
   capResult,
   connect,
   mergeInstructions,
+  recordHealth,
   serverHealth,
   toolName,
   type Source,
@@ -217,6 +218,44 @@ test("an allowlist, an instructions override and default arguments shape what ag
     limit: 5,
   });
   expect((await client.callTool({ name: "up__big", arguments: {} })).isError).toBe(true);
+});
+
+test("a cached tool route cannot call a tool removed from the allowlist", async () => {
+  const methods: string[] = [];
+  const g = await setup({}, methods);
+  const client = await g.session();
+  await client.listTools();
+  g.s.put("mcp", "up", { ...g.s.get("mcp", "up")!, tools: ["big"] });
+  expect((await client.callTool({ name: "up__echo" })).isError).toBe(true);
+  expect(methods).not.toContain("tools/call");
+  g.s.put("mcp", "up", { ...g.s.get("mcp", "up")!, tools: ["echo"] });
+  expect(text(await client.callTool({ name: "up__echo" }))).toBe("{}");
+  expect(methods.filter((m) => m === "tools/call")).toHaveLength(1);
+});
+
+test("a replacement MCP sign-in clears stale health and relists once across open sessions", async () => {
+  const methods: string[] = [];
+  const g = await setup({}, methods);
+  const login = {
+    instanceId: "up",
+    holder: "n",
+    tokens: { access_token: "first", token_type: "Bearer" },
+    loginId: "one",
+  };
+  g.s.put("mcpCredential", "up", login);
+  const client = await g.session();
+  await client.listTools();
+  recordHealth(g.s, "up", { ok: false, needsLogin: true });
+  const notice = Promise.withResolvers<void>();
+  client.setNotificationHandler("notifications/tools/list_changed", () => notice.resolve());
+  g.s.put("mcpCredential", "up", { ...login, loginId: "two", tokens: { ...login.tokens, access_token: "second" } });
+  g.ctx.gateway.toolsChanged();
+  expect(serverHealth(g.s, "up")).toBeUndefined();
+  await notice.promise;
+  const inst = g.s.get("mcp", "up")!;
+  await Promise.all([g.ctx.gateway.tools(inst), g.ctx.gateway.tools(inst), client.listTools()]);
+  expect(methods.filter((m) => m === "initialize")).toHaveLength(2);
+  expect(methods.filter((m) => m === "tools/list")).toHaveLength(2);
 });
 
 test("a call that outlasts the handshake deadline returns through the shim, without rereading the session", async () => {
@@ -572,4 +611,33 @@ test("the Infisical preset signs in with the shared machine identity", async () 
   } finally {
     await client.close();
   }
+});
+
+test("an open session switches the Infisical child when the machine identity changes and loses it on removal", async () => {
+  const g = await setup({
+    ...fromPreset(preset("infisical")!, "up"),
+    url: undefined,
+    command: process.execPath,
+    args: [join(import.meta.dir, "fixtures", "mcp.ts")],
+  });
+  const id = "infisical-identity";
+  const set = (account: string) =>
+    g.s.put("login", id, {
+      id,
+      from: "n",
+      account,
+      clientSecret: "example",
+      siteUrl: "https://example.org",
+    });
+  set("one");
+  const client = await g.session();
+  const who = async () =>
+    text(await client.callTool({ name: "up__env", arguments: { name: "INFISICAL_UNIVERSAL_AUTH_CLIENT_ID" } }));
+  expect(await who()).toBe("one");
+  set("two");
+  g.ctx.gateway.toolsChanged();
+  expect(await who()).toBe("two");
+  g.s.del("login", id);
+  g.ctx.gateway.toolsChanged();
+  expect((await client.listTools()).tools.map((t) => t.name)).not.toContain("up__env");
 });

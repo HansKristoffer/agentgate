@@ -227,6 +227,27 @@ test("records, credentials and tombstones converge; the relay stores only cipher
   expect(Number(a.local("seen:b"))).toBeGreaterThan(0);
 });
 
+test("a local write failure retries the relay page without treating it as unreadable data", async () => {
+  const r = relay();
+  const a = node("a"),
+    b = node("b");
+  await joinRelay(b, await createRelay(a, r.url));
+  seed(a);
+  await sync(a);
+  const cursor = b.local("relay:cursor");
+  b.db.run(`create trigger fail before insert on records when new.kind = 'credential'
+    begin select raise(abort, 'write failed'); end`);
+  await sync(b);
+  expect(relayStatus(b)?.pullError).toBeDefined();
+  expect(b.local("relay:cursor")).toBe(cursor);
+  expect(b.has("account", "acc")).toBe(false);
+  b.db.run("drop trigger fail");
+  await sync(b);
+  expect(b.has("credential", "acc")).toBe(true);
+  expect(relayStatus(b)?.pullError).toBeUndefined();
+  expect(relayStatus(b)?.skipped).toBeUndefined();
+});
+
 test("relay failures, recovery and reconciling mark status changed; a quiet or repeated turn does not", async () => {
   const r = relay();
   const a = node("a");
@@ -995,6 +1016,16 @@ test("relay work is serialized: leave waits for in-flight work, other processes 
   await stopRelay(c);
   await hanging;
   expect(Date.now() - started).toBeLessThan(2000);
+});
+
+test("a skipped relay pull cannot clear a waking credential holder to refresh", async () => {
+  const r = relay();
+  const s = node("a");
+  await createRelay(s, r.url);
+  s.acquireLease("relay-lease", "other process");
+  expect(await syncAll(s)).toHaveLength(1);
+  s.releaseLease("relay-lease", "other process");
+  expect(await syncAll(s)).toEqual([]);
 });
 
 test("a push with this node's writes pokes the other members through the channel, and they pull at once", async () => {

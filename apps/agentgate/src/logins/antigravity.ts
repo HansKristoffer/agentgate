@@ -6,7 +6,7 @@ import { atomicWrite, readText } from "../files.ts";
 import { nodesBelow } from "../store.ts";
 import { lastSeen } from "../sync.ts";
 import { googleEmail, host } from "./host.ts";
-import { defineLogin } from "./kind.ts";
+import { defineLogin, type Login } from "./kind.ts";
 
 /**
  * agy keeps a Google OAuth token with go-keyring: in the Keychain on macOS, and in this file on Linux without a D-Bus
@@ -55,6 +55,14 @@ async function antigravityToken() {
   );
 }
 
+function current(l: Login<"antigravity">, local: ReturnType<typeof parseLogin>) {
+  return (
+    local?.token.refresh_token === l.refreshToken &&
+    (local.auth_method ?? "consumer") === l.authMethod &&
+    Object.entries(l.saved ?? {}).every(([key, value]) => isDeepStrictEqual(local[key], value))
+  );
+}
+
 /** The Antigravity CLI's (agy) login. Only the refresh token is shared: Google keeps it valid while each machine fetches
  * its own access tokens, and the record stays the same until the user signs in again. The rest of the saved login goes
  * along as is: a Gemini Enterprise (Business) sign-in keeps its Google Cloud project and tier there, and agy treats
@@ -84,6 +92,10 @@ export const antigravity = defineLogin("antigravity", {
       ...(keep && { saved }),
     };
   },
+  // T3 can create a provider instance after the login was applied, including on the sharing machine.
+  stale(l) {
+    return host.platform === "linux" && t3AgyFiles().some((file) => !current(l, parseLogin(readText(file))));
+  },
   async apply(l) {
     // The user shared it to use it everywhere, so a machine without agy gets it.
     if (!host.hasAgy() && !(await host.installAgy())) {
@@ -91,23 +103,19 @@ export const antigravity = defineLogin("antigravity", {
         "installing the Antigravity CLI failed; install it with curl -fsSL https://antigravity.google/cli/install.sh | bash",
       );
     }
-    const saved = l.saved ?? {};
-    const current = (local: z.infer<typeof agyToken> | undefined) =>
-      local?.token.refresh_token === l.refreshToken &&
-      Object.entries(saved).every(([key, value]) => isDeepStrictEqual(local[key], value));
     // agy fetches an access token with the refresh token the first time it runs.
     const login = JSON.stringify({
-      ...saved,
+      ...l.saved,
       token: { refresh_token: l.refreshToken, token_type: "Bearer" },
       auth_method: l.authMethod,
     });
     if (host.platform !== "darwin") {
       for (const file of [agyFile(), ...t3AgyFiles()]) {
-        if (!current(parseLogin(readText(file)))) atomicWrite(file, login);
+        if (!current(l, parseLogin(readText(file)))) atomicWrite(file, login);
       }
       return;
     }
-    if (current(await antigravityToken())) return;
+    if (current(l, await antigravityToken())) return;
     await host.setKeychain(AGY.service, AGY.account, AGY.prefix + Buffer.from(login).toString("base64"));
     if ((await antigravityToken())?.token.refresh_token !== l.refreshToken) {
       throw new Error("the Antigravity login could not be saved in the Keychain");

@@ -4,7 +4,6 @@ import {
   loginIds,
   sharedLoginIds,
   type LoginId,
-  type HeldLoginId,
   isSharedLogin,
   type LoginRecord,
   type SharedLoginId,
@@ -12,8 +11,10 @@ import {
 } from "@agentgate/protocol";
 import { canRefresh, isHeld, reclaimHolder, refreshOwned, tokenHash } from "./credentials.ts";
 import { syncAll } from "./relay.ts";
-import { getErrorMessage } from "hanzio";
-import { nodesBelow, type Store } from "./store.ts";
+import { checkRevision, revision } from "./configuration.ts";
+import { perStore } from "./local-state.ts";
+import { plainMessage } from "./ops/registry.ts";
+import { nodesBelow, parseData, type Store } from "./store.ts";
 import { antigravity } from "./logins/antigravity.ts";
 import { gcloud } from "./logins/gcloud.ts";
 import { github } from "./logins/github.ts";
@@ -24,7 +25,7 @@ import type { Login, LoginAdapter, SignInOptions } from "./logins/kind.ts";
 import { loginState, setLoginState } from "./logins/state.ts";
 import { opencode } from "./logins/opencode.ts";
 import { vercel } from "./logins/vercel.ts";
-import { sha256Hex } from "./runtime.ts";
+import { serialTask, sha256Hex } from "./runtime.ts";
 
 /**
  * Logins of one machine, shared with every paired machine so a new server clones, reads secrets and reaches the same
@@ -53,12 +54,23 @@ const adapter = (id: LoginId) => ADAPTERS[id] as LoginAdapter<LoginId>;
 
 const hash = (l: Login) => sha256Hex(JSON.stringify(l));
 
+function currentState(s: Store, l: Login) {
+  const state = loginState(s, l.id);
+  return (state.failedHash ?? state.hash) === hash(l) ? state : {};
+}
+
 /** This machine's login, or why it has none to share. */
 async function read(s: Store, id: SharedLoginId): Promise<LoginRecord | string> {
   const kind = LOGIN_KINDS[id];
   const old = nodesBelow(s, "since" in kind ? kind.since : 0);
   if (old.length) return `update agentgate on ${old.join(", ")} first`;
-  return ADAPTERS[id].read(s);
+  try {
+    const login = await ADAPTERS[id].read(s);
+    // Validate each tool separately, and compare the same normalized fields the store will keep.
+    return typeof login === "string" ? login : parseData("login", id, login);
+  } catch {
+    return `could not read this machine's ${kind.name} login`;
+  }
 }
 
 /** Share this machine's logins with every node. Logins this machine does not use are skipped, never shared. */
@@ -70,14 +82,24 @@ export async function shareLogins(s: Store, only?: LoginId) {
 
   const out: { id: LoginId; account?: string; skipped?: string }[] = [];
   for (const id of only ? [only] : sharedLoginIds) {
+    const before = revision(s, "login", id);
     const login = await read(s, id);
     if (typeof login === "string") {
       out.push({ id, skipped: login });
       continue;
     }
-    s.put("login", id, login);
-    setLoginState(s, id, { hash: hash(login) });
-    out.push({ id, account: shownAccount(login) });
+    const saved = s.transaction(() => {
+      if (revision(s, "login", id) !== before) {
+        out.push({ id, skipped: "The shared login changed while reading it. Try again." });
+        return;
+      }
+      const record = s.put("login", id, login);
+      setLoginState(s, id, { hash: hash(record) });
+      out.push({ id, account: shownAccount(record) });
+      return record;
+    });
+    // The CLI can share while the daemon is stopped. Leave only the access token with the tool before returning.
+    if (saved && isHeld(saved)) await syncLogins(s, [id]);
   }
   return out;
 }
@@ -88,6 +110,8 @@ export async function setInfisicalIdentity(
   input: { clientId: string; clientSecret: string; siteUrl: string },
 ) {
   realHome("Setting the Infisical machine identity");
+  const id = "infisical-identity";
+  const before = revision(s, "login", id);
   const siteUrl = new URL(input.siteUrl).origin;
   const res = await fetch(`${siteUrl}/api/v1/auth/universal-auth/login`, {
     method: "POST",
@@ -99,9 +123,11 @@ export async function setInfisicalIdentity(
   });
   await res.body?.cancel();
   if (!res.ok) throw new Error(`Infisical at ${siteUrl} did not accept this client id and secret (${res.status})`);
-  const id = "infisical-identity";
-  s.put("login", id, { id, from: s.nodeId, account: input.clientId, clientSecret: input.clientSecret, siteUrl });
-  await syncLogins(s);
+  s.transaction(() => {
+    checkRevision(s, "login", id, before);
+    s.put("login", id, { id, from: s.nodeId, account: input.clientId, clientSecret: input.clientSecret, siteUrl });
+  });
+  await syncLogins(s, [id]);
 }
 
 /** Stop sharing a login. Machines already signed in stay signed in; the machine identity leaves every machine. */
@@ -119,7 +145,7 @@ function publish(s: Store) {
   const problems: Record<string, string> = {};
   const checked: Record<string, number> = {};
   for (const l of s.list("login")) {
-    const { error, problem } = loginState(s, l.id);
+    const { error, problem } = currentState(s, l);
     if (!(error ?? problem)) continue;
     problems[l.id] = (error ?? problem)!;
     checked[l.id] = s.record("login", l.id)!.rev;
@@ -135,36 +161,78 @@ function publish(s: Store) {
   }
 }
 
-/** One daemon round: the sharing node re-reads its logins, every other node signs in with any that changed. */
-export async function syncLogins(s: Store) {
-  for (const l of s.list("login")) {
-    const own = adapter(l.id);
-    const sharing = l.from === s.nodeId && isSharedLogin(l.id);
-    let login: Login = l;
-    if (sharing) {
-      const current = await read(s, l.id);
-      if (typeof current === "string") {
-        setLoginState(s, l.id, { error: `${current}; other machines keep the last shared login` });
-        continue;
-      }
-      if (hash(current) !== hash(l)) s.put("login", l.id, current);
-      login = current;
+/** A tool may take seconds to answer. Neither its local copy nor its health check may replace a newer login. */
+async function syncLogin(s: Store, id: LoginId, original: Login) {
+  const own = adapter(id);
+  let version = revision(s, "login", id);
+  const current = () => revision(s, "login", id) === version;
+  const sharing = original.from === s.nodeId && isSharedLogin(id);
+  let login = original;
+  if (sharing) {
+    const local = await read(s, id);
+    if (!current()) return;
+    if (typeof local === "string") {
+      setLoginState(s, id, {
+        failedHash: hash(login),
+        error: `${local}. Other machines keep the last shared login.`.slice(0, 1000),
+      });
+      return;
     }
-    // Every other node applies a login that changed; the sharing node, only one agentgate owns there too (a held one)
-    // once the tool changed it.
-    if ((!sharing && loginState(s, l.id).hash !== hash(l)) || own.stale?.(login, s)) {
-      try {
-        await own.apply(login, s);
-        if (!sharing) s.event(l.id, l.account, `signed in with the login shared from ${l.from}`);
-      } catch (e) {
-        setLoginState(s, l.id, { error: getErrorMessage(e) });
-        continue;
-      }
+    if (hash(local) !== hash(login)) {
+      s.transaction(() => {
+        if (!current()) return;
+        login = s.put("login", id, local);
+        version = revision(s, "login", id);
+      });
+      if (!current()) return;
     }
-    // Signed in is not the same as working: a shared Infisical session expires on every machine at once.
-    setLoginState(s, l.id, { hash: hash(login), ...(await own.check?.(login, s.now())) });
   }
-  for (const id of loginIds) adapter(id).tidy?.(s, s.get("login", id));
+  const digest = hash(login);
+  const state = loginState(s, id);
+  if ((!sharing && (state.hash !== digest || state.error)) || own.stale?.(login, s)) {
+    try {
+      // Record a synchronous file write in the same turn, before a forget can run its cleanup.
+      const applied = own.apply(login, s);
+      if (applied) await applied;
+    } catch (e) {
+      // Remember the previous file we wrote so forgetting a failed replacement can still remove it.
+      if (current())
+        setLoginState(s, id, {
+          hash: state.hash,
+          failedHash: digest,
+          error: plainMessage(e)?.slice(0, 1000) ?? "Could not apply the shared login",
+        });
+      return;
+    }
+    if (!current()) return;
+    if (!sharing) s.event(id, login.account, `signed in with the login shared from ${login.from}`);
+  }
+  // The tool is signed in locally even while a remote health check is still pending.
+  if (state.hash !== digest || state.error) setLoginState(s, id, { hash: digest });
+  if (!own.check) return;
+  const health = await own.check(login, s);
+  if (current()) setLoginState(s, id, { hash: digest, ...health });
+}
+
+// Serialize writes to each tool's files independently. A slow install or status check must not block other logins.
+const rounds = perStore(() => new Map<LoginId, () => Promise<void>>());
+export async function syncLogins(s: Store, ids: readonly LoginId[] = loginIds) {
+  const tasks = rounds(s);
+  await Promise.all(
+    ids.map((id) => {
+      let task = tasks.get(id);
+      if (!task) {
+        task = serialTask(async () => {
+          const login = s.get("login", id);
+          if (login) await syncLogin(s, id, login);
+          adapter(id).tidy?.(s, s.get("login", id));
+          if (!s.has("login", id)) setLoginState(s, id, undefined);
+        });
+        tasks.set(id, task);
+      }
+      return task().catch((e) => s.event(id, "", `login sync failed: ${e instanceof Error ? e.name : "error"}`));
+    }),
+  );
   publish(s);
 }
 
@@ -173,13 +241,13 @@ export async function syncLogins(s: Store) {
  * a while before it expires or when another machine asked for it, an always-on node takes the holder role from one
  * that sleeps, and a refresh token the provider refused marks it as needing a login (credentials.ts).
  */
-async function refreshLogin(s: Store, id: HeldLoginId, pull: () => Promise<unknown>) {
+export async function refreshLogin(s: Store, id: string, pull: () => Promise<unknown> = () => syncAll(s)) {
   const l = s.get("login", id);
   if (!l || !isHeld(l) || l.needsLogin) return;
   const requested = s.get("refreshRequest", `login:${id}`)?.tokenHash === tokenHash(l);
   const valid = l.expiresAt === undefined || l.expiresAt > s.now();
   if (!canRefresh(s, l) && !(requested && l.holder === s.nodeId) && valid) return;
-  const refresh = ADAPTERS[id].refresh;
+  const refresh = ADAPTERS[l.id].refresh;
   await refreshOwned(s, "login", id, (c) => refresh(c, s), pull, requested);
 }
 
@@ -189,7 +257,7 @@ export async function tickLogins(s: Store, signal?: AbortSignal, pull?: () => Pr
     if (signal?.aborted) break;
     if (!isHeldLogin(l.id) || !isHeld(l) || l.needsLogin) continue;
     reclaimHolder(s, "login", l.id, l);
-    await refreshLogin(s, l.id, pull ?? (() => syncAll(s))).catch(() => {});
+    await refreshLogin(s, l.id, pull).catch(() => {});
   }
 }
 
@@ -199,7 +267,11 @@ export async function tickLogins(s: Store, signal?: AbortSignal, pull?: () => Pr
  * `terminal` on any machine. Answers with what it signed in to: an Infisical profile, else the shared account.
  */
 export async function signInLogin(s: Store, id: SignInLoginId, o: SignInOptions = {}) {
+  const before = revision(s, "login", id);
   const signedIn = await ADAPTERS[id].signIn(s, o);
+  o.signal?.throwIfAborted();
+  if (!s.has("login", id) && revision(s, "login", id) !== before)
+    throw new Error("Sharing was stopped during sign-in. The login stays on this machine.");
   const [result] = await shareLogins(s, id);
   if (result?.skipped) throw new Error(result.skipped);
   return signedIn ?? result?.account ?? "";
@@ -208,39 +280,51 @@ export async function signInLogin(s: Store, id: SignInLoginId, o: SignInOptions 
 /** Delete an Infisical CLI profile here, which also revokes its session with Infisical, then share the profiles left
  * with every machine; they take the shared CLI config, so the profile leaves them too. */
 export async function removeInfisicalProfile(s: Store, profile: string) {
+  const before = revision(s, "login", "infisical");
   await deleteInfisicalProfile(s, profile);
+  checkRevision(s, "login", "infisical", before);
   const [result] = await shareLogins(s, "infisical");
   if (result?.skipped) throw new Error(result.skipped);
 }
 
-let signingIn: { promise: Promise<string | undefined>; what: string } | undefined;
+const signingIn = new WeakMap<Store, { promise: Promise<string | undefined>; what: string; key: string }>();
 /**
  * Starts signInLogin in the daemon and answers with the browser address once the tool prints it. The login waits for
  * the browser after the request ends, so `signal` (the daemon stopping) is what ends it early. One runs at a time, as a
  * tool's browser login answers on a fixed loopback port.
  */
-export function startSignIn(s: Store, id: SignInLoginId, o: Omit<SignInOptions, "terminal" | "url"> = {}) {
+export function startSignIn(
+  s: Store,
+  id: SignInLoginId,
+  o: Omit<SignInOptions, "terminal" | "url"> = {},
+  pending?: Set<Promise<void>>,
+) {
   const name = LOGIN_KINDS[id].name;
   const what = o.profile ?? name;
-  if (signingIn && signingIn.what !== what) {
-    throw new Error(`a sign-in to ${signingIn.what} is still waiting for the browser; finish that first`);
+  const key = JSON.stringify([id, o.profile, !!o.add]);
+  const running = signingIn.get(s);
+  if (running) {
+    if (running.key === key) return running.promise;
+    throw new Error(`Finish signing in to ${running.what} in the browser first.`);
   }
-  if (signingIn) return signingIn.promise;
-  const promise = new Promise<string | undefined>((resolve, reject) => {
-    signInLogin(s, id, { ...o, url: resolve })
-      .then(
-        (signedIn) => {
-          s.event(id, signedIn, `signed in to ${name} again and shared it with every machine`);
-          resolve(undefined);
-        },
-        (e) => {
-          s.event(id, s.get("login", id)?.account ?? "", `${name} sign-in failed: ${getErrorMessage(e)}`);
-          reject(e);
-        },
-      )
-      .finally(() => (signingIn = undefined));
-  });
-  signingIn = { promise, what };
+  const { promise, resolve, reject } = Promise.withResolvers<string | undefined>();
+  const work = signInLogin(s, id, { ...o, url: resolve })
+    .then(
+      (signedIn) => {
+        s.event(id, signedIn, `signed in to ${name} again and shared it with every machine`);
+        resolve(undefined);
+      },
+      (e) => {
+        s.event(id, "", `${name} sign-in failed: ${plainMessage(e)?.slice(0, 1000) ?? "login failed"}`);
+        reject(e);
+      },
+    )
+    .finally(() => {
+      signingIn.delete(s);
+      pending?.delete(work);
+    });
+  pending?.add(work);
+  signingIn.set(s, { promise, what, key });
   return promise;
 }
 
@@ -250,7 +334,7 @@ export function listLogins(s: Store) {
   if (!logins.length) return [];
   const nodes = s.list("node");
   return logins.map((l) => {
-    const local = loginState(s, l.id);
+    const local = currentState(s, l);
     const signedIn = !local.error && local.hash === hash(l);
     // A problem a machine found with an older version of the login says nothing about this one; that machine has not
     // checked this one yet, usually because it is offline. Older daemons do not say which version they checked.

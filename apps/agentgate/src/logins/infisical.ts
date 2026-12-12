@@ -251,7 +251,7 @@ async function signIn(s: Store, o: SignInOptions) {
   const domain = o.add ? infisicalDomain() : undefined;
   const args = ["login", o.add ? "--save-as" : "--profile", profile, ...(domain ? ["--domain", domain] : [])];
   await browserLogin("infisical", args, o, {
-    address: /https?:\/\/\S+callback_port=\d+/,
+    address: /https?:\/\/\S+callback_port=\d+(?=[\s&\x1b])/,
     missing: "install the Infisical CLI to sign in",
     // A browser already signed in to Infisical finishes the login at once as that account, which the CLI will not
     // store under another account's profile.

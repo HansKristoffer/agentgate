@@ -167,7 +167,9 @@ export async function buildShim(
         transport = t;
         client.onclose = () => invalidate(client);
         client.setNotificationHandler("notifications/tools/list_changed", () => {
-          void ensure()
+          // A configuration read already in flight may have missed this change.
+          void (flight ?? Promise.resolve())
+            .then(ensure, ensure)
             .then(changed)
             .catch(() => {});
         });
@@ -206,10 +208,14 @@ export async function buildShim(
   };
   server = mergedServer(daemon ? mergeInstructions(await sources()) : DAEMON_DOWN, sources, {
     onError: (alias, e) => console.error(`agentgate: ${alias || "daemon"}: ${e}`),
-    // A call goes to the connection it was listed from. Listings and the timer reread the session's configuration;
-    // a call does not, which saves it a round trip to the daemon.
+    // Shared calls are checked in the daemon. A per-session call goes straight to the child, so read its
+    // current mapping and allowlist here even if a change notification hasn't arrived yet.
     resolveSource: async (alias) => {
-      if (alias) return child(alias);
+      if (alias) {
+        if (!children.has(alias)) return;
+        await ensure();
+        return child(alias);
+      }
       if (!daemon) await ensure().catch(() => {});
       return daemon && toDaemon(daemon);
     },

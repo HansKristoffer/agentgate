@@ -23,10 +23,9 @@ export class Changes {
   /** Called each time an app starts waiting on `/api/changes`: the peer feed runs only while one does. */
   onAppWaiting?: () => void;
   private readonly listeners = new Set<(kinds: Set<Kind>) => void>();
-  private readonly kinds = new Set<Kind>();
+  private readonly pending = new Set<Topic>();
   private seq: number;
   private dataVersion = 0;
-  private scheduled = false;
   private readonly timer?: ReturnType<typeof setInterval>;
 
   constructor(
@@ -95,10 +94,9 @@ export class Changes {
 
   private move(topic: Topic) {
     this.versions[topic]++;
-    if (this.scheduled) return;
-    this.scheduled = true;
     // The store calls onChange inside its transactions; read the records and wake waiters after they commit.
-    queueMicrotask(() => this.flush());
+    if (!this.pending.size) queueMicrotask(() => this.flush());
+    this.pending.add(topic);
   }
 
   private park(token: () => string, after: string | undefined, ms: number, signal: AbortSignal, app: boolean) {
@@ -126,18 +124,23 @@ export class Changes {
   }
 
   private flush() {
-    this.scheduled = false;
-    for (const w of [...this.waiters]) if (w.token() !== w.after) w.done();
     if (this.s.closed) return;
+    let kinds: Set<Kind> | undefined;
     try {
-      this.readKinds();
+      kinds = this.readKinds();
+      // This batch can include a CLI write before the next data_version check. Once the cursor advances,
+      // that check cannot recover its topics, so include them now alongside the daemon's own changes.
+      for (const kind of kinds) {
+        for (const topic of topicsOf(kind)) {
+          if (!this.pending.has(topic)) this.move(topic);
+        }
+      }
     } catch (e) {
       console.error(`change hub: ${e instanceof Error ? e.name : "failed"}`);
-      return;
     }
-    if (!this.kinds.size) return;
-    const kinds = new Set(this.kinds);
-    this.kinds.clear();
+    this.pending.clear();
+    for (const w of [...this.waiters]) if (w.token() !== w.after) w.done();
+    if (!kinds?.size) return;
     for (const fn of this.listeners) {
       try {
         fn(kinds);
@@ -147,7 +150,7 @@ export class Changes {
     }
   }
 
-  /** Adds the kinds of records written since the last read; never loads row data (a skill can be megabytes). */
+  /** Read just the kinds written since the last batch. One skill's row data can be megabytes. */
   private readKinds() {
     const { rows, high } = this.s.db.transaction(() => {
       const high = this.s.seq();
@@ -157,7 +160,7 @@ export class Changes {
       return { rows, high };
     })();
     this.seq = high;
-    for (const { kind } of rows) this.kinds.add(kind);
+    return new Set(rows.map(({ kind }) => kind));
   }
 
   private readDataVersion() {
@@ -172,9 +175,7 @@ export class Changes {
       if (version === this.dataVersion) return;
       this.dataVersion = version;
       this.s.externalWrite();
-      this.readKinds();
-      for (const kind of this.kinds) for (const topic of topicsOf(kind)) this.bump(topic);
-      // The CLI may also have written node-local state, which has no record kind.
+      // This schedules a flush for the written records and covers node-local state, which has no record kind.
       this.bump("status");
     } catch (e) {
       console.error(`change hub: ${e instanceof Error ? e.name : "failed"}`);

@@ -344,8 +344,17 @@ export function parseEnvelope(input: unknown): Rec {
   return r;
 }
 
-/** The record's data as it is stored: validated and re-serialized, or `{}` for a tombstone. */
-const storedData = (r: Rec) => (r.deleted ? "{}" : JSON.stringify(parseData(r.kind, r.id, JSON.parse(r.data))));
+/** Only unreadable data may be skipped. A failed database write must roll back the entire sync page and cursor. */
+export class InvalidRecordData extends Error {}
+
+function storedData(r: Rec) {
+  if (r.deleted) return "{}";
+  try {
+    return JSON.stringify(parseData(r.kind, r.id, JSON.parse(r.data)));
+  } catch {
+    throw new InvalidRecordData("invalid record data");
+  }
+}
 
 export class Store {
   db: Database;
@@ -380,7 +389,14 @@ export class Store {
   }
 
   transaction<T>(fn: () => T): T {
-    return this.db.transaction(fn).immediate();
+    try {
+      return this.db.transaction(fn).immediate();
+    } catch (e) {
+      // A rollback reuses sequence numbers, including those of records read inside the failed transaction.
+      this.cache.clear();
+      this.node = undefined;
+      throw e;
+    }
   }
 
   close() {
@@ -584,7 +600,7 @@ export class Store {
         const cur = this.db
           .query<Version, [string, string]>("select rev, updated_at, node from records where kind = ? and id = ?")
           .get(envelope.kind, envelope.id);
-        if (cur && !newer(envelope, cur)) return false;
+        if (cur && !newer(envelope, cur)) return;
         const r = { ...envelope, data: storedData(envelope) };
         if (cur && staleRotation(this, r)) {
           // A copy carrying a refresh token this node already rotated away from (a peer that slept through the
@@ -619,8 +635,9 @@ export class Store {
         return true;
       })
       .immediate();
-    if (took) for (const topic of topicsOf(envelope.kind)) this.bump(topic);
-    return took;
+    // Defending a rotated credential also writes a revision that peers need to pull immediately.
+    if (took !== undefined) for (const topic of topicsOf(envelope.kind)) this.bump(topic);
+    return took === true;
   }
 
   /** A lease shared by CLI and daemon processes using this database. */

@@ -4,7 +4,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { exportBackup, Store } from "../src/store.ts";
 import { copyRecords } from "./fixtures/store.ts";
-import { until } from "./fixtures/until.ts";
 import {
   bindCheckouts,
   forgetLogin,
@@ -161,6 +160,89 @@ test("a machine without a tool's login shares nothing, and says why for each", a
     JSON.stringify({ loggedInUserEmail: "me@example.com", vaultBackendType: "auto" }),
   );
   expect((await shareLogins(a, "infisical"))[0]!.skipped).toContain("infisical vault set file");
+});
+
+test("a slow read on the sharing machine cannot restore a login forgotten while it ran", async () => {
+  const a = node("a");
+  on(join(temp, "read-a")).token = "first";
+  await shareLogins(a, "github");
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  host.gh = async () => {
+    started.resolve();
+    await release.promise;
+    return { ok: true, out: "changed" };
+  };
+  const syncing = syncLogins(a);
+  await started.promise;
+  forgetLogin(a, "github");
+  release.resolve();
+  await syncing;
+  expect(a.has("login", "github")).toBe(false);
+  expect(a.local("login:github")).toBeUndefined();
+});
+
+test("a slow login check cannot delay another service or report a failure for the replacement login", async () => {
+  const b = node("b");
+  const home = join(temp, "checking-b");
+  on(home);
+  const login = { id: "github", from: "a", account: "user", token: "first" } as const;
+  b.put("login", "github", login);
+  b.put("login", "infisical-identity", {
+    id: "infisical-identity",
+    from: "a",
+    account: "client",
+    clientSecret: "example",
+    siteUrl: "https://example.org",
+  });
+  const started = Promise.withResolvers<void>();
+  const check = Promise.withResolvers<Response>();
+  const before = globalThis.fetch;
+  globalThis.fetch = (async () => {
+    started.resolve();
+    return check.promise;
+  }) as unknown as typeof fetch;
+  const syncing = syncLogins(b);
+  try {
+    await started.promise;
+    expect(existsSync(join(home, ".infisical/universal-auth.json"))).toBe(true);
+    b.put("login", "github", { ...login, token: "second" });
+  } finally {
+    check.resolve(new Response(null, { status: 401 }));
+    await syncing;
+    globalThis.fetch = before;
+  }
+  expect(listLogins(b)[0]).toMatchObject({ signedIn: false, problems: [] });
+  const bumps: string[] = [];
+  b.onChange = (t) => bumps.push(t);
+  await syncLogins(b);
+  expect(listLogins(b)[0]?.signedIn).toBe(true);
+  expect(bumps).toContain("status");
+  bumps.length = 0;
+  await syncLogins(b);
+  expect(bumps).toEqual([]);
+});
+
+test("one unreadable local login leaves the other services working and keeps diagnostics private", async () => {
+  const b = node("b");
+  const home = join(temp, "read-error-b");
+  on(home);
+  b.put("login", "github", { id: "github", from: "b", account: "user", token: "first" });
+  b.put("login", "infisical-identity", {
+    id: "infisical-identity",
+    from: "a",
+    account: "client",
+    clientSecret: "example",
+    siteUrl: "https://example.org",
+  });
+  host.gh = async () => {
+    throw new Error("private command output");
+  };
+  await syncLogins(b);
+  const logins = listLogins(b);
+  expect(logins[0]?.error).toBeDefined();
+  expect(JSON.stringify(logins)).not.toContain("private command output");
+  expect(logins[1]?.signedIn).toBe(true);
 });
 
 test("other machines sign in with a shared login once, and again when the sharing machine's login changes", async () => {
@@ -430,6 +512,12 @@ test("removing an Infisical profile deletes it here and shares the profiles left
   expect(Object.keys(login.sessions)).toEqual(["me--acme", "me--globex"]);
   expect(login.config).not.toContain("work@example.com");
   await expect(removeInfisicalProfile(a, "work")).rejects.toThrow("has no profile work");
+
+  // The CLI can still be finishing a profile deletion when another machine stops sharing altogether.
+  const deleting = removeInfisicalProfile(a, "me--globex");
+  forgetLogin(a, "infisical");
+  await expect(deleting).rejects.toThrow();
+  expect(a.has("login", "infisical")).toBe(false);
 });
 
 /** A registered checkout of `project` at `main`, with a git worktree per extra path. */
@@ -620,6 +708,40 @@ test("a machine without the tool a shared login needs says how to get it, and si
   }
 });
 
+test("forgetting an identity during its first sync removes the file this node just wrote", async () => {
+  const a = node("a");
+  const home = join(temp, "identity-forgotten");
+  on(home);
+  const id = "infisical-identity";
+  a.put("login", id, { id, from: "b", account: "user", clientSecret: "example", siteUrl: "https://example.org" });
+  const syncing = syncLogins(a);
+  forgetLogin(a, id);
+  await syncing;
+  expect(existsSync(join(home, ".infisical/universal-auth.json"))).toBe(false);
+});
+
+test("validating an identity cannot undo a replacement another machine made meanwhile", async () => {
+  const a = node("a");
+  on(join(temp, "identity-replaced"));
+  const id = "infisical-identity";
+  const checking = Promise.withResolvers<Response>();
+  const before = globalThis.fetch;
+  globalThis.fetch = (async () => checking.promise) as unknown as typeof fetch;
+  try {
+    const saving = setInfisicalIdentity(a, {
+      clientId: "first",
+      clientSecret: "example",
+      siteUrl: "https://example.org",
+    });
+    a.put("login", id, { id, from: "b", account: "newer", clientSecret: "other", siteUrl: "https://example.org" });
+    checking.resolve(new Response());
+    await expect(saving).rejects.toThrow();
+    expect(a.get("login", id)?.account).toBe("newer");
+  } finally {
+    globalThis.fetch = before;
+  }
+});
+
 test("an Infisical machine identity is checked, written on every machine, and removed everywhere when forgotten", async () => {
   const a = node("a"),
     b = node("b"),
@@ -753,9 +875,11 @@ test("signing in to Infisical again shares the fresh session, after which every 
   host.infisical = async (args, o = {}) => {
     if (args[0] !== "login" || args[1] !== "--profile") return fake(args, o);
     cliA.calls.push(args);
+    // A pipe read may end halfway through the callback port.
     o.stderr?.(
-      "\n\nTo complete your login, open this address in your browser: https://eu.infisical.com/login?callback_port=4242 \n",
+      "\n\nTo complete your login, open this address in your browser: https://eu.infisical.com/login?callback_port=42",
     );
+    o.stderr?.("42 \n");
     await finished;
     writeFileSync(join(homeA, "infisical-keyring/me@example.com"), "session-new");
     cliA.status = "authenticated";
@@ -763,11 +887,17 @@ test("signing in to Infisical again shares the fresh session, after which every 
   };
 
   // The daemon answers with the browser address while the login waits for the browser.
-  expect(await startSignIn(a, "infisical")).toBe("https://eu.infisical.com/login?callback_port=4242");
+  const pending = new Set<Promise<void>>();
+  const starting = startSignIn(a, "infisical", {}, pending);
+  expect(await starting).toBe("https://eu.infisical.com/login?callback_port=4242");
+  expect(startSignIn(a, "infisical")).toBe(starting);
+  expect(pending.size).toBe(1);
   expect(cliA.calls).toContainEqual(["login", "--profile", "me@example.com"]);
   finish();
-  // The share follows the finished login in the background.
-  await until(() => JSON.stringify(a.get("login", "infisical")).includes("session-new"), "the shared login");
+  // The share follows the finished login in the background, and shutdown can wait for it.
+  await Promise.all(pending);
+  expect(pending.size).toBe(0);
+  expect(a.get("login", "infisical")).toMatchObject({ keyring: "session-new" });
   await syncLogins(a);
   copyRecords(a, b);
   on(homeB);
@@ -1045,11 +1175,38 @@ test("on Linux the shared agy login also reaches the data folder T3 Code runs ag
   const shared = { ...business, token: { refresh_token: "1//work", token_type: "Bearer" }, auth_method: "gcp" };
   expect(JSON.parse(readFileSync(ownFile(homeB), "utf8"))).toEqual(shared);
   expect(JSON.parse(readFileSync(t3File, "utf8"))).toEqual(shared);
+
+  // T3 may create another profile long after the shared login arrived.
+  const later = t3File.replace("/abc/", "/def/");
+  mkdirSync(join(later, ".."), { recursive: true });
+  await syncLogins(b);
+  expect(JSON.parse(readFileSync(later, "utf8"))).toEqual(shared);
 });
 
 const protocol15 = (...stores: Store[]) => {
   for (const s of stores) for (const id of ["a", "b", "c"]) s.put("node", id, { id, protocol: 15 });
 };
+
+test("Vercel can rotate the login during whoami, and sharing without a daemon keeps the new pair safe", async () => {
+  const a = node("a");
+  for (const id of ["a", "b"]) a.put("node", id, { id, protocol: 16 });
+  const home = join(temp, "vercel-read");
+  on(home);
+  host.platform = "linux";
+  const file = join(home, ".local/share/com.vercel.cli/auth.json");
+  mkdirSync(join(file, ".."), { recursive: true });
+  const save = (n: number) => writeFileSync(file, JSON.stringify({ token: "access" + n, refreshToken: "refresh" + n }));
+  save(1);
+  host.vercel = async () => {
+    save(2);
+    return { ok: true, out: "user" };
+  };
+  await shareLogins(a, "vercel");
+  expect(a.get("login", "vercel")).toMatchObject({ account: "user", token: "access2", refreshToken: "refresh2" });
+  const local = JSON.parse(readFileSync(file, "utf8"));
+  expect(local.token).toBe("access2");
+  expect(local.refreshToken).toBeUndefined();
+});
 
 test("Vercel's login is held: its holder refreshes it for every machine, and no machine's CLI keeps the refresh token", async () => {
   const a = node("a"),

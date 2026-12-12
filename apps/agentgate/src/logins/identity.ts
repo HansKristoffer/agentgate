@@ -21,7 +21,7 @@ export const identity = defineLogin("infisical-identity", {
   // A forgotten identity must stop being used here too, or tools keep authenticating with it. Only a file this node
   // wrote goes.
   tidy(s, l) {
-    if (l || !Object.keys(loginState(s, "infisical-identity")).length) return;
+    if (l || !loginState(s, "infisical-identity").hash) return;
     rmSync(identityFile(), { force: true });
     setLoginState(s, "infisical-identity", undefined);
   },

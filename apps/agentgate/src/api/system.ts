@@ -18,7 +18,7 @@ import { relayStatus, via } from "../relay.ts";
 import { agentsMdPath } from "../skill-links.ts";
 import { skillRepoSummaries, skillSummaries } from "../skills.ts";
 import { exportBackup, importBackup, sent, type Data } from "../store.ts";
-import { lastSeen } from "../sync.ts";
+import { isOnline, lastSeen } from "../sync.ts";
 import { nodeUpdate } from "../update.ts";
 import { plainMessage } from "../ops/registry.ts";
 import { local, shown } from "./http.ts";
@@ -118,7 +118,7 @@ export function system(ctx: Ctx) {
       nodes: s.list("node").map((n) => ({
         ...n,
         lastSeen: lastSeen(s, n.id),
-        online: n.id === s.nodeId || s.now() - lastSeen(s, n.id) < 60_000,
+        online: isOnline(s, n.id),
         syncError: s.local(`syncError:${n.id}`) ? "Sync failed" : undefined,
         via: n.id === s.nodeId ? [] : via(s, n.id),
         update: nodeUpdate(s, n.id),

@@ -35,7 +35,9 @@ controlOp({
   async run({ id, ...options }, { s, daemon }) {
     if (!daemon) throw new UserError("Start the daemon first");
     if (!isSignInLogin(id)) throw new UserError(`${id} has no browser sign-in`);
-    const url = await asUserError(() => startSignIn(s, id, { signal: daemon.abort.signal, ...options }));
+    const url = await asUserError(() =>
+      startSignIn(s, id, { signal: daemon.abort.signal, ...options }, daemon.pending),
+    );
     // On macOS the tool opens the browser itself.
     return { url, opened: process.platform === "darwin" };
   },

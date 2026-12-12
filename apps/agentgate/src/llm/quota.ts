@@ -58,7 +58,14 @@ export function recordUsage(
     JSON.stringify([
       u.exhaustedUntil,
       u.source,
-      u.windows.map((w) => [w.name, Math.round(w.usedPct), Math.round((w.resetsAt ?? 0) / 60000), w.scope]),
+      // Rounding near 100 must never hide exhaustion or a reset from routing.
+      u.windows.map((w) => [
+        w.name,
+        w.usedPct >= 100,
+        Math.round(w.usedPct),
+        w.resetsAt && w.resetsAt > next.observedAt ? Math.round(w.resetsAt / 60000) : 0,
+        w.scope,
+      ]),
     ]);
   // An unchanged observation is skipped, but one is still written every five minutes so observedAt stays fresh.
   if (previous && key(previous) === key(next) && s.now() - previous.observedAt < 300000) return;
@@ -107,16 +114,17 @@ export class Quotas {
     const prior = quotaHealth(s, id);
     const usageRev = revision(s, "usage", id);
     const usage = s.get("usage", id);
-    const age = s.now() - (usage?.observedAt ?? 0);
+    const attemptedAt = s.now();
+    const age = attemptedAt - (usage?.observedAt ?? 0);
 
     // The holder polls, and again as soon as a window has reset. Another machine steps in once the holder has missed a
     // round, so usage never waits for a click; only with a token that has long to live, so it never starts a refresh.
-    const due =
-      credential.holder === s.nodeId
-        ? age >= QUOTA_POLL || !!usage?.windows.some((w) => w.resetsAt && w.resetsAt <= s.now())
-        : age >= QUOTA_STALE && credential.expiresAt - s.now() > 15 * 60_000;
-    if (!force && (!due || s.now() - (prior.attemptedAt ?? 0) < QUOTA_POLL)) return false;
-    const attemptedAt = s.now();
+    const holder = credential.holder === s.nodeId;
+    const last = prior.attemptedAt ?? 0;
+    const reset = (at?: number) => at !== undefined && at > last && at <= attemptedAt;
+    const justReset = holder && (reset(usage?.exhaustedUntil) || usage?.windows.some((w) => reset(w.resetsAt)));
+    const due = holder ? age >= QUOTA_POLL : age >= QUOTA_STALE && credential.expiresAt - attemptedAt > 15 * 60_000;
+    if (!force && !justReset && (!due || attemptedAt - last < QUOTA_POLL)) return false;
     const combined = AbortSignal.any([signal, AbortSignal.timeout(15000)]);
     let credentialRev = revision(s, "credential", id);
     try {
