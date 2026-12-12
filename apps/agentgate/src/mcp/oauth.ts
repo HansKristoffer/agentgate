@@ -11,10 +11,10 @@ import { z } from "zod";
 import { safeJsonParse } from "hanzio";
 import { InvalidGrant, NeedsLogin, canRefresh, reclaimHolder, refreshOwned, tokenHash } from "../credentials.ts";
 import { defineLocal } from "../local-state.ts";
-import { fetchHeaders, Unavailable } from "../runtime.ts";
+import { fetchHeaders, sha256Hex, Unavailable } from "../runtime.ts";
 import type { McpCredential, Store } from "../store.ts";
 import { syncAll } from "../relay.ts";
-import { recordHealth } from "./gateway.ts";
+import { recordHealth, serverHealth } from "./gateway.ts";
 import { refuseOAuthLogin } from "./google.ts";
 import { resolve } from "./templates.ts";
 
@@ -35,6 +35,7 @@ export const mcpFetch = (url: string | URL, init: RequestInit = {}, others: numb
 const sessionSchema = z.object({
   id: z.string(),
   loginId: z.string(),
+  target: z.string(),
   /** The stored login's id when this one started: another login finished since replaces this one. */
   base: z.string().optional(),
   redirectUri: z.string().optional(),
@@ -43,6 +44,12 @@ const sessionSchema = z.object({
   verifier: z.string().optional(),
   discovery: z.custom<OAuthDiscoveryState>((v) => typeof v === "object" && v !== null).optional(),
 });
+// A server can be edited or replaced while its browser sign-in is pending. Never send its code to a different URL.
+function loginTarget(s: Store, id: string) {
+  const inst = s.get("mcp", id);
+  const url = inst && resolve(inst).url;
+  return url && sha256Hex(url);
+}
 /** Logins started here and not finished yet, per OAuth `state`. */
 const pendingLogins = defineLocal("oauth-state:", sessionSchema);
 /** Drop expired pending logins, and those of `replaced`: a newer login replaces the ones started here before it. */
@@ -63,6 +70,8 @@ class InstanceAuth implements OAuthClientProvider {
   staged: Partial<McpCredential> = {};
   private stateValue?: string;
   private interactive: boolean;
+  private target?: string;
+  private base?: string;
   private verifier?: string;
   private discovery?: OAuthDiscoveryState;
 
@@ -73,6 +82,10 @@ class InstanceAuth implements OAuthClientProvider {
     options: { interactive?: boolean; verifier?: string; discovery?: OAuthDiscoveryState } = {},
   ) {
     this.interactive = options.interactive ?? false;
+    if (this.interactive) {
+      this.target = loginTarget(s, id);
+      this.base = s.get("mcpCredential", id)?.loginId;
+    }
     this.verifier = options.verifier;
     this.discovery = options.discovery;
   }
@@ -115,7 +128,8 @@ class InstanceAuth implements OAuthClientProvider {
     pendingLogins.set(this.s, state, {
       id: this.id,
       loginId: c.loginId!, // an interactive login starts from a snapshot with a new loginId (startLogin)
-      base: this.s.get("mcpCredential", this.id)?.loginId,
+      target: this.target!,
+      base: this.base,
       redirectUri: c.redirectUri,
       client: c.client as OAuthClientInformationMixed | undefined,
       expiresAt: this.s.now() + SESSION_TTL,
@@ -143,8 +157,6 @@ class InstanceAuth implements OAuthClientProvider {
       expiresAt: tokens.expires_in ? this.s.now() + tokens.expires_in * 1000 : undefined,
       needsLogin: false,
     });
-    // A recorded "needs login" (serverHealth in gateway.ts) was about the old tokens.
-    recordHealth(this.s, this.id, undefined);
   }
 
   redirectToAuthorization(url: URL) {
@@ -191,7 +203,7 @@ export async function refreshMcp(s: Store, id: string, force = false): Promise<M
     (credential.expiresAt === undefined || credential.expiresAt > s.now())
   )
     return credential;
-  return refreshOwned(
+  const updated = await refreshOwned(
     s,
     "mcpCredential",
     id,
@@ -211,14 +223,32 @@ export async function refreshMcp(s: Store, id: string, force = false): Promise<M
     () => syncAll(s),
     force || requested,
   );
+  // Only a committed refresh can fix a failed sign-in. A healthy connection stays healthy across renewals.
+  if (
+    updated.loginId === credential.loginId &&
+    updated.tokens?.access_token !== credential.tokens.access_token &&
+    serverHealth(s, id)?.needsLogin
+  )
+    recordHealth(s, id, undefined);
+  return updated;
 }
 
 /** Never let an independent SDK transport rotate a shared token itself. */
 export function authenticatedFetch(s: Store, id: string) {
+  const target = loginTarget(s, id);
+  const loginId = s.get("mcpCredential", id)?.loginId;
+  // A retired connection can still have a request in flight. Its 401 must never switch identities or endpoints.
+  const currentLogin = () => {
+    const c = s.get("mcpCredential", id);
+    if (loginId !== c?.loginId || target !== loginTarget(s, id))
+      throw new Unavailable("MCP configuration changed. List tools again.");
+    return c;
+  };
   return async (url: string | URL, init: RequestInit = {}) => {
-    let c = s.get("mcpCredential", id);
+    let c = currentLogin();
     if (c?.tokens) c = await refreshMcp(s, id);
     const send = (token?: string) => {
+      currentLogin();
       const headers = new Headers(init.headers);
       if (token) headers.set("authorization", `Bearer ${token}`);
       return mcpFetch(url, { ...init, headers }, 30000);
@@ -226,7 +256,8 @@ export function authenticatedFetch(s: Store, id: string) {
     const res = await send(c?.tokens?.access_token);
     if (res.status !== 401 || !c?.tokens) return res;
     await res.body?.cancel();
-    const next = await refreshMcp(s, id, true);
+    const current = currentLogin();
+    const next = await refreshMcp(s, id, current?.tokens?.access_token === c.tokens.access_token);
     if (!next.tokens || next.needsLogin) throw new NeedsLogin(`${id}: needs a login`);
     // The same token back means the refresh is backing off after a failure, not that the login is gone.
     if (next.tokens.access_token === c.tokens.access_token) throw new Unavailable(`${id}: token refresh failed`);
@@ -275,16 +306,18 @@ function signInFailure(id: string, e: unknown) {
 export async function finishLogin(s: Store, state: string, code: string, iss?: string): Promise<string> {
   const pending = s.transaction(() => {
     const session = pendingLogins.get(s, state);
-    if (!session) throw new Error("unknown or expired login; start it again");
     pendingLogins.set(s, state, undefined);
-    if (
-      session.expiresAt <= s.now() ||
-      session.base !== s.get("mcpCredential", session.id)?.loginId ||
-      !session.verifier
-    )
-      throw new Error("login expired; start it again");
     return session;
   });
+  // Even a refused callback consumes its state. Throwing in the transaction would restore it.
+  if (!pending) throw new Error("Unknown or expired login. Start it again.");
+  if (
+    pending.expiresAt <= s.now() ||
+    pending.target !== loginTarget(s, pending.id) ||
+    pending.base !== s.get("mcpCredential", pending.id)?.loginId ||
+    !pending.verifier
+  )
+    throw new Error("The login expired. Start it again.");
   const inst = s.get("mcp", pending.id);
   if (!inst?.url) throw new Error(`no MCP instance ${pending.id}`);
   const fresh = {
@@ -309,9 +342,10 @@ export async function finishLogin(s: Store, state: string, code: string, iss?: s
   if (result !== "AUTHORIZED" || !provider.staged.tokens) throw new Error("authorization did not issue tokens");
   s.transaction(() => {
     const current = s.get("mcpCredential", pending.id);
-    if (current?.loginId !== pending.base || !s.get("mcp", pending.id))
+    if (current?.loginId !== pending.base || pending.target !== loginTarget(s, pending.id))
       throw new Error("login replaced or server deleted; start again");
     s.put("mcpCredential", pending.id, { ...fresh, ...provider.staged, holder: s.nodeId, needsLogin: false });
+    recordHealth(s, pending.id, undefined);
   });
   return pending.id;
 }

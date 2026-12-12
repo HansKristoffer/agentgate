@@ -102,11 +102,15 @@ export function parseHeaders(text: string | string[] = ""): Record<string, strin
   const out: Record<string, string> = {};
   for (const line of (Array.isArray(text) ? text : text.split("\n")).map((l) => l.trim()).filter(Boolean)) {
     const m = line.match(/^([^:=\s]+)\s*[:=]\s*(.*)$/);
-    if (!m) throw new Error(`bad header: ${line} (use Name: value)`);
+    if (!m) throw new Error("bad header (use Name: value)");
     const name = m[1]!;
     const value = m[2]!;
     // Headers throws on a name or value HTTP does not allow, which is the check here.
-    new Headers().set(name, value);
+    try {
+      new Headers().set(name, value);
+    } catch {
+      throw new Error("bad header (use Name: value)");
+    }
     out[name] = value;
   }
   return out;

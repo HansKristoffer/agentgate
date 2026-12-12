@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
-import { keychainPassword, outputLine, runProcess, type ProcessOptions } from "../runtime.ts";
+import { keychainPassword, runProcess, type ProcessOptions } from "../runtime.ts";
 import { liveOnly } from "../store.ts";
 import type { SignInOptions } from "./kind.ts";
 
@@ -39,23 +39,26 @@ async function runFound(bin: string | undefined, args: string[], o: ProcessOptio
 async function runCli(name: string, args: string[], o: CliOptions = {}) {
   const bin = findCli(name);
   if (!bin) return undefined;
-  const io = o.terminal ? "inherit" : "pipe";
+  const timeout = o.timeout ?? 15_000;
+  if (!o.terminal) {
+    return runFound(bin, args, {
+      env: { HOME: host.home },
+      timeoutMs: timeout,
+      signal: o.signal,
+      onStderr: o.stderr,
+      detached: true,
+    });
+  }
+  // An interactive login needs the foreground terminal and the user's Ctrl-C.
   const child = Bun.spawn([bin, ...args], {
-    stdin: o.terminal ? "inherit" : "ignore",
-    stdout: io,
-    stderr: io,
+    stdin: "inherit",
+    stdout: "inherit",
+    stderr: "inherit",
     env: { ...process.env, HOME: host.home },
-    timeout: o.timeout ?? 15_000,
+    timeout,
     signal: o.signal,
   });
-  const stderr = async () => {
-    if (!child.stderr || typeof child.stderr === "number") return;
-    const decoder = new TextDecoder();
-    for await (const chunk of child.stderr) o.stderr?.(decoder.decode(chunk, { stream: true }));
-  };
-  const stdout = child.stdout && typeof child.stdout !== "number" ? new Response(child.stdout).text() : "";
-  const [out, code] = await Promise.all([stdout, child.exited, stderr()]);
-  return { ok: code === 0, out: out.trim() };
+  return { ok: (await child.exited) === 0, out: "" };
 }
 
 /** The user's home, the macOS Keychain and the `gh`, `infisical`, `opencode`, `agy`, `vercel` and `gcloud` commands;
@@ -121,8 +124,7 @@ export const realHome = (what: string) => {
 /**
  * A CLI's browser login (gcloud's or Infisical's), which answers on this machine's loopback: in a `terminal`, or with
  * `url` getting the first address matching `address` the CLI prints. The CLIs give the browser 10 minutes. Throws
- * `missing` when the CLI is not installed, and for a login that did not finish, the last line it printed, which holds
- * no secrets, unless `explain` words the failure.
+ * `missing` when the CLI is not installed. Its output can contain an authorization URL or a code.
  */
 export async function browserLogin(
   cli: "gcloud" | "infisical",
@@ -150,9 +152,8 @@ export async function browserLogin(
   });
   if (!login) throw new Error(missing);
   if (login.ok) return;
-  const last = outputLine(printed, { cap: 200 });
   const name = cli === "infisical" ? "Infisical" : cli;
-  throw new Error(explain?.(printed) ?? `the ${name} login did not finish${last ? `: ${last}` : ""}`);
+  throw new Error(explain?.(printed) ?? `the ${name} login did not finish`);
 }
 
 /** The Google account an access token belongs to, or undefined when it has expired or Google cannot be reached. */

@@ -2,6 +2,7 @@ import { afterAll, afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { listLogins, syncLogins } from "../src/logins.ts";
 import { host } from "../src/logins/host.ts";
 import { gcloudLoginChanged, needsLogin, recordHealth, serverHealth } from "../src/mcp/gateway.ts";
 import { gcloudFetch, signsInWithGcloud } from "../src/mcp/google.ts";
@@ -148,6 +149,63 @@ test("concurrent calls share one exchange: a refresh token Google ended goes to 
   down = false;
   accepted = new Set(["Bearer ya29.fine.2"]);
   expect((await gcloudFetch(s)(FIRESTORE, POST)).status).toBe(200);
+});
+
+test("gcloud health checks and MCP share a refusal across restarts and recover with a new login", async () => {
+  const file = join(host.home, "test.db");
+  let s = new Store(file);
+  const share = (refresh: string) =>
+    s.put("login", "gcloud", { id: "gcloud", from: "laptop", account: "me@example.com", credentials: adc(refresh) });
+  s.put("node", s.nodeId, { id: s.nodeId });
+  share("old-session");
+  revoked.add("old-session");
+  const check = () => syncLogins(s, ["gcloud"]);
+  const call = () => gcloudFetch(s)(FIRESTORE, POST);
+  try {
+    let release!: () => void;
+    gate = new Promise((resolve) => (release = resolve));
+    const health = check();
+    const mcp = call().catch((e) => e);
+    release();
+    await health;
+    expect(needsLogin(await mcp)).toBe(true);
+    expect(listLogins(s)[0]!.problems).toHaveLength(1);
+    s.close();
+    s = new Store(file);
+    await check();
+    expect(needsLogin(await call().catch((e) => e))).toBe(true);
+    expect(exchanges).toEqual(["old-session"]);
+
+    share("new-session");
+    await check();
+    expect(listLogins(s)[0]!.problems).toEqual([]);
+    accepted.add(`Bearer ya29.new-session.${exchanges.length}`);
+    expect((await call()).status).toBe(200);
+  } finally {
+    s.close();
+  }
+});
+
+test("a Google MCP call stops if the login changes during a token exchange or before a 401 arrives", async () => {
+  const send = gcloudFetch(store());
+  login("initial");
+  let release!: () => void;
+  gate = new Promise((resolve) => (release = resolve));
+  const first = send(FIRESTORE, POST);
+  login("replacement");
+  release();
+  await expect(first).rejects.toThrow("login changed");
+  expect(seen).toEqual([]);
+
+  const fetch = globalThis.fetch;
+  globalThis.fetch = (async (url: string, init?: RequestInit) => {
+    const response = await fetch(url, init);
+    if (response.status === 401) login("third");
+    return response;
+  }) as typeof globalThis.fetch;
+  await expect(send(FIRESTORE, POST)).rejects.toThrow("login changed");
+  expect(seen).toHaveLength(1);
+  expect(exchanges).toEqual(["initial", "replacement"]);
 });
 
 test("without the gcloud login a Google server needs a login, and its MCP sign-in points to Shared logins", async () => {

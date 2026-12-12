@@ -99,7 +99,20 @@ export function canRefresh(s: Store, c: { holder: string; expiresAt?: number }, 
  * the machine that is around when it expires. A token without an expiry is never near one, as in `canRefresh`. */
 export function reclaimHolder(s: Store, kind: OwnedKind, id: string, c: Owned) {
   if (!s.get("node", s.nodeId)?.alwaysOn || c.holder === s.nodeId || s.get("node", c.holder)?.alwaysOn) return;
-  if ((c.expiresAt ?? Infinity) - s.now() > 45 * MIN) save(s, kind, id, { ...c, holder: s.nodeId } as Owned);
+  // The scan may have waited on earlier logins. A deletion, replacement or rotation since then wins.
+  s.transaction(() => {
+    const current = owned(s, kind, id);
+    if (!current || current.needsLogin || identity(current) !== identity(c)) return;
+    if ((current.expiresAt ?? Infinity) - s.now() > 45 * MIN) save(s, kind, id, { ...current, holder: s.nodeId });
+  });
+}
+
+/** Only this node's outstanding requests for tokens it still holds. A request can arrive after the refresh. */
+export function requestedRefreshes(s: Store) {
+  return s.list("refreshRequest").filter((r) => {
+    const c = owned(s, r.targetKind, r.targetId);
+    return c && !c.needsLogin && c.holder === s.nodeId && r.tokenHash === tokenHash(c);
+  });
 }
 
 function requestRefresh(s: Store, kind: OwnedKind, id: string, c: Owned) {
@@ -129,9 +142,12 @@ export function refreshOwned<K extends OwnedKind>(
     // Using it gets the login revoked for every machine, so hear from the others first. Nobody answering right after a
     // wake says little (the network may not be back yet); after two minutes awake, they are offline and this node goes on.
     if (c.holder === s.nodeId && listeningFor(s) === 0) {
+      const requested = accessToken(c);
       const answered = await heard(pull);
       c = owned(s, kind, id);
       if (!c || c.needsLogin) throw new NeedsLogin(id);
+      // The 401 or refresh request was for the copy we started with.
+      if (force && accessToken(c) !== requested && (c.expiresAt ?? Infinity) > s.now()) return c;
       if (c.holder === s.nodeId && !answered && awakeFor(s) < 2 * MIN) {
         if (!force && (c.expiresAt ?? Infinity) > s.now()) return c;
         throw new Unavailable(`${id}: waiting to hear from the other machines before refreshing`);
@@ -179,9 +195,13 @@ export function refreshOwned<K extends OwnedKind>(
       if (identity(c) !== beforeLease) return c;
       if (!canRefresh(s, c, force)) throw new Unavailable(`${id}: credential holder changed`);
       const original = c;
+      const refusedHash = refusedTokens.get(s, key);
+      const refreshId = refreshHash(kind, original) ?? tokenHash(original);
+      // Older versions remembered the access token hash instead.
+      const alreadyRefused = refusedHash === refreshId || refusedHash === tokenHash(original);
       try {
         // Refused once already: sending it again only tells the provider a revoked token is in use.
-        if (refusedTokens.get(s, key) === tokenHash(original)) throw new InvalidGrant("refresh token was refused");
+        if (alreadyRefused) throw new InvalidGrant("refresh token was refused");
         const next = await refresh(original);
         return s.transaction(() => {
           const current = owned(s, kind, id);
@@ -211,6 +231,9 @@ export function refreshOwned<K extends OwnedKind>(
         });
       } catch (e) {
         if (e instanceof NeedsLogin || e instanceof Unavailable) throw e;
+        // Remember the refusal before recovery can return another machine's copy, even one with the same refresh token.
+        const refused = e instanceof InvalidGrant;
+        if (refused) refusedTokens.set(s, key, refreshId);
         const synced = await heard(pull);
         const current = owned(s, kind, id);
         if (!current || current.needsLogin) throw new NeedsLogin(id);
@@ -218,21 +241,17 @@ export function refreshOwned<K extends OwnedKind>(
         // Refused, and no machine has a newer copy. One that did not answer may: marking this login dead would then
         // overwrite that copy everywhere. So it waits until every machine answered, or, as a takeover does, until this
         // one has been awake for two minutes without hearing from them.
-        const refused = e instanceof InvalidGrant;
         if (refused && (synced || awakeFor(s) >= 2 * MIN)) {
-          refusedTokens.set(s, key, undefined);
           save(s, kind, id, { ...current, needsLogin: true });
           s.event(label(s, kind, id), id, "invalid_grant; needs login");
           throw new NeedsLogin(id);
         }
-        const first = !refused || refusedTokens.get(s, key) !== tokenHash(original);
-        if (refused) refusedTokens.set(s, key, tokenHash(original));
         failures.set(s, key, {
           at: s.now(),
           tokenHash: tokenHash(original),
           error: "token refresh failed; retrying while the current token is valid",
         });
-        if (first) {
+        if (!alreadyRefused) {
           const note = refused
             ? "refresh token refused; waiting to hear from the other machines"
             : "token refresh failed";

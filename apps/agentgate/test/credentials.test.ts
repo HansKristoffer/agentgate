@@ -164,6 +164,24 @@ test("the alwaysOn node reclaims the holder role without refreshing", async () =
   expect(mac.get("credential", "a")!.holder).toBe("srv");
 });
 
+test("reclaiming logins after a slow refresh never restores a deletion or overwrites a newer token", async () => {
+  const first = srv.get("credential", "a")!;
+  for (const id of ["b", "c"]) srv.put("credential", id, { ...first, accountId: id, expiresAt: T + 120 * MIN });
+  srv.put("credential", "a", { ...first, holder: "srv" });
+  const creds = new Credentials(
+    srv,
+    async () => {
+      srv.del("credential", "b");
+      srv.put("credential", "c", { ...srv.get("credential", "c")!, refreshToken: "replacement" });
+      return { ...first, expiresAt: T + 120 * MIN };
+    },
+    async () => {},
+  );
+  await creds.tick();
+  expect(srv.has("credential", "b")).toBe(false);
+  expect(srv.get("credential", "c")?.refreshToken).toBe("replacement");
+});
+
 test("invalid_grant pulls from peers and uses the newer copy", async () => {
   await credsFor(mac, () => srv).refresh("a"); // mac rotates rt-0 → rt-1; srv still has rt-0
   const c = await credsFor(srv, () => mac).refresh("a");
@@ -186,6 +204,15 @@ test("a holder back from sleep hears the others before refreshing, and never use
   await credsFor(mac, () => srv).tick();
   expect(reused).toBe(0);
   expect(mac.get("credential", "a")).toMatchObject({ holder: "srv", refreshToken: "rt-1" });
+});
+
+test("a forced refresh on wake ends when the pull brings a replacement access token", async () => {
+  syncFor(srv, 12 * MIN);
+  const replacement = await credsFor(srv, () => mac).token("a");
+  const current = await credsFor(mac, () => srv).refresh("a");
+  expect(current.accessToken).toBe(replacement.accessToken);
+  expect(mac.has("refreshRequest", "credential:a")).toBe(false);
+  expect(refreshes).toBe(1);
 });
 
 test("a holder waking after a takeover serves the taker's valid copy without asking for a refresh", async () => {
@@ -229,6 +256,22 @@ test("a holder that hears from nobody right after waking waits instead of refres
   expect(mac.get("credential", "a")).toMatchObject({ holder: "srv", refreshToken: "rt-1", needsLogin: false });
 });
 
+test("a peer editing the login during recovery cannot make a refused refresh token usable again", async () => {
+  valid.clear();
+  syncFor(mac, MIN);
+  const creds = new Credentials(
+    mac,
+    (_p, rt) => claude.refresh(rt),
+    async () => {
+      mac.put("credential", "a", { ...mac.get("credential", "a")!, accessToken: "peer-copy" });
+      return ["another machine is offline"];
+    },
+  );
+  await creds.refresh("a");
+  await creds.refresh("a");
+  expect(reused).toBe(1);
+});
+
 test("a refused refresh token is sent once, and the login needs a sign-in once the others had their chance", async () => {
   valid.clear(); // the provider revoked mac's login
   const unheard = new Credentials(
@@ -242,6 +285,9 @@ test("a refused refresh token is sent once, and the login needs a sign-in once t
     noteSyncRound(mac);
   }
   await expect(unheard.token("a")).rejects.toThrow("token refresh failed");
+  await expect(unheard.token("a")).rejects.toThrow("token refresh failed");
+  // A different access token doesn't make a refused refresh token safe to send again.
+  mac.put("credential", "a", { ...mac.get("credential", "a")!, accessToken: "other-access" });
   await expect(unheard.token("a")).rejects.toThrow("token refresh failed");
   expect(reused).toBe(1);
   expect(mac.get("credential", "a")!.needsLogin).toBeFalsy();
@@ -362,7 +408,10 @@ test("a copy still carrying a refresh token this node rotated away from cannot o
   await credsFor(mac, () => srv).refresh("a");
   T += 1000;
   srv.put("credential", "a", { ...srv.get("credential", "a")!, needsLogin: true });
+  const changes: string[] = [];
+  mac.onChange = (topic) => changes.push(topic);
   pull(mac, srv);
+  expect(changes).toContain("status");
   expect(mac.get("credential", "a")).toMatchObject({ refreshToken: "rt-1", holder: "mac", needsLogin: false });
   // mac's copy now outranks srv's under plain last-writer-wins, so a peer on an older version takes it too.
   pull(srv, mac);

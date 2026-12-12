@@ -23,9 +23,10 @@ import { isVirtual, projectIdSchema } from "@agentgate/protocol";
 import { REMOTE_LIMITS, rpcError } from "@agentgate/protocol/remote";
 import { z } from "zod";
 import { NeedsLogin } from "../credentials.ts";
+import { revision } from "../configuration.ts";
 import { defineLocal } from "../local-state.ts";
 import { infisicalMcpEnv } from "../logins.ts";
-import { killGroup, sleep, Unavailable } from "../runtime.ts";
+import { killGroup, sha256Hex, sleep, Unavailable } from "../runtime.ts";
 import { canonicalProject, type McpInstance, type Store } from "../store.ts";
 import { gcloudFetch, signsInWithGcloud, usesGcloud } from "./google.ts";
 import { CALL_LIMIT, authenticatedFetch, mcpFetch } from "./oauth.ts";
@@ -59,13 +60,31 @@ export function aliasesFor(s: Store, project: string): Record<string, string> {
  * network path can work on one machine and not another. Holds no error text, so it can never carry a secret. */
 const health = defineLocal(
   "mcpHealth:",
-  z.object({ ok: z.boolean(), needsLogin: z.boolean().optional(), at: z.number() }),
+  z.object({ ok: z.boolean(), needsLogin: z.boolean().optional(), at: z.number(), binding: z.string().optional() }),
 );
-export const serverHealth = (s: Store, id: string) => health.get(s, id);
+// A sign-in can change permissions and the tool list. Renewing the same login leaves both alone.
+function loginKey(s: Store, inst: McpInstance) {
+  if (inst.template === "infisical") return revision(s, "login", "infisical-identity");
+  if (usesGcloud(inst)) return revision(s, "login", "gcloud");
+  const c = s.get("mcpCredential", inst.id);
+  return c?.tokens ? [c.loginId, !!c.needsLogin] : false;
+}
+
+function binding(s: Store, id: string) {
+  const inst = s.get("mcp", id);
+  return inst && connectionKey(inst, loginKey(s, inst));
+}
+
+export function serverHealth(s: Store, id: string) {
+  const saved = health.get(s, id);
+  if (!saved) return;
+  const { binding: checked, ...result } = saved;
+  return checked === undefined || checked === binding(s, id) ? result : undefined;
+}
 /** Every check moves `at`; only a change of outcome is news for the app. */
 export function recordHealth(s: Store, id: string, outcome: { ok: boolean; needsLogin?: boolean } | undefined) {
-  const before = health.get(s, id);
-  health.set(s, id, outcome && { ...outcome, at: s.now() });
+  const before = serverHealth(s, id);
+  health.set(s, id, outcome && { ...outcome, at: s.now(), binding: binding(s, id) });
   if (before?.ok !== outcome?.ok || before?.needsLogin !== outcome?.needsLogin) s.bump("status");
 }
 
@@ -150,12 +169,13 @@ const errorText = (e: unknown, secrets: string[]) =>
 /** Connect to an instance; with a store, record the outcome as its health and use the instance's OAuth login
  * (refreshing it when needed). Fails with a `ConnectError`. */
 export async function connect(inst: McpInstance, cwd?: string, s?: Store): Promise<Client> {
+  const started = s && binding(s, inst.id);
   try {
     const client = await open(inst, cwd, s);
-    if (s) recordHealth(s, inst.id, { ok: true });
+    if (s && started === binding(s, inst.id)) recordHealth(s, inst.id, { ok: true });
     return client;
   } catch (e) {
-    if (s) recordHealth(s, inst.id, { ok: false, needsLogin: needsLogin(e) });
+    if (s && started === binding(s, inst.id)) recordHealth(s, inst.id, { ok: false, needsLogin: needsLogin(e) });
     throw e;
   }
 }
@@ -545,7 +565,7 @@ export function mergedServer(
       const source = resolveSource
         ? await resolveSource(route.alias)
         : (await sources()).find((s) => s.alias === route.alias);
-      if (!source) {
+      if (!source || (source.instance?.tools && !source.instance.tools.includes(route.tool))) {
         call.failed = true;
         return { isError: true, content: [{ type: "text", text: `agentgate: unavailable tool ${req.params.name}` }] };
       }
@@ -635,9 +655,10 @@ interface Upstream {
 }
 
 /** The fields a connection depends on: a new label, tool filter or result limit keeps the connection. */
-export const connectionKey = (inst: McpInstance, loggedIn: boolean) => {
+export const connectionKey = (inst: McpInstance, login: ReturnType<typeof loginKey>) => {
   const { template, transport, url, headers, command, args, env } = resolve(inst);
-  return JSON.stringify({ template, transport, url, headers, command, args, env, loggedIn });
+  // Only the digest can go in the local health record. The resolved inputs can contain secrets.
+  return sha256Hex(JSON.stringify({ template, transport, url, headers, command, args, env, login }));
 };
 
 /** A server that failed to connect is tried again after `baseMs` (30 s here), doubling to 5 minutes, not on every
@@ -666,6 +687,7 @@ export class Gateway {
   private trimmed = new Set<string>();
   private closed = false;
   private retired = new Set<Upstream>();
+  private closing = new Set<Promise<void>>();
   /** agentgate's own tools for local sessions, set by the daemon. Never offered on a virtual project's public endpoint. */
   builtin?: () => Promise<Source>;
   private builtinSource?: Promise<Source>;
@@ -678,11 +700,13 @@ export class Gateway {
   /** One connection per shared instance, opened on first use and reopened when its config changes. */
   async shared(inst: McpInstance): Promise<Client> {
     if (this.closed) throw new Error("MCP gateway is closed");
-    const config = connectionKey(inst, !!this.s.get("mcpCredential", inst.id)?.tokens);
+    const config = connectionKey(inst, loginKey(this.s, inst));
+    if (this.s.get("mcp", inst.id) !== inst && binding(this.s, inst.id) !== config)
+      throw new Error("MCP configuration changed. List tools again.");
     let u = this.upstreams.get(inst.id);
     if (u && u.config !== config) {
       this.upstreams.delete(inst.id);
-      await this.retire(u);
+      this.discard(u);
       u = undefined;
     }
     const now = this.s.now();
@@ -744,10 +768,19 @@ export class Gateway {
 
   /** Takes an upstream out of use; its client closes now, or when its last call ends. */
   private async retire(u: Upstream) {
+    const connecting = u.state.kind === "connecting" ? u.state.connecting : undefined;
     const client = "client" in u.state ? u.state.client : undefined;
     u.state = { kind: "retired", client };
     if (u.calls) this.retired.add(u);
+    else if (connecting) await connecting.catch(() => {});
     else await client?.close().catch(() => {});
+  }
+
+  /** Vacate the slot synchronously, so concurrent listings share a single replacement while the old client closes. */
+  private discard(u: Upstream) {
+    const closing = this.retire(u);
+    this.closing.add(closing);
+    void closing.finally(() => this.closing.delete(closing));
   }
 
   private async source(project: string, alias: string): Promise<Source | undefined> {
@@ -766,17 +799,25 @@ export class Gateway {
         if (currentId !== inst.id) throw new Error("project mapping changed; list tools again");
         const current = this.s.get("mcp", currentId);
         if (!current || current.mode !== "shared") throw new Error("MCP server removed");
-        const active = await this.shared(current);
-        const entry = this.upstreams.get(currentId)!;
+        if (current.tools && !current.tools.includes(params.name)) throw new Error("tool no longer offered");
+        const entry = this.upstreams.get(currentId);
+        const state = entry?.state;
+        if (
+          !entry ||
+          state?.kind !== "connected" ||
+          state.client !== client ||
+          entry.config !== binding(this.s, currentId)
+        )
+          throw new Error("MCP configuration changed. List tools again.");
         entry.calls++;
         entry.lastUsed = this.s.now();
         try {
-          return await callTool(active, params, options);
+          return await callTool(client, params, options);
         } finally {
           entry.calls--;
           entry.lastUsed = this.s.now();
           if (entry.state.kind === "retired" && !entry.calls) {
-            await active.close().catch(() => {});
+            await client.close().catch(() => {});
             this.retired.delete(entry);
           }
         }
@@ -978,11 +1019,10 @@ export class Gateway {
    * in. */
   private toolsKey(project: string): string {
     return JSON.stringify(
-      Object.entries(aliasesFor(this.s, project)).map(([alias, id]) => [
-        alias,
-        this.s.get("mcp", id) ?? null,
-        !!this.s.get("mcpCredential", id)?.tokens,
-      ]),
+      Object.entries(aliasesFor(this.s, project)).map(([alias, id]) => {
+        const inst = this.s.get("mcp", id);
+        return [alias, id, inst, inst && loginKey(this.s, inst)];
+      }),
     );
   }
 
@@ -993,6 +1033,13 @@ export class Gateway {
    * being recorded, a token refresh) are frequent.
    */
   toolsChanged(instance?: string) {
+    if (!instance) {
+      for (const [id, u] of this.upstreams) {
+        if (u.config === binding(this.s, id) && this.s.get("mcp", id)?.mode === "shared") continue;
+        this.upstreams.delete(id);
+        this.discard(u);
+      }
+    }
     for (const session of this.sessions.values()) {
       if (instance) {
         if (!Object.values(aliasesFor(this.s, session.project)).includes(instance)) continue;
@@ -1051,7 +1098,7 @@ export class Gateway {
 
   async close() {
     this.closed = true;
-    const tasks: Promise<unknown>[] = [];
+    const tasks: Promise<unknown>[] = [...this.closing];
     for (const u of new Set([...this.upstreams.values(), ...this.retired])) {
       if (u.state.kind === "connecting") tasks.push(u.state.connecting.catch(() => {}));
       const client = "client" in u.state ? u.state.client : undefined;

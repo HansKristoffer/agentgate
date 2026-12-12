@@ -26,7 +26,9 @@ Each shim session reaches the daemon at `/mcp`, and the daemon holds one shared 
 ([gateway.ts](../../apps/agentgate/src/mcp/gateway.ts)).
 
 - Shared upstream connections keep their tool list, listed once when they connect and dropped when the server sends
-  `notifications/tools/list_changed`, reconnects or its configuration changes. Asking every upstream on each
+  `notifications/tools/list_changed`, reconnects or its configuration or sign-in changes. A client can call a tool
+  before a change notification arrives, so the daemon checks shared calls against the current mapping and allowlist,
+  and the shim checks calls to its own children. Asking every upstream on each
   tools/list cost a session 650-800 ms, bound by the slowest server. Local sources (the shim's daemon, per-session
   children, the built-in tools) are asked every time: their lists can change without a notice, and a listing is how
   a shim notices a restarted daemon.
@@ -92,8 +94,9 @@ Each credential has a holder node that refreshes it (`credentials.ts` `canRefres
 through a synced refresh request, and take over only when the holder has been unseen for more than two
 minutes and the token is close to expiry, and only after syncing for two minutes themselves: a laptop
 waking briefly from sleep (macOS dark wakes), or one whose relay pulls are failing, otherwise sees the holder as
-long gone and refreshes with a token the holder already rotated, which gets the login revoked everywhere. Only a
-pull that got an answer counts as syncing. The holder itself pulls before refreshing when it has not been syncing (back
+long gone and refreshes with a token the holder already rotated, which gets the login revoked everywhere. A pull
+counts as syncing only once it reaches the last page. A newer token could still be waiting on the next page.
+The holder itself pulls before refreshing when it has not been syncing (back
 from sleep, it may have been taken over and its refresh token rotated), and waits while nobody answers during its first
 two minutes awake (`awakeFor`). A refused refresh token is never sent again, and marks the login as needing a sign-in
 only once every machine answered or this one has been awake two minutes, since another may hold the newer copy. A local lease stops the CLI and daemon on one machine from

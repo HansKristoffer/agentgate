@@ -58,7 +58,7 @@ function writeAuth(l: Login<"vercel">) {
 export const vercel = defineLogin("vercel", {
   async read(s) {
     if (vercelKeyring()) return VERCEL_KEYRING;
-    const cli = vercelLogin();
+    let cli = vercelLogin();
     const shared = s.get("login", "vercel");
     const held = shared?.id === "vercel" && shared.refreshToken ? shared : undefined;
 
@@ -68,9 +68,15 @@ export const vercel = defineLogin("vercel", {
     if (held && !newLogin) return { ...held };
     if (!cli) return "the Vercel CLI is not logged in (vercel login)";
 
-    const whoami = async () => (await host.vercel(["whoami"]))?.out.split("\n").at(-1)?.trim().slice(0, 320);
-    const known = shared?.id === "vercel" && shared.from === s.nodeId ? shared.account : undefined;
-    const account = cli.cachedUser?.username || known || (await whoami()) || "";
+    const known = shared?.id === "vercel" && shared.token === cli.token ? shared.account : undefined;
+    let account = cli.cachedUser?.username || known;
+    if (!account) {
+      // Even whoami can rotate an expiring login. Only the copy it left on disk is safe to hand to the holder.
+      const result = await host.vercel(["whoami"]);
+      cli = vercelLogin();
+      if (!cli) return "the Vercel CLI is not logged in (vercel login)";
+      account = cli.cachedUser?.username || (result?.ok && result.out.split("\n").at(-1)?.trim().slice(0, 320)) || "";
+    }
 
     const { token, expiresAt, refreshToken } = cli;
     return {
@@ -102,14 +108,14 @@ export const vercel = defineLogin("vercel", {
     // shared token again.
     return !cli?.refreshToken && behind;
   },
-  async check(l, now) {
+  async check(l, s) {
     if (l.needsLogin) {
       return {
         problem:
           "Vercel refused the shared login; run vercel login on one machine, then agentgate logins share vercel there",
       };
     }
-    if (!l.expiresAt || l.expiresAt >= now) return {};
+    if (!l.expiresAt || l.expiresAt > s.now()) return {};
     // A held login lapses only while its holder is away; one without a refresh token cannot be renewed at all.
     return {
       problem: l.holder

@@ -40,6 +40,28 @@ test("a write from another connection to the same file, as the CLI makes, wakes 
   daemon.close();
 });
 
+test("a local status change cannot swallow an activity update from a second connection", async () => {
+  const file = join(tmp(), "agentgate.db");
+  const daemon = new Store(file);
+  const cli = new Store(file);
+  const changes = new Changes(daemon);
+  try {
+    const before = changes.snapshot();
+    const seen = new Promise<Set<string>>((resolve) => changes.onRecords(resolve));
+    cli.put("tokens", "n:2026-11-11", { id: "n:2026-11-11", node: "n", rows: [] });
+    daemon.put("project", project.id, project);
+    expect(await seen).toEqual(new Set(["tokens", "project"]));
+    expect(changes.snapshot().versions).toMatchObject({
+      activity: before.versions.activity + 1,
+      status: before.versions.status + 1,
+    });
+  } finally {
+    changes.close();
+    daemon.close();
+    cli.close();
+  }
+});
+
 test("a node renamed from the CLI while the daemon runs writes under the new name", async () => {
   const file = join(tmp(), "agentgate.db");
   const daemon = new Store(file);

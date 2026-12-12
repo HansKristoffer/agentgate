@@ -257,6 +257,25 @@ test("Codex quota polling is opt-in, holder-owned, and manual refresh works", as
   expect(count).toBe(2);
 });
 
+test("a quota reset just after a poll triggers one new check even if the provider still reports that window", async () => {
+  const { s, creds } = fixture();
+  let now = s.now();
+  s.now = () => now;
+  const resetsAt = now + 60_000;
+  const quotas = new Quotas(s, creds, {
+    claude: {
+      ...adapter,
+      fetchQuota: async () => ({ windows: [{ name: "5h", usedPct: 100, resetsAt }], status: "exhausted" }),
+    },
+  });
+  const signal = new AbortController().signal;
+  expect(await quotas.refresh("a", signal)).toBe(true);
+  expect(await quotas.refresh("a", signal)).toBe(false);
+  now = resetsAt;
+  expect(await quotas.refresh("a", signal)).toBe(true);
+  expect(await quotas.refresh("a", signal)).toBe(false);
+});
+
 test("usage refreshes itself: on the holder once a window resets, elsewhere once the holder misses a round", async () => {
   const { s, creds } = fixture();
   let now = s.now();

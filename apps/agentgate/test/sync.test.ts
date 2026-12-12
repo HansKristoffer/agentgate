@@ -10,6 +10,8 @@ import { removeTmp, tmp } from "./fixtures/tmp.ts";
 import { until } from "./fixtures/until.ts";
 import {
   listeningFor,
+  lastSeen,
+  noteSyncTurn,
   pairCode,
   peerRoutes,
   peers,
@@ -110,6 +112,12 @@ test("pairing, pull from since=0, and passing records on through a middle node",
   expect(c.get("account", "acc")!.label).toBe("work");
   expect(Number(c.local("seen:a"))).toBeGreaterThan(0);
 
+  // An old indirect heartbeat, for example from the relay, must not hide a newer direct one.
+  b.setLocal("seen:a", "1");
+  c.setLocal("seen:a", undefined);
+  await pullPeer(c, peers(c)[0]!);
+  expect(lastSeen(c, "a")).toBe(lastSeen(b, "a"));
+
   // An edit on c flows back to a.
   c.put("account", "acc", { ...c.get("account", "acc")!, label: "renamed" });
   b.db.run("update peers set url = ? where node = 'c'", [listen(c)]);
@@ -127,6 +135,24 @@ test("pairing, pull from since=0, and passing records on through a middle node",
   expect((await fetch(`${urlA}/peer/changes?since=0`)).status).toBe(401);
 });
 
+test("a local write failure leaves the whole peer page available for the next pull", async () => {
+  const a = node("a"),
+    b = node("b");
+  addPeer(a, "b");
+  addPeer(b, "a", listen(a));
+  a.put("project", "org/web", { id: "org/web" });
+  a.put("account", "acc", { id: "acc", provider: "codex", label: "work" });
+  b.db.run(`create trigger fail before insert on records when new.kind = 'account'
+    begin select raise(abort, 'write failed'); end`);
+  expect(await pullAll(b)).toHaveLength(1);
+  expect(peers(b)[0]!.cursor).toBe(0);
+  expect(b.seq()).toBe(0);
+  b.db.run("drop trigger fail");
+  expect(await pullAll(b)).toEqual([]);
+  expect(b.has("project", "org/web")).toBe(true);
+  expect(b.has("account", "acc")).toBe(true);
+});
+
 test("a peer record this version cannot read is skipped, and the records after it still arrive", async () => {
   const s = node("local");
   const server = Bun.serve({
@@ -134,8 +160,12 @@ test("a peer record this version cannot read is skipped, and the records after i
     fetch: () =>
       Response.json({
         protocol: SYNC_PROTOCOL,
-        seq: 2,
-        records: [rec(1, "setting", "settings", '{"threshold":1000}'), account(2, "a")],
+        seq: 3,
+        records: [
+          rec(1, "setting", "settings", '{"threshold":1000}'),
+          rec(2, "factoryFolder", "old", "{}"),
+          account(3, "a"),
+        ],
       }),
   });
   const log = spyOn(console, "error").mockImplementation(() => {});
@@ -144,7 +174,7 @@ test("a peer record this version cannot read is skipped, and the records after i
     await pullPeer(s, peers(s)[0]!);
     expect(s.get("account", "a")!.label).toBe("a");
     expect(s.record("setting", "settings")).toBeUndefined();
-    expect(peers(s)[0]!.cursor).toBe(2);
+    expect(peers(s)[0]!.cursor).toBe(3);
     expect(log).toHaveBeenCalledWith(expect.stringContaining("skipped setting settings"));
   } finally {
     log.mockRestore();
@@ -231,6 +261,7 @@ test("an interrupted paginated pull resumes after the last committed page", asyn
     await expect(pullPeer(s, peers(s)[0]!)).rejects.toThrow();
     expect(peers(s)[0]!.cursor).toBe(1);
     expect(s.get("account", "first")).toBeDefined();
+    expect(s.local("sync:round")).toBeUndefined();
     fail = false;
     await pullPeer(s, peers(s)[0]!);
     expect(peers(s)[0]!.cursor).toBe(2);
@@ -240,6 +271,41 @@ test("an interrupted paginated pull resumes after the last committed page", asyn
     server.stop(true);
     s.close();
   }
+});
+
+test("a bounded pull commits pages but waits to report a complete sync until it catches up", async () => {
+  const s = node("receiver");
+  const server = Bun.serve({
+    port: 0,
+    fetch(req) {
+      const seq = Number(new URL(req.url).searchParams.get("since")) + 1;
+      return Response.json({ protocol: SYNC_PROTOCOL, records: [account(seq, "a" + seq)], seq, more: seq < 17 });
+    },
+  });
+  try {
+    addPeer(s, "sender", `http://127.0.0.1:${server.port}`);
+    expect(await pullAll(s)).toHaveLength(1);
+    expect(s.has("account", "a16")).toBe(true);
+    expect(s.local("sync:round")).toBeUndefined();
+    expect(await pullAll(s)).toEqual([]);
+    expect(s.has("account", "a17")).toBe(true);
+    expect(s.local("sync:round")).toBeDefined();
+  } finally {
+    server.stop(true);
+    s.close();
+  }
+});
+
+test("a restored peer's smaller sequence triggers a full pull before reporting success", async () => {
+  const a = node("a"),
+    b = node("b");
+  a.put("project", "org/web", { id: "org/web" });
+  addPeer(a, "b");
+  addPeer(b, "a", listen(a));
+  b.db.run("update peers set cursor = 100 where node = 'a'");
+  expect(await pullAll(b)).toEqual([]);
+  expect(b.has("project", "org/web")).toBe(true);
+  expect(peers(b)[0]!.cursor).toBe(a.seq());
 });
 
 test("a continuation page cannot skip records by advertising a higher sequence", async () => {
@@ -397,6 +463,30 @@ test("a poke during a pull brings exactly one more pull after it", async () => {
   a.answer();
   await Promise.all([first, ...poked]);
   expect(a.count()).toBe(2);
+});
+
+test("presence wakes machine and thread views on a quiet machine's arrival and expiry, once each", async () => {
+  const a = node("a"),
+    b = node("b");
+  let now = Date.now();
+  b.now = () => now;
+  b.put("node", "a", { id: "a" });
+  addPeer(a, "b");
+  addPeer(b, "a", listen(a));
+  const changes = new Changes(b);
+  noteSyncTurn(b);
+  const before = changes.snapshot().versions;
+  const moved = (times: number) => ({ status: before.status + times, threads: before.threads + times });
+  await pullAll(b);
+  expect(changes.snapshot().versions).toMatchObject(moved(1));
+  now += 15_000;
+  await pullAll(b);
+  expect(changes.snapshot().versions).toMatchObject(moved(1));
+  now += 60_000;
+  noteSyncTurn(b);
+  noteSyncTurn(b);
+  expect(changes.snapshot().versions).toMatchObject(moved(2));
+  changes.close();
 });
 
 test("a pull failure marks status changed once, until the peer recovers", async () => {

@@ -365,6 +365,9 @@ test("per-session children use each worktree, reconcile mappings, and forward ca
   const { client } = await shimClient(url, { AGENTGATE_PROJECT: "*" }, {}, cwd);
   const result = await client.callTool({ name: "local__cwd" });
   expect((result.content as { text: string }[])[0]!.text).toBe(realpathSync(cwd));
+  // The change can land before the daemon's notification reaches this shim.
+  s.put("mcp", "local", { ...s.get("mcp", "local")!, tools: ["slow"] });
+  expect((await client.callTool({ name: "local__cwd" })).isError).toBe(true);
   const abort = new AbortController();
   let progress = false;
   const slow = client.callTool(

@@ -221,9 +221,10 @@ export function repoUrl(input: string): string {
 
 /** Skill folders in `.claude/skills` and `.agents/skills`; the first wins a name, and symlinked folders (one agent's
  * mirror of the other's) are skipped. A skill that cannot be read is reported instead of failing the whole repository. */
-export function readRepoSkills(root: string): { skills: FetchedSkill[]; skipped: string[] } {
+export function readRepoSkills(root: string) {
   const skills: FetchedSkill[] = [];
   const skipped: string[] = [];
+  const unreadable: string[] = [];
   const inside = realpathSync(root) + sep;
   for (const dir of [join(root, ".claude", "skills"), join(root, ".agents", "skills")]) {
     let entries: Dirent[] = [];
@@ -241,6 +242,7 @@ export function readRepoSkills(root: string): { skills: FetchedSkill[]; skipped:
       try {
         skills.push({ id, ...readSkill(join(dir, entry.name)) });
       } catch (error) {
+        unreadable.push(id);
         skipped.push(`${entry.name}: ${getErrorMessage(error)}`);
       }
     }
@@ -252,13 +254,15 @@ export function readRepoSkills(root: string): { skills: FetchedSkill[]; skipped:
     throw new UserError(message);
   }
 
-  return { skills: validateFetched(skills), skipped };
+  return { skills: validateFetched(skills), skipped, unreadable };
 }
 
 export interface RepoFetch {
   commit: string;
   skills: FetchedSkill[];
   skipped: string[];
+  /** Present in the repository but not usable in this revision. Keep their last working copies. */
+  unreadable?: string[];
 }
 /** Resolves null when the repository's HEAD is still `since`. */
 export type RepoFetcher = (url: string, since?: string, signal?: AbortSignal) => Promise<RepoFetch | null>;

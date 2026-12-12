@@ -5,7 +5,7 @@ import { z } from "zod";
 import type { Changes } from "./changes.ts";
 import { defineLocal } from "./local-state.ts";
 import { MAX_BODY, fetchHeaders, readBody, runProcess, readJson, fetchJson } from "./runtime.ts";
-import { parseEnvelope, PORT, type Store } from "./store.ts";
+import { InvalidRecordData, isRetired, parseEnvelope, PORT, type Store } from "./store.ts";
 
 export const PULL_INTERVAL = 15_000;
 // 4: byte-bounded pages with explicit continuation, plus validated skill bundles.
@@ -42,11 +42,13 @@ const batchSchema = z.object({
     .refine((seen) => Object.keys(seen).length <= 1000)
     .default({}),
 });
+// Older nodes still send retired kinds. Their sequence numbers count towards the page cursor.
+const retiredSequence = z.object({ seq: z.number().int().nonnegative() });
 // Shown per peer in `/status`; a pull that fails the same way again changes nothing.
 const syncError = defineLocal("syncError:", z.string(), { topic: "status" });
 const pairUsed = defineLocal("pair:used", z.object({ code: z.string(), node: z.string(), expires: z.number() }));
 interface PeerPull {
-  work: Promise<number>;
+  work: Promise<{ total: number; complete: boolean }>;
   again: boolean;
 }
 const pulls = new WeakMap<Store, Map<string, PeerPull>>();
@@ -93,6 +95,7 @@ export async function join(s: Store, url: string, code: string, selfUrl: string)
     .object({ node: z.string().min(1), token: z.string().min(32), protocol: z.literal(SYNC_PROTOCOL) })
     .parse(response);
   s.db.run("insert or replace into peers values (?, ?, ?, 0, ?)", [node, url, token, s.now()]);
+  s.bump("status");
   await pullPeer(
     s,
     peers(s).find((p) => p.node === node)!,
@@ -101,7 +104,7 @@ export async function join(s: Store, url: string, code: string, selfUrl: string)
 }
 
 /** A node that slept or could not sync for a while holds no fresh news of the others: a holder it has not heard from
- * may well be alive, with tokens newer than its own. Every pull that gets an answer marks a round, and pulls run every
+ * may well be alive, with tokens newer than its own. Every pull that catches up marks a round, and pulls run every
  * PULL_INTERVAL, so a gap between rounds means it was not listening. A failed pull is no round: an awake node whose
  * relay or peers do not answer hears no more than a sleeping one. */
 const ROUND_GAP = 60_000;
@@ -109,6 +112,7 @@ export function noteSyncRound(s: Store) {
   const last = Number(s.local("sync:round") ?? 0);
   if (s.now() - last > ROUND_GAP) s.setLocal("sync:listeningSince", String(s.now()));
   s.setLocal("sync:round", String(s.now()));
+  checkPresence(s);
 }
 /** How long this node has been syncing without a gap; 0 when it is not syncing now. */
 export function listeningFor(s: Store): number {
@@ -121,6 +125,7 @@ export function listeningFor(s: Store): number {
 export function noteSyncTurn(s: Store) {
   if (s.now() - Number(s.local("sync:turn") ?? 0) > ROUND_GAP) s.setLocal("sync:awakeSince", String(s.now()));
   s.setLocal("sync:turn", String(s.now()));
+  checkPresence(s);
 }
 export function awakeFor(s: Store): number {
   if (s.now() - Number(s.local("sync:turn") ?? 0) > ROUND_GAP) return 0;
@@ -129,13 +134,40 @@ export function awakeFor(s: Store): number {
 
 export function lastSeen(s: Store, node: string): number {
   if (node === s.nodeId) return s.now();
-  const direct = peers(s).find((p) => p.node === node)?.last_seen ?? 0;
+  const direct =
+    s.db.query<Pick<Peer, "last_seen">, [string]>("select last_seen from peers where node = ?").get(node)?.last_seen ??
+    0;
   return Math.max(direct, Number(s.local(`seen:${node}`) ?? 0));
+}
+
+export const isOnline = (s: Store, node: string) => node === s.nodeId || s.now() - lastSeen(s, node) < ROUND_GAP;
+
+// An otherwise quiet machine comes online with a heartbeat and goes offline through time alone. Check both,
+// without waking the app on every pull or writing another synced record.
+const presence = new WeakMap<Store, string>();
+function checkPresence(s: Store) {
+  if (!s.onChange) return;
+  const before = presence.get(s);
+  const now = JSON.stringify(
+    s
+      .list("node")
+      .filter((n) => isOnline(s, n.id))
+      .map((n) => n.id),
+  );
+  presence.set(s, now);
+  if (before !== undefined && before !== now) {
+    s.bump("status");
+    s.bump("threads");
+  }
 }
 
 /** Pulls from `p` now. A call while that peer's pull runs asks for one more after it, since the poke that caused it may
  * announce a change the running pull read past; the promise settles once that one is done too. */
-export function pullPeer(s: Store, p: Peer): Promise<number> {
+export async function pullPeer(s: Store, p: Peer) {
+  return (await queuePull(s, p)).total;
+}
+
+function queuePull(s: Store, p: Peer) {
   const pending = pulls.get(s) ?? new Map<string, PeerPull>();
   pulls.set(s, pending);
   const current = pending.get(p.node);
@@ -143,14 +175,17 @@ export function pullPeer(s: Store, p: Peer): Promise<number> {
     current.again = true;
     return current.work;
   }
-  const entry: PeerPull = { again: false, work: Promise.resolve(0) };
+  const entry: PeerPull = { again: false, work: Promise.resolve({ total: 0, complete: false }) };
   entry.work = (async () => {
     let total = 0;
+    let complete = false;
     let peer: Peer | undefined = p;
     try {
       do {
         entry.again = false;
-        total += await doPull(s, peer);
+        const round = await doPull(s, peer);
+        total += round.total;
+        complete = round.complete;
         // The row as it is now: the peer may have been re-paired or removed meanwhile.
         peer = entry.again ? peers(s).find((x) => x.node === p.node) : undefined;
       } while (peer);
@@ -159,19 +194,19 @@ export function pullPeer(s: Store, p: Peer): Promise<number> {
       // would set `again` on a pull that has already stopped.
       pending.delete(p.node);
     }
-    return total;
+    return { total, complete };
   })();
   pending.set(p.node, entry);
   return entry.work;
 }
 
-async function doPull(s: Store, requested: Peer): Promise<number> {
+async function doPull(s: Store, requested: Peer) {
   let total = 0;
   const signal = AbortSignal.timeout(30_000);
   // Bound each invocation; the next scheduled pull resumes from the committed page cursor.
   for (let page = 0; page < 16; page++) {
     const p = peers(s).find((peer) => peer.node === requested.node);
-    if (!p || p.token !== requested.token || p.url !== requested.url) return total;
+    if (!p || p.token !== requested.token || p.url !== requested.url) break;
     const body = batchSchema.parse(
       await fetchJson(`${p.url}/peer/changes?since=${p.cursor}`, (status) => `pull ${p.node}: ${status}`, {
         headers: { authorization: `Bearer ${p.token}` },
@@ -180,13 +215,14 @@ async function doPull(s: Store, requested: Peer): Promise<number> {
       }),
     );
     // Only the envelope here: `merge` parses a record's data once it knows the record wins.
-    const records = body.records.map(parseEnvelope);
+    const records = body.records.map((r) => (isRetired(r) ? retiredSequence.parse(r) : parseEnvelope(r)));
     // Records must climb from the cursor to the page's seq, and a page that says more must end on that seq.
     const outOfOrder = records.some(
       (r, index) => r.seq === undefined || r.seq > body.seq || r.seq <= (index ? records[index - 1]!.seq! : p.cursor),
     );
     const unfinishedPage = body.more && (!records.length || body.seq !== records.at(-1)!.seq);
     if (outOfOrder || unfinishedPage) throw new Error(`pull ${p.node}: invalid change-feed sequence`);
+    const complete = !body.more && body.seq >= p.cursor;
     let validPeer = true;
     total += s.transaction(() => {
       const current = peers(s).find((peer) => peer.node === p.node);
@@ -196,29 +232,33 @@ async function doPull(s: Store, requested: Peer): Promise<number> {
       }
       let taken = 0;
       for (const r of records) {
+        if (!("kind" in r)) continue;
         try {
           if (s.merge(r)) taken++;
-        } catch {
+        } catch (e) {
+          if (!(e instanceof InvalidRecordData)) throw e;
           // Data this version refuses, such as a newer version's larger skill. Stopping here would hold back every
           // later record from this peer, credentials included; `merge` rolled back only its own savepoint. The reason
           // stays out of the log, since a validation error can quote the record.
           console.error(`pull ${p.node}: skipped ${r.kind} ${r.id}, which this version cannot read`);
         }
       }
-      // A peer that rolled its db back (seq < cursor) is re-read from the start next time.
+      // A peer that rolled its db back (seq < cursor) is re-read from the start before we call it caught up.
       const cursor = body.seq < p.cursor ? 0 : body.seq;
       s.db.run("update peers set cursor = ?, last_seen = ? where node = ?", [cursor, s.now(), p.node]);
       // Heartbeats heard second-hand, so a node that is paired only through a middle node is not seen as offline.
       for (const [node, at] of Object.entries(body.seen ?? {})) {
         if (node !== s.nodeId && at > lastSeen(s, node)) s.setLocal(`seen:${node}`, String(Math.min(at, s.now())));
       }
-      syncError.set(s, p.node, undefined);
-      noteSyncRound(s);
+      if (complete) {
+        syncError.set(s, p.node, undefined);
+        noteSyncRound(s);
+      }
       return taken;
     });
-    if (!validPeer || !body.more || body.seq < p.cursor) return total;
+    if (validPeer && complete) return { total, complete };
   }
-  return total;
+  return { total, complete: false };
 }
 
 export async function drainPulls(s: Store) {
@@ -226,15 +266,18 @@ export async function drainPulls(s: Store) {
 }
 
 const pullRecordingErrors = (s: Store, p: Peer) =>
-  pullPeer(s, p).catch((e) => {
+  queuePull(s, p).catch((e) => {
     syncError.set(s, p.node, String(e));
     throw e;
   });
 
-/** Every peer's pull, awaited; errors per peer. */
+/** A partial pull is normal for large stores, but it cannot clear a waking holder to refresh a token. */
 export async function pullAll(s: Store) {
   const results = await Promise.allSettled(peers(s).map((p) => pullRecordingErrors(s, p)));
-  return results.filter((r) => r.status === "rejected").map((r) => String((r as PromiseRejectedResult).reason));
+  return results.flatMap((r) => {
+    if (r.status === "rejected") return [String(r.reason)];
+    return r.value.complete ? [] : ["Peer pull incomplete"];
+  });
 }
 
 /** The daemon's scheduled round: starts a pull from each peer that has none running, and waits for none of them, so a
@@ -292,9 +335,7 @@ export function followPeers(s: Store, changes: Changes, signal: AbortSignal, onM
           throw new Error(`topics ${node}: ${res.status}`);
         }
         const next = topicsAnswer.parse(await readJson(res.body, 64 * 1024, deadline));
-        if (last) {
-          if (next.versions.threads !== last.versions.threads) onMove(node);
-        }
+        if (last && next.token !== last.token) onMove(node);
         known.set(node, next);
       }
     } catch {
@@ -352,6 +393,7 @@ export function peerRoutes(s: Store, changes?: Changes) {
       pairUsed.set(s, undefined, { code, node, expires: Number(s.local("pair:expires") ?? 0) });
       s.db.run("insert or replace into peers values (?, ?, ?, 0, ?)", [node, url, token, s.now()]);
     });
+    s.bump("status");
     return c.json({ node: s.nodeId, token, protocol: SYNC_PROTOCOL });
   });
 
@@ -374,7 +416,10 @@ export function peerRoutes(s: Store, changes?: Changes) {
     for (const p of peers(s)) {
       if (p.last_seen) seen[p.node] = p.last_seen;
     }
-    for (const [key, value] of s.localPrefixed("seen:")) seen[key.slice(5)] = Math.min(Number(value), s.now());
+    for (const [key, value] of s.localPrefixed("seen:")) {
+      const node = key.slice(5);
+      seen[node] = Math.max(seen[node] ?? 0, Math.min(Number(value), s.now()));
+    }
     return c.json({
       protocol: SYNC_PROTOCOL,
       ...s.changePage(cursor.data),
@@ -402,6 +447,7 @@ export function unpair(s: Store, node: string) {
   s.db.run("delete from peers where node = ?", [node]);
   s.setLocal(`seen:${node}`, undefined);
   syncError.set(s, node, undefined);
+  s.bump("status");
 }
 
 /** The tailnet address this node listens on, from the Tailscale CLI. */

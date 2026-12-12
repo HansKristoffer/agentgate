@@ -22,7 +22,7 @@ interface Adapter<Id extends LoginId> {
   /** On every other machine: sign this machine in with the shared login. */
   apply(l: Login<Id>, s: Store): Promise<void> | void;
   /** Whether the login in place here works. */
-  check?(l: Login<Id>, now: number): Promise<Health>;
+  check?(l: Login<Id>, s: Store): Promise<Health>;
   /** The tool undid or changed the login here, so it is applied again although the record did not change, on the
    * sharing machine too. */
   stale?(l: Login<Id>, s: Store): boolean;

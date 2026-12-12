@@ -1,8 +1,8 @@
 import { McpServer, WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/server";
 import { afterAll, afterEach, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { connect, needsLogin, serverHealth } from "../src/mcp/gateway.ts";
-import { finishLogin, refreshMcp, startLogin, tickMcp } from "../src/mcp/oauth.ts";
+import { connect, needsLogin, recordHealth, serverHealth } from "../src/mcp/gateway.ts";
+import { authenticatedFetch, finishLogin, refreshMcp, startLogin, tickMcp } from "../src/mcp/oauth.ts";
 import { newInstance, parseHeaders } from "../src/mcp/templates.ts";
 import { Store } from "../src/store.ts";
 import { cleanup, testDaemon } from "./fixtures/daemon.ts";
@@ -224,7 +224,51 @@ test("an abandoned or replaced login keeps the working one until a login finishe
   expect(now.tokens!.access_token).not.toBe(working.tokens!.access_token);
   expect(now.client!.client_id).not.toBe(working.client!.client_id);
   expect(now.loginId).not.toBe(working.loginId);
+  const pending = await login();
+  const original = s.get("mcp", "fake")!;
+  s.put("mcp", "fake", newInstance({ id: "fake", url: `http://127.0.0.1:${server.port}/other` }));
+  await expect(finish(pending)).rejects.toThrow("expired");
+  s.put("mcp", "fake", original);
+  await expect(finish(pending)).rejects.toThrow("expired");
+  expect(s.get("mcpCredential", "fake")).toEqual(now);
   s.close();
+});
+
+test("a delayed MCP 401 can use rotated tokens but cannot retry a call under another sign-in", async () => {
+  const s = new Store(":memory:");
+  let calls = 0;
+  const endpoint = Bun.serve({
+    port: 0,
+    fetch() {
+      calls++;
+      if (calls === 2) return new Response("ok");
+      const current = s.get("mcpCredential", "fake")!;
+      s.put("mcpCredential", "fake", {
+        ...current,
+        loginId: calls === 1 ? current.loginId : "different",
+        tokens: { token_type: "Bearer", access_token: "updated-" + calls },
+      });
+      return new Response(null, { status: 401 });
+    },
+  });
+  try {
+    const url = `http://127.0.0.1:${endpoint.port}/mcp`;
+    s.put("mcp", "fake", newInstance({ id: "fake", url }));
+    s.put("mcpCredential", "fake", {
+      instanceId: "fake",
+      holder: "other",
+      loginId: "first",
+      tokens: { token_type: "Bearer", access_token: "initial" },
+    });
+    const send = authenticatedFetch(s, "fake");
+    expect(await (await send(url, { method: "POST" })).text()).toBe("ok");
+    await expect(send(url, { method: "POST" })).rejects.toThrow("changed");
+    expect(calls).toBe(3);
+    expect(s.list("refreshRequest")).toEqual([]);
+  } finally {
+    endpoint.stop(true);
+    s.close();
+  }
 });
 
 test("a login that cannot refresh keeps showing that it needs one", async () => {
@@ -253,6 +297,8 @@ test("headers parse from lines or pairs; ids and URLs are validated", () => {
     Authorization: "Bearer a:b",
   });
   expect(parseHeaders(["x=1"])).toEqual({ x: "1" });
+  expect(() => parseHeaders("Authorization private-value")).toThrow(/^bad header .*Name: value\)$/);
+  expect(() => parseHeaders("private-value?: token")).toThrow(/^bad header .*Name: value\)$/);
   expect(() => newInstance({ id: "bad name", url: "https://x.dev" })).toThrow();
   expect(() => newInstance({ id: "ok", url: "http://example.com/mcp" })).toThrow();
   expect(newInstance({ id: "local", url: "http://localhost:3000/mcp" }).transport).toBe("http");
@@ -279,9 +325,11 @@ test("MCP refresh uses holder coordination and concurrent callers rotate once", 
   await expect(refreshMcp(remote, "fake", true)).rejects.toThrow("holder");
   expect(remote.get("mcpCredential", "fake")?.tokens?.access_token).toBe(first);
   expect(remote.get("refreshRequest", "mcpCredential:fake")).toBeDefined();
+  recordHealth(holder, "fake", { ok: true });
   const [a, b] = await Promise.all([refreshMcp(holder, "fake", true), refreshMcp(holder, "fake", true)]);
   expect(a.tokens?.access_token).toBe(b.tokens?.access_token);
   expect(a.tokens?.access_token).not.toBe(first);
+  expect(serverHealth(holder, "fake")?.ok).toBe(true);
   holder.close();
   remote.close();
 });

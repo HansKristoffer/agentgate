@@ -296,6 +296,51 @@ test("with every pooled account exhausted, a client's own login is the last reso
   expect(seen).toEqual(["tok-a", "tok-b", "tok-own"]);
 });
 
+test("a late 401 uses the token already refreshed by a peer without rotating it again", async () => {
+  const refresh = spyOn(creds, "refresh");
+  const endpoint = Bun.serve({
+    port: 0,
+    fetch(req) {
+      if (req.headers.get("authorization") === "Bearer tok-a") {
+        s.put("credential", "a", { ...s.get("credential", "a")!, accessToken: "replacement", holder: "peer" });
+        return new Response(null, { status: 401 });
+      }
+      return new Response(req.headers.get("authorization") === "Bearer replacement" ? "updated" : "other account");
+    },
+  });
+  const api = CLAUDE.api;
+  CLAUDE.api = `http://127.0.0.1:${endpoint.port}`;
+  try {
+    expect(await (await send()).text()).toBe("updated");
+    expect(refresh).not.toHaveBeenCalled();
+    expect(s.list("refreshRequest")).toEqual([]);
+  } finally {
+    CLAUDE.api = api;
+    endpoint.stop(true);
+    refresh.mockRestore();
+  }
+});
+
+test("rounded usage never hides exhaustion or a confirmed reset", () => {
+  const resetsAt = s.now() + 60_000;
+  const usage = (usedPct: number) =>
+    recordUsage(
+      s,
+      "a",
+      {
+        windows: [{ name: "5h", usedPct, resetsAt }],
+        status: usedPct === 100 ? "exhausted" : "ok",
+      },
+      undefined,
+      "poll",
+    );
+  usage(99.9);
+  usage(100);
+  expect(s.get("usage", "a")?.windows[0]?.usedPct).toBe(100);
+  usage(99.9);
+  expect(s.get("usage", "a")?.windows[0]?.usedPct).toBe(99.9);
+});
+
 test("an unauthorized account with a failed refresh falls through to the second account", async () => {
   const original = claude.prepare;
   const endpoint = Bun.serve({
