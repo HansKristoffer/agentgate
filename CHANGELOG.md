@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.55.6](https://github.com/HansKristoffer/agentgate/compare/v0.55.5...v0.55.6) (2026-12-12)
+
+
+### Bug Fixes
+
+* **sync:** keep accounts, shared logins, MCP tools and skills current across machines ([#239](https://github.com/HansKristoffer/agentgate/issues/239)) ([e54bfe9](https://github.com/HansKristoffer/agentgate/commit/e54bfe9a7eb48235feccfd39c1cf6d814da94352))
+
 ## [0.55.5](https://github.com/HansKristoffer/agentgate/compare/v0.55.4...v0.55.5) (2026-12-11)
 
 
