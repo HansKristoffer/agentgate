@@ -108,6 +108,8 @@ export const schemas = {
     refreshToken: z.string().min(1),
     expiresAt: timestamp,
     accountUuid: z.string().optional(),
+    /** Claude: the organization the login is for. One person (accountUuid) can be in several. */
+    organizationUuid: z.string().optional(),
     chatgptAccountId: z.string().optional(),
     holder: z.string(),
     needsLogin: z.boolean().optional(),

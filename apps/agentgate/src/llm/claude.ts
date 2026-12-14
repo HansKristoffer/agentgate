@@ -195,26 +195,55 @@ export async function exchange(s: Store, pasted: string, verifier: string, label
     redirect_uri: CLAUDE.redirectUri,
     code_verifier: verifier,
   });
-  const id = save(
+  const id = await save(
     s,
     toTokens(t.access_token, t.refresh_token ?? "", t.expires_in),
-    { uuid: t.account?.uuid, email: t.account?.email_address },
+    {
+      uuid: t.account?.uuid,
+      email: t.account?.email_address,
+      org: t.organization?.uuid,
+      orgName: t.organization?.name,
+    },
     label,
   );
   await enrich(s, id);
   return id;
 }
 
-type Who = { uuid?: string; email?: string; plan?: string };
+/** `uuid` is the person; `org` the organization the login is for. */
+type Who = { uuid?: string; email?: string; plan?: string; org?: string; orgName?: string };
 
-function save(s: Store, tokens: Tokens, who: Who, label?: string) {
-  const id = `claude-${(who.uuid ?? crypto.randomUUID()).slice(0, 8)}`;
+/**
+ * One person signs in to each of their organizations (their own plan, a Team or Enterprise seat) with the same account
+ * uuid, so an account is a person in an organization: `claude-<account>-<organization>`. Accounts saved before the
+ * organization was recorded are `claude-<account>`, and keep that id for logins to their own organization.
+ */
+async function accountId(s: Store, who: Who) {
+  const base = `claude-${(who.uuid ?? crypto.randomUUID()).slice(0, 8)}`;
+  if (!who.org) return base;
+  const scoped = `${base}-${who.org.slice(0, 8)}`;
+  if (s.get("account", scoped) || !s.get("account", base)) return scoped;
+  const legacy = s.get("credential", base);
+  const org = legacy?.organizationUuid ?? (legacy && (await profile(legacy.accessToken).catch((): Who => ({}))).org);
+  // An organization that cannot be told is the same one only when that login is gone anyway: signing in again must
+  // not add a second account, and must never replace a working login to another organization.
+  return org === who.org || (!org && (!legacy || legacy.needsLogin)) ? base : scoped;
+}
+
+async function save(s: Store, tokens: Tokens, who: Who, label?: string) {
+  const id = await accountId(s, who);
+  // Two organizations of one person share the e-mail, so the organization tells their default labels apart.
+  const named = who.org && id.endsWith(who.org.slice(0, 8)) && who.email && who.orgName;
   return upsertAccount(
     s,
     "claude",
     id,
-    { label, email: who.email, plan: who.plan },
-    { ...tokens, accountUuid: who.uuid },
+    {
+      label: label ?? (named && !s.get("account", id) ? `${who.email} (${who.orgName})` : undefined),
+      email: who.email,
+      plan: who.plan,
+    },
+    { ...tokens, accountUuid: who.uuid, organizationUuid: who.org },
   );
 }
 
@@ -230,7 +259,12 @@ async function profile(accessToken: string): Promise<Who> {
   );
   const account = isRecord(p) && isRecord(p.account) ? p.account : {};
   const organization = isRecord(p) && isRecord(p.organization) ? p.organization : {};
-  return { uuid: text(account.uuid), email: text(account.email), plan: text(organization.organization_type) };
+  return {
+    uuid: text(account.uuid),
+    email: text(account.email),
+    plan: text(organization.organization_type),
+    org: text(organization.uuid),
+  };
 }
 
 async function enrich(s: Store, id: string) {
@@ -242,7 +276,11 @@ async function enrich(s: Store, id: string) {
     const current = s.get("credential", id);
     const account = s.get("account", id);
     if (!current || !account || current.accessToken !== credential.accessToken) return;
-    s.put("credential", id, { ...current, accountUuid: who.uuid ?? current.accountUuid });
+    s.put("credential", id, {
+      ...current,
+      accountUuid: who.uuid ?? current.accountUuid,
+      organizationUuid: who.org ?? current.organizationUuid,
+    });
     s.put("account", id, { ...account, email: who.email ?? account.email, plan: who.plan ?? account.plan });
   });
 }
@@ -279,11 +317,17 @@ export async function importFrom(s: Store, dir: string, label?: string, cleanupK
     if (!existsSync(f)) continue;
     const acc = (await Bun.file(f).json()).oauthAccount;
     if (acc?.accountUuid) {
-      who = { uuid: acc.accountUuid, email: acc.emailAddress, plan: o.subscriptionType };
+      who = {
+        uuid: acc.accountUuid,
+        email: acc.emailAddress,
+        plan: o.subscriptionType,
+        org: text(acc.organizationUuid),
+        orgName: text(acc.organizationName),
+      };
       break;
     }
   }
-  const id = save(s, tokens, who, label);
+  const id = await save(s, tokens, who, label);
   // The login came from a throwaway config dir, so its Keychain copy goes too.
   if (cleanupName)
     await runProcess(["security", "delete-generic-password", "-a", userInfo().username, "-s", cleanupName], {
