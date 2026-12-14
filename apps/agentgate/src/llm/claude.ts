@@ -118,6 +118,7 @@ export const claude: Provider = {
   },
 
   pooled: (path) => path.startsWith("/v1/messages"),
+  quotaHeaders: (path) => path.startsWith("/v1/messages"),
 
   classify429(h) {
     return h.get(`${CLAUDE.quotaPrefix}status`) === "rejected" ? "quota" : "rate";

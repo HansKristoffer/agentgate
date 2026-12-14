@@ -40,8 +40,8 @@ export interface Provider {
   session(headers: Headers, body: Record<string, unknown> | undefined): string | undefined;
   stateful?(body: Record<string, unknown> | undefined): boolean;
   probe: { path: string; body: (model: string) => Record<string, unknown> };
-  /** When false, a pooled success without quota headers is normal: quota is read another way. */
-  headerQuota?: boolean;
+  /** Paths whose successful responses carry quota headers. Absent when quota is read another way. */
+  quotaHeaders?(path: string): boolean;
 }
 
 export function classify(provider: Provider, status: number, headers: Headers, body: string): Failure {
