@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.56.0](https://github.com/HansKristoffer/agentgate/compare/v0.55.10...v0.56.0) (2026-12-14)
+
+
+### Features
+
+* **projects:** share skills and MCP servers across project groups ([#249](https://github.com/HansKristoffer/agentgate/issues/249)) ([b0b9a66](https://github.com/HansKristoffer/agentgate/commit/b0b9a6643af61e84b55f3e10eded5580aca7fad7))
+
 ## [0.55.10](https://github.com/HansKristoffer/agentgate/compare/v0.55.9...v0.55.10) (2026-12-14)
 
 
