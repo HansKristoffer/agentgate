@@ -1,6 +1,7 @@
 import { matchesQuotaWindow, normalizeQuotaWindow, quotaHealthSchema, type QuotaWindow } from "@agentgate/protocol";
 import { pMap, raceAbort } from "hanzio";
 import type { Credentials } from "../credentials.ts";
+import { Shown, failureReason } from "../runtime.ts";
 import type { Store, Usage } from "../store.ts";
 import { revision } from "../configuration.ts";
 import { defineLocal } from "../local-state.ts";
@@ -133,7 +134,7 @@ export class Quotas {
       const result = await provider.fetchQuota(token, combined);
       combined.throwIfAborted();
       if (!unchanged(s, id, credentialRev)) return false;
-      if (!result) throw new Error("Provider returned no recognizable quota windows");
+      if (!result) throw new Shown("no recognizable quota windows");
       if (revision(s, "usage", id) === usageRev) recordUsage(s, id, result, undefined, "poll");
       quotaHealthState.set(s, id, { attemptedAt, succeededAt: s.now() });
       return true;
@@ -142,7 +143,7 @@ export class Quotas {
         quotaHealthState.set(s, id, {
           ...prior,
           attemptedAt,
-          error: "Usage refresh failed; last observation retained",
+          error: `Usage refresh failed (${failureReason(error)}); last observation retained`,
         });
       throw error;
     }

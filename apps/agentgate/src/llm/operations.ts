@@ -9,7 +9,7 @@ import { getUniqueValues, pMap, raceAbort, typedKeys, typedSwitch } from "hanzio
 import type { Credentials } from "../credentials.ts";
 import type { Store } from "../store.ts";
 import { revision } from "../configuration.ts";
-import { readBody } from "../runtime.ts";
+import { failureReason, readBody } from "../runtime.ts";
 import { PLACEHOLDER_TOKEN } from "../setup.ts";
 import { resetCooldown } from "./policy.ts";
 import { proxy } from "./pool.ts";
@@ -70,10 +70,10 @@ export class ProxyOperations {
       try {
         await fn();
         return { status: "ok", message };
-      } catch {
+      } catch (error) {
         return {
           status: "failed",
-          message: signal.aborted ? "Check cancelled or timed out" : "Check failed; inspect account health",
+          message: signal.aborted ? "Check cancelled or timed out" : `Check failed: ${failureReason(error)}`,
         };
       }
     };
@@ -151,11 +151,11 @@ export class ProxyOperations {
               : true,
             result,
           };
-        } catch {
+        } catch (error) {
           return {
             id,
             ok: false,
-            error: signal.aborted ? "Operation cancelled or timed out" : "Operation failed; inspect account health",
+            error: signal.aborted ? "Operation cancelled or timed out" : `Operation failed: ${failureReason(error)}`,
           };
         }
       },
