@@ -39,9 +39,7 @@ const quotaUnknown = defineLocal("quotaUnknown:", z.string(), { topic: "status" 
 
 /** `/status`'s `unknownQuota`: for each of `providers` that reports quota in its headers, since when it has not. */
 export const unknownQuota = (s: Store, providers: Provider[]) =>
-  Object.fromEntries(
-    providers.filter((p) => p.headerQuota !== false).map((p) => [p.name, quotaUnknown.get(s, p.name)]),
-  );
+  Object.fromEntries(providers.filter((p) => p.quotaHeaders).map((p) => [p.name, quotaUnknown.get(s, p.name)]));
 
 const HOP_HEADERS = [
   "host",
@@ -328,7 +326,7 @@ export async function proxy(
       const observed = provider.usage(res.headers);
       // Holds when quota went unknown, so it is written only when that starts or ends, not on every response.
       bestEffort("local state", () => {
-        if (provider.headerQuota !== false && res.ok && !observed && provider.pooled(path)) {
+        if (res.ok && !observed && provider.quotaHeaders?.(path)) {
           if (!quotaUnknown.get(s, provider.name)) quotaUnknown.set(s, provider.name, String(s.now()));
         } else if (observed) quotaUnknown.set(s, provider.name, undefined);
       });

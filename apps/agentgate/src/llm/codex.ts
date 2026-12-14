@@ -107,6 +107,8 @@ export const codex: Provider = {
   },
 
   pooled: () => true,
+  // Only model turns carry quota; model lists, tasks and other backend calls never do.
+  quotaHeaders: (path) => path.startsWith("/backend-api/codex/responses"),
 
   classify429(h, body) {
     if (/usage_limit_reached|usage_not_included/.test(body)) return "quota";

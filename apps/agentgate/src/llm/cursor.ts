@@ -109,7 +109,6 @@ export function parseQuota(payload: unknown): Observation | undefined {
 /** Cursor logins, usage, model discovery, and pooled agent runs. Quota is the billing-cycle read, not response headers. */
 export const cursor: Provider = {
   name: "cursor",
-  headerQuota: false,
   fetchQuota: async (credential, signal) =>
     parseQuota(await dashboard("GetCurrentPeriodUsage", credential.accessToken, signal)),
   discoverModels: async (credential, signal) =>
