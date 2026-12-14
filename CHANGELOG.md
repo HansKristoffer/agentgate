@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.55.8](https://github.com/HansKristoffer/agentgate/compare/v0.55.7...v0.55.8) (2026-12-14)
+
+
+### Bug Fixes
+
+* **proxy:** Codex quota stays known after model list calls ([#243](https://github.com/HansKristoffer/agentgate/issues/243)) ([721bfc4](https://github.com/HansKristoffer/agentgate/commit/721bfc44d082c48f574f7dca8428a5fbe30ceb3c))
+
 ## [0.55.7](https://github.com/HansKristoffer/agentgate/compare/v0.55.6...v0.55.7) (2026-12-14)
 
 
