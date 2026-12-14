@@ -3,7 +3,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import { encodeBase64Url, randomToken, sha256 } from "hanzio/crypto";
 import type { ProviderName } from "./llm/provider.ts";
-import { sleep, Unavailable, readText, sha256Hex } from "./runtime.ts";
+import { sleep, Shown, Unavailable, readText, sha256Hex } from "./runtime.ts";
 import { defineLocal, perStore } from "./local-state.ts";
 import { refreshHash, rotatedAway, rotations, type Credential, type Data, type Store, type Stored } from "./store.ts";
 import { awakeFor, lastSeen, listeningFor } from "./sync.ts";
@@ -14,7 +14,7 @@ export interface Tokens {
   expiresAt: number;
 }
 export class InvalidGrant extends Error {}
-export class NeedsLogin extends Error {}
+export class NeedsLogin extends Shown {}
 
 /** The record kinds whose tokens one holder refreshes for every machine: pool accounts, MCP logins, and shared logins
  * with a rotating refresh token (a held login: Vercel's). */
@@ -137,7 +137,7 @@ export function refreshOwned<K extends OwnedKind>(
   if (running) return running as Promise<OwnedOf<K> | Stored<OwnedOf<K>>>;
   const task = (async (): Promise<OwnedOf<K> | Stored<OwnedOf<K>>> => {
     let c = owned(s, kind, id);
-    if (!c || c.needsLogin) throw new NeedsLogin(id);
+    if (!c || c.needsLogin) throw new NeedsLogin(`${id}: needs a login`);
     // A holder back from sleep may have lost the role meanwhile, and the taker rotated the refresh token this one holds.
     // Using it gets the login revoked for every machine, so hear from the others first. Nobody answering right after a
     // wake says little (the network may not be back yet); after two minutes awake, they are offline and this node goes on.
@@ -145,7 +145,7 @@ export function refreshOwned<K extends OwnedKind>(
       const requested = accessToken(c);
       const answered = await heard(pull);
       c = owned(s, kind, id);
-      if (!c || c.needsLogin) throw new NeedsLogin(id);
+      if (!c || c.needsLogin) throw new NeedsLogin(`${id}: needs a login`);
       // The 401 or refresh request was for the copy we started with.
       if (force && accessToken(c) !== requested && (c.expiresAt ?? Infinity) > s.now()) return c;
       if (c.holder === s.nodeId && !answered && awakeFor(s) < 2 * MIN) {
@@ -157,7 +157,7 @@ export function refreshOwned<K extends OwnedKind>(
       const before = identity(c);
       await pull().catch(() => {});
       c = owned(s, kind, id);
-      if (!c || c.needsLogin) throw new NeedsLogin(id);
+      if (!c || c.needsLogin) throw new NeedsLogin(`${id}: needs a login`);
       const valid = !c.expiresAt || c.expiresAt > s.now();
       if (valid && identity(c) !== before) return c;
       // A holder back from sleep lands here with the taker's copy, pulled above. Unless a refresh was forced (a 401, or
@@ -184,14 +184,14 @@ export function refreshOwned<K extends OwnedKind>(
       const previous = identity(c);
       await sleep(100);
       const current = owned(s, kind, id);
-      if (!current || current.needsLogin) throw new NeedsLogin(id);
+      if (!current || current.needsLogin) throw new NeedsLogin(`${id}: needs a login`);
       if (identity(current) !== previous) return current;
     }
     const renew = setInterval(() => s.acquireLease(leaseKey, owner), 10_000);
     renew.unref();
     try {
       c = owned(s, kind, id);
-      if (!c || c.needsLogin) throw new NeedsLogin(id);
+      if (!c || c.needsLogin) throw new NeedsLogin(`${id}: needs a login`);
       if (identity(c) !== beforeLease) return c;
       if (!canRefresh(s, c, force)) throw new Unavailable(`${id}: credential holder changed`);
       const original = c;
@@ -205,11 +205,11 @@ export function refreshOwned<K extends OwnedKind>(
         const next = await refresh(original);
         return s.transaction(() => {
           const current = owned(s, kind, id);
-          if (!current) throw new NeedsLogin(id);
+          if (!current) throw new NeedsLogin(`${id}: needs a login`);
           // Only a new login wins here. A holder change, or another machine marking these same tokens dead, that synced
           // in meanwhile does not: the provider just rotated the refresh token, and these tokens are the only working ones.
           if (login(current) !== login(original)) {
-            if (current.needsLogin) throw new NeedsLogin(id);
+            if (current.needsLogin) throw new NeedsLogin(`${id}: needs a login`);
             return current;
           }
           const saved = save(s, kind, id, { ...next, holder: s.nodeId, needsLogin: false });
@@ -236,7 +236,7 @@ export function refreshOwned<K extends OwnedKind>(
         if (refused) refusedTokens.set(s, key, refreshId);
         const synced = await heard(pull);
         const current = owned(s, kind, id);
-        if (!current || current.needsLogin) throw new NeedsLogin(id);
+        if (!current || current.needsLogin) throw new NeedsLogin(`${id}: needs a login`);
         if (identity(current) !== identity(original)) return current;
         // Refused, and no machine has a newer copy. One that did not answer may: marking this login dead would then
         // overwrite that copy everywhere. So it waits until every machine answered, or, as a takeover does, until this
@@ -244,7 +244,7 @@ export function refreshOwned<K extends OwnedKind>(
         if (refused && (synced || awakeFor(s) >= 2 * MIN)) {
           save(s, kind, id, { ...current, needsLogin: true });
           s.event(label(s, kind, id), id, "invalid_grant; needs login");
-          throw new NeedsLogin(id);
+          throw new NeedsLogin(`${id}: needs a login`);
         }
         failures.set(s, key, {
           at: s.now(),

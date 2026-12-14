@@ -1,6 +1,7 @@
 import { afterEach, expect, jest, test } from "bun:test";
 import { aliasesSchema, matchesQuotaWindow } from "@agentgate/protocol";
 import { Credentials } from "../src/credentials.ts";
+import { Shown } from "../src/runtime.ts";
 import { saveAccount } from "../src/operations.ts";
 import { deleteAccount } from "../src/ops/accounts.ts";
 import { Store, exportBackup, importBackup } from "../src/store.ts";
@@ -232,6 +233,24 @@ test("quota credential failures retain previous measurements and report sanitize
   expect(s.get("usage", "a")!.windows[0]!.usedPct).toBe(50);
   expect(s.local("quotaHealth:a")).toContain("Usage refresh failed");
   expect(s.local("quotaHealth:a")).not.toContain("refresh-secret");
+});
+
+test("a refused usage refresh names the provider's status in account health", async () => {
+  const { s } = fixture();
+  const quotas = new Quotas(
+    s,
+    { token: async () => s.get("credential", "a")! },
+    {
+      claude: {
+        ...adapter,
+        fetchQuota: async () => {
+          throw new Shown("Codex returned HTTP 403");
+        },
+      },
+    },
+  );
+  await expect(quotas.refresh("a", new AbortController().signal, true)).rejects.toThrow();
+  expect(s.local("quotaHealth:a")).toContain("Usage refresh failed (Codex returned HTTP 403)");
 });
 
 test("Codex quota polling is opt-in, holder-owned, and manual refresh works", async () => {

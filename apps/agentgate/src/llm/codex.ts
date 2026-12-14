@@ -127,7 +127,7 @@ export const codex: Provider = {
 };
 
 function readCodex(path: string, credential: Credential, signal: AbortSignal) {
-  return fetchJson(CODEX.api + path, credential.accessToken, () => "Codex read-only check failed", {
+  return fetchJson(CODEX.api + path, credential.accessToken, (status) => `Codex returned HTTP ${status}`, {
     headers: {
       accept: "application/json",
       ...(credential.chatgptAccountId && { [CODEX.accountHeader]: credential.chatgptAccountId }),

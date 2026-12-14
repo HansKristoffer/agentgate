@@ -6,6 +6,20 @@ export const MAX_BODY = 16 * 1024 * 1024;
 export const MAX_PROXY_BODY = 128 * 1024 * 1024;
 export class BodyTooLarge extends Error {}
 export class Unavailable extends Error {}
+/** An error whose message we wrote from values that cannot hold a secret, so it may be shown to the user. */
+export class Shown extends Error {}
+
+/** Why a provider call failed, in words safe for status and the app: never the text of an error we did not write. */
+export function failureReason(error: unknown): string {
+  if (error instanceof Shown) return error.message;
+  if (error instanceof Unavailable) return error.message;
+  if (!(error instanceof Error)) return "unexpected error";
+  if (error.name === "TimeoutError" || error.name === "AbortError") return "timed out";
+  if (error instanceof SyntaxError) return "unreadable response";
+  if (error instanceof BodyTooLarge) return "response too large";
+  if (error instanceof TypeError) return "network error";
+  return "unexpected error";
+}
 export const sleep = (ms: number, signal?: AbortSignal) => delay(Math.max(0, ms), undefined, { signal });
 
 export async function readBody(
@@ -81,7 +95,7 @@ export async function fetchJson(
   const res = await fetchHeaders(url, { ...init, signal }, timeoutMs);
   if (!res.ok) {
     await res.body?.cancel();
-    throw new Error(refused(res.status));
+    throw new Shown(refused(res.status));
   }
   return readJson(res.body, maxBytes, deadline);
 }
