@@ -8,6 +8,15 @@ export class BodyTooLarge extends Error {}
 export class Unavailable extends Error {}
 /** An error whose message we wrote from values that cannot hold a secret, so it may be shown to the user. */
 export class Shown extends Error {}
+/** A provider answered with a non-2xx status; the message names only that status. */
+export class Refused extends Shown {
+  constructor(
+    message: string,
+    readonly status: number,
+  ) {
+    super(message);
+  }
+}
 
 /** Why a provider call failed, in words safe for status and the app: never the text of an error we did not write. */
 export function failureReason(error: unknown): string {
@@ -95,7 +104,7 @@ export async function fetchJson(
   const res = await fetchHeaders(url, { ...init, signal }, timeoutMs);
   if (!res.ok) {
     await res.body?.cancel();
-    throw new Shown(refused(res.status));
+    throw new Refused(refused(res.status), res.status);
   }
   return readJson(res.body, maxBytes, deadline);
 }

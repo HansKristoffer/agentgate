@@ -1,7 +1,7 @@
 import { matchesQuotaWindow, normalizeQuotaWindow, quotaHealthSchema, type QuotaWindow } from "@agentgate/protocol";
 import { pMap, raceAbort } from "hanzio";
 import type { Credentials } from "../credentials.ts";
-import { Shown, failureReason } from "../runtime.ts";
+import { Refused, Shown, failureReason } from "../runtime.ts";
 import type { Store, Usage } from "../store.ts";
 import { revision } from "../configuration.ts";
 import { defineLocal } from "../local-state.ts";
@@ -95,7 +95,7 @@ export class Quotas {
 
   constructor(
     readonly s: Store,
-    readonly creds: Pick<Credentials, "token">,
+    readonly creds: Pick<Credentials, "token" | "refresh">,
     readonly providers: Partial<Record<ProviderName, Provider>>,
   ) {}
 
@@ -129,9 +129,23 @@ export class Quotas {
     const combined = AbortSignal.any([signal, AbortSignal.timeout(15000)]);
     let credentialRev = revision(s, "credential", id);
     try {
-      const token = await raceAbort(this.creds.token(id), combined);
+      let token = await raceAbort(this.creds.token(id), combined);
       credentialRev = revision(s, "credential", id);
-      const result = await provider.fetchQuota(token, combined);
+      let result;
+      try {
+        result = await provider.fetchQuota(token, combined);
+      } catch (error) {
+        if (!(error instanceof Refused && error.status === 401)) throw error;
+        // The provider refused this access token before its expiry, so it is never sent again: refresh once, as the
+        // proxy does, unless a peer or request already replaced it.
+        const current = s.get("credential", id);
+        token = await raceAbort(
+          current?.accessToken === token.accessToken ? this.creds.refresh(id) : this.creds.token(id),
+          combined,
+        );
+        credentialRev = revision(s, "credential", id);
+        result = await provider.fetchQuota(token, combined);
+      }
       combined.throwIfAborted();
       if (!unchanged(s, id, credentialRev)) return false;
       if (!result) throw new Shown("no recognizable quota windows");

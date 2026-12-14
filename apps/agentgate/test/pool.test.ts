@@ -488,9 +488,14 @@ test("usage is polled only for idle accounts, and stopping the daemon aborts a p
     token: (id: string) => Promise<{ accessToken: string }>,
     signal = new AbortController().signal,
   ) =>
-    new Quotas(s, { token: async (id) => ({ ...s.get("credential", id)!, ...(await token(id)) }) }, { claude }).poll(
-      signal,
-    );
+    new Quotas(
+      s,
+      {
+        token: async (id) => ({ ...s.get("credential", id)!, ...(await token(id)) }),
+        refresh: () => Promise.reject(new Error("No refresh expected")),
+      },
+      { claude },
+    ).poll(signal);
   const s = new Store(":memory:");
   s.setLocal("node", "n");
   for (const id of ["claude-idle", "claude-busy"]) {

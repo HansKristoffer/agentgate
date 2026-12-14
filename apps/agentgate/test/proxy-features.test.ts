@@ -1,7 +1,7 @@
 import { afterEach, expect, jest, test } from "bun:test";
 import { aliasesSchema, matchesQuotaWindow } from "@agentgate/protocol";
 import { Credentials } from "../src/credentials.ts";
-import { Shown } from "../src/runtime.ts";
+import { Refused, Shown } from "../src/runtime.ts";
 import { saveAccount } from "../src/operations.ts";
 import { deleteAccount } from "../src/ops/accounts.ts";
 import { Store, exportBackup, importBackup } from "../src/store.ts";
@@ -226,6 +226,7 @@ test("quota credential failures retain previous measurements and report sanitize
       token: async () => {
         throw new Error("refresh-secret");
       },
+      refresh: () => Promise.reject(new Error("No refresh expected")),
     },
     { claude: { ...adapter, fetchQuota: async () => undefined } },
   );
@@ -239,7 +240,7 @@ test("a refused usage refresh names the provider's status in account health", as
   const { s } = fixture();
   const quotas = new Quotas(
     s,
-    { token: async () => s.get("credential", "a")! },
+    { token: async () => s.get("credential", "a")!, refresh: () => Promise.reject(new Error("No refresh expected")) },
     {
       claude: {
         ...adapter,
@@ -251,6 +252,29 @@ test("a refused usage refresh names the provider's status in account health", as
   );
   await expect(quotas.refresh("a", new AbortController().signal, true)).rejects.toThrow();
   expect(s.local("quotaHealth:a")).toContain("Usage refresh failed (Codex returned HTTP 403)");
+});
+
+test("a usage refresh whose token is refused refreshes the login once and retries", async () => {
+  const { s } = fixture("codex");
+  const creds = new Credentials(
+    s,
+    async () => ({ accessToken: "access-new", refreshToken: "refresh-new", expiresAt: Date.now() + 3600000 }),
+    async () => {},
+  );
+  const sent: string[] = [];
+  const quotas = new Quotas(s, creds, {
+    codex: {
+      ...adapter,
+      fetchQuota: async (credential) => {
+        sent.push(credential.accessToken);
+        if (credential.accessToken === "access-a") throw new Refused("Codex returned HTTP 401", 401);
+        return { windows: [{ name: "5h", usedPct: 20 }], status: "ok" };
+      },
+    },
+  });
+  expect(await quotas.refresh("a", new AbortController().signal, true)).toBe(true);
+  expect(sent).toEqual(["access-a", "access-new"]);
+  expect(s.get("usage", "a")!.windows[0]!.usedPct).toBe(20);
 });
 
 test("Codex quota polling is opt-in, holder-owned, and manual refresh works", async () => {
