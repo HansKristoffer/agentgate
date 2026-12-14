@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.55.9](https://github.com/HansKristoffer/agentgate/compare/v0.55.8...v0.55.9) (2026-12-14)
+
+
+### Bug Fixes
+
+* **accounts:** Codex quota stays recognized, and failed usage refreshes say why ([#245](https://github.com/HansKristoffer/agentgate/issues/245)) ([36bcd7f](https://github.com/HansKristoffer/agentgate/commit/36bcd7f71c3e382740dd7351eecc2832614471c5))
+
 ## [0.55.8](https://github.com/HansKristoffer/agentgate/compare/v0.55.7...v0.55.8) (2026-12-14)
 
 
