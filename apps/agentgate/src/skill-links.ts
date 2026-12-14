@@ -1,6 +1,14 @@
 import type { SkillHealth } from "@agentgate/protocol";
 import { getErrorMessage } from "hanzio";
-import { SKILL_ID, SKILL_MARKER as MARKER, isVirtual, projectIdSchema, statusSchema } from "@agentgate/protocol";
+import {
+  isProjectGroup,
+  projectIdSchema,
+  projectSkills,
+  SKILL_ID,
+  SKILL_MARKER as MARKER,
+  isVirtual,
+  statusSchema,
+} from "@agentgate/protocol";
 import {
   cpSync,
   existsSync,
@@ -33,7 +41,7 @@ import {
   T3_ANTIGRAVITY_DIR,
   t3AntigravityDirs,
 } from "./setup.ts";
-import { CONFIG_DIR, canonicalProject, liveOnly, syncSoon, type Rec, type Store } from "./store.ts";
+import { CONFIG_DIR, canonicalProject, liveOnly, projectGroups, syncSoon, type Rec, type Store } from "./store.ts";
 import { z } from "zod";
 import { defineLocal } from "./local-state.ts";
 import { UserError } from "./ops/registry.ts";
@@ -482,15 +490,17 @@ export class SkillLinks {
     const checkouts = this.checkouts();
     const live: Record<string, string> = {};
     const watched = new Set<string>();
-    const projects = new Map(this.s.list("project").map((p) => [p.id.toLowerCase(), p]));
+    const records = this.s.list("project");
+    const groups = records.filter((p) => isProjectGroup(p.id));
+    const projects = new Map(records.map((p) => [p.id.toLowerCase(), p]));
     for (const [main, project] of Object.entries(checkouts)) {
       this.attempt(main, () => {
         const common = join(main, ".git");
         if (!statSync(common, { throwIfNoEntry: false })?.isDirectory()) return; // deleted or moved: forget it
         live[main] = project;
-        const wanted = (projects.get(project.toLowerCase())?.skills ?? []).filter(
-          (id) => all.has(id) && !global.includes(id),
-        );
+        const p = projects.get(project.toLowerCase());
+        const assigned = projectSkills(p, projectGroups(this.s, p?.id ?? project, groups));
+        const wanted = assigned.filter((id) => all.has(id) && !global.includes(id));
         // Mirror first: the repo's own skills win over agentgate's, and a mirror may create a worktree's .claude/skills.
         const trees = [main, ...worktrees(common)];
         const mirrored: string[] = [];

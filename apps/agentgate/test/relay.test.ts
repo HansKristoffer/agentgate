@@ -195,6 +195,7 @@ test("records, credentials and tombstones converge; the relay stores only cipher
   const a = node("a"),
     b = node("b");
   seed(a);
+  a.put("project", "group:docs", { id: "group:docs", members: ["org/app"], mcp: { analytics: "posthog" } });
   const invite = await createRelay(a, r.url);
   expect(relayStatus(a)).toMatchObject({ reconciling: false, pushError: undefined });
   await joinRelay(b, invite);
@@ -202,14 +203,17 @@ test("records, credentials and tombstones converge; the relay stores only cipher
     ["account", "acc"],
     ["credential", "acc"],
     ["mcp", "posthog"],
+    ["project", "group:docs"],
   ] as const)
     expect(b.get(kind, id)).toEqual(a.get(kind, id) as never);
 
   b.del("mcp", "posthog");
+  b.del("project", "group:docs");
   await sync(b);
   await sync(a);
   expect(a.get("mcp", "posthog")).toBeUndefined();
   expect(a.record("mcp", "posthog")!.deleted).toBe(1);
+  expect(a.record("project", "group:docs")!.deleted).toBe(1);
 
   const grp = await groupOf(invite);
   const dump = JSON.stringify(r.groups.get(grp)!.sql.db.query("select * from entries").all());
@@ -221,6 +225,8 @@ test("records, credentials and tombstones converge; the relay stores only cipher
     "credential",
     "account",
     "posthog",
+    "group:docs",
+    "org/app",
   ])
     expect(dump).not.toContain(secret);
   expect(via(a, "b")).toEqual(["relay"]);

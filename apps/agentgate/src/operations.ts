@@ -1,7 +1,7 @@
 import { validId } from "./mcp/templates.ts";
 import { getUniqueValues } from "hanzio";
 import { canonicalProject, type Account, type Credential, type Project, type Store } from "./store.ts";
-import { isVirtual, projectIdSchema } from "@agentgate/protocol";
+import { assignmentIdSchema, isProjectGroup, isVirtual } from "@agentgate/protocol";
 import { checkRevision } from "./configuration.ts";
 import { BUILTIN_ALIAS } from "./mcp/gateway.ts";
 import { forgetCredential } from "./credentials.ts";
@@ -51,11 +51,15 @@ export function setAccount(s: Store, id: string, patch: Partial<Account>) {
 
 /** `expected` is the revision the caller's form started from (configuration.ts); the CLI leaves it out. */
 export function saveProject(s: Store, id: string, patch: Partial<Project>, expected?: string) {
-  id = canonicalProject(s, projectIdSchema.parse(id));
+  id = canonicalProject(s, assignmentIdSchema.parse(id));
   if (expected !== undefined) checkRevision(s, "project", id, expected);
   const virtual = isVirtual(id);
-  const prev = s.get("project", id) ?? { id, mcp: {}, skills: [], inheritDefaults: !virtual };
+  const group = isProjectGroup(id);
+  const prev = s.get("project", id);
+  if (group && !patch.members && !prev) throw new Error(`No project group ${id}`);
   for (const [alias, target] of Object.entries(patch.mcp ?? {})) {
+    // A group may sync before its servers. Changing another prefix must leave that mapping intact.
+    if (group && prev?.mcp[alias] === target) continue;
     if (!validId(alias)) throw new Error(`invalid tool prefix ${alias}`);
     if (virtual && alias === "skills") throw new Error("the prefix skills is reserved for the built-in skill tools");
     if (!virtual && alias === BUILTIN_ALIAS) {
@@ -69,11 +73,14 @@ export function saveProject(s: Store, id: string, patch: Partial<Project>, expec
   }
 
   // Virtual projects list their servers explicitly; `*` defaults never leak into a public endpoint.
-  return s.put("project", id, {
+  const next = {
     ...prev,
     ...patch,
     ...(patch.skills && { skills: getUniqueValues(patch.skills) }),
-    ...(virtual && { inheritDefaults: false }),
+    ...((virtual || group) && { inheritDefaults: false }),
     id,
-  });
+  };
+  // A repeated membership command or unchanged form must not supersede an offline group deletion.
+  if (group && prev && Bun.deepEquals(next, prev)) return prev;
+  return s.put("project", id, next);
 }

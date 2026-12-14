@@ -1,7 +1,14 @@
 import { z } from "zod";
 import { getUniqueValues, isTruthy } from "hanzio";
 import { loginIdSchema } from "./logins.ts";
-import { projectIdSchema, safePath, skillFileSchema, skillIdSchema, skillRepoSchema } from "./skills.ts";
+import {
+  assignmentIdSchema,
+  groupMembersSchema,
+  safePath,
+  skillFileSchema,
+  skillIdSchema,
+  skillRepoSchema,
+} from "./skills.ts";
 import {
   aliasesSchema,
   modelPolicySchema,
@@ -65,6 +72,8 @@ export const MAX_AGENTS_MD = 256 * 1024;
 export const projectSchema = z.object({
   id: z.string().min(1),
   mcp: z.record(z.string(), z.string()).default({}),
+  /** Only on group:<name> records. Members keep their own assignments. */
+  members: groupMembersSchema.optional(),
   /** Skill ids linked into this repo's checkouts; on `*`, linked for every session. */
   skills: z
     .array(skillIdSchema)
@@ -125,8 +134,8 @@ export type PublicProject = z.infer<typeof publicProjectSchema>;
 /** Where a server or skill is used: the whole set, or only what a "Use in" dialog changed, which leaves alone a project
  * another machine added or removed after the dialog opened. */
 export const projectChangeSchema = z.union([
-  z.object({ projects: z.array(projectIdSchema).max(5000) }).strict(),
-  z.object({ add: z.array(projectIdSchema).max(5000), remove: z.array(projectIdSchema).max(5000) }).strict(),
+  z.object({ projects: z.array(assignmentIdSchema).max(5000) }).strict(),
+  z.object({ add: z.array(assignmentIdSchema).max(5000), remove: z.array(assignmentIdSchema).max(5000) }).strict(),
 ]);
 export type ProjectChange = z.infer<typeof projectChangeSchema>;
 /** What the app fetches, one topic each, so a change refetches only what moved. */

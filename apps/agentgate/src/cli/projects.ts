@@ -3,17 +3,17 @@ import { realpathSync } from "node:fs";
 import { relative as relativePath, resolve } from "node:path";
 import { FILES_ROOT, checkoutProject, fileContent, listFiles } from "../checkout-files.ts";
 import { revision } from "../configuration.ts";
-import { isVirtual } from "@agentgate/protocol";
+import { isProjectGroup, isRepository, projectSkills } from "@agentgate/protocol";
 import { aliasesFor } from "../mcp/gateway.ts";
 import { endpointUrl, showRemote } from "../remote.ts";
-import { canonicalProject, store, type Store } from "../store.ts";
+import { canonicalProject, projectGroups, store, type Store } from "../store.ts";
 import { cliCommand, die, initialized } from "./common.ts";
 
 /** The reads of `project` and `remote`; their changes are control operations (ops/projects.ts). */
 export const commands = [
   cliCommand({
     name: "project ls",
-    help: [["project ls | show <owner/repo>", "projects, and everything one is configured with"]],
+    help: [["project ls | show <owner/repo|group:name>", "projects, and everything one is configured with"]],
     async run() {
       const s = initialized(store());
       for (const p of s.list("project")) {
@@ -21,8 +21,12 @@ export const commands = [
           .map(([a, i]) => `${a}=${i}`)
           .join(" ");
         const skills = p.skills.length ? `  skills: ${p.skills.join(",")}` : "";
-        const defaults = p.id !== "*" && !p.inheritDefaults ? "  (no * defaults)" : "";
-        console.log(`${p.id.padEnd(32)} ${aliases}${skills}${defaults}`);
+        const detail = isProjectGroup(p.id)
+          ? `  members: ${p.members?.join(",") || "none"}`
+          : p.id !== "*" && !p.inheritDefaults
+            ? "  (no * defaults)"
+            : "";
+        console.log(`${p.id.padEnd(32)} ${aliases}${skills}${detail}`);
       }
     },
   }),
@@ -101,8 +105,10 @@ export function showProject(s: Store, project: string): string[] {
   const id = canonicalProject(s, project);
   const p = s.get("project", id);
   const lines: string[] = [];
-  if (p && id !== "*" && !isVirtual(id))
-    lines.push(`defaults         ${p.inheritDefaults ? "on" : "off"} (* servers and skills)`);
+  const groups = projectGroups(s, id);
+  if (p && isProjectGroup(id)) lines.push(`members          ${p.members?.join(", ") || "none"}`);
+  if (groups.length) lines.push(`groups           ${groups.map((g) => g.id).join(", ")}`);
+  if (p && isRepository(id)) lines.push(`defaults         ${p.inheritDefaults ? "on" : "off"} (* servers and skills)`);
   for (const [alias, inst] of Object.entries(aliasesFor(s, id)))
     lines.push(`${alias.padEnd(16)} → ${inst}${s.get("mcp", inst) ? "" : "  (missing)"}`);
   const login = s.get("login", "infisical");
@@ -112,7 +118,8 @@ export function showProject(s: Store, project: string): string[] {
   if (p?.setupScript) lines.push(`setup            ${p.setupScript}`);
   const files = (p?.files ?? []).filter((f) => !f.deleted);
   if (files.length) lines.push("files:", ...files.map((f) => `  ${f.path.padEnd(38)} ${f.updatedAt}`));
-  if (p?.skills.length) lines.push(`skills           ${p.skills.join(", ")}`);
+  const skills = projectSkills(p, groups);
+  if (skills.length) lines.push(`skills           ${skills.join(", ")}`);
   if (p?.skillRepos.length) lines.push(`skill repos      ${p.skillRepos.join(", ")}`);
   // What `project set --if-revision` names to refuse a change made since.
   if (p) lines.push(`revision ${revision(s, "project", id)}`);

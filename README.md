@@ -155,6 +155,24 @@ Turn on **Keep projects in sync** on the T3 Code page, or run `agentgate t3 sync
 
 The proxy provides quota freshness and reset visibility, searchable **Activity** with request attempts and stream outcomes, bounded retries and local cooldowns, routing strategies and optional session affinity, model discovery/aliases/policies, batch verification, and revision-safe configuration previews. See [the proxy guide](docs/user/proxy.md) for controls, CLI examples, defaults, and upgrade requirements. Codex background usage polling is opt-in pending live endpoint validation.
 
+## Project groups
+
+In **Projects → New group**, give the group a name and choose its repositories. Pick MCP servers and skills there, or select the group under **Choose projects** on a server, skill or synced skill repository. Edit the group to add another repository later. It gets the same servers and skills automatically.
+
+Update all paired machines before creating a group. Update any machine you pair later, too. Older versions skip groups, so renaming a server there leaves groups pointing to its old name.
+
+```sh
+agentgate project group create team org/web org/api
+agentgate mcp projects docs group:team
+agentgate skills projects review group:team
+agentgate project group add team org/mobile
+agentgate project show group:team
+agentgate project group remove team org/web
+agentgate project rm group:team
+```
+
+The two `projects` commands replace the assignment list, so include any other projects or groups you want to keep. Removing a member or deleting a group leaves each repository's own assignments and its other groups intact. If several MCP servers use the same tool prefix, the repository's own mapping wins, then the first group in alphabetical order, then global defaults. Virtual projects keep their own explicit assignments.
+
 ## MCP servers per repo
 
 In the native app (MCP servers), paste a server's URL and a name and click **Connect**, then choose the projects that use it (**Global defaults** puts it in every repository). If the server uses MCP OAuth, the browser opens to sign in; its callback completes in the daemon, which connects to the server and shows it as available. agentgate keeps the login, refreshes it, and syncs it to your other machines. **Choose projects** in a server's ⋯ menu changes where it is used later. Presets cover common hosted servers (PostHog, Linear, Sentry, Notion, Supabase, Stripe, Vercel, Cloudflare, Neon, Railway, Context7, and Intercom for US and EU workspaces), Figma through its desktop app, a per-worktree filesystem server, and Infisical, which signs in with the [Infisical machine identity](#a-second-machine-eg-an-always-on-server) set under **Shared logins**. Figma's hosted server only accepts the coding tools on its own list, so the Figma preset connects to the desktop app's server instead: in the Figma desktop app, open a file, switch to Dev Mode and click **Enable desktop MCP server** (it needs a Dev or Full seat on a paid plan). Each machine reaches the Figma app running on itself. The **Google** presets are Firebase, a local server that signs in with `firebase login` on each machine, and Google's hosted Firestore, Cloud Logging, Developer Knowledge and Cloud CLI servers. Google's servers don't support MCP OAuth sign-in, so they use the [gcloud login under **Shared logins**](#a-second-machine-eg-an-always-on-server) instead: sign in once with **Sign in** on one of them or `agentgate logins signin gcloud`, and every machine can reach them. Google bills the calls to that login's quota project; set it with `gcloud auth application-default set-quota-project <project>` and share the login again. Servers that take an API key instead get it under **Extra headers** (`Authorization: Bearer …`); the same field pins a server to one project (`x-posthog-project-id: 12345`).
@@ -190,7 +208,7 @@ A tool result longer than 20,000 characters is cut there, with a note telling th
 
 ## Skills per repo
 
-Skills are installed once and synced to every machine like MCP servers; you choose which repos use each one. In the native app, **Skills → Add skills** offers each source as a tab: **skills.sh** searches the [skills.sh](https://skills.sh) directory, **Source** uses the pinned `skills@1.7.0` CLI and accepts (`owner/repo`, `owner/repo@skill`, a Git or GitHub URL, a folder), and **Write** writes a SKILL.md by hand. Then pick **Every session** or specific repos.
+Skills are installed once and synced to every machine like MCP servers; you choose which repos use each one. In the native app, **Skills → Add skills** offers each source as a tab: **skills.sh** searches the [skills.sh](https://skills.sh) directory, **Source** uses the pinned `skills@1.7.0` CLI and accepts (`owner/repo`, `owner/repo@skill`, a Git or GitHub URL, a folder), and **Write** writes a SKILL.md by hand. Then pick **Every session**, project groups or individual repos.
 
 ```sh
 agentgate skills find postgres
@@ -202,7 +220,7 @@ agentgate skills update                     # refetch every installed skill now 
 agentgate skills prepare .                  # wait for checkout links before launching an agent
 ```
 
-**Synced repo** keeps a public repository's skills in sync instead of copying them once: agentgate installs every skill in its `.claude/skills` and `.agents/skills` folders, asks whether they are for every session or specific repos, and checks for new commits every 10 minutes. New skills in the repository are used where it is connected, and skills removed from it are removed. To stop using one of its skills, unlink it from its projects; disconnecting removes them all. A skill whose name you already have from another source is skipped; **Use this repo's** in the repository's ⋯ menu replaces the other one with the repository's copy.
+**Synced repo** keeps a public repository's skills in sync instead of copying them once: agentgate installs every skill in its `.claude/skills` and `.agents/skills` folders, asks whether they are for every session, project groups or individual repos, and checks for new commits every 10 minutes. New skills in the repository are used where it is connected, and skills removed from it are removed. To stop using one of its skills, unlink it from its projects; disconnecting removes them all. A skill whose name you already have from another source is skipped; **Use this repo's** in the repository's ⋯ menu replaces the other one with the repository's copy.
 
 ```sh
 agentgate skills repo add https://github.com/owner/team-skills --project '*'

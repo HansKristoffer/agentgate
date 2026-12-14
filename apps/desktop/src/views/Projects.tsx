@@ -1,7 +1,17 @@
 import { useMemo, useState } from "react";
-import { Bot, Boxes, FileKey, FolderGit2, FolderOpen, Globe, Pencil, Plus, Sparkles } from "lucide-react";
+import { Bot, Boxes, FileKey, FolderGit2, FolderOpen, Globe, Layers, Pencil, Plus, Sparkles } from "lucide-react";
 import { open } from "@tauri-apps/plugin-dialog";
-import { definitionSize, isVirtual, type PublicProject, type ToolPreview } from "@agentgate/protocol";
+import {
+  definitionSize,
+  groupsFor,
+  isProjectGroup,
+  isRepository,
+  isVirtual,
+  projectServers,
+  projectSkills,
+  type PublicProject,
+  type ToolPreview,
+} from "@agentgate/protocol";
 import { Button, Input, TextField } from "@heroui/react";
 import {
   Badge,
@@ -80,9 +90,11 @@ export function Projects(props: ViewProps) {
         );
     })();
   const defaults = data.projects.find((p) => p.id === "*");
-  const repositories = data.projects.filter((p) => p.id !== "*" && !isVirtual(p.id));
+  const groups = data.projects.filter((p) => isProjectGroup(p.id));
+  const repositories = data.projects.filter((p) => isRepository(p.id));
   const virtualProjects = data.projects.filter((p) => isVirtual(p.id));
-  const search = useSearch(repositories, (p) => p.id);
+  const search = useSearch(repositories, (p) => [p.id, ...groupsFor(groups, p.id).map((g) => g.id)].join(" "));
+  const newRepository = edit && !edit.id && !edit.virtual && !edit.members;
   const serverNames = useMemo(() => new Map(data.servers.map((s) => [s.id, s.label ?? s.id])), [data.servers]);
   const serverName = (id: string) => serverNames.get(id) ?? id;
   /** Links a repository's own skills between .claude/skills and .agents/skills, so Claude and Codex both see them.
@@ -117,9 +129,62 @@ export function Projects(props: ViewProps) {
         </Button>
       </HeaderActions>
       <Panel
-        title="Repositories"
-        detail="Each repository's MCP servers and skills. Changes reach running sessions automatically"
+        title="Project groups"
+        action={
+          <Button
+            size="sm"
+            variant="tertiary"
+            onPress={() => {
+              setFind(false);
+              setPicked("");
+              setEdit({ id: "", members: [], mcp: {}, skills: [], inheritDefaults: false });
+            }}
+          >
+            <Plus size={14} />
+            New group
+          </Button>
+        }
       >
+        {!groups.length && (
+          <div className="item">
+            <div className="machine-icon">
+              <Layers size={16} />
+            </div>
+            <div className="grow">
+              <strong>Share MCP servers and skills across repositories</strong>
+              <small>Repositories you add later get the same tools and skills automatically.</small>
+            </div>
+          </div>
+        )}
+        {groups.map((group) => (
+          <div className="item" key={group.id}>
+            <div className="machine-icon">
+              <Layers size={16} />
+            </div>
+            <div className="grow">
+              <strong>{group.id.slice("group:".length)}</strong>
+              <small>{group.members?.join(", ") || "No repositories yet"}</small>
+              <Uses project={group} servers={serverName} />
+            </div>
+            <Button isIconOnly size="sm" variant="ghost" aria-label={`Edit ${group.id}`} onPress={() => setEdit(group)}>
+              <Pencil size={15} />
+            </Button>
+            <RowMenu
+              label={`More for ${group.id}`}
+              items={[
+                {
+                  label: "Delete group",
+                  danger: true,
+                  onAction: confirmDelete(group.id, () =>
+                    perform(() => control(connection, "project rm", { id: group.id }), "Group removed"),
+                  ),
+                },
+              ]}
+            />
+          </div>
+        ))}
+      </Panel>
+      <Panel title="Repositories" detail="MCP servers and skills assigned directly or through a group">
         {repositories.length > 6 && (
           <div className="item">
             <SearchField
@@ -161,7 +226,7 @@ export function Projects(props: ViewProps) {
                 <strong>{p.id}</strong>
                 {!p.inheritDefaults && <Badge>Without global servers</Badge>}
               </div>
-              <Uses project={p} servers={serverName} />
+              <RepositoryUses project={p} groups={groupsFor(groups, p.id)} servers={serverName} />
               {p.files?.length ? (
                 <small>
                   {p.files.length === 1 ? "Env file" : "Env files"} {p.files.map((f) => f.path).join(", ")}
@@ -186,7 +251,10 @@ export function Projects(props: ViewProps) {
                 },
                 { label: "Env files", onAction: () => setFiles(p.id) },
                 // Only once Infisical shares its profiles; a single default profile leaves nothing to choose.
-                !!infisical?.profiles?.length && { label: "Infisical profile", onAction: () => setInfisicalFor(p.id) },
+                !!infisical?.profiles?.length && {
+                  label: "Infisical profile",
+                  onAction: () => setInfisicalFor(p.id),
+                },
                 { label: "Setup command", onAction: () => setSetupFor(p) },
                 mirrorItem(p.id),
                 {
@@ -266,12 +334,18 @@ export function Projects(props: ViewProps) {
       {edit && (
         <Modal
           title={
-            edit.id === "*" ? "Global defaults" : edit.id || (edit.virtual ? "New virtual project" : "Add project")
+            edit.id === "*"
+              ? "Global defaults"
+              : edit.members
+                ? edit.id
+                  ? `Edit group · ${edit.id.slice("group:".length)}`
+                  : "New project group"
+                : edit.id || (edit.virtual ? "New virtual project" : "Add project")
           }
           size="lg"
           close={() => setEdit(undefined)}
         >
-          {local && !edit.id && !edit.virtual && (
+          {local && newRepository && (
             <Segmented
               label="How to choose the repository"
               value={find ? "find" : "type"}
@@ -282,7 +356,7 @@ export function Projects(props: ViewProps) {
               ]}
             />
           )}
-          {find && !edit.id ? (
+          {find && newRepository ? (
             <>
               <form
                 className="inline-form"
@@ -370,10 +444,13 @@ export function Projects(props: ViewProps) {
               edit={edit}
               picked={picked}
               save={(project) =>
-                void perform(async () => {
-                  await control(connection, "project set", project);
-                  setEdit(undefined);
-                }, "Project saved")
+                void perform(
+                  async () => {
+                    await control(connection, "project set", project);
+                    setEdit(undefined);
+                  },
+                  edit.members ? "Group saved" : "Project saved",
+                )
               }
             />
           )}
@@ -561,6 +638,26 @@ function DefinitionTotal({ tools }: { tools: ToolPreview[] }) {
         {measured.length} tools · {definitionSize(measured.reduce((n, t) => n + t.chars!, 0))} of definitions
       </small>
     </div>
+  );
+}
+
+function RepositoryUses({
+  project,
+  groups,
+  servers,
+}: {
+  project: PublicProject;
+  groups: PublicProject[];
+  servers: (id: string) => string;
+}) {
+  return (
+    <>
+      {groups.length > 0 && <small>Groups · {groups.map((g) => g.id.slice("group:".length)).join(", ")}</small>}
+      <Uses
+        project={{ mcp: projectServers(project, groups), skills: projectSkills(project, groups) }}
+        servers={servers}
+      />
+    </>
   );
 }
 

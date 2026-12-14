@@ -1,8 +1,8 @@
 import {
+  assignmentIdSchema,
   ConfigurationConflict,
   MAX_AGENTS_MD,
   projectChangeSchema,
-  projectIdSchema,
   skillIdSchema,
   type SkillPreviewResponse,
 } from "@agentgate/protocol";
@@ -118,7 +118,7 @@ controlOp({
     .object({
       token: z.string().uuid(),
       ids: z.array(skillIdSchema).min(1).max(100),
-      projects: z.array(projectIdSchema).max(5000).default([]),
+      projects: z.array(assignmentIdSchema).max(5000).default([]),
     })
     .strict(),
   needs: "store",
@@ -128,7 +128,9 @@ controlOp({
   },
 });
 
-const written = (id: string) => [`saved ${id}; link it with: agentgate skills projects ${id} <owner/repo|*>`];
+const written = (id: string) => [
+  `saved ${id}; link it with: agentgate skills projects ${id} <owner/repo|group:name|*>`,
+];
 const writeWords = (args: string[], cwd: string | undefined) => {
   const { values, positionals } = parseWords(args, { file: { type: "string" } });
   const [id, ...extra] = positionals;
@@ -211,7 +213,7 @@ controlOp({
     };
   },
   terminal: {
-    usage: "skills projects <name> [<owner/repo|*> ...]",
+    usage: "skills projects <name> [<owner/repo|group:name|*> ...]",
     parse(args) {
       const [id, ...projects] = args;
       if (!id) throw new UserError();
@@ -251,20 +253,22 @@ controlOp({
 controlOp({
   name: "skills repo add",
   summary: "keep a public repository's .claude/skills and .agents/skills in sync",
-  input: z.object({ url: repoSchema, projects: z.array(projectIdSchema).max(5000) }).strict(),
+  input: z.object({ url: repoSchema, projects: z.array(assignmentIdSchema).max(5000) }).strict(),
   needs: "store",
   async run({ url, projects }, { s, daemon }) {
     const connected = await connectSkillRepo(s, url, projects, undefined, daemon?.abort.signal);
     return skillRepoSummaries(s).find((r) => r.url === connected)!;
   },
   terminal: {
-    usage: "skills repo add <github-url> --project <owner/repo|*> ...",
+    usage: "skills repo add <github-url> --project <owner/repo|group:name|*> ...",
     parse(args) {
       const { values, positionals } = parseWords(args, { project: { type: "string", multiple: true } });
       const [url, ...extra] = positionals;
       if (!url || extra.length) throw new UserError();
       if (!values.project?.length) {
-        throw new UserError("Choose where its skills go: --project '*' for every session, or --project owner/repo");
+        throw new UserError(
+          "Choose where its skills go with --project '*' for every session, --project group:name or --project owner/repo",
+        );
       }
       return { input: { url, projects: values.project } };
     },
@@ -310,7 +314,7 @@ controlOp({
     return { projects: changeSkillRepoProjects(s, url, change) };
   },
   terminal: {
-    usage: "skills repo projects <url> <owner/repo|*> ...",
+    usage: "skills repo projects <url> <owner/repo|group:name|*> ...",
     parse(args) {
       const [url, ...projects] = args;
       if (!url || !projects.length) throw new UserError();

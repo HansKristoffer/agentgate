@@ -1,5 +1,15 @@
 import { useState, type ReactNode } from "react";
-import { isVirtual, type Project, type ProjectChange, type ServerSummary, type Status } from "@agentgate/protocol";
+import {
+  groupsFor,
+  isProjectGroup,
+  isRepository,
+  isVirtual,
+  type Project,
+  type ProjectChange,
+  type PublicProject,
+  type ServerSummary,
+  type Status,
+} from "@agentgate/protocol";
 import { getUniqueValues } from "hanzio";
 import { Check, FormModal } from "./ui.tsx";
 import { repoClashes } from "../skill-assignment.ts";
@@ -72,6 +82,23 @@ export function AssignProjects({
   );
 }
 
+function groupChoices(data: Status, selected: (p: PublicProject) => boolean) {
+  const groups = data.projects.filter((p) => isProjectGroup(p.id));
+  const assigned = groups.filter(selected);
+  return {
+    detail: (id: string) =>
+      groupsFor(assigned, id)
+        .map((g) => `Assigned to ${g.id}`)
+        .join(", "),
+    choices: groups.map((p) => ({
+      id: p.id,
+      label: `Group · ${p.id.slice("group:".length)}`,
+      detail: p.members?.join(", ") || "No repositories yet",
+      selected: selected(p),
+    })),
+  };
+}
+
 /** `skills` are the skills being assigned; the every-session choice warns when a local repository has its own by that name. */
 export function ProjectChecks({
   data,
@@ -82,6 +109,7 @@ export function ProjectChecks({
   selected: string[];
   skills?: string[];
 }) {
+  const groups = groupChoices(data, (p) => selected.includes(p.id));
   const clashes = repoClashes(data, skills);
   const names = getUniqueValues(clashes.map((c) => c.skill)).join(", "),
     projects = getUniqueValues(clashes.map((c) => c.project)).join(", ");
@@ -98,7 +126,14 @@ export function ProjectChecks({
             ? `All repositories, on every machine. ${projects} has its own ${names}; Claude Code would run this one instead there.`
             : "All repositories, on every machine",
         },
-        ...data.projects.filter((p) => p.id !== "*").map((p) => ({ id: p.id, selected: selected.includes(p.id) })),
+        ...groups.choices,
+        ...data.projects
+          .filter((p) => p.id !== "*" && !isProjectGroup(p.id))
+          .map((p) => ({
+            id: p.id,
+            selected: selected.includes(p.id),
+            detail: groups.detail(p.id),
+          })),
       ]}
     />
   );
@@ -111,8 +146,9 @@ export const aliasOf = (p: Pick<Project, "mcp">, server: string) =>
 /** Where a server is used, as the skills' "Use in" is. A per-session server starts in a session's worktree, which a
  * virtual project's remote client does not have. */
 export function ServerProjectChecks({ data, server }: { data: Status; server: ServerSummary }) {
+  const groups = groupChoices(data, (p) => !!aliasOf(p, server.id));
   const global = data.projects.find((p) => p.id === "*");
-  const without = data.projects.filter((p) => p.id !== "*" && !isVirtual(p.id) && !p.inheritDefaults).length;
+  const without = data.projects.filter((p) => isRepository(p.id) && !p.inheritDefaults).length;
   return (
     <AssignmentChecks
       title="Use in"
@@ -124,15 +160,20 @@ export function ServerProjectChecks({ data, server }: { data: Status; server: Se
           selected: !!global && !!aliasOf(global, server.id),
           detail: `Every repository${without ? `, except ${without} that ${without === 1 ? "leaves" : "leave"} out global servers` : ""}`,
         },
+        ...groups.choices,
         ...data.projects
-          .filter((p) => p.id !== "*" && (server.mode === "shared" || !isVirtual(p.id)))
+          .filter((p) => p.id !== "*" && !isProjectGroup(p.id) && (server.mode === "shared" || !isVirtual(p.id)))
           .map((p) => {
             const alias = aliasOf(p, server.id);
             return {
               id: p.id,
               selected: !!alias,
               detail:
-                alias && alias !== server.id ? `Tool prefix ${alias}` : isVirtual(p.id) ? "Virtual project" : undefined,
+                alias && alias !== server.id
+                  ? `Tool prefix ${alias}`
+                  : isVirtual(p.id)
+                    ? "Virtual project"
+                    : groups.detail(p.id),
             };
           }),
       ]}
