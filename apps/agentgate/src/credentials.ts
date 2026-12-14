@@ -334,6 +334,7 @@ const tokenResponse = z.object({
   id_token: z.string().optional(),
   account_id: z.string().optional(),
   account: z.object({ uuid: z.string().optional(), email_address: z.string().optional() }).optional(),
+  organization: z.object({ uuid: z.string().optional(), name: z.string().optional() }).optional(),
 });
 
 /** POST a token request; maps OAuth errors that mean "this refresh token is dead" to InvalidGrant. */

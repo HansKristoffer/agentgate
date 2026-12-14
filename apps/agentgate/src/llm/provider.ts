@@ -76,7 +76,7 @@ export function upsertAccount(
   provider: ProviderName,
   id: string,
   who: { label?: string; email?: string; plan?: string },
-  credential: Tokens & Pick<Credential, "accountUuid" | "chatgptAccountId">,
+  credential: Tokens & Pick<Credential, "accountUuid" | "organizationUuid" | "chatgptAccountId">,
 ) {
   const prev = s.get("account", id);
   return saveAccount(
