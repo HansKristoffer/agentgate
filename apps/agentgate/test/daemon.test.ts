@@ -170,7 +170,13 @@ test("shutdown waits for an already-issued refresh to persist before the store c
     expiresAt: Date.now() + 3600000,
     holder: "n",
   });
-  const upstream = Bun.serve({ port: 0, fetch: () => new Response("unauthorized", { status: 401 }) });
+  const upstream = Bun.serve({
+    port: 0,
+    fetch: (req) =>
+      new URL(req.url).pathname.startsWith("/v1/messages")
+        ? new Response("unauthorized", { status: 401 })
+        : Response.json({}),
+  });
   CLAUDE.api = `http://127.0.0.1:${upstream.port}`;
   const daemon = await startDaemon(s);
   let release!: () => void;
