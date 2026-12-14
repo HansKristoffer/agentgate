@@ -20,7 +20,7 @@ export const commands = [
     help: [
       ["skills find <query>", "search skills.sh"],
       [
-        "skills add <owner/repo|url|folder> [--skill <name>] [--project <owner/repo|*> ...] [--yes]",
+        "skills add <owner/repo|url|folder> [--skill <name>] [--project <owner/repo|group:name|*> ...] [--yes]",
         "show the preview and security audit, then install once you agree",
       ],
       ["skills [ls] | show <name>"],
@@ -75,7 +75,10 @@ export const commands = [
       // The same preview and audit the app shows, then the install once you agree.
       if (sub === "add") {
         const source = sourceFrom(
-          rest[0] ?? die("skills add <owner/repo|url|folder> [--skill <name>] [--project <owner/repo|*> ...] [--yes]"),
+          rest[0] ??
+            die(
+              "skills add <owner/repo|url|folder> [--skill <name>] [--project <owner/repo|group:name|*> ...] [--yes]",
+            ),
         );
         const projects = values.project ?? [];
         const preview = await callOp("skills preview", { source, skill: values.skill });
@@ -89,7 +92,7 @@ export const commands = [
         }
         const { installed } = await callOp("skills add", { token: preview.token, ids, projects });
         console.log(`installed ${installed.join(", ")}`);
-        if (!projects.length) console.log("Link it with: agentgate skills projects <name> <owner/repo|*>");
+        if (!projects.length) console.log("Link it with: agentgate skills projects <name> <owner/repo|group:name|*>");
         return;
       }
       if (sub === "show") {

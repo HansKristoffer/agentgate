@@ -914,3 +914,33 @@ test("skill summaries follow writes, edits and deletions", () => {
   deleteSkill(s, "alpha");
   expect(skillSummaries(s)).toEqual([]);
 });
+
+test("group skills follow membership into a registered checkout and its worktrees, preserving other assignments", async () => {
+  const { dir, s, root, repo, links } = setup();
+  const id = "group:team";
+  s.put("project", id, { id, members: [] });
+  installSkills(s, "owner/pack", [fetched("alpha"), fetched("beta")], undefined, [id]);
+  links.register(repo, "Org/App");
+  const main = join(repo, ".claude", "skills", "alpha");
+  const tree = join(dir, "wt1", ".agents", "skills", "alpha");
+  expect(link(main)).toBeUndefined();
+  s.put("project", id, { ...s.get("project", id)!, members: ["org/app"] });
+  links.sync();
+  expect(link(main)).toBe(join(root, "alpha"));
+  expect(link(tree)).toBe(join(root, "alpha"));
+  setSkillProjects(s, "beta", [id, "org/app"]);
+  await connectSkillRepo(s, "owner/team", [id], async () => ({
+    commit: "c1",
+    skills: [fetched("gamma")],
+    skipped: [],
+  }));
+  links.sync();
+  const added = join(repo, ".agents", "skills", "gamma");
+  expect(link(added)).toBe(join(root, "gamma"));
+  s.del("project", id);
+  links.sync();
+  expect(link(main)).toBeUndefined();
+  expect(link(tree)).toBeUndefined();
+  expect(link(added)).toBeUndefined();
+  expect(link(join(repo, ".claude", "skills", "beta"))).toBe(join(root, "beta"));
+});

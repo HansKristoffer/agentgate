@@ -1,11 +1,16 @@
 import {
+  assignmentIdSchema,
   ConfigurationConflict,
   definitionSize,
+  groupMembersSchema,
+  isProjectGroup,
+  projectGroupIdSchema,
   LARGE_TOOL_DEFINITION,
   projectIdSchema,
   skillIdSchema,
   type ToolPreview,
 } from "@agentgate/protocol";
+import type { ControlOps } from "@agentgate/protocol/control";
 import { realpath } from "node:fs/promises";
 import { isAbsolute, relative, resolve } from "node:path";
 import { z } from "zod";
@@ -27,7 +32,7 @@ import { setSetupScript } from "../t3-scripts.ts";
 import { scanRepos } from "../git.ts";
 import { deleteProject, disableRemote, enableRemote, regenerate, rotateSecret } from "../remote.ts";
 import { runProcess } from "../runtime.ts";
-import { canonicalProject, type Store } from "../store.ts";
+import { canonicalProject, projectDeleted, projectGroups, requireProjectGroups, type Store } from "../store.ts";
 import { asUserError, controlOp, onOff, plainOr, UserError } from "./registry.ts";
 import { toolList } from "./servers.ts";
 import { expandHome } from "../files.ts";
@@ -78,21 +83,53 @@ const filesRoot = (daemon: Ctx | undefined) => {
   return daemon.files.root;
 };
 
+type GroupAction = "create" | "add" | "remove";
+
+/** Only explicit additions can create repositories. A group can reach us before its members over sync. */
+function groupMembers(s: Store, before: readonly string[], members: string[], action?: GroupAction) {
+  const result = new Map<string, string>();
+  if (action === "add" || action === "remove") {
+    for (const id of before) result.set(id.toLowerCase(), id);
+  }
+  if (action === "remove") {
+    for (const id of members) result.delete(id.toLowerCase());
+    return [...result.values()];
+  }
+  const known = new Map(s.list("project").map((p) => [p.id.toLowerCase(), p.id]));
+  for (const repo of members) {
+    const key = repo.toLowerCase();
+    const id = known.get(key) ?? result.get(key) ?? repo;
+    if (!known.has(key)) {
+      if (!action && (projectDeleted(s, repo) || before.includes(repo))) {
+        throw new UserError(`${repo} is no longer available. Refresh the project list and try again.`);
+      }
+      s.put("project", id, { id });
+      known.set(key, id);
+    }
+    result.set(key, id);
+  }
+  return [...result.values()];
+}
+
 /** Changes a project, creating it when new. `mcp` names only the tool prefixes to change; null removes one. */
-function setProject(
-  s: Store,
-  f: { id: string; mcp?: Record<string, string | null>; skills?: string[]; inheritDefaults?: boolean },
-  expected?: string,
-) {
+function setProject(s: Store, input: ControlOps["project set"]["input"], action?: GroupAction) {
   return s.transaction(() => {
-    const { mcp, ...fields } = f;
-    const current = s.get("project", canonicalProject(s, f.id))?.mcp ?? {};
+    const { mcp, revision: expected, ...fields } = input;
+    const current = s.get("project", canonicalProject(s, fields.id));
+    if (fields.members) {
+      if (!isProjectGroup(fields.id)) throw new UserError("Only project groups can have members");
+      requireProjectGroups(s);
+      if (action === "add" || action === "remove") {
+        if (!current) throw new UserError(`No project group ${fields.id}`);
+      } else if (current && !expected) throw new UserError(`${fields.id} already exists`);
+      fields.members = groupMembers(s, current?.members ?? [], fields.members, action);
+    }
     const merged =
       mcp &&
       Object.fromEntries(
-        Object.entries({ ...current, ...mcp }).filter((e): e is [string, string] => typeof e[1] === "string"),
+        Object.entries({ ...current?.mcp, ...mcp }).filter((e): e is [string, string] => typeof e[1] === "string"),
       );
-    const saved = saveProject(s, f.id, { ...fields, ...(merged && { mcp: merged }) }, expected);
+    const saved = saveProject(s, fields.id, { ...fields, ...(merged && { mcp: merged }) }, expected);
     return { id: saved.id, revision: revision(s, "project", saved.id) };
   });
 }
@@ -102,7 +139,8 @@ controlOp({
   summary: "map tool prefixes to servers (prefix= removes one); --if-revision <r> refuses if changed since show",
   input: z
     .object({
-      id: projectIdSchema,
+      id: assignmentIdSchema,
+      members: groupMembersSchema.optional(),
       mcp: z.record(z.string().max(200), z.string().max(200).nullable()).optional(),
       // Optional, so a caller that does not know skills cannot clear them.
       skills: z.array(skillIdSchema).max(5000).optional(),
@@ -111,8 +149,8 @@ controlOp({
     })
     .strict(),
   needs: "store",
-  async run({ revision: expected, ...f }, { s, daemon }) {
-    const saved = await shown(() => setProject(s, f, expected));
+  async run(f, { s, daemon }) {
+    const saved = await shown(() => setProject(s, f));
     daemon?.remote.reconcile();
     return saved;
   },
@@ -131,6 +169,30 @@ controlOp({
       return { input: { id: project, mcp, ...(revision && { revision }) } };
     },
     print: (saved) => [`${saved.id} saved (revision ${saved.revision})`],
+  },
+});
+
+controlOp({
+  name: "project group",
+  summary: "create a project group or add or remove repositories; assign skills and servers to group:<name>",
+  input: z
+    .object({
+      action: z.enum(["create", "add", "remove"]),
+      id: projectGroupIdSchema,
+      members: groupMembersSchema,
+    })
+    .strict(),
+  needs: "store",
+  run({ action, id, members }, { s }) {
+    return shown(() => setProject(s, { id, members }, action));
+  },
+  terminal: {
+    usage: "project group create|add|remove <name> [owner/repo ...]",
+    parse([action, name, ...members]) {
+      if (!name || (action !== "create" && !members.length)) throw new UserError();
+      return { input: { action, id: `group:${name}`, members } };
+    },
+    print: ({ id }) => [`${id} saved. See members with agentgate project show ${id}`],
   },
 });
 
@@ -161,12 +223,18 @@ controlOp({
   needs: "store",
   run({ id }, { s, daemon }) {
     if (!s.get("project", id)) throw new UserError(`No project ${id}`);
-    deleteProject(s, id);
+    s.transaction(() => {
+      for (const group of projectGroups(s, id)) {
+        const members = group.members?.filter((m) => m.toLowerCase() !== id.toLowerCase());
+        s.put("project", group.id, { ...group, members });
+      }
+      deleteProject(s, id);
+    });
     daemon?.remote.reconcile();
     return { id };
   },
   terminal: {
-    usage: "project rm <owner/repo|@name>",
+    usage: "project rm <owner/repo|group:name|@name>",
     parse([project, ...extra]) {
       if (!project || extra.length) throw new UserError();
       return { input: { id: project } };

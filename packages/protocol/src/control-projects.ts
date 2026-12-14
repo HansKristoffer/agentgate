@@ -13,6 +13,7 @@ export interface ProjectOps {
       id: string;
       mcp?: Record<string, string | null>;
       skills?: string[];
+      members?: string[];
       inheritDefaults?: boolean;
       revision?: string;
     };

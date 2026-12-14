@@ -1,5 +1,5 @@
 import { isAbsolute, resolve } from "node:path";
-import { machineHealthSchema, type MachineHealth } from "@agentgate/protocol";
+import { isProjectGroup, machineHealthSchema, type MachineHealth } from "@agentgate/protocol";
 import { getErrorMessage } from "hanzio";
 import { z } from "zod";
 import type { Ctx } from "../daemon.ts";
@@ -44,7 +44,7 @@ const relayed = <T>(fn: () => T) =>
 const counts = (s: Store) => ({
   accounts: s.list("account").length,
   servers: s.list("mcp").length,
-  projects: s.list("project").length,
+  projects: s.list("project").filter((p) => !isProjectGroup(p.id)).length,
 });
 
 // Not loopback-only: marking your server always on from the laptop you are on is the point.

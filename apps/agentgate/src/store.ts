@@ -1,5 +1,8 @@
 import {
   accountSchema,
+  groupsFor,
+  isProjectGroup,
+  isRepository,
   projectSchema,
   nodeSchema,
   settingsSchema,
@@ -264,9 +267,13 @@ const RETIRED = [
  * `vercel` and `gcloud` logins (logins.ts), `setupScript` on project records (t3-scripts.ts), 16 held logins: the
  * `vercel` login with its refresh token and holder, and `login` refresh requests (credentials.ts), 17 Codex sessions in
  * thread handoffs (handoff/session.ts), 18 the rest of agy's saved login in the `antigravity` login, which a Gemini
- * Enterprise sign-in needs (logins/antigravity.ts). A feature waits until every node reports its protocol. Never reuse
- * a number. */
-export const NODE_PROTOCOL = 18;
+ * Enterprise sign-in needs (logins/antigravity.ts), 19 project group membership. A feature waits until every
+ * node reports its protocol. Never reuse a number. */
+export const NODE_PROTOCOL = 19;
+
+export function requireProjectGroups(s: Store) {
+  requireNodeProtocol(s, 19, "do not support project groups");
+}
 
 /** The nodes whose daemon does not advertise `protocol` yet, the gate before writing a field or record kind they would
  * drop or stall on. A node record without one comes from a daemon older than protocols. */
@@ -282,6 +289,27 @@ export function canonicalProject(s: Store, project: string): string {
   if (project === "*" || s.get("project", project)) return project;
   const lower = project.toLowerCase();
   return s.list("project").find((p) => p.id.toLowerCase() === lower)?.id ?? project;
+}
+
+/** Called on every MCP tool call. Read only the group keys, without loading every project's env files. */
+export function projectGroups(s: Store, project: string, groups?: readonly Project[]) {
+  if (!isRepository(project)) return [];
+  groups ??= s.db
+    .query<{ id: string }, []>(
+      "select id from records where kind = 'project' and id glob 'group:*' and deleted = 0 order by id",
+    )
+    .all()
+    .flatMap(({ id }) => s.get("project", id) ?? []);
+  const assigned = groupsFor(groups, project);
+  // A group can sync before a member's record. Only an explicit deletion should suppress its assignments.
+  if (assigned.length && !s.has("project", project) && projectDeleted(s, project)) return [];
+  return assigned;
+}
+
+export function projectDeleted(s: Store, project: string) {
+  return !!s.db
+    .query("select 1 from records where kind = 'project' and id = ? collate nocase and deleted = 1")
+    .get(project);
 }
 
 /** Throws "Update agentgate on <nodes> first: older versions <what>" while any node is below `protocol`. */
@@ -325,8 +353,19 @@ const recordSchema = z.object({
 });
 export type Rec = z.infer<typeof recordSchema>;
 
+/** An older machine can join after a group was created. Its project reader requires an id, so use the
+ * envelope's id for groups in sync and backups. It skips the group instead of forwarding it without members. */
+function groupData(data: string) {
+  const { id, ...group } = JSON.parse(data);
+  return group;
+}
+
 export function parseData<K extends Kind>(kind: K, key: string, input: unknown): Data<K> {
   id.parse(key);
+  if (kind === "project" && isProjectGroup(key) && isRecord(input)) {
+    if (!Array.isArray(input.members)) throw new Error("Missing project group members");
+    input = { id: key, ...input };
+  }
   const parsed = schemas[kind].parse(input) as Data<K>;
   const value = parsed as Record<string, unknown>;
   const payloadId = value.id ?? value.accountId ?? value.instanceId;
@@ -385,6 +424,15 @@ export class Store {
       // An agentgate refuses a store above the version it knows, so this stays 2 until older versions cannot read it.
       if (version > 2) throw new Error("database was created by a newer agentgate version");
       for (const sql of [...SCHEMA, ...RETIRED]) this.db.run(sql);
+      // Earlier peer pulls could have skipped groups. The relay already re-reads on every startup.
+      if (
+        this.db.query("select 1 from peers where cursor > 0").get() &&
+        !this.local("sync:projectGroups") &&
+        (this.get("node", this.nodeId)?.protocol ?? 0) < 19
+      ) {
+        this.db.run("update peers set cursor = 0");
+        this.setLocal("sync:projectGroups", "1");
+      }
       if (!this.db.query("select 1 from local_seq").get()) this.db.run("insert into local_seq values (0)");
       if (version < 2) this.db.run("pragma user_version = 2");
     });
@@ -577,6 +625,9 @@ export class Store {
       try {
         for (const row of statement.iterate(since, high)) {
           if (records.length === maxRecords) return { records, seq: records.at(-1)!.seq!, more: true };
+          if (!row.deleted && row.kind === "project" && isProjectGroup(row.id)) {
+            row.data = JSON.stringify(groupData(row.data));
+          }
           const size = Buffer.byteLength(JSON.stringify(row)) + 1;
           if (bytes + size > maxBytes) {
             if (!records.length) throw new Error("one record exceeds the sync page limit");
@@ -753,7 +804,7 @@ export function exportBackup(s: Store, secrets = true) {
   const records = rows
     .filter((r) => secrets || !SECRET_KINDS.includes(r.kind))
     .map((r) => {
-      const data = JSON.parse(r.data);
+      const data = r.kind === "project" && isProjectGroup(r.id) ? groupData(r.data) : JSON.parse(r.data);
       // Endpoint keys and env files are secrets.
       if (!secrets && r.kind === "project") {
         delete data.remote;
@@ -778,6 +829,7 @@ export function importBackup(s: Store, input: unknown) {
     .parse(input);
   const records = backup.records.map((r) => ({ ...r, data: parseData(r.kind, r.id, r.data) }));
   return s.transaction(() => {
+    if (records.some((r) => r.kind === "project" && isProjectGroup(r.id))) requireProjectGroups(s);
     for (const r of records) {
       if (r.kind === "mcp") {
         const { oauth, ...config } = r.data as McpInstance;

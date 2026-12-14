@@ -26,6 +26,31 @@ export const skillIdSchema = z.string().regex(SKILL_ID);
 const SKILL_REPO = /^https:\/\/github\.com\/[a-z0-9-]+\/[a-z0-9._-]+$/;
 export const skillRepoSchema = z.string().max(256).regex(SKILL_REPO);
 export const projectIdSchema = z.string().max(512).regex(PROJECT_ID);
+/** Groups can be assigned tools, but cannot be checkouts, MCP sessions or public endpoints. */
+export const projectGroupIdSchema = z.string().regex(/^group:[a-z0-9][a-z0-9-]{0,63}$/);
+export const isProjectGroup = (id: string) => id.startsWith("group:") && !id.includes("/");
+export const isRepository = (id: string) => id !== "*" && !isVirtual(id) && !isProjectGroup(id);
+export const assignmentIdSchema = z.union([projectIdSchema, projectGroupIdSchema]);
+export const groupMembersSchema = z.array(projectIdSchema.refine(isRepository, "Choose a repository")).max(5000);
+
+export function groupsFor<T extends { id: string; members?: readonly string[] }>(projects: readonly T[], id: string) {
+  if (!isRepository(id)) return [];
+  const key = id.toLowerCase();
+  return projects.filter((p) => isProjectGroup(p.id) && p.members?.some((m) => m.toLowerCase() === key));
+}
+
+/** Direct mappings win. Among groups the first by id wins, regardless of sync order. */
+type Mappings = { id: string; mcp: Record<string, string> };
+export function projectServers(project: Mappings | undefined, groups: readonly Mappings[]) {
+  const ordered = groups.toSorted((a, b) => (a.id < b.id ? 1 : a.id > b.id ? -1 : 0));
+  return { ...Object.fromEntries(ordered.flatMap((g) => Object.entries(g.mcp))), ...project?.mcp };
+}
+
+type Skills = { skills: readonly string[] };
+export function projectSkills(project: Skills | undefined, groups: readonly Skills[]) {
+  return [...new Set([...(project?.skills ?? []), ...groups.flatMap((g) => g.skills)])];
+}
+
 export const decodedSize = (data: string) => {
   const padding = data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0;
   return (data.length / 4) * 3 - padding;

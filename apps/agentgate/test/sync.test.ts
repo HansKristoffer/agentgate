@@ -1,4 +1,5 @@
 import { afterAll, expect, spyOn, test } from "bun:test";
+import { projectSchema } from "@agentgate/protocol";
 import { Hono } from "hono";
 import { join } from "node:path";
 import { Changes } from "../src/changes.ts";
@@ -74,6 +75,39 @@ test("tombstones propagate and remain after 30 days to prevent resurrection", ()
   b.now = () => Date.now() + 31 * 86400_000;
   expect(b.record("mcp", "x")!.deleted).toBe(1);
   expect(b.merge(stale)).toBe(false);
+});
+
+test("a peer joining an existing group skips it until upgrade, then catches up without a new edit", async () => {
+  const a = node("a");
+  const id = "group:team";
+  a.put("project", "org/app", { id: "org/app" });
+  a.put("project", id, { id, members: ["org/app"], mcp: { docs: "docs" } });
+  const path = join(tmp(), "agentgate.db");
+  const old = new Store(path);
+  old.setLocal("node", "old");
+  old.put("node", "old", { id: "old", protocol: 18 });
+  addPeer(old, "a", listen(a));
+  addPeer(a, "old");
+  // A protocol 18 reader must not accept a group as an ordinary project and forward it without its members.
+  const previous = projectSchema.omit({ members: true });
+  const page = a.changePage(0);
+  for (const r of page.records) {
+    const parsed = previous.safeParse(JSON.parse(r.data));
+    if (parsed.success) old.merge({ ...r, data: JSON.stringify(parsed.data) });
+  }
+  expect(old.has("project", "org/app")).toBe(true);
+  expect(old.has("project", id)).toBe(false);
+  old.db.run("update peers set cursor = ?", [page.seq]);
+  old.close();
+
+  const upgraded = new Store(path);
+  await pullPeer(upgraded, peers(upgraded)[0]!);
+  expect(upgraded.get("project", id)).toEqual(a.get("project", id)!);
+  upgraded.close();
+  const restarted = new Store(path);
+  expect(peers(restarted)[0]!.cursor).toBe(page.seq);
+  restarted.close();
+  a.close();
 });
 
 test("pairing, pull from since=0, and passing records on through a middle node", async () => {

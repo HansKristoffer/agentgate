@@ -25,7 +25,7 @@ import {
   SquareTerminal,
   Users,
 } from "lucide-react";
-import type { Connection } from "@agentgate/protocol";
+import { isProjectGroup, type Connection } from "@agentgate/protocol";
 import {
   desktopStatus,
   factoryOrigin,
@@ -333,7 +333,7 @@ function Main({
         accounts: data.accounts.length,
         servers: data.servers.length,
         skills: data.skills.length,
-        projects: data.projects.filter((p) => p.id !== "*").length,
+        projects: data.projects.filter((p) => p.id !== "*" && !isProjectGroup(p.id)).length,
         nodes: data.nodes.length,
         ...(factoryState.needsYou > 0 && { factory: factoryState.needsYou }),
       }

@@ -19,7 +19,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { PassThrough } from "node:stream";
 import { Server, WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/server";
 import { anySignal, exponentialBackoff, getErrorMessage, isTruthy } from "hanzio";
-import { isVirtual, projectIdSchema } from "@agentgate/protocol";
+import { isProjectGroup, isVirtual, projectIdSchema, projectServers } from "@agentgate/protocol";
 import { REMOTE_LIMITS, rpcError } from "@agentgate/protocol/remote";
 import { z } from "zod";
 import { NeedsLogin } from "../credentials.ts";
@@ -27,7 +27,7 @@ import { revision } from "../configuration.ts";
 import { defineLocal } from "../local-state.ts";
 import { infisicalMcpEnv } from "../logins.ts";
 import { killGroup, sha256Hex, sleep, Unavailable } from "../runtime.ts";
-import { canonicalProject, type McpInstance, type Store } from "../store.ts";
+import { canonicalProject, projectGroups, type McpInstance, type Store } from "../store.ts";
 import { gcloudFetch, signsInWithGcloud, usesGcloud } from "./google.ts";
 import { CALL_LIMIT, authenticatedFetch, mcpFetch } from "./oauth.ts";
 import { skillsSource } from "./skills.ts";
@@ -48,12 +48,12 @@ export function toolName(alias: string, tool: string): string {
   return `${full.slice(0, MAX_TOOL_NAME - 5)}_${hash}`;
 }
 
-/** alias → instance id for a repo: the `*` defaults (unless turned off), overridden by the repo's own. */
+/** alias → instance id for a repo: its own prefixes override its groups, which override global defaults. */
 export function aliasesFor(s: Store, project: string): Record<string, string> {
   const p = project !== "*" ? s.get("project", canonicalProject(s, project)) : undefined;
-  if (isVirtual(project)) return { ...(p?.mcp ?? {}) };
+  if (isVirtual(project) || isProjectGroup(project)) return { ...p?.mcp };
   const defaults = !p || p.inheritDefaults ? (s.get("project", "*")?.mcp ?? {}) : {};
-  return { ...defaults, ...(p?.mcp ?? {}) };
+  return { ...defaults, ...projectServers(p, projectGroups(s, p?.id ?? project)) };
 }
 
 /** Whether this node last reached the server, from Test or a gateway connection. Node-local: a local command or a

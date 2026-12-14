@@ -699,6 +699,13 @@ select.factory-select:not(.factory-select-wrap > select) {
 .project-form .tabs__tab {
   gap: 6px;
 }
+.modal__body:has(.group-form) {
+  scrollbar-gutter: stable;
+}
+.group-form .tabs__tab {
+  padding-inline: 8px;
+  white-space: nowrap;
+}
 /* A project's servers and skills as tags, each kind behind its icon. */
 .uses {
   display: flex;

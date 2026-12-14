@@ -22,6 +22,21 @@ test("derived availability preserves explicit assignments across global and chec
   expect(projectSkillChoices({ ...data, skills: [] }, "owner/repo", ["x"])[0]!.detail).toContain("Unavailable");
 });
 
+test("the project editor identifies inherited skills without making them direct assignments", () => {
+  const data = {
+    skills: [{ id: "review", description: "review", updatedAt: 1, size: 1 }],
+    projects: [
+      { id: "group:team", members: ["Org/App"], mcp: {}, skills: ["review"], skillRepos: [], inheritDefaults: false },
+    ],
+    checkouts: [],
+  };
+  expect(projectSkillChoices(data, "org/app", [])).toEqual([
+    { id: "review", selected: false, redundant: false, detail: "From group:team" },
+  ]);
+  expect(projectSkillChoices(data, "org/app", ["review"])[0]?.selected).toBe(true);
+  expect(projectSkillChoices(data, "org/other", [])[0]?.detail).toBe("");
+});
+
 test("every-session skills report repositories that carry a skill with the same name", () => {
   const data = {
     skills: [

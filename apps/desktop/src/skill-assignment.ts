@@ -1,4 +1,4 @@
-import type { Status } from "@agentgate/protocol";
+import { groupsFor, type Status } from "@agentgate/protocol";
 import { getUniqueValues } from "hanzio";
 
 /** The skills a project's form offers, the ones it already has first. `redundant`: in every session already and not
@@ -8,6 +8,7 @@ export function projectSkillChoices(
   project: string,
   selected: string[],
 ) {
+  const groups = groupsFor(data.projects, project);
   const global = new Set(project === "*" ? [] : (data.projects.find((p) => p.id === "*")?.skills ?? []));
   const repository = new Set(
     data.checkouts
@@ -20,6 +21,7 @@ export function projectSkillChoices(
     selected: selected.includes(id),
     redundant: global.has(id) && !selected.includes(id),
     detail: [
+      ...groups.filter((g) => g.skills.includes(id)).map((g) => `From ${g.id}`),
       global.has(id) ? "Also available in every session" : undefined,
       repository.has(id)
         ? project === "*"

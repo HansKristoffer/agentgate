@@ -1,7 +1,7 @@
 import { Server, type ListToolsResult } from "@modelcontextprotocol/server";
-import { isVirtual, safePath } from "@agentgate/protocol";
+import { isVirtual, projectSkills, safePath } from "@agentgate/protocol";
 import { skillSummaries } from "../skills.ts";
-import type { Store } from "../store.ts";
+import { projectGroups, type Store } from "../store.ts";
 import { inProcessSource, toolFail, toolText } from "./source.ts";
 
 const PAGE = 100;
@@ -14,7 +14,8 @@ function assigned(s: Store, project: string): string[] {
   const p = s.get("project", project);
   // A virtual project's endpoint is public: only what it names explicitly, never the `*` defaults (see aliasesFor).
   const defaults = p?.inheritDefaults && !isVirtual(project) ? (s.get("project", "*")?.skills ?? []) : [];
-  const ids = new Set([...(p?.skills ?? []), ...defaults]);
+  const skills = projectSkills(p, projectGroups(s, project));
+  const ids = new Set([...skills, ...defaults]);
   return [...ids].filter((id) => s.has("skill", id)).sort();
 }
 

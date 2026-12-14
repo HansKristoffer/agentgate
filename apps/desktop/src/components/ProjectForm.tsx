@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
-import { Boxes, Sparkles } from "lucide-react";
-import { isVirtual, type Project, type Status } from "@agentgate/protocol";
+import { Boxes, FolderGit2, Sparkles } from "lucide-react";
+import { groupsFor, isProjectGroup, isRepository, isVirtual, type Project, type Status } from "@agentgate/protocol";
 import type { ControlOps } from "@agentgate/protocol/control";
 import { Button } from "@heroui/react";
 import { Check, Empty, Field, SearchField, Segmented, Toggle, useSearch } from "./ui.tsx";
@@ -8,13 +8,13 @@ import { aliasOf } from "./Assignments.tsx";
 import { projectSkillChoices } from "../skill-assignment.ts";
 
 /** `revision` is the saved project's as status showed it when the form opened; a new project has none. */
-export type Editing = Pick<Project, "id" | "mcp" | "skills" | "inheritDefaults"> & {
+export type Editing = Pick<Project, "id" | "mcp" | "skills" | "inheritDefaults" | "members"> & {
   virtual?: boolean;
   revision?: string;
 };
 type Row = { id: string; label: string; detail?: string; dot?: string };
 
-/** A project's servers and skills, on two tabs. The choices are held here rather than in the form's inputs, so
+/** A project's servers, skills and, for a group, members. The choices are held here rather than in the form's inputs, so
  * searching or switching tabs never drops one. */
 export function ProjectForm({
   data,
@@ -29,20 +29,27 @@ export function ProjectForm({
   save: (project: ControlOps["project set"]["input"]) => void;
 }) {
   const virtual = edit.virtual || isVirtual(edit.id);
-  const repository = edit.id !== "*" && !virtual;
+  const group = edit.members !== undefined || isProjectGroup(edit.id);
+  const repository = edit.id !== "*" && !virtual && !group;
+  const groups = useMemo(
+    () => (repository ? groupsFor(data.projects, edit.id || picked) : []),
+    [repository, data.projects, edit.id, picked],
+  );
   // The project the choices start from. Reload moves it to the saved project another machine changed.
   const [base, setBase] = useState(edit);
   const [servers, setServers] = useState(() => new Set(Object.values(edit.mcp)));
   const [skills, setSkills] = useState(() => new Set(edit.skills));
+  const [members, setMembers] = useState(() => new Set(edit.members));
   const [inherit, setInherit] = useState(edit.inheritDefaults);
   const saved = edit.id ? data.projects.find((p) => p.id === edit.id) : undefined;
   const reload = (latest: Editing) => {
     setBase(latest);
     setServers(new Set(Object.values(latest.mcp)));
     setSkills(new Set(latest.skills));
+    setMembers(new Set(latest.members));
     setInherit(latest.inheritDefaults);
   };
-  const [tab, setTab] = useState<"servers" | "skills">("servers");
+  const [tab, setTab] = useState<"members" | "servers" | "skills">(group ? "members" : "servers");
   const global = data.projects.find((p) => p.id === "*");
   const globalServers = useMemo(
     () => new Set(repository ? Object.values(global?.mcp ?? {}) : []),
@@ -51,27 +58,34 @@ export function ProjectForm({
   const name = (id: string) => data.servers.find((s) => s.id === id)?.label ?? id;
 
   // Per-session servers start inside a worktree, which a remote client doesn't have. Servers the project already has lead.
-  const serverRows: Row[] = useMemo(
-    () =>
-      data.servers
-        .filter((s) => !virtual || s.mode === "shared")
-        .toSorted((a, b) => Number(!aliasOf(base, a.id)) - Number(!aliasOf(base, b.id)))
-        .map((s) => {
-          const alias = aliasOf(base, s.id);
-          return {
-            id: s.id,
-            label: s.label ?? s.id,
-            dot: s.available === true ? "online" : s.available === false ? "offline" : "",
-            detail: [
-              alias && alias !== s.id && `Tool prefix ${alias}`,
-              inherit && globalServers.has(s.id) && "Already included from Global defaults",
-            ]
-              .filter(Boolean)
-              .join(" · "),
-          };
-        }),
-    [data.servers, virtual, base, inherit, globalServers],
-  );
+  const serverRows = useMemo(() => {
+    const available: Row[] = data.servers
+      .filter((s) => !virtual || s.mode === "shared")
+      .toSorted((a, b) => Number(!aliasOf(base, a.id)) - Number(!aliasOf(base, b.id)))
+      .map((s) => {
+        const alias = aliasOf(base, s.id);
+        return {
+          id: s.id,
+          label: s.label ?? s.id,
+          dot: s.available === true ? "online" : s.available === false ? "offline" : "",
+          detail: [
+            alias && alias !== s.id && `Tool prefix ${alias}`,
+            ...groups.filter((g) => aliasOf(g, s.id)).map((g) => `Assigned to ${g.id}`),
+            inherit && globalServers.has(s.id) && "Already included from Global defaults",
+          ]
+            .filter(Boolean)
+            .join(" · "),
+        };
+      });
+    if (group) {
+      for (const id of new Set(Object.values(base.mcp))) {
+        if (!available.some((row) => row.id === id)) {
+          available.unshift({ id, label: id, detail: "Unavailable. Uncheck to remove the assignment." });
+        }
+      }
+    }
+    return available;
+  }, [data.servers, virtual, base, inherit, globalServers, groups, group]);
   const { skillRows, folded } = useMemo((): { skillRows: Row[]; folded: string[] } => {
     const skillChoices = projectSkillChoices(data, edit.id, base.skills);
     return {
@@ -80,8 +94,34 @@ export function ProjectForm({
     };
   }, [data, edit.id, base.skills]);
 
+  const memberRows: Row[] = data.projects.filter((p) => isRepository(p.id)).map((p) => ({ id: p.id, label: p.id }));
+  const missing = [...members].filter((id) => !memberRows.some((row) => row.id === id));
+  for (const id of missing) memberRows.unshift({ id, label: id, detail: "Unavailable. Uncheck to remove." });
+
+  // Only an explicit deselection removes a prefix. A group's server may still be syncing.
+  const mcp: Record<string, string | null> = {};
+  for (const [prefix, id] of Object.entries(base.mcp)) {
+    if (!servers.has(id)) mcp[prefix] = null;
+  }
+  let conflict: string | undefined;
+  for (const id of servers) {
+    if (aliasOf(base, id)) continue;
+    const owner = base.mcp[id];
+    if (owner && servers.has(owner)) {
+      conflict = `${name(owner)} already uses the tool prefix ${id}. Uncheck one of the two servers to save.`;
+      break;
+    }
+    mcp[id] = id;
+  }
+  const warning = missing.length
+    ? `${missing.join(", ")} unavailable. Uncheck missing repositories to save.`
+    : conflict;
   const [rows, chosen, setChosen] =
-    tab === "servers" ? ([serverRows, servers, setServers] as const) : ([skillRows, skills, setSkills] as const);
+    tab === "members"
+      ? ([memberRows, members, setMembers] as const)
+      : tab === "servers"
+        ? ([serverRows, servers, setServers] as const)
+        : ([skillRows, skills, setSkills] as const);
   const search = useSearch(rows, (r) => `${r.label} ${r.id}`);
   const toggle = (id: string, on: boolean) =>
     setChosen((prev) => {
@@ -92,20 +132,18 @@ export function ProjectForm({
     });
   return (
     <form
-      className="project-form"
+      className={group ? "project-form group-form" : "project-form"}
       onSubmit={(e) => {
         e.preventDefault();
+        if (warning) return;
         const typed = String(new FormData(e.currentTarget).get("id") ?? "").trim();
-        // Keep an existing custom alias; new picks use the server id. The operation changes only the prefixes it is
-        // given, so each one the form started with and dropped is removed by name.
-        const mcp: Record<string, string | null> = Object.fromEntries(
-          Object.keys(base.mcp).map((alias) => [alias, null]),
-        );
-        for (const id of servers) if (serverRows.some((r) => r.id === id)) mcp[aliasOf(base, id) ?? id] = id;
         save({
-          id: edit.id || (virtual ? `@${typed}` : typed),
-          mcp,
-          skills: [...skills],
+          id: edit.id || (group ? `group:${typed}` : virtual ? `@${typed}` : typed),
+          ...(group && { members: [...members] }),
+          ...(Object.keys(mcp).length && { mcp }),
+          ...((skills.size !== base.skills.length || base.skills.some((id) => !skills.has(id))) && {
+            skills: [...skills],
+          }),
           inheritDefaults: !virtual && (edit.id === "*" || inherit),
           revision: base.revision,
         });
@@ -125,14 +163,14 @@ export function ProjectForm({
         </div>
       )}
       {!edit.id &&
-        (virtual ? (
+        (virtual || group ? (
           <Field
-            label="Name"
+            label={group ? "Group name" : "Name"}
             description="Lowercase letters, digits and dashes."
             name="id"
             isRequired
             pattern="[a-z0-9][a-z0-9\-]{0,63}"
-            placeholder="grok"
+            placeholder={group ? "team" : "grok"}
           />
         ) : (
           <Field
@@ -158,13 +196,22 @@ export function ProjectForm({
         </div>
       )}
       <Segmented
-        label="Tools"
+        label={group ? "Project group" : "Tools"}
         value={tab}
         onChange={(id) => {
           setTab(id);
           search.setQuery("");
         }}
         options={[
+          group && {
+            id: "members",
+            label: (
+              <>
+                <FolderGit2 size={14} />
+                Repositories{members.size ? ` · ${members.size}` : ""}
+              </>
+            ),
+          },
           {
             id: "servers",
             label: (
@@ -189,7 +236,7 @@ export function ProjectForm({
         <SearchField
           search={search}
           label="Search"
-          placeholder={`Search ${rows.length} ${tab === "servers" ? "servers" : "skills"}`}
+          placeholder={`Search ${rows.length} ${tab === "members" ? "repositories" : tab}`}
         />
       )}
       <div className="rows picker">
@@ -206,19 +253,26 @@ export function ProjectForm({
           <Empty>
             {search.nothing
               ? `Nothing matches "${search.query}".`
-              : tab === "servers"
-                ? "Connect a server first."
-                : folded.length
-                  ? "Every skill is already in every session."
-                  : "Install a skill first."}
+              : tab === "members"
+                ? "Add a project first, or save this group and add repositories later."
+                : tab === "servers"
+                  ? "Connect a server first."
+                  : folded.length
+                    ? "Every skill is already in every session."
+                    : "Install a skill first."}
           </Empty>
         )}
       </div>
       {tab === "skills" && folded.length > 0 && (
         <p className="note">Already in every session, so not listed: {folded.join(", ")}.</p>
       )}
-      <Button type="submit" size="sm">
-        Save project
+      {warning && (
+        <p className="danger" role="alert">
+          {warning}
+        </p>
+      )}
+      <Button type="submit" size="sm" isDisabled={!!warning}>
+        {group ? "Save group" : "Save project"}
       </Button>
     </form>
   );

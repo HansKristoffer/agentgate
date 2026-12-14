@@ -1,9 +1,9 @@
 import {
+  assignmentIdSchema,
   definitionSize,
   isVirtual,
   LARGE_TOOL_DEFINITION,
   projectChangeSchema,
-  projectIdSchema,
   slugify,
   type ProjectChange,
   type ServerSummary,
@@ -172,7 +172,7 @@ export function changeServerProjects(s: Store, id: string, change: ProjectChange
       "projects" in change
         ? change.projects
         : [...mapped.map((p) => p.id).filter((p) => !remove.has(p)), ...change.add];
-    const targets = getUniqueValues(projects.map((p) => canonicalProject(s, projectIdSchema.parse(p))));
+    const targets = getUniqueValues(projects.map((p) => canonicalProject(s, assignmentIdSchema.parse(p))));
     for (const p of mapped) {
       if (!targets.includes(p.id)) unmap(s, p, id);
     }
@@ -318,7 +318,7 @@ controlOp({
       return [
         `added ${id}`,
         ...(needsLogin ? [`${id} needs a login: ${gcloud ? GCLOUD_SIGN_IN : `agentgate mcp login ${id}`}`] : []),
-        `use it with: agentgate mcp projects ${id} <owner/repo|*>`,
+        `use it with: agentgate mcp projects ${id} <owner/repo|group:name|*>`,
       ];
     },
   },
@@ -398,7 +398,7 @@ controlOp({
     return { projects: s.list("project").flatMap((p) => (Object.values(p.mcp).includes(name) ? [p.id] : [])) };
   },
   terminal: {
-    usage: "mcp projects <name> [<owner/repo|*> ...]",
+    usage: "mcp projects <name> [<owner/repo|group:name|*> ...]",
     parse(args) {
       const [name, ...projects] = parseWords(args, {}).positionals;
       if (!name) throw new UserError();

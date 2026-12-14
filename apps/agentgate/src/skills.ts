@@ -1,7 +1,8 @@
 import {
+  assignmentIdSchema,
   ConfigurationConflict,
   decodedSize,
-  projectIdSchema,
+  isProjectGroup,
   skillSchema,
   type ProjectChange,
   type SkillPreviewResponse,
@@ -134,11 +135,17 @@ function putSkill(s: Store, input: Stored<Omit<z.input<typeof skillSchema>, "upd
 }
 
 function projectsFor(s: Store, projects: string[]) {
-  return getUniqueValues(projects.map((project) => canonicalProject(s, projectIdSchema.parse(project))));
+  return getUniqueValues(
+    projects.map((project) => {
+      const id = canonicalProject(s, assignmentIdSchema.parse(project));
+      if (isProjectGroup(id) && !s.has("project", id)) throw new UserError(`No project group ${id}`);
+      return id;
+    }),
+  );
 }
 
 function assign(s: Store, project: string, id: string, on: boolean) {
-  project = canonicalProject(s, projectIdSchema.parse(project));
+  project = canonicalProject(s, assignmentIdSchema.parse(project));
   const p = s.get("project", project) ?? s.put("project", project, { id: project });
   if (p.skills.includes(id) !== on) {
     s.put("project", project, { ...p, skills: on ? [...p.skills, id] : p.skills.filter((x) => x !== id) });
