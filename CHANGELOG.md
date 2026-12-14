@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.55.10](https://github.com/HansKristoffer/agentgate/compare/v0.55.9...v0.55.10) (2026-12-14)
+
+
+### Bug Fixes
+
+* **accounts:** a usage refresh whose token is refused refreshes the login and retries ([#247](https://github.com/HansKristoffer/agentgate/issues/247)) ([af7fff3](https://github.com/HansKristoffer/agentgate/commit/af7fff386567431105861c6543dc7c78a257559e))
+
 ## [0.55.9](https://github.com/HansKristoffer/agentgate/compare/v0.55.8...v0.55.9) (2026-12-14)
 
 
