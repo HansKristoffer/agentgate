@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.55.7](https://github.com/HansKristoffer/agentgate/compare/v0.55.6...v0.55.7) (2026-12-14)
+
+
+### Bug Fixes
+
+* **accounts:** a Claude organization login no longer replaces the individual account with the same email ([#241](https://github.com/HansKristoffer/agentgate/issues/241)) ([e082edb](https://github.com/HansKristoffer/agentgate/commit/e082edb51f43b750c3e4b4aeb35465cd2228b910))
+
 ## [0.55.6](https://github.com/HansKristoffer/agentgate/compare/v0.55.5...v0.55.6) (2026-12-12)
 
 
