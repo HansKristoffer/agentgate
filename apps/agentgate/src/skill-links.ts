@@ -46,7 +46,7 @@ import { z } from "zod";
 import { defineLocal } from "./local-state.ts";
 import { UserError } from "./ops/registry.ts";
 import { agentsMd, setAgentsMd } from "./agents-md.ts";
-import { atomicWrite } from "./files.ts";
+import { atomicWrite, readText } from "./files.ts";
 import { sha256Hex } from "./runtime.ts";
 
 const SKILLS_DIR = join(CONFIG_DIR, "skills");
@@ -123,38 +123,35 @@ function ignoreLinks(dir: string, names: string[]) {
   if (text !== current) writeFileSync(file, text);
 }
 
+type GlobalDir = [dir: string | undefined, on: boolean, instructions?: string, mode?: "copy"];
+
 /** Where `*` skills and the global AGENTS.md go: the coding-tool folders `setup` writes, plus your own ~/.claude and
  * ~/.codex while `setup --primary` is on, and Antigravity's ~/.gemini/config plus any T3 Code Antigravity provider
  * instances while they have agentgate's MCP server. Claude Code reads the instructions as CLAUDE.md, Codex and
  * Antigravity as AGENTS.md. */
-export function globalSkillDirs(
-  primaryAntigravity = ANTIGRAVITY_DIR,
-  t3Antigravity = T3_ANTIGRAVITY_DIR,
-): [dir: string | undefined, on: boolean, instructions?: string][] {
+export function globalSkillDirs(primaryAntigravity = ANTIGRAVITY_DIR, t3Antigravity = T3_ANTIGRAVITY_DIR): GlobalDir[] {
   const primary = primaryState();
-  const entries: [dir: string | undefined, on: boolean, instructions?: string][] = [
+  const shared = join(primaryAntigravity, "skills");
+  const routed = antigravityRouted(join(primaryAntigravity, "mcp_config.json"));
+  let useShared = routed;
+  const entries: GlobalDir[] = [
     [join(CLAUDE_DIR, "skills"), true, join(CLAUDE_DIR, "CLAUDE.md")],
     [join(CODEX_DIR, "skills"), true, join(CODEX_DIR, "AGENTS.md")],
     [join(PRIMARY_CLAUDE_DIR, "skills"), primary.claude, join(PRIMARY_CLAUDE_DIR, "CLAUDE.md")],
     [join(PRIMARY_CODEX_DIR, "skills"), primary.codex, join(PRIMARY_CODEX_DIR, "AGENTS.md")],
     // agy also reads ~/.gemini/GEMINI.md, which other tools write, so agentgate's file goes beside its skills.
-    [
-      join(primaryAntigravity, "skills"),
-      antigravityRouted(join(primaryAntigravity, "mcp_config.json")),
-      join(primaryAntigravity, "AGENTS.md"),
-    ],
+    [undefined, routed, join(primaryAntigravity, "AGENTS.md")],
   ];
   for (const dir of t3AntigravityDirs(t3Antigravity)) {
-    const skillsDir = join(dir, "skills");
-    // T3 Code symlinks each instance's skills folder to ~/.gemini/config/skills; leave that symlink target to the
-    // primary Antigravity entry above so an unrouted instance never unlinks the shared skills folder.
-    const linkedElsewhere = lstatSync(skillsDir, { throwIfNoEntry: false })?.isSymbolicLink();
-    entries.push([
-      linkedElsewhere ? undefined : skillsDir,
-      antigravityRouted(join(dir, "mcp_config.json")),
-      join(dir, "AGENTS.md"),
-    ]);
+    const skills = join(dir, "skills");
+    const on = antigravityRouted(join(dir, "mcp_config.json"));
+    // T3 may link several profiles to the same folder, even before the standalone CLI has run.
+    // Manage it once and never follow a link to a different folder.
+    const linked = lstatSync(skills, { throwIfNoEntry: false })?.isSymbolicLink();
+    if (linked && on && resolve(dir, readlinkSync(skills)) === shared) useShared = true;
+    entries.push([linked ? undefined : skills, on, join(dir, "AGENTS.md"), "copy"]);
   }
+  entries.push([shared, useShared, undefined, "copy"]);
   return entries;
 }
 
@@ -198,7 +195,7 @@ export class SkillLinks {
   constructor(
     private s: Store,
     private root: string | null = SKILLS_DIR,
-    private globalDirs: () => [dir: string | undefined, on: boolean, instructions?: string][] = globalSkillDirs,
+    private globalDirs: () => GlobalDir[] = globalSkillDirs,
     private io: { rename?: typeof renameSync; watch?: typeof watch } = {},
   ) {
     this.retries = syncSoon(s, "skills", () => this.sync(), [50, 600, 2000, 5000, 10000]);
@@ -371,16 +368,34 @@ export class SkillLinks {
   }
 
   /** Store → `<root>/<id>/`, swapped in whole, skipped when the folder's marker matches the record revision. */
-  private write(root: string) {
+  private write(root: string, copy?: { source: string; wanted: string[]; conflict: (path: string) => void }) {
+    if (copy && !copy.wanted.length && !existsSync(root)) return;
     mkdirSync(root, { recursive: true, mode: 0o700 });
-    const rows = this.records();
+    // The Antigravity folder also holds user skills and possibly another install's copies. Only this
+    // install's marker or one of its old links lets us replace or remove an entry there.
+    const owner = (id: string) => (copy ? `agentgate:${sha256Hex(join(copy.source, id))}:` : "");
+    const owned = (dir: string, id: string) => {
+      const entry = lstatSync(dir, { throwIfNoEntry: false });
+      if (entry?.isSymbolicLink()) return copy && readlinkSync(dir) === join(copy.source, id);
+      const marker = join(dir, MARKER);
+      return (
+        entry?.isDirectory() &&
+        lstatSync(marker, { throwIfNoEntry: false })?.isFile() &&
+        readText(marker)?.startsWith(owner(id))
+      );
+    };
+    const rows = this.records().filter((row) => !copy || copy.wanted.includes(row.id));
     const keep = new Set(rows.map((r) => r.id));
     const rename = this.io.rename ?? renameSync;
     for (const row of rows) {
       const dir = join(root, row.id);
-      const rev = `${row.rev}:${row.node}:${row.updated_at}`;
+      const rev = `${owner(row.id)}${row.rev}:${row.node}:${row.updated_at}`;
       this.attempt(dir, () => {
-        let manifest = this.manifests.get(row.id);
+        if (copy && lstatSync(dir, { throwIfNoEntry: false }) && !owned(dir, row.id)) {
+          copy.conflict(dir);
+          return;
+        }
+        let manifest = this.manifests.get(dir);
         if (manifest?.rev !== rev) {
           const skill = this.s.get("skill", row.id);
           if (!skill) return;
@@ -396,7 +411,7 @@ export class SkillLinks {
               };
             }),
           };
-          this.manifests.set(row.id, manifest);
+          this.manifests.set(dir, manifest);
         }
         try {
           const isCurrent =
@@ -425,13 +440,14 @@ export class SkillLinks {
         let moved = false;
         let published = false;
         try {
+          mkdirSync(temp, { mode: 0o700 });
+          writeFileSync(join(temp, MARKER), rev);
           for (const f of skill.files) {
             const target = resolve(temp, f.path);
             if (!target.startsWith(temp + sep)) throw new Error(`${row.id}: unsafe path ${f.path}`);
             mkdirSync(dirname(target), { recursive: true });
             writeFileSync(target, Buffer.from(f.data, "base64"), { mode: f.executable ? 0o755 : 0o644 });
           }
-          writeFileSync(join(temp, MARKER), rev);
           if (lstatSync(dir, { throwIfNoEntry: false })) {
             rename(dir, old);
             moved = true;
@@ -452,14 +468,15 @@ export class SkillLinks {
     for (const name of readdirSync(root)) {
       if (keep.has(name)) continue;
       const leftover = name.match(/^(.+)\.[0-9a-f-]{36}\.(old|tmp)$/);
-      const isOurs = leftover
-        ? SKILL_ID.test(leftover[1]!)
-        : SKILL_ID.test(name) && existsSync(join(root, name, MARKER));
-      if (isOurs) this.attempt(join(root, name), () => rmSync(join(root, name), { recursive: true, force: true }));
+      const path = join(root, name);
+      const id = leftover?.[1] ?? name;
+      if (!SKILL_ID.test(id)) continue;
+      if (copy ? !owned(path, id) : !leftover && !existsSync(join(path, MARKER))) continue;
+      this.attempt(path, () => rmSync(path, { recursive: true, force: true }));
     }
 
-    for (const id of this.manifests.keys()) {
-      if (!keep.has(id)) this.manifests.delete(id);
+    for (const dir of this.manifests.keys()) {
+      if (dirname(dir) === root && !keep.has(basename(dir))) this.manifests.delete(dir);
     }
   }
 
@@ -479,10 +496,22 @@ export class SkillLinks {
     } catch {
       // A missing or unreadable AGENTS.md counts as not written.
     }
-    for (const [dir, on, file] of this.globalDirs()) {
+    for (const [dir, on, file, mode] of this.globalDirs()) {
       if (dir) {
         this.attempt(dir, () => {
-          this.linkDir(root, dir, on ? global : [], conflicts, kept);
+          const wanted = on ? global : [];
+          // T3 scans this folder before starting agy. agy lists per-skill symlinks but refuses to
+          // read them, so both need regular files here. Project links still work in .agents/skills.
+          if (mode === "copy") {
+            this.write(dir, {
+              source: root,
+              wanted,
+              conflict: (path) => {
+                if (kept.asked.has(path)) kept.still.push(path);
+                else conflicts.push(path);
+              },
+            });
+          } else this.linkDir(root, dir, wanted, conflicts, kept);
         });
       }
       if (file) this.attempt(file, () => this.linkFile(file, instructions, on && written, conflicts, kept));
