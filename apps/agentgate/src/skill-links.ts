@@ -72,6 +72,34 @@ function worktrees(common: string): string[] {
   });
 }
 
+/** Marker prefix tying a managed copy to this install's store and skill id, so user folders,
+ * renamed copies, and another install's entries are never replaced or deleted. */
+const copyOwner = (source: string, id: string) => `agentgate:${sha256Hex(join(source, id))}:`;
+
+/** A regular skill directory whose marker belongs to this install's `source` and `id`. */
+function isOwnedCopy(source: string, dir: string, id: string): boolean {
+  const entry = lstatSync(dir, { throwIfNoEntry: false });
+  if (!entry?.isDirectory()) return false;
+  const marker = join(dir, MARKER);
+  return (
+    lstatSync(marker, { throwIfNoEntry: false })?.isFile() === true &&
+    readText(marker)?.startsWith(copyOwner(source, id)) === true
+  );
+}
+
+/** Whether two paths name the same directory, including when one symlinks to the other. */
+function sameDir(a: string, b: string): boolean {
+  try {
+    return realpathSync(a) === realpathSync(b);
+  } catch {
+    const target = (p: string) => {
+      const st = lstatSync(p, { throwIfNoEntry: false });
+      return st?.isSymbolicLink() ? resolve(dirname(p), readlinkSync(p)) : resolve(p);
+    };
+    return target(a) === target(b);
+  }
+}
+
 /** `.claude/skills/x → ../../.agents/skills/x` or the reverse: a mirror, whether we or the skills CLI made it. */
 function isMirror(path: string) {
   try {
@@ -148,7 +176,7 @@ export function globalSkillDirs(primaryAntigravity = ANTIGRAVITY_DIR, t3Antigrav
     // T3 may link several profiles to the same folder, even before the standalone CLI has run.
     // Manage it once and never follow a link to a different folder.
     const linked = lstatSync(skills, { throwIfNoEntry: false })?.isSymbolicLink();
-    if (linked && on && resolve(dir, readlinkSync(skills)) === shared) useShared = true;
+    if (linked && on && sameDir(skills, shared)) useShared = true;
     entries.push([linked ? undefined : skills, on, join(dir, "AGENTS.md"), "copy"]);
   }
   entries.push([shared, useShared, undefined, "copy"]);
@@ -367,22 +395,20 @@ export class SkillLinks {
       .all();
   }
 
-  /** Store → `<root>/<id>/`, swapped in whole, skipped when the folder's marker matches the record revision. */
-  private write(root: string, copy?: { source: string; wanted: string[]; conflict: (path: string) => void }) {
-    if (copy && !copy.wanted.length && !existsSync(root)) return;
-    mkdirSync(root, { recursive: true, mode: 0o700 });
-    // The Antigravity folder also holds user skills and possibly another install's copies. Only this
-    // install's marker or one of its old links lets us replace or remove an entry there.
-    const owner = (id: string) => (copy ? `agentgate:${sha256Hex(join(copy.source, id))}:` : "");
+  /** Store → `<root>/<id>/`, swapped in whole, skipped when the folder's marker matches the record revision.
+   * In `copy` mode, publishes only `wanted` skills into a shared folder alongside user or repo skills, replacing
+   * only this install's managed copies or older symlinks, and returns the managed skill names now present. */
+  private write(root: string, copy?: { source: string; wanted: string[]; conflict: (path: string) => void }): string[] {
+    if (copy && !copy.wanted.length && !existsSync(root)) return [];
+    mkdirSync(root, copy ? { recursive: true } : { recursive: true, mode: 0o700 });
+    // Shared skill folders (Antigravity's config/skills and repo .agents/skills) also hold user or repo
+    // skills and possibly another install's entries. Only this install's marker or old link lets us
+    // replace or remove an entry there.
+    const owner = (id: string) => (copy ? copyOwner(copy.source, id) : "");
     const owned = (dir: string, id: string) => {
       const entry = lstatSync(dir, { throwIfNoEntry: false });
-      if (entry?.isSymbolicLink()) return copy && readlinkSync(dir) === join(copy.source, id);
-      const marker = join(dir, MARKER);
-      return (
-        entry?.isDirectory() &&
-        lstatSync(marker, { throwIfNoEntry: false })?.isFile() &&
-        readText(marker)?.startsWith(owner(id))
-      );
+      if (entry?.isSymbolicLink()) return !!copy && readlinkSync(dir) === join(copy.source, id);
+      return copy ? isOwnedCopy(copy.source, dir, id) : !!entry?.isDirectory() && existsSync(join(dir, MARKER));
     };
     const rows = this.records().filter((row) => !copy || copy.wanted.includes(row.id));
     const keep = new Set(rows.map((r) => r.id));
@@ -415,6 +441,7 @@ export class SkillLinks {
         }
         try {
           const isCurrent =
+            !lstatSync(dir, { throwIfNoEntry: false })?.isSymbolicLink() &&
             readFileSync(join(dir, MARKER), "utf8") === rev &&
             manifest.files.every((f) => {
               const path = join(dir, f.path);
@@ -440,7 +467,7 @@ export class SkillLinks {
         let moved = false;
         let published = false;
         try {
-          mkdirSync(temp, { mode: 0o700 });
+          mkdirSync(temp, copy ? undefined : { mode: 0o700 });
           writeFileSync(join(temp, MARKER), rev);
           for (const f of skill.files) {
             const target = resolve(temp, f.path);
@@ -478,6 +505,7 @@ export class SkillLinks {
     for (const dir of this.manifests.keys()) {
       if (dirname(dir) === root && !keep.has(basename(dir))) this.manifests.delete(dir);
     }
+    return copy ? copy.wanted.filter((id) => this.ours(copy.source, join(root, id))) : [];
   }
 
   private link(root: string) {
@@ -496,22 +524,18 @@ export class SkillLinks {
     } catch {
       // A missing or unreadable AGENTS.md counts as not written.
     }
+    const recordConflict = (path: string) => {
+      if (kept.asked.has(path)) kept.still.push(path);
+      else conflicts.push(path);
+    };
     for (const [dir, on, file, mode] of this.globalDirs()) {
       if (dir) {
         this.attempt(dir, () => {
           const wanted = on ? global : [];
-          // T3 scans this folder before starting agy. agy lists per-skill symlinks but refuses to
-          // read them, so both need regular files here. Project links still work in .agents/skills.
-          if (mode === "copy") {
-            this.write(dir, {
-              source: root,
-              wanted,
-              conflict: (path) => {
-                if (kept.asked.has(path)) kept.still.push(path);
-                else conflicts.push(path);
-              },
-            });
-          } else this.linkDir(root, dir, wanted, conflicts, kept);
+          // T3 scans this folder before starting agy. agy refuses reads whose realpath falls under
+          // ~/.config, so Antigravity's skill folders get regular managed copies.
+          if (mode === "copy") this.write(dir, { source: root, wanted, conflict: recordConflict });
+          else this.linkDir(root, dir, wanted, conflicts, kept);
         });
       }
       if (file) this.attempt(file, () => this.linkFile(file, instructions, on && written, conflicts, kept));
@@ -540,13 +564,22 @@ export class SkillLinks {
             });
           }
         }
-        // Claude Code falls back from a worktree without .claude/skills to the main checkout's; Codex reads only the worktree's own.
-        const dirs = trees.flatMap((tree, i) => [
-          ...(i === 0 || existsSync(join(tree, ".claude", "skills")) ? [join(tree, ".claude", "skills")] : []),
-          join(tree, ".agents", "skills"),
-        ]);
-        for (const dir of dirs) {
-          this.attempt(dir, () => ignoreLinks(dir, this.linkDir(root, dir, wanted, conflicts, kept)));
+        // Antigravity reads `.agents/skills` and refuses reads whose realpath falls under ~/.config (and
+        // outside the workspace in its sandbox), so `.agents/skills` gets managed copies while `.claude/skills`
+        // keeps symlinks (unless it symlinks to `.agents/skills`, in which case both share the copies).
+        // Claude Code falls back from a worktree without .claude/skills to the main checkout's; Codex and
+        // Antigravity read each worktree's own .agents/skills.
+        for (const [i, tree] of trees.entries()) {
+          const agentsDir = join(tree, ".agents", "skills");
+          const claudeDir = join(tree, ".claude", "skills");
+          this.attempt(agentsDir, () =>
+            ignoreLinks(agentsDir, this.write(agentsDir, { source: root, wanted, conflict: recordConflict })),
+          );
+          if ((i === 0 || existsSync(claudeDir)) && !sameDir(claudeDir, agentsDir)) {
+            this.attempt(claudeDir, () =>
+              ignoreLinks(claudeDir, this.linkDir(root, claudeDir, wanted, conflicts, kept)),
+            );
+          }
         }
         // Mirrors stay visible: they are relative, so committing them gives every clone both agents' skills.
         exclude(common, wanted);
@@ -554,6 +587,9 @@ export class SkillLinks {
           for (const path of this.watch(common)) watched.add(path);
         }
       });
+    }
+    for (const dir of this.manifests.keys()) {
+      if (dirname(dir) !== root && !existsSync(dirname(dir))) this.manifests.delete(dir);
     }
     for (const [path, { watcher }] of this.watchers) {
       if (!watched.has(path)) {
@@ -629,12 +665,16 @@ export class SkillLinks {
     return names;
   }
 
-  private ours(root: string, path: string) {
+  private isOurLink(root: string, path: string) {
     try {
       return lstatSync(path).isSymbolicLink() && readlinkSync(path).startsWith(root + sep);
     } catch {
       return false;
     }
+  }
+
+  private ours(root: string, path: string) {
+    return this.isOurLink(root, path) || isOwnedCopy(root, path, basename(path));
   }
 
   /** Make our links in `dir` exactly `wanted`. Entries we did not create are never touched; a clash is reported unless
@@ -653,14 +693,14 @@ export class SkillLinks {
       if (!wanted.length) return [];
     }
     for (const name of entries) {
-      if (!wanted.includes(name) && this.ours(root, join(dir, name))) unlinkSync(join(dir, name));
+      if (!wanted.includes(name) && this.isOurLink(root, join(dir, name))) unlinkSync(join(dir, name));
     }
 
     for (const id of wanted) {
       const path = join(dir, id);
       const target = join(root, id);
       if (lstatSync(path, { throwIfNoEntry: false })) {
-        if (!this.ours(root, path)) {
+        if (!this.isOurLink(root, path)) {
           if (kept.asked.has(path)) kept.still.push(path);
           else conflicts.push(path);
           continue;
@@ -671,7 +711,7 @@ export class SkillLinks {
       mkdirSync(dir, { recursive: true });
       symlinkSync(target, path);
     }
-    return wanted.filter((id) => this.ours(root, join(dir, id)));
+    return wanted.filter((id) => this.isOurLink(root, join(dir, id)));
   }
 
   /** The global AGENTS.md file and the store kept equal. A save in an editor since the last pass is the newest version

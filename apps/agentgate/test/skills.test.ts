@@ -127,13 +127,15 @@ test("a clash is settled by keeping what is there or by moving it to a backup an
     expect(() => links.resolveConflict(tracked, "agentgate")).toThrow(/part of its repository/);
     expect(existsSync(join(tracked, "SKILL.md"))).toBe(true);
 
-    // A kept folder that is removed is forgotten, and ours is linked there.
+    // A kept folder that is removed is forgotten, and ours is placed there.
     links.resolveConflict(tracked, "keep");
     expect(links.kept()).toEqual([tracked]);
     rmSync(tracked, { recursive: true });
     links.sync();
     expect(links.kept()).toEqual([]);
-    expect(link(tracked)).toBe(join(root, "beta"));
+    expect(link(tracked)).toBeUndefined();
+    expect(realpathSync(join(tracked, "SKILL.md"))).toBe(join(tracked, "SKILL.md"));
+    expect(readFileSync(join(tracked, "SKILL.md"), "utf8")).toContain("beta helps");
   } finally {
     links.close();
   }
@@ -232,7 +234,11 @@ test("links follow project assignments, never touch foreign entries, and reach w
     expect(link(join(repo, ".claude", "skills", "alpha"))).toBe(join(root, "alpha"));
     expect(link(join(repo, ".agents", "skills", "alpha"))).toBeUndefined(); // foreign folder kept
     expect(links.conflicts()).toEqual([join(repo, ".agents", "skills", "alpha")]);
-    expect(link(join(dir, "wt1", ".agents", "skills", "alpha"))).toBe(join(root, "alpha"));
+    const wtSkill = join(dir, "wt1", ".agents", "skills", "alpha");
+    expect(link(wtSkill)).toBeUndefined();
+    expect(realpathSync(join(wtSkill, "SKILL.md"))).toBe(join(wtSkill, "SKILL.md"));
+    expect(readFileSync(join(wtSkill, "SKILL.md"), "utf8")).toContain("alpha helps");
+    expect(lstatSync(join(wtSkill, "scripts", "run.sh")).mode & 0o111).toBeTruthy();
     // Claude falls back to the main checkout from a worktree without .claude/skills: do not create one.
     expect(existsSync(join(dir, "wt1", ".claude"))).toBe(false);
     expect(link(join(repo, ".claude", "skills", "beta"))).toBeUndefined(); // already global
@@ -243,6 +249,7 @@ test("links follow project assignments, never touch foreign entries, and reach w
     installSkills(s, "owner/pack", [fetched("alpha", "Changed.")]);
     links.sync();
     expect(readFileSync(join(root, "alpha", "SKILL.md"), "utf8")).toContain("Changed.");
+    expect(readFileSync(join(wtSkill, "SKILL.md"), "utf8")).toContain("Changed.");
     expect(existsSync(join(root, "alpha", "scripts", "run.sh"))).toBe(true);
 
     setSkillProjects(s, "alpha", []);
@@ -507,7 +514,7 @@ test("a copy left by an interrupted swap is rebuilt and removed, and integrity c
 });
 
 test("a failing checkout does not block another and mirroring is opt-in with ownership", () => {
-  const { s, dir, root, repo, links } = setup();
+  const { s, dir, repo, links } = setup();
   const other = join(dir, "other");
   mkdirSync(other);
   git(other, "init", "-q");
@@ -518,7 +525,9 @@ test("a failing checkout does not block another and mirroring is opt-in with own
   links.register(repo, "owner/repo", false);
   links.register(other, "owner/repo", false);
   links.sync();
-  expect(link(join(other, ".agents", "skills", "x"))).toBe(join(root, "x"));
+  expect(realpathSync(join(other, ".agents", "skills", "x", "SKILL.md"))).toBe(
+    join(other, ".agents", "skills", "x", "SKILL.md"),
+  );
   expect(links.health().errors.length).toBeGreaterThan(0);
   mkdirSync(join(other, ".claude", "skills", "native"), { recursive: true });
   writeFileSync(join(other, ".claude", "skills", "native", "SKILL.md"), md("native"));
@@ -565,7 +574,9 @@ test("worktree registrations delayed beyond 600 ms converge through bounded retr
     expect(passes).toBe(2);
     writeFileSync(join(metadata, "gitdir"), join(tree, ".git"));
     jest.advanceTimersByTime(1400);
-    expect(link(join(tree, ".agents", "skills", "x"))).toBe(join(root, "x"));
+    expect(realpathSync(join(tree, ".agents", "skills", "x", "SKILL.md"))).toBe(
+      join(tree, ".agents", "skills", "x", "SKILL.md"),
+    );
   } finally {
     jest.useRealTimers();
     links.close();
@@ -984,7 +995,7 @@ test("group skills follow membership into a registered checkout and its worktree
   s.put("project", id, { ...s.get("project", id)!, members: ["org/app"] });
   links.sync();
   expect(link(main)).toBe(join(root, "alpha"));
-  expect(link(tree)).toBe(join(root, "alpha"));
+  expect(realpathSync(join(tree, "SKILL.md"))).toBe(join(tree, "SKILL.md"));
   setSkillProjects(s, "beta", [id, "org/app"]);
   await connectSkillRepo(s, "owner/team", [id], async () => ({
     commit: "c1",
@@ -993,11 +1004,83 @@ test("group skills follow membership into a registered checkout and its worktree
   }));
   links.sync();
   const added = join(repo, ".agents", "skills", "gamma");
-  expect(link(added)).toBe(join(root, "gamma"));
+  expect(realpathSync(join(added, "SKILL.md"))).toBe(join(added, "SKILL.md"));
   s.del("project", id);
   links.sync();
   expect(link(main)).toBeUndefined();
-  expect(link(tree)).toBeUndefined();
-  expect(link(added)).toBeUndefined();
+  expect(existsSync(tree)).toBe(false);
+  expect(existsSync(added)).toBe(false);
   expect(link(join(repo, ".claude", "skills", "beta"))).toBe(join(root, "beta"));
+});
+
+test("project skills in .agents/skills publish as workspace-local copies, migrate old symlinks, and cooperate with linked skill dirs", () => {
+  const { dir, s, root, repo, links } = setup();
+  const wt = join(dir, "wt1");
+  try {
+    installSkills(s, "owner/pack", [fetched("alpha"), fetched("retired")]);
+    setSkillProjects(s, "alpha", ["owner/repo"]);
+
+    // Existing symlinks from earlier versions (both still-assigned and unassigned) plus a foreign link.
+    mkdirSync(join(repo, ".agents", "skills"), { recursive: true });
+    mkdirSync(join(wt, ".agents", "skills"), { recursive: true });
+    mkdirSync(join(dir, "external"), { recursive: true });
+    writeFileSync(join(dir, "external", "SKILL.md"), md("external"));
+    symlinkSync(join(root, "alpha"), join(repo, ".agents", "skills", "alpha"));
+    symlinkSync(join(root, "retired"), join(repo, ".agents", "skills", "retired"));
+    symlinkSync(join(dir, "external"), join(repo, ".agents", "skills", "external"));
+    symlinkSync(join(root, "alpha"), join(wt, ".agents", "skills", "alpha"));
+
+    links.register(repo, "owner/repo");
+    for (const tree of [repo, wt]) {
+      const skillDir = join(tree, ".agents", "skills", "alpha");
+      expect(link(skillDir)).toBeUndefined();
+      expect(realpathSync(join(skillDir, "SKILL.md"))).toBe(join(skillDir, "SKILL.md"));
+      expect(lstatSync(join(skillDir, "scripts", "run.sh")).mode & 0o111).toBeTruthy();
+    }
+    expect(
+      Bun.spawnSync(["git", "status", "--porcelain", "--untracked-files=all"], { cwd: repo }).stdout.toString(),
+    ).toBe("?? .agents/skills/external\n");
+    expect(Bun.spawnSync(["git", "status", "--porcelain"], { cwd: wt }).stdout.toString()).toBe("");
+    expect(lstatSync(join(repo, ".agents", "skills", "retired"), { throwIfNoEntry: false })).toBeUndefined();
+    expect(link(join(repo, ".agents", "skills", "external"))).toBe(join(dir, "external"));
+    expect(links.conflicts()).toEqual([]);
+
+    // A forked copy keeps its own name and is treated as a repo skill, never deleted or mirrored back as ours.
+    cpSync(join(repo, ".agents", "skills", "alpha"), join(repo, ".agents", "skills", "personal"), { recursive: true });
+    writeFileSync(join(repo, ".agents", "skills", "personal", "SKILL.md"), md("personal", "Mine."));
+    expect(links.repoSkills(repo)).toEqual(["external", "personal"]);
+    links.setMirroring(repo, true);
+    expect(link(join(repo, ".claude", "skills", "personal"))).toBe("../../.agents/skills/personal");
+    expect(link(join(repo, ".claude", "skills", "alpha"))).toBe(join(root, "alpha"));
+
+    // Repos that symlink .claude/skills -> ../.agents/skills (or the reverse) share the managed copies without clashing.
+    for (const [alias, real] of [
+      [".claude", ".agents"],
+      [".agents", ".claude"],
+    ] as const) {
+      const shared = join(dir, `shared-${alias.slice(1)}`);
+      mkdirSync(join(shared, real, "skills"), { recursive: true });
+      mkdirSync(join(shared, alias), { recursive: true });
+      symlinkSync(`../${real}/skills`, join(shared, alias, "skills"));
+      git(shared, "init", "-q");
+      git(shared, "-c", "user.email=a@b", "-c", "user.name=a", "commit", "-q", "--allow-empty", "-m", "init");
+      symlinkSync(join(root, "alpha"), join(shared, real, "skills", "alpha"));
+      links.register(shared, "owner/repo");
+      links.sync();
+      expect(links.conflicts()).toEqual([]);
+      expect(realpathSync(join(shared, ".agents", "skills", "alpha", "SKILL.md"))).toBe(
+        join(shared, real, "skills", "alpha", "SKILL.md"),
+      );
+      expect(readFileSync(join(shared, ".claude", "skills", "alpha", "SKILL.md"), "utf8")).toContain("alpha helps");
+    }
+
+    setSkillProjects(s, "alpha", []);
+    links.sync();
+    expect(existsSync(join(repo, ".agents", "skills", "alpha"))).toBe(false);
+    expect(existsSync(join(wt, ".agents", "skills", "alpha"))).toBe(false);
+    expect(readFileSync(join(repo, ".agents", "skills", "personal", "SKILL.md"), "utf8")).toContain("Mine.");
+    expect(link(join(repo, ".agents", "skills", "external"))).toBe(join(dir, "external"));
+  } finally {
+    links.close();
+  }
 });

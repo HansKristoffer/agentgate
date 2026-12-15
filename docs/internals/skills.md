@@ -13,9 +13,14 @@ its own copy to disk and links it where it is assigned
 - Installs use the exact files from an immutable preview token, never a fresh fetch, and the `skills`
   CLI is pinned (`SKILLS_CLI_VERSION`).
 - Project ids are canonicalized (`canonicalProject`); otherwise case variants create duplicate projects.
-- Links agentgate creates are kept out of Git through `.git/info/exclude`. Mirroring a repository's own
-  skills for the other agent is an explicit opt-in per checkout. Agentgate never replaces an entry it did
-  not create; a clash is reported instead.
+- Links and managed copies agentgate creates are kept out of Git through `.git/info/exclude` and a
+  folder-local `.gitignore`. Mirroring a repository's own skills for the other agent is an explicit opt-in
+  per checkout. Agentgate never replaces an entry it did not create; a clash is reported instead.
+- Antigravity's `read_file` resolves symlinks and rejects paths under `~/.config` (and its sandbox hides
+  paths outside the workspace), while `factory` and existing scripts expect the canonical skill store under
+  `~/.config/agentgate/skills`. Antigravity's global `config/skills` folders and repo `.agents/skills`
+  folders therefore receive ownership-marked regular copies (`copyOwner` in `skill-links.ts`) rather than
+  symlinks into `~/.config/agentgate/skills`, and existing symlinks there migrate in place.
 - A connected GitHub repository is a `skillRepos` entry on each project it feeds, not a record kind of its
   own, so older peers keep syncing (they drop the field) without a `SYNC_PROTOCOL` bump. Every node syncs
   connected repositories itself; identical content writes nothing, so nodes converge without a leader.
