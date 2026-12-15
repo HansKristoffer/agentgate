@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.56.1](https://github.com/HansKristoffer/agentgate/compare/v0.56.0...v0.56.1) (2026-12-15)
+
+
+### Bug Fixes
+
+* **antigravity:** T3 Code threads can read global skills and use long MCP tool names ([#251](https://github.com/HansKristoffer/agentgate/issues/251)) ([09b195c](https://github.com/HansKristoffer/agentgate/commit/09b195ccda353fdcbf54febfc1747bb81443e26d))
+
 ## [0.56.0](https://github.com/HansKristoffer/agentgate/compare/v0.55.10...v0.56.0) (2026-12-14)
 
 
