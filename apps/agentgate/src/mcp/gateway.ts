@@ -40,12 +40,15 @@ export const BUILTIN_ALIAS = "agentgate";
 const IDLE_CLOSE = 10 * 60_000;
 const MAX_TOOL_NAME = 64; // Codex's limit
 
-/** `<alias>__<tool>`, shortened with a 4-character hash when it would pass 64 characters. */
-export function toolName(alias: string, tool: string): string {
+/** Antigravity counts its own prefix in the 64 characters and rejects names containing dots. */
+export function toolName(alias: string, tool: string, client?: string): string {
   const full = alias ? `${alias}__${tool}` : tool;
-  if (full.length <= MAX_TOOL_NAME) return full;
+  const agy = client === "antigravity-client";
+  const limit = agy ? MAX_TOOL_NAME - "mcp_agentgate_".length : MAX_TOOL_NAME;
+  const name = agy ? full.replace(/[^a-zA-Z0-9_-]/g, "_") : full;
+  if (name === full && name.length <= limit) return name;
   const hash = new Bun.CryptoHasher("sha1").update(full).digest("hex").slice(0, 4);
-  return `${full.slice(0, MAX_TOOL_NAME - 5)}_${hash}`;
+  return `${name.slice(0, limit - 5)}_${hash}`;
 }
 
 /** alias → instance id for a repo: its own prefixes override its groups, which override global defaults. */
@@ -449,11 +452,11 @@ export const definitionChars = ({ name, description, inputSchema }: Tool) =>
   JSON.stringify({ name, description, inputSchema }).length;
 
 /** A source's tools as the session sees them: past its allowlist, under their full names. */
-function offer(src: Source, tools: Tool[]) {
+function offer(src: Source, tools: Tool[], client?: string) {
   const offered = src.instance?.tools && new Set(src.instance.tools);
   return tools.flatMap(({ outputSchema: _, ...t }) => {
     if (offered && !offered.has(t.name)) return [];
-    const name = toolName(src.alias, t.name);
+    const name = toolName(src.alias, t.name, client);
     // No output schema: results pass through unchecked, so a client must not check them against one either.
     return [{ name, tool: t.name, listed: { ...t, name } }];
   });
@@ -520,7 +523,7 @@ export function mergedServer(
       }),
     );
     for (const { src, tools } of pages)
-      for (const t of offer(src, tools)) {
+      for (const t of offer(src, tools, server.getClientVersion()?.name)) {
         if (next.has(t.name)) throw new Error(`duplicate MCP tool name ${t.name}`);
         next.set(t.name, { alias: src.alias, tool: t.tool });
         all.push(t.listed);
@@ -542,7 +545,7 @@ export function mergedServer(
       const src = await resolveSource(alias);
       if (!src) return;
       const tools = await toolsOf(src);
-      const found = offer(src, tools).find((t) => t.name === name);
+      const found = offer(src, tools, server.getClientVersion()?.name).find((t) => t.name === name);
       if (found) routes.set(name, { alias, tool: found.tool });
     } catch (e) {
       throw callError ? callError(alias, e) : e;

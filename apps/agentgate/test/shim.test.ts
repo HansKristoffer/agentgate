@@ -46,12 +46,12 @@ test("a daemon that is down gives an empty but valid server", async () => {
 const servers: ReturnType<typeof Bun.serve>[] = [];
 afterAll(() => servers.forEach((x) => x.stop(true)));
 
-function fakeUpstream(projectName: string) {
+function fakeUpstream(projectName: string, tool = "whoami") {
   const server = Bun.serve({
     port: 0,
     fetch: async (req) => {
       const mcp = new McpServer({ name: "fake", version: "0" }, { instructions: `Data for ${projectName}` });
-      mcp.registerTool("whoami", { description: "which project" }, async () => ({
+      mcp.registerTool(tool, { description: "which project" }, async () => ({
         content: [{ type: "text", text: `${projectName}:${req.headers.get("x-posthog-project-id")}` }],
       }));
       const t = new WebStandardStreamableHTTPServerTransport({ enableJsonResponse: true });
@@ -62,6 +62,21 @@ function fakeUpstream(projectName: string) {
   servers.push(server);
   return `http://127.0.0.1:${server.port}/mcp`;
 }
+
+test("Antigravity can list and call tools after adding its own MCP prefix", async () => {
+  const tool = "organizationgroup.member-invitation-cancel";
+  const { url } = daemonWith({ directory: newInstance({ id: "directory", url: fakeUpstream("A", tool) }) });
+  const env = { AGENTGATE_PROJECT: "*" };
+  const agy = new Client({ name: "antigravity-client", version: "1" });
+  await shimClient(url, env, {}, tmpdir(), agy);
+  const listed = (await agy.listTools()).tools.find((t) => t.name.startsWith("directory__"))!;
+  expect(`mcp_agentgate_${listed.name}`).toMatch(/^[a-zA-Z0-9_-]{1,64}$/);
+  expect((await agy.callTool({ name: listed.name, arguments: {} })).content).toEqual([
+    { type: "text", text: "A:null" },
+  ]);
+  const { client } = await shimClient(url, env);
+  expect((await client.listTools()).tools.map((t) => t.name)).toContain(`directory__${tool}`);
+});
 
 test("each repo reaches its own instance under the same alias; * servers reach both; mapping changes notify", async () => {
   const { s, ctx, serve } = testDaemon();

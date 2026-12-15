@@ -1,5 +1,6 @@
 import { afterEach, expect, jest, spyOn, test } from "bun:test";
 import {
+  cpSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -41,6 +42,8 @@ import {
   type FetchedSkill,
 } from "../src/skills.ts";
 import { readRepoSkills, type RepoFetch, type RepoFetcher } from "../src/skill-import.ts";
+import { antigravityMcp } from "../src/setup.ts";
+import { globalSkillDirs } from "../src/skill-links.ts";
 import { ConfigurationConflict, MAX_SKILL } from "@agentgate/protocol";
 import { importBackup, Store } from "../src/store.ts";
 
@@ -155,6 +158,60 @@ test("readSkill reads files, the exec bit and the frontmatter description, and r
   unlinkSync(join(src, "alias"));
   writeFileSync(join(src, "large"), Buffer.alloc(MAX_SKILL));
   expect(() => readSkill(src)).toThrow(/encoded/);
+});
+
+test("T3 can discover and Antigravity can read global skills without following per-skill symlinks", async () => {
+  const { dir, s, root } = setup();
+  const primary = join(dir, "gemini/config");
+  const t3Antigravity = join(dir, "providers");
+  const profile = join(t3Antigravity, "instance/config");
+  const dirs = { antigravity: join(primary, "mcp_config.json"), t3Antigravity };
+  const shared = join(primary, "skills");
+  const skills = join(profile, "skills");
+  mkdirSync(join(shared, "mine"), { recursive: true });
+  writeFileSync(join(shared, "mine/SKILL.md"), "My own skill");
+  mkdirSync(profile, { recursive: true });
+  symlinkSync(shared, skills);
+  symlinkSync(join(root, "alpha"), join(shared, "alpha"));
+  const links = new SkillLinks(s, root, () =>
+    globalSkillDirs(primary, t3Antigravity).filter(([folder, , instructions]) =>
+      (folder ?? instructions)?.startsWith(dir),
+    ),
+  );
+  try {
+    installSkills(s, "owner/pack", [fetched("alpha"), fetched("beta"), fetched("mine")]);
+    setSkillProjects(s, "alpha", ["*"]);
+    setSkillProjects(s, "mine", ["*"]);
+    setSkillProjects(s, "beta", ["owner/repo"]);
+    await antigravityMcp(true, dirs);
+    links.sync();
+    expect(realpathSync(join(skills, "alpha/SKILL.md"))).toBe(join(shared, "alpha/SKILL.md"));
+    expect(lstatSync(join(skills, "alpha/scripts/run.sh")).mode & 0o111).toBeTruthy();
+    expect(existsSync(join(skills, "beta"))).toBe(false);
+    expect(links.conflicts()).toEqual([join(shared, "mine")]);
+    // A user copied the folder and gave it their own name, including our original revision marker.
+    cpSync(join(shared, "alpha"), join(shared, "personal"), { recursive: true });
+    writeFileSync(join(shared, "personal/SKILL.md"), "Personal");
+    installSkills(s, "owner/pack", [fetched("alpha", "Changed.")]);
+    links.sync();
+    expect(readFileSync(join(skills, "alpha/SKILL.md"), "utf8")).toContain("Changed.");
+    setSkillProjects(s, "alpha", []);
+    setSkillProjects(s, "beta", ["*"]);
+    links.sync();
+    expect(existsSync(join(skills, "alpha"))).toBe(false);
+    // T3 can be the only routed client on a machine where the standalone CLI hasn't run.
+    await antigravityMcp(false, { antigravity: dirs.antigravity });
+    links.sync();
+    expect(existsSync(join(skills, "beta/SKILL.md"))).toBe(true);
+    await antigravityMcp(false, dirs);
+    links.sync();
+    expect(existsSync(join(skills, "beta"))).toBe(false);
+    expect(readFileSync(join(skills, "mine/SKILL.md"), "utf8")).toBe("My own skill");
+    expect(readFileSync(join(shared, "personal/SKILL.md"), "utf8")).toBe("Personal");
+    expect(link(skills)).toBe(shared);
+  } finally {
+    links.close();
+  }
 });
 
 test("links follow project assignments, never touch foreign entries, and reach worktrees", () => {
