@@ -1,5 +1,5 @@
 import { API_VERSION } from "../packages/protocol/src/index.ts";
-import { mkdirSync, mkdtempSync, readlinkSync, realpathSync, rmSync } from "node:fs";
+import { lstatSync, mkdirSync, mkdtempSync, readlinkSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 const binary = resolve(Bun.argv[2] ?? "dist/agentgate");
@@ -112,10 +112,10 @@ try {
   }
 
   for (const folder of [".agents", ".claude"]) {
-    const link = join(checkout, folder, "skills", "smoke-skill");
-    const linked =
-      readlinkSync(link) && (await Bun.file(join(link, "SKILL.md")).text()).includes("Compiled CLI skill smoke test.");
-    if (!linked) throw new Error("compiled skills prepare did not publish skill links");
+    const skillDir = join(checkout, folder, "skills", "smoke-skill");
+    const kindOk = folder === ".agents" ? lstatSync(skillDir).isDirectory() : Boolean(readlinkSync(skillDir));
+    const readable = (await Bun.file(join(skillDir, "SKILL.md")).text()).includes("Compiled CLI skill smoke test.");
+    if (!kindOk || !readable) throw new Error(`compiled skills prepare did not publish ${folder} skill`);
   }
 
   daemon.kill("SIGTERM");
