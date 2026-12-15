@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.56.2](https://github.com/HansKristoffer/agentgate/compare/v0.56.1...v0.56.2) (2026-12-15)
+
+
+### Bug Fixes
+
+* **antigravity:** repo .agents/skills stay readable without resolving under ~/.config ([#253](https://github.com/HansKristoffer/agentgate/issues/253)) ([ae7065b](https://github.com/HansKristoffer/agentgate/commit/ae7065b4098672b06126853ea4eff8f802c16b31))
+
 ## [0.56.1](https://github.com/HansKristoffer/agentgate/compare/v0.56.0...v0.56.1) (2026-12-15)
 
 
