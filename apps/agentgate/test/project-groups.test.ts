@@ -107,7 +107,21 @@ test("a server still syncing keeps its group prefixes until explicitly unassigne
   expect(s.get("project", id)?.mcp).toEqual({ docs: "docs" });
 });
 
-test("membership changes reject invalid targets, old nodes, duplicate names and stale forms", async () => {
+test("groups can be created and edited while other machines are still on older versions", async () => {
+  const { s, op, words } = setup();
+  s.put("node", "old", { id: "old", protocol: 18 });
+  s.put("node", "offline", { id: "offline" });
+  const id = "group:team";
+  expect((await op("project set", { id, members: ["org/app"], mcp: { docs: "docs" } })).status).toBe(200);
+  expect(aliasesFor(s, "org/app")).toEqual({ docs: "docs" });
+  expect((await words("project", "group", "add", "team", "org/site")).body.code).toBe(0);
+  expect(aliasesFor(s, "org/site")).toEqual({ docs: "docs" });
+  expect((await words("project", "group", "remove", "team", "org/app")).body.code).toBe(0);
+  expect(aliasesFor(s, "org/app")).toEqual({});
+  expect(s.get("project", id)?.members).toEqual(["org/site"]);
+});
+
+test("membership changes reject invalid targets, duplicate names and stale forms", async () => {
   const { s, op } = setup();
   const id = "group:team";
   expect(projectIdSchema.safeParse(id).success).toBe(false);
@@ -115,11 +129,6 @@ test("membership changes reject invalid targets, old nodes, duplicate names and 
     expect((await op("project set", { id, members: [member] })).status).toBe(400);
   }
   expect((await op("project set", { id: "org/app", members: [] })).status).toBe(400);
-  s.put("node", "old", { id: "old", protocol: 18 });
-  expect((await op("project set", { id, members: [] })).body).toEqual({
-    error: expect.stringContaining("Update agentgate on old"),
-  });
-  s.put("node", "old", { id: "old", protocol: NODE_PROTOCOL });
   expect((await op("project set", { id, members: [] })).status).toBe(200);
   const opened = revision(s, "project", id);
   expect((await op("project set", { id, members: ["org/app"] })).status).toBe(400);
@@ -192,15 +201,14 @@ test("redundant membership changes cannot supersede an offline group deletion", 
   peer.close();
 });
 
-test("a group backup cannot bypass the node protocol check", async () => {
+test("a group backup restores while a paired machine is on an older version", async () => {
   const { s, words } = setup();
   await words("project", "group", "create", "team", "org/app");
   const target = testDaemon({ node: "target" });
   target.s.put("node", "target", { id: "target", protocol: NODE_PROTOCOL });
   target.s.put("node", "old", { id: "old", protocol: 18 });
   const response = await target.call("/api/backup", "POST", exportBackup(s, false));
-  expect(response.status).toBe(400);
-  expect(await response.text()).toContain("Update agentgate on old");
-  expect(target.s.has("project", "org/app")).toBe(false);
-  expect(target.s.has("project", "group:team")).toBe(false);
+  expect(response.status).toBe(200);
+  expect(target.s.has("project", "org/app")).toBe(true);
+  expect(target.s.get("project", "group:team")?.members).toEqual(["org/app"]);
 });

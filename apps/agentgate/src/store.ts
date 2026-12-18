@@ -267,13 +267,9 @@ const RETIRED = [
  * `vercel` and `gcloud` logins (logins.ts), `setupScript` on project records (t3-scripts.ts), 16 held logins: the
  * `vercel` login with its refresh token and holder, and `login` refresh requests (credentials.ts), 17 Codex sessions in
  * thread handoffs (handoff/session.ts), 18 the rest of agy's saved login in the `antigravity` login, which a Gemini
- * Enterprise sign-in needs (logins/antigravity.ts), 19 project group membership. A feature waits until every
- * node reports its protocol. Never reuse a number. */
+ * Enterprise sign-in needs (logins/antigravity.ts), 19 project group membership (older nodes skip groups until
+ * they upgrade). Never reuse a number. */
 export const NODE_PROTOCOL = 19;
-
-export function requireProjectGroups(s: Store) {
-  requireNodeProtocol(s, 19, "do not support project groups");
-}
 
 /** The nodes whose daemon does not advertise `protocol` yet, the gate before writing a field or record kind they would
  * drop or stall on. A node record without one comes from a daemon older than protocols. */
@@ -353,8 +349,8 @@ const recordSchema = z.object({
 });
 export type Rec = z.infer<typeof recordSchema>;
 
-/** An older machine can join after a group was created. Its project reader requires an id, so use the
- * envelope's id for groups in sync and backups. It skips the group instead of forwarding it without members. */
+/** Keep the group id only in the envelope for sync and backups. Older readers require an id in the data,
+ * so they skip the group instead of forwarding it without members. */
 function groupData(data: string) {
   const { id, ...group } = JSON.parse(data);
   return group;
@@ -829,7 +825,6 @@ export function importBackup(s: Store, input: unknown) {
     .parse(input);
   const records = backup.records.map((r) => ({ ...r, data: parseData(r.kind, r.id, r.data) }));
   return s.transaction(() => {
-    if (records.some((r) => r.kind === "project" && isProjectGroup(r.id))) requireProjectGroups(s);
     for (const r of records) {
       if (r.kind === "mcp") {
         const { oauth, ...config } = r.data as McpInstance;

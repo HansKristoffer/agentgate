@@ -161,7 +161,7 @@ The proxy provides quota freshness and reset visibility, searchable **Activity**
 
 In **Projects → New group**, give the group a name and choose its repositories. Pick MCP servers and skills there, or select the group under **Choose projects** on a server, skill or synced skill repository. Edit the group to add another repository later. It gets the same servers and skills automatically.
 
-Update all paired machines before creating a group. Update any machine you pair later, too. Older versions skip groups, so renaming a server there leaves groups pointing to its old name.
+You can create and edit groups while other machines are on older versions. Machines running agentgate before v0.56.0 skip groups and catch up after you update them. Rename MCP servers on an updated machine so group assignments follow the new name.
 
 ```sh
 agentgate project group create team org/web org/api
