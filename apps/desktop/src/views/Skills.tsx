@@ -512,7 +512,7 @@ export function Skills({ data, connection, perform }: ViewProps) {
                   label="Repository"
                   name="url"
                   isRequired
-                  description="A public repository. Agentgate installs every skill in its .claude/skills and .agents/skills folders and keeps them in sync."
+                  description="Agentgate syncs all skills in .claude/skills/, .agents/skills/ and skills/ at the root of a public repository."
                   placeholder="https://github.com/owner/repo"
                 />
                 <p className="note">

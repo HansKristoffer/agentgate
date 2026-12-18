@@ -219,14 +219,17 @@ export function repoUrl(input: string): string {
   return `https://github.com/${m[1]}/${m[2]}`.toLowerCase();
 }
 
-/** Skill folders in `.claude/skills` and `.agents/skills`; the first wins a name, and symlinked folders (one agent's
- * mirror of the other's) are skipped. A skill that cannot be read is reported instead of failing the whole repository. */
+// The first readable copy wins when several folders contain the same skill.
+export const repoSkillDirs = [".claude/skills", ".agents/skills", "skills"] as const;
+
+/** Skip symlinked mirrors and report unreadable skills without failing the whole repository. */
 export function readRepoSkills(root: string) {
   const skills: FetchedSkill[] = [];
   const skipped: string[] = [];
   const unreadable: string[] = [];
   const inside = realpathSync(root) + sep;
-  for (const dir of [join(root, ".claude", "skills"), join(root, ".agents", "skills")]) {
+  for (const folder of repoSkillDirs) {
+    const dir = join(root, folder);
     let entries: Dirent[] = [];
     // `.claude/skills` is often a link to `.agents/skills`; one leaving the repository is ignored.
     try {
@@ -250,7 +253,7 @@ export function readRepoSkills(root: string) {
   if (!skills.length) {
     const message = skipped.length
       ? `no usable skills: ${skipped.join("; ")}`
-      : "no skills in .claude/skills or .agents/skills";
+      : "no skills in .claude/skills/, .agents/skills/ or skills/";
     throw new UserError(message);
   }
 
@@ -295,7 +298,7 @@ export const fetchRepo: RepoFetcher = async (url, since, signal) => {
     if ((await git(dir, "ls-remote", "--", url, "HEAD")).split(/\s/)[0] === since) return null;
     await git(dir, "clone", "--quiet", "--depth", "1", "--filter=blob:none", "--sparse", "--", url, "repo");
     const repo = join(dir, "repo");
-    await git(repo, "sparse-checkout", "set", "--no-cone", "/.claude/skills/", "/.agents/skills/");
+    await git(repo, "sparse-checkout", "set", "--no-cone", ...repoSkillDirs.map((folder) => `/${folder}/`));
     return { commit: await git(repo, "rev-parse", "HEAD"), ...readRepoSkills(repo) };
   } finally {
     rmSync(dir, { recursive: true, force: true });

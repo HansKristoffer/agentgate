@@ -222,7 +222,7 @@ agentgate skills update                     # refetch every installed skill now 
 agentgate skills prepare .                  # wait for checkout links before launching an agent
 ```
 
-**Synced repo** keeps a public repository's skills in sync instead of copying them once: agentgate installs every skill in its `.claude/skills` and `.agents/skills` folders, asks whether they are for every session, project groups or individual repos, and checks for new commits every 10 minutes. New skills in the repository are used where it is connected, and skills removed from it are removed. To stop using one of its skills, unlink it from its projects; disconnecting removes them all. A skill whose name you already have from another source is skipped; **Use this repo's** in the repository's ⋯ menu replaces the other one with the repository's copy.
+**Synced repo** keeps a public repository's skills in sync instead of copying them once: agentgate installs every skill in its `.claude/skills`, `.agents/skills` and top-level `skills` folders, asks whether they are for every session, project groups or individual repos, and checks for new commits every 10 minutes. New skills in the repository are used where it is connected, and skills removed from it are removed. To stop using one of its skills, unlink it from its projects; disconnecting removes them all. A skill whose name you already have from another source is skipped; **Use this repo's** in the repository's ⋯ menu replaces the other one with the repository's copy.
 
 ```sh
 agentgate skills repo add https://github.com/owner/team-skills --project '*'

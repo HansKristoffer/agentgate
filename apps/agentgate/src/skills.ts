@@ -18,6 +18,7 @@ import {
   description,
   fetchRepo,
   fetchSkills,
+  repoSkillDirs,
   repoUrl,
   validateFetched,
   type FetchedSkill,
@@ -365,13 +366,15 @@ const repoSkills = (s: Store, url: string) =>
     .filter((k) => k.source === url)
     .map((k) => k.id);
 // A peer can replace a bundle without changing the set of names or this node's last fetched commit.
+// Include the search paths so existing connections rescan when we support a new folder.
 const repoStamp = (s: Store, url: string) =>
   sha256Hex(
-    JSON.stringify(
+    JSON.stringify([
+      repoSkillDirs,
       skillSummaries(s)
         .filter((k) => k.source === url)
         .map((k) => [k.id, k.contentHash ?? k.updatedAt]),
-    ),
+    ]),
   );
 // Each connected repository's last sync, shown in `/status`.
 const repoStates = defineLocal(
