@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.56.3](https://github.com/HansKristoffer/agentgate/compare/v0.56.2...v0.56.3) (2026-12-18)
+
+
+### Bug Fixes
+
+* **skills:** synced repos now include the top-level skills folder ([#255](https://github.com/HansKristoffer/agentgate/issues/255)) ([5a4040b](https://github.com/HansKristoffer/agentgate/commit/5a4040b9e885221a6b90c940c87749005417f967))
+
 ## [0.56.2](https://github.com/HansKristoffer/agentgate/compare/v0.56.1...v0.56.2) (2026-12-15)
 
 
