@@ -252,7 +252,7 @@ controlOp({
 
 controlOp({
   name: "skills repo add",
-  summary: "keep a public repository's .claude/skills and .agents/skills in sync",
+  summary: "sync skills from .claude/skills/, .agents/skills/ and skills/ in a public repository",
   input: z.object({ url: repoSchema, projects: z.array(assignmentIdSchema).max(5000) }).strict(),
   needs: "store",
   async run({ url, projects }, { s, daemon }) {

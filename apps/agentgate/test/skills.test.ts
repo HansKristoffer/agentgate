@@ -661,6 +661,26 @@ test("a pass that changes nothing writes no skill health or mirror ownership", (
   expect(writes.mock.calls.map(([key]) => key)).toEqual([]);
 });
 
+test("synced repos discover top-level skills and prefer existing agent folders for duplicate names", () => {
+  const { repo } = setup();
+  for (const name of ["alpha", "beta"]) {
+    mkdirSync(join(repo, "skills", name), { recursive: true });
+    writeFileSync(join(repo, "skills", name, "SKILL.md"), md(name));
+  }
+  expect(
+    readRepoSkills(repo)
+      .skills.map((k) => k.id)
+      .sort(),
+  ).toEqual(["alpha", "beta"]);
+
+  mkdirSync(join(repo, ".agents", "skills", "alpha"), { recursive: true });
+  writeFileSync(join(repo, ".agents", "skills", "alpha", "SKILL.md"), md("preferred"));
+  expect(readRepoSkills(repo).skills.map((k) => [k.id, k.description])).toEqual([
+    ["alpha", "preferred helps."],
+    ["beta", "beta helps."],
+  ]);
+});
+
 test("a repository's skills are read from .claude/skills and .agents/skills, skipping mirrors and unreadable ones", () => {
   const { dir } = setup();
   const repo = join(dir, "gh");
