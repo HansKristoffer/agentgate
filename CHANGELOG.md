@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.56.4](https://github.com/HansKristoffer/agentgate/compare/v0.56.3...v0.56.4) (2026-12-18)
+
+
+### Bug Fixes
+
+* **projects:** older paired machines no longer block project groups ([#257](https://github.com/HansKristoffer/agentgate/issues/257)) ([9bf397b](https://github.com/HansKristoffer/agentgate/commit/9bf397b44725743cf88725847cdeb07d0689c1fb))
+
 ## [0.56.3](https://github.com/HansKristoffer/agentgate/compare/v0.56.2...v0.56.3) (2026-12-18)
 
 
