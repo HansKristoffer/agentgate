@@ -32,7 +32,7 @@ import { setSetupScript } from "../t3-scripts.ts";
 import { scanRepos } from "../git.ts";
 import { deleteProject, disableRemote, enableRemote, regenerate, rotateSecret } from "../remote.ts";
 import { runProcess } from "../runtime.ts";
-import { canonicalProject, projectDeleted, projectGroups, requireProjectGroups, type Store } from "../store.ts";
+import { canonicalProject, projectDeleted, projectGroups, type Store } from "../store.ts";
 import { asUserError, controlOp, onOff, plainOr, UserError } from "./registry.ts";
 import { toolList } from "./servers.ts";
 import { expandHome } from "../files.ts";
@@ -118,7 +118,6 @@ function setProject(s: Store, input: ControlOps["project set"]["input"], action?
     const current = s.get("project", canonicalProject(s, fields.id));
     if (fields.members) {
       if (!isProjectGroup(fields.id)) throw new UserError("Only project groups can have members");
-      requireProjectGroups(s);
       if (action === "add" || action === "remove") {
         if (!current) throw new UserError(`No project group ${fields.id}`);
       } else if (current && !expected) throw new UserError(`${fields.id} already exists`);
