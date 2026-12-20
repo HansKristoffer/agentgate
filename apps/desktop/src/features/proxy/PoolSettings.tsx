@@ -5,7 +5,7 @@ import { settingsSchema, settingsPatchSchema, type Settings, type RouteExplanati
 import type { ViewProps } from "../../types.ts";
 import { control, request } from "../../api.ts";
 import { Badge, Choice, Disclosure, Field, NumberInput, Panel, ProviderIcon, Toggle } from "../../components/ui.tsx";
-import { formatBytes, formatDurationMs, providerName, providerOptions } from "../../views/utils.ts";
+import { formatBytes, formatDurationMs, providerName, providerOptions, strategyLabel } from "../../views/utils.ts";
 import { ModelAliases } from "./ModelAliases.tsx";
 
 export function PoolSettings({ data, connection, perform }: Pick<ViewProps, "data" | "connection" | "perform">) {
@@ -69,14 +69,7 @@ export function PoolSettings({ data, connection, perform }: Pick<ViewProps, "dat
           label="Selection strategy"
           value={draft.strategy}
           onChange={(v) => change("strategy", String(v) as Settings["strategy"])}
-          options={[
-            {
-              id: "automatic",
-              label: "Automatic: soonest weekly reset first, then priority",
-            },
-            { id: "priority", label: "Highest priority" },
-            { id: "round-robin", label: "Round robin" },
-          ]}
+          options={typedKeys(strategyLabel).map((id) => ({ id, label: strategyLabel[id] }))}
         />
         <NumberInput
           className="item"

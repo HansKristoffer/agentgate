@@ -31,10 +31,40 @@ test("the project editor identifies inherited skills without making them direct 
     checkouts: [],
   };
   expect(projectSkillChoices(data, "org/app", [])).toEqual([
-    { id: "review", selected: false, redundant: false, detail: "From group:team" },
+    { id: "review", selected: false, redundant: false, detail: "From group team" },
   ]);
   expect(projectSkillChoices(data, "org/app", ["review"])[0]?.selected).toBe(true);
   expect(projectSkillChoices(data, "org/other", [])[0]?.detail).toBe("");
+});
+
+test("a skill in every session can still be assigned explicitly to a virtual project or a group", () => {
+  const data = {
+    skills: [{ id: "x", description: "x", updatedAt: 1, size: 1 }],
+    projects: [{ id: "*", mcp: {}, skills: ["x"], skillRepos: [], inheritDefaults: true }],
+    checkouts: [],
+  };
+  expect(projectSkillChoices(data, "@public", [])).toEqual([
+    { id: "x", selected: false, redundant: false, detail: "" },
+  ]);
+  expect(projectSkillChoices(data, "group:team", [])).toEqual([
+    { id: "x", selected: false, redundant: false, detail: "Also available in every session" },
+  ]);
+  data.skills.push({ id: "y", description: "y", updatedAt: 1, size: 1 });
+  const order = (opened: string[]) => projectSkillChoices(data, "group:team", opened).map((skill) => skill.id);
+  expect(order([])).toEqual(["y", "x"]);
+  expect(order(["x"])).toEqual(["x", "y"]);
+});
+
+test("a draft selection stays visible when another node removes the skill or makes it global", () => {
+  const data = {
+    skills: [{ id: "review", description: "", updatedAt: 1, size: 1 }],
+    projects: [{ id: "*", mcp: {}, skills: ["review"], skillRepos: [], inheritDefaults: true }],
+    checkouts: [],
+  };
+  const selected = new Set(["review", "missing"]);
+  const choices = projectSkillChoices(data, "org/docs", [], [], selected);
+  expect(choices[0]).toMatchObject({ id: "review", selected: true, redundant: false });
+  expect(choices[1]).toMatchObject({ id: "missing", selected: true, detail: expect.stringContaining("Unavailable") });
 });
 
 test("every-session skills report repositories that carry a skill with the same name", () => {

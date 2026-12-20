@@ -248,7 +248,14 @@ export function SearchField({
 }) {
   return (
     <TextField aria-label={label} value={search.query} onChange={search.setQuery} className={className}>
-      <Input type="search" placeholder={placeholder} />
+      <Input
+        type="search"
+        placeholder={placeholder}
+        onKeyDown={(e) => {
+          // Filtering a list inside a form should never submit the surrounding edit.
+          if (e.key === "Enter") e.preventDefault();
+        }}
+      />
     </TextField>
   );
 }

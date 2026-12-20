@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { accountStatusSchema, type AccountStatus } from "@agentgate/protocol";
-import { problems } from "@agentgate/protocol/attention";
+import { accountProblem, problems } from "@agentgate/protocol/attention";
 import { attentionLines } from "../src/cli/system.ts";
 
 const account = (id: string, state: object) =>
@@ -21,6 +21,15 @@ const node = (id: string, online: boolean, state: object) => ({
   ...state,
 });
 
+test("a disabled account only asks for sign-in after being enabled again", () => {
+  const a = account("work", {
+    account: { id: "work", provider: "codex", label: "Work", enabled: false },
+    state: { kind: "needs-login" },
+  });
+  expect(accountProblem(a)).toBe("Disabled");
+  expect(accountProblem({ ...a, account: { ...a.account, enabled: true } })).toBe("Needs sign-in");
+});
+
 test("needs attention lists what the user must fix and leaves out what clears on its own", () => {
   const found = problems({
     node: "laptop",
@@ -31,6 +40,10 @@ test("needs attention lists what the user must fix and leaves out what clears on
       account("other-holder", { expired: true, waitingFor: "server" }),
       account("full", { exhausted: true }),
       account("off", { account: { id: "off", provider: "claude", label: "off", enabled: false } }),
+      account("paused", {
+        account: { id: "paused", provider: "claude", label: "paused", enabled: false },
+        needsLogin: true,
+      }),
     ],
     servers: [
       {
@@ -83,6 +96,35 @@ test("needs attention lists what the user must fix and leaves out what clears on
     detail: "me@example.com: the Infisical session expired on 2026-10-27",
     signIn: "infisical",
   });
+});
+
+test("status names machines that skip project groups only when a group exists, including offline peers", () => {
+  const status = {
+    node: "laptop",
+    accounts: [],
+    servers: [],
+    skillHealth: { errors: [] },
+    skillConflicts: [],
+    skillRepos: [],
+    fileErrors: {},
+    logins: [],
+    nodes: [
+      node("laptop", true, { protocol: 19, version: "0.56.4" }),
+      node("server", false, { protocol: 18, version: "0.55.0" }),
+      node("another", true, { protocol: 19, version: "0.56.0" }),
+    ],
+  };
+  expect(problems(status)[0]?.title).toBe("2 machines on an older version");
+  const grouped = { ...status, projects: [{ id: "group:work" }] };
+  const issues = problems(grouped);
+  expect(issues).toHaveLength(1);
+  expect(issues[0]?.detail).toContain("on server after you update");
+  expect(issues[0]?.detail).toContain("Also on an older version · another");
+  expect(attentionLines(grouped).join(" ")).toContain("Project groups");
+  expect(problems({ ...grouped, nodes: status.nodes.slice(0, 1) })).toEqual([]);
+  expect(problems({ ...grouped, nodes: [status.nodes[0]!, node("unknown", false, {})] })[0]?.detail).toContain(
+    "on unknown after you update",
+  );
 });
 
 test("the daemon's state decides, so a login this machine refreshes asks for no sign-in", () => {

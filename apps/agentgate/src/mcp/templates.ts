@@ -1,8 +1,5 @@
-import type { Preset as ShownPreset } from "@agentgate/protocol";
+import type { Preset } from "@agentgate/protocol";
 import type { Data, McpInstance } from "../store.ts";
-
-/** A one-click server: a hosted MCP URL (login happens through its OAuth), or a local command. */
-type Preset = ShownPreset & { mode?: McpInstance["mode"] };
 
 const GCLOUD = "uses the gcloud login from Shared logins; its quota project pays for the calls";
 

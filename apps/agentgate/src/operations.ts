@@ -58,18 +58,21 @@ export function saveProject(s: Store, id: string, patch: Partial<Project>, expec
   const prev = s.get("project", id);
   if (group && !patch.members && !prev) throw new Error(`No project group ${id}`);
   for (const [alias, target] of Object.entries(patch.mcp ?? {})) {
-    // A group may sync before its servers. Changing another prefix must leave that mapping intact.
-    if (group && prev?.mcp[alias] === target) continue;
+    // A project may sync before the tools it references. Validate only new assignments.
+    if (prev?.mcp[alias] === target) continue;
     if (!validId(alias)) throw new Error(`invalid tool prefix ${alias}`);
     if (virtual && alias === "skills") throw new Error("the prefix skills is reserved for the built-in skill tools");
     if (!virtual && alias === BUILTIN_ALIAS) {
       throw new Error(`the prefix ${BUILTIN_ALIAS} is reserved for agentgate's own tools`);
     }
-    if (!s.get("mcp", target)) throw new Error(`no MCP instance ${target}`);
+    const server = s.get("mcp", target);
+    if (!server) throw new Error(`no MCP instance ${target}`);
+    if (virtual && server.mode === "perSession")
+      throw new Error(`${target} starts in each session's worktree, which ${id} does not have`);
   }
 
   for (const skill of patch.skills ?? []) {
-    if (!s.has("skill", skill)) throw new Error(`no skill ${skill}`);
+    if (!prev?.skills.includes(skill) && !s.has("skill", skill)) throw new Error(`no skill ${skill}`);
   }
 
   // Virtual projects list their servers explicitly; `*` defaults never leak into a public endpoint.
@@ -80,7 +83,7 @@ export function saveProject(s: Store, id: string, patch: Partial<Project>, expec
     ...((virtual || group) && { inheritDefaults: false }),
     id,
   };
-  // A repeated membership command or unchanged form must not supersede an offline group deletion.
-  if (group && prev && Bun.deepEquals(next, prev)) return prev;
+  // An unchanged form or a membership-only edit must not supersede an offline deletion.
+  if (prev && Bun.deepEquals(next, prev)) return prev;
   return s.put("project", id, next);
 }

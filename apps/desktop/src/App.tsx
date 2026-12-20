@@ -89,7 +89,7 @@ const descriptions: Record<View, string> = {
   accounts: "Shared pool for Claude, Codex, Cursor and Claude Desktop",
   servers: "Shared MCP servers across your projects and machines",
   skills: "Synced skills and global instructions across machines",
-  projects: "Per-repository MCP servers, skills and env files",
+  projects: "Repository groups, MCP servers, skills and env files",
   nodes: "Paired machines, relay sync and shared CLI logins",
   t3: "Active threads across machines and one-click handoffs",
   factory: "Issues worked in T3 Code threads across paired machines",
@@ -716,8 +716,8 @@ function Main({
                 <li>
                   <strong>Add your accounts and tools</strong>
                   <p>
-                    Sign in to Claude, Codex or Cursor in Accounts. Connect MCP servers and install skills, then assign
-                    them to Projects.
+                    Sign in to Claude, Codex or Cursor in Accounts. Choose the groups or repositories that use each MCP
+                    server or skill as you add it.
                   </p>
                 </li>
                 <li>

@@ -13,6 +13,7 @@ import {
   type ToolPreview,
 } from "@agentgate/protocol";
 import { Button, Input, TextField } from "@heroui/react";
+import { groupSyncNotice } from "@agentgate/protocol/attention";
 import {
   Badge,
   Choice,
@@ -31,6 +32,7 @@ import {
   useSearch,
 } from "../components/ui.tsx";
 import { ProjectForm, type Editing } from "../components/ProjectForm.tsx";
+import { groupMembersLabel, groupName, supportsGroups } from "../project-assignment.ts";
 import { EnvFileEditor } from "../components/EnvFileEditor.tsx";
 import type { ViewProps } from "../types.ts";
 import { control, openExternal, request } from "../api.ts";
@@ -91,12 +93,23 @@ export function Projects(props: ViewProps) {
     })();
   const defaults = data.projects.find((p) => p.id === "*");
   const groups = data.projects.filter((p) => isProjectGroup(p.id));
+  const canGroup = supportsGroups(data);
   const repositories = data.projects.filter((p) => isRepository(p.id));
   const virtualProjects = data.projects.filter((p) => isVirtual(p.id));
-  const search = useSearch(repositories, (p) => [p.id, ...groupsFor(groups, p.id).map((g) => g.id)].join(" "));
   const newRepository = edit && !edit.id && !edit.virtual && !edit.members;
   const serverNames = useMemo(() => new Map(data.servers.map((s) => [s.id, s.label ?? s.id])), [data.servers]);
   const serverName = (id: string) => serverNames.get(id) ?? id;
+  const search = useSearch(repositories, (p) => {
+    const from = groupsFor(groups, p.id);
+    const servers = projectServers(p, from);
+    return [
+      p.id,
+      ...from.map((g) => g.id),
+      ...Object.keys(servers),
+      ...Object.values(servers).map(serverName),
+      ...projectSkills(p, from),
+    ].join(" ");
+  });
   /** Links a repository's own skills between .claude/skills and .agents/skills, so Claude and Codex both see them.
    * Local only: it writes into this machine's checkouts of the repository. */
   const mirrorItem = (id: string) => {
@@ -130,19 +143,22 @@ export function Projects(props: ViewProps) {
       </HeaderActions>
       <Panel
         title="Project groups"
+        foot={groups.length > 0 && groupSyncNotice(data)}
         action={
-          <Button
-            size="sm"
-            variant="tertiary"
-            onPress={() => {
-              setFind(false);
-              setPicked("");
-              setEdit({ id: "", members: [], mcp: {}, skills: [], inheritDefaults: false });
-            }}
-          >
-            <Plus size={14} />
-            New group
-          </Button>
+          canGroup && (
+            <Button
+              size="sm"
+              variant="tertiary"
+              onPress={() => {
+                setFind(false);
+                setPicked("");
+                setEdit({ id: "", members: [], mcp: {}, skills: [], inheritDefaults: false });
+              }}
+            >
+              <Plus size={14} />
+              New group
+            </Button>
+          )
         }
       >
         {!groups.length && (
@@ -152,7 +168,11 @@ export function Projects(props: ViewProps) {
             </div>
             <div className="grow">
               <strong>Share MCP servers and skills across repositories</strong>
-              <small>Repositories you add later get the same tools and skills automatically.</small>
+              <small>
+                {canGroup
+                  ? "Repositories you add later get the same tools and skills automatically."
+                  : `Update Agentgate on ${data.node} to use project groups.`}
+              </small>
             </div>
           </div>
         )}
@@ -162,8 +182,10 @@ export function Projects(props: ViewProps) {
               <Layers size={16} />
             </div>
             <div className="grow">
-              <strong>{group.id.slice("group:".length)}</strong>
-              <small>{group.members?.join(", ") || "No repositories yet"}</small>
+              <strong>{groupName(group.id)}</strong>
+              <small className="clamp-2" title={group.members?.join(", ")}>
+                {groupMembersLabel(group.members)}
+              </small>
               <Uses project={group} servers={serverName} />
             </div>
             <Button isIconOnly size="sm" variant="ghost" aria-label={`Edit ${group.id}`} onPress={() => setEdit(group)}>
@@ -185,12 +207,12 @@ export function Projects(props: ViewProps) {
         ))}
       </Panel>
       <Panel title="Repositories" detail="MCP servers and skills assigned directly or through a group">
-        {repositories.length > 6 && (
+        {(repositories.length > 6 || search.query) && (
           <div className="item">
             <SearchField
               search={search}
               label="Search repositories"
-              placeholder={`Search ${repositories.length} repositories`}
+              placeholder="Search repositories, groups, servers or skills"
               className="field grow"
             />
           </div>
@@ -338,7 +360,7 @@ export function Projects(props: ViewProps) {
               ? "Global defaults"
               : edit.members
                 ? edit.id
-                  ? `Edit group · ${edit.id.slice("group:".length)}`
+                  ? `Edit group · ${groupName(edit.id)}`
                   : "New project group"
                 : edit.id || (edit.virtual ? "New virtual project" : "Add project")
           }
@@ -407,7 +429,7 @@ export function Projects(props: ViewProps) {
                 <div className="tool-list">
                   {found.shown.length ? (
                     found.shown.map((repo) => {
-                      const added = data.projects.some((p) => p.id === repo.repo);
+                      const added = data.projects.some((p) => p.id.toLowerCase() === repo.repo.toLowerCase());
                       return (
                         <div className="row" key={repo.path}>
                           <span className="grow">
@@ -652,7 +674,7 @@ function RepositoryUses({
 }) {
   return (
     <>
-      {groups.length > 0 && <small>Groups · {groups.map((g) => g.id.slice("group:".length)).join(", ")}</small>}
+      {groups.length > 0 && <small>Groups · {groups.map((g) => groupName(g.id)).join(", ")}</small>}
       <Uses
         project={{ mcp: projectServers(project, groups), skills: projectSkills(project, groups) }}
         servers={servers}

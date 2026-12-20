@@ -1,4 +1,11 @@
-import { outdatedNodes, type AccountState, type AccountStatus, type Status } from "./index.ts";
+import {
+  isProjectGroup,
+  outdatedNodes,
+  PROJECT_GROUP_PROTOCOL,
+  type AccountState,
+  type AccountStatus,
+  type Status,
+} from "./index.ts";
 import { isSignInLogin, LOGIN_KINDS, type SignInLoginId } from "./logins.ts";
 
 export type Page = "accounts" | "servers" | "skills" | "projects" | "nodes" | "t3";
@@ -23,6 +30,7 @@ export const accountState = (a: AccountStatus): AccountState =>
 /** What an account needs before it can serve sessions again, or undefined while it works. Overview and Accounts both
  * label accounts with it. */
 export function accountProblem(a: AccountStatus) {
+  if (!a.account.enabled) return "Disabled";
   const state = accountState(a);
   switch (state.kind) {
     case "waiting-for-holder":
@@ -43,6 +51,17 @@ export function accountProblem(a: AccountStatus) {
   }
 }
 
+/** Older peers do not block editing. Name the ones where the assignments won't take effect yet. */
+const skipsGroups = (n: Status["nodes"][number], node: string) =>
+  n.id !== node && (n.protocol ?? 0) < PROJECT_GROUP_PROTOCOL;
+
+export function groupSyncNotice({ nodes, node }: Pick<Status, "nodes" | "node">) {
+  const older = nodes.filter((n) => skipsGroups(n, node));
+  if (older.length)
+    return `Project groups will take effect on ${older.map((n) => n.id).join(", ")} after you update Agentgate there.`;
+  return undefined;
+}
+
 /** Everything the user has to fix by hand, each pointing at the page where they fix it. States that clear on their own
  * (a reached limit, an offline laptop, an expired login a machine refreshes by itself) or that the user chose (a
  * disabled account) are left out. */
@@ -61,7 +80,7 @@ export function problems(
     | "logins"
     | "node"
     | "shellVars"
-  >,
+  > & { projects?: { id: string }[] },
 ): Problem[] {
   const list: Problem[] = [];
   if (data.localClaudeLogin?.state === "needs-login") {
@@ -74,6 +93,7 @@ export function problems(
     });
   }
   for (const a of data.accounts) {
+    if (!a.account.enabled) continue;
     const { kind } = accountState(a);
     if (kind === "needs-login") {
       list.push({ key: `account:${a.account.id}`, page: "accounts", title: `Sign in to ${a.account.label} again` });
@@ -126,12 +146,18 @@ export function problems(
   }
 
   const outdated = outdatedNodes(data.nodes);
-  if (outdated.length) {
+  const groupNotice = data.projects?.some((p) => isProjectGroup(p.id)) && groupSyncNotice(data);
+  if (outdated.length || groupNotice) {
+    const others = outdated.filter((n) => !skipsGroups(n, data.node)).map((n) => n.id);
     list.push({
       key: "outdated",
       page: "nodes",
-      title: `${outdated.length} ${outdated.length === 1 ? "machine" : "machines"} on an older version`,
-      detail: `${outdated.map((n) => n.id).join(", ")}. Paired machines work best on the same release.`,
+      title: groupNotice
+        ? "Update Agentgate to use project groups on every machine"
+        : `${outdated.length} ${outdated.length === 1 ? "machine" : "machines"} on an older version`,
+      detail: groupNotice
+        ? groupNotice + (others.length ? ` Also on an older version · ${others.join(", ")}.` : "")
+        : `${outdated.map((n) => n.id).join(", ")}. Paired machines work best on the same release.`,
     });
   }
 

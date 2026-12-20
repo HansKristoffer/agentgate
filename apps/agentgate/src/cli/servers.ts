@@ -29,6 +29,7 @@ export const commands = [
       }
 
       if (sub === "ls") {
+        const projects = s.list("project");
         for (const server of s.list("mcp")) {
           const shown = serverStatus(s, server);
           const state = shown.needsLogin
@@ -38,11 +39,11 @@ export const commands = [
               : shown.available === false
                 ? "  UNREACHABLE"
                 : "";
-          const endpoint = server.url ? shown.endpoint : [server.command, ...(server.args ?? [])].join(" ");
+          const used = projects.filter((p) => Object.values(p.mcp).includes(server.id)).map((p) => p.id);
           const label = server.label ? `${server.label}  ` : "";
           const loggedIn = shown.loggedIn ? "  logged in" : "";
           console.log(
-            `${server.id.padEnd(20)} ${label}${endpoint.padEnd(48)} ${server.mode}${loggedIn}${state}${tuningNotes(server)}`,
+            `${server.id.padEnd(20)} ${label}${shown.endpoint.padEnd(48)} ${server.mode}${loggedIn}${state}${tuningNotes(server)}  ${used.join(" ") || "(no projects)"}`,
           );
         }
         return;

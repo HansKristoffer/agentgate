@@ -28,7 +28,7 @@ test("project show lists a repository's servers, Infisical profile, setup comman
 
   const out = showProject(s, "kanpla/kanpla");
   expect(out.slice(0, -1)).toEqual([
-    "defaults         off (* servers and skills)",
+    "defaults         off (global MCP servers)",
     "posthog          → posthog-kanpla  (missing)",
     "infisical        kanpla-prod",
     "setup            pnpm install",
@@ -47,4 +47,14 @@ test("project show lists a repository's servers, Infisical profile, setup comman
   expect(showProject(s, "@grok").slice(0, -1)).toEqual(["linear           → linear  (missing)"]);
   // A repository with no record of its own gets the defaults.
   expect(showProject(s, "other/repo")).toEqual(["docs             → context7  (missing)"]);
+});
+
+test("project show includes skill repositories connected through a group just once", () => {
+  const s = new Store(":memory:");
+  const url = "https://github.com/org/shared-skills";
+  s.put("project", "org/app", { id: "org/app" });
+  for (const id of ["group:one", "group:two"]) s.put("project", id, { id, members: ["Org/App"], skillRepos: [url] });
+  expect(showProject(s, "org/app")).toContain(`skill repos      ${url}`);
+  expect(showProject(s, "@public")).toEqual([]);
+  s.close();
 });

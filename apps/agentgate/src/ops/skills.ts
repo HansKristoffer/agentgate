@@ -32,7 +32,7 @@ import {
 } from "../skills.ts";
 import type { Store } from "../store.ts";
 import { agentsMdPath } from "../skill-links.ts";
-import { asUserError, controlOp, parseWords, plainOr, shownError, UserError } from "./registry.ts";
+import { asUserError, controlOp, parseWords, plainOr, projectWords, shownError, UserError } from "./registry.ts";
 import { expandHome } from "../files.ts";
 
 /** The skills family's control operations. None is loopback-only: the app manages a paired server's skills too. */
@@ -128,30 +128,38 @@ controlOp({
   },
 });
 
-const written = (id: string) => [
-  `saved ${id}; link it with: agentgate skills projects ${id} <owner/repo|group:name|*>`,
-];
-const writeWords = (args: string[], cwd: string | undefined) => {
-  const { values, positionals } = parseWords(args, { file: { type: "string" } });
+const writeWords = (args: string[], cwd: string | undefined, create = false) => {
+  const { values, positionals } = parseWords(args, {
+    file: { type: "string" },
+    ...(create && { project: { type: "string", multiple: true } as const }),
+  });
   const [id, ...extra] = positionals;
   if (!id || extra.length) throw new UserError();
-  return { id, skillMd: readFile(values.file, cwd) };
+  return { id, skillMd: readFile(values.file, cwd), ...(values.project && { projects: values.project }) };
 };
 
 controlOp({
   name: "skills new",
   summary: "write a skill by hand",
-  input: z.object({ id: skillIdSchema, skillMd: skillMdSchema }).strict(),
+  input: z
+    .object({ id: skillIdSchema, skillMd: skillMdSchema, projects: z.array(assignmentIdSchema).max(5000).optional() })
+    .strict(),
   needs: "store",
-  run({ id, skillMd }, { s }) {
-    if (s.get("skill", id)) throw new UserError(`${id} already exists; use skills edit`);
-    writeSkillMd(s, id, skillMd, null);
-    return null;
+  run({ id, skillMd, projects }, { s }) {
+    return s.transaction(() => {
+      if (s.get("skill", id)) throw new UserError(`${id} already exists; use skills edit`);
+      writeSkillMd(s, id, skillMd, null);
+      if (projects?.length) changeSkillProjects(s, id, { add: projects, remove: [] });
+      return null;
+    });
   },
   terminal: {
-    usage: "skills new <name> --file SKILL.md",
-    parse: (args, _stdin, cwd) => ({ input: writeWords(args, cwd) }),
-    print: (_, { input }) => written(input.id),
+    usage: "skills new <name> --file SKILL.md [--project <owner/repo|group:name|*> ...]",
+    parse: (args, _stdin, cwd) => ({ input: writeWords(args, cwd, true) }),
+    print: (_, { input }) =>
+      input.projects?.length
+        ? [`saved ${input.id} in ${input.projects.join(", ")}`]
+        : [`saved ${input.id}. Link it with agentgate skills projects ${input.id} <owner/repo|group:name|*>`],
   },
 });
 
@@ -170,7 +178,7 @@ controlOp({
   terminal: {
     usage: "skills edit <name> --file SKILL.md",
     parse: (args, _stdin, cwd) => ({ input: writeWords(args, cwd) }),
-    print: (_, { input }) => written(input.id),
+    print: (_, { input }) => [`saved ${input.id}`],
   },
 });
 
@@ -200,7 +208,7 @@ const usedIn = (what: string, projects: string[]) =>
 
 controlOp({
   name: "skills projects",
-  summary: "where the skill is linked (* = every session)",
+  summary: "replace a skill's assignments or change individual ones (* = every session)",
   input: z.object({ id: z.string().min(1).max(256), change: projectChangeSchema }).strict(),
   needs: "store",
   run({ id, change }, { s }) {
@@ -213,11 +221,10 @@ controlOp({
     };
   },
   terminal: {
-    usage: "skills projects <name> [<owner/repo|group:name|*> ...]",
+    usage: "skills projects <name> [<owner/repo|group:name|*> ...] | [--add <project> ...] [--remove <project> ...]",
     parse(args) {
-      const [id, ...projects] = args;
-      if (!id) throw new UserError();
-      return { input: { id, change: { projects } } };
+      const { name, change } = projectWords(args);
+      return { input: { id: name, change } };
     },
     print: ({ projects }, { input }) => [usedIn(`${input.id} is`, projects)],
   },
@@ -314,11 +321,11 @@ controlOp({
     return { projects: changeSkillRepoProjects(s, url, change) };
   },
   terminal: {
-    usage: "skills repo projects <url> <owner/repo|group:name|*> ...",
+    usage: "skills repo projects <url> <owner/repo|group:name|*> ... | [--add <project> ...] [--remove <project> ...]",
     parse(args) {
-      const [url, ...projects] = args;
-      if (!url || !projects.length) throw new UserError();
-      return { input: { url, change: { projects } } };
+      const { name, change } = projectWords(args);
+      if ("projects" in change && !change.projects.length) throw new UserError();
+      return { input: { url: name, change } };
     },
     print: ({ projects }, { input }) => [usedIn(`${repoUrl(input.url)}'s skills are`, projects)],
   },

@@ -13,6 +13,32 @@ afterEach(cleanup);
 
 const STALE = new ConfigurationConflict().message;
 
+test("the headless CLI shows group assignments from either side without printing local command arguments", async () => {
+  const home = tmp();
+  const s = new Store(join(home, "agentgate.db"));
+  s.setLocal("node", "a");
+  s.close();
+  const run = (...args: string[]) => cli(home, closedPort(), ...args);
+  expect((await run("project", "group", "create", "team", "Org/App")).code).toBe(0);
+  expect(
+    (await run("mcp", "add", "books", "--command", "books --private-argument", "--project", "group:team")).code,
+  ).toBe(0);
+  const servers = await run("mcp", "ls");
+  expect(servers.out).not.toContain("--private-argument");
+  expect(servers.out).toContain("Local command");
+  expect(servers.out).toContain("group:team");
+  const projects = await run("project", "ls");
+  expect(projects.out).toMatch(/Org\/App +groups: group:team/);
+  expect(projects.out).toMatch(/group:team +books=books +members: Org\/App/);
+  const change = (...args: string[]) => run("mcp", "projects", "books", ...args);
+  expect((await change("--add", "Org/App")).out).toContain("group:team");
+  const moved = await change("--remove", "group:team", "--add", "Org/Docs");
+  expect(moved.out).toContain("Org/App");
+  expect(moved.out).toContain("Org/Docs");
+  expect(moved.out).not.toContain("group:team");
+  expect((await change("group:team")).out.trim()).toBe("books is used in group:team");
+});
+
 test("project scan lists a folder's repositories and registers their checkouts, from the CLI and the app", async () => {
   const { ctx, op, words } = testDaemon();
   const r = repos("a");
@@ -98,6 +124,18 @@ test("a project save naming a stale revision is refused the same way from the ap
   own.close();
   const inProcess = await cli(home, closedPort(), "project", "set", "owner/repo", "docs=docs", "--if-revision", opened);
   expect([inProcess.code, inProcess.err.trim()]).toEqual([1, STALE]);
+});
+
+test("editing assignments while a peer is still sending the catalog preserves references but cannot add missing ones", async () => {
+  const { s, op } = testDaemon();
+  const id = "org/app";
+  s.put("project", id, { id, mcp: { old: "pending" }, skills: ["first"] });
+  await op("skills new", { id: "second", skillMd: "Second" });
+  await op("mcp add", { name: "docs", command: "docs" });
+  expect((await op("project set", { id, mcp: { docs: "docs" }, skills: ["first", "second"] })).status).toBe(200);
+  expect(s.get("project", id)).toMatchObject({ mcp: { old: "pending", docs: "docs" }, skills: ["first", "second"] });
+  expect((await op("project set", { id, mcp: { more: "pending" } })).status).toBe(400);
+  expect((await op("project set", { id, skills: ["never-installed"] })).status).toBe(400);
 });
 
 test("project set changes only the tool prefixes it names; an empty server or a null removes one", async () => {

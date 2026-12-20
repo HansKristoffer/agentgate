@@ -23,7 +23,8 @@ import {
   usePending,
   useSearch,
 } from "../components/ui.tsx";
-import { AssignProjects, ServerProjectChecks } from "../components/Assignments.tsx";
+import { AssignProjects, chosenProjects, ProjectChecks } from "../components/Assignments.tsx";
+import { projectLabel, projectUsage } from "../project-assignment.ts";
 import type { Perform, ViewProps } from "../types.ts";
 import { control, openExternal, request, signInStarted, signInTo } from "../api.ts";
 import { useDaemon } from "../useDaemon.ts";
@@ -33,11 +34,13 @@ import { ago, field, idPath, confirmDelete } from "./utils.ts";
 const custom = "__custom";
 const SIGN_IN = "Complete the sign-in in your browser. The server connects on its own afterwards.";
 
-export function Servers({ data, connection, perform }: ViewProps) {
+export function Servers(props: ViewProps) {
+  const { data, connection, perform } = props;
   const pending = usePending();
   const [add, setAdd] = useState(false);
   const [preset, setPreset] = useState("");
   const [mode, setMode] = useState("http");
+  const [perSession, setPerSession] = useState(false);
   const [tools, setTools] = useState<ControlOps["mcp test"]["result"]>();
   const [rename, setRename] = useState<ServerSummary>();
   const [name, setName] = useState("");
@@ -61,23 +64,12 @@ export function Servers({ data, connection, perform }: ViewProps) {
     server.gcloud
       ? perform(() => signInTo(connection, "gcloud"), signInStarted("gcloud"), `login:${server.id}`)
       : perform(() => startLogin(server.id), SIGN_IN, `login:${server.id}`);
-  const projectNamesByServer = useMemo(() => {
-    const map = new Map<string, string[]>();
-    for (const p of data.projects) {
-      const label = p.id === "*" ? "Global defaults" : p.id;
-      for (const id of Object.values(p.mcp)) {
-        const list = map.get(id);
-        if (list) {
-          if (!list.includes(label)) list.push(label);
-        } else {
-          map.set(id, [label]);
-        }
-      }
-    }
-    return map;
-  }, [data.projects]);
-  const search = useSearch(data.servers, (s) => `${s.label ?? ""} ${s.id} ${s.endpoint}`);
+  const usage = useMemo(() => projectUsage(data.projects, "mcp"), [data.projects]);
+  const search = useSearch(data.servers, (s) =>
+    [s.label, s.id, s.endpoint, ...(usage.get(s.id)?.search ?? [])].join(" "),
+  );
   const selectedPreset = preset ? presets.find((p) => p.id === preset) : undefined;
+  const worktree = preset ? selectedPreset?.mode === "perSession" : mode === "stdio" && perSession;
   return (
     <>
       <HeaderActions>
@@ -87,6 +79,7 @@ export function Servers({ data, connection, perform }: ViewProps) {
             setName("");
             setPreset("");
             setMode("http");
+            setPerSession(false);
             setAdd(true);
           }}
         >
@@ -95,12 +88,12 @@ export function Servers({ data, connection, perform }: ViewProps) {
         </Button>
       </HeaderActions>
       <Panel>
-        {data.servers.length > 6 && (
+        {(data.servers.length > 6 || search.query) && (
           <div className="item">
             <SearchField
               search={search}
               label="Search servers"
-              placeholder={`Search ${data.servers.length} servers`}
+              placeholder="Search servers, groups or repositories"
               className="field grow"
             />
           </div>
@@ -114,7 +107,9 @@ export function Servers({ data, connection, perform }: ViewProps) {
         )}
         <NoMatches search={search} />
         {search.shown.map((server) => {
-          const used = projectNamesByServer.get(server.id) ?? [];
+          const used = (usage.get(server.id)?.direct ?? []).map((id) =>
+            id === "*" ? "Global defaults" : projectLabel(id),
+          );
           const checked = server.checkedAt ? ` · checked ${ago(server.checkedAt)}` : "";
           const health =
             server.available === undefined
@@ -159,10 +154,16 @@ export function Servers({ data, connection, perform }: ViewProps) {
                   {pending.has(`login:${server.id}`) && <Working>Starting sign-in</Working>}
                 </div>
                 <small>{server.label ? `Tool prefix ${server.id} · ${server.endpoint}` : server.endpoint}</small>
-                <small className={server.refreshError ? "danger" : ""}>
-                  {server.refreshError ?? (used.length ? `Used in ${used.join(", ")}` : "Not used in a project yet")}
+                {server.refreshError && <small className="danger">{server.refreshError}</small>}
+                <small className="clamp-2" title={used.join(", ")}>
+                  {used.length ? `Used in ${used.join(", ")}` : "Not assigned yet"}
                 </small>
               </div>
+              {!used.length && (
+                <Button size="sm" variant="tertiary" onPress={() => setAssign(server.id)}>
+                  Assign
+                </Button>
+              )}
               {server.needsLogin && server.transport === "http" && (
                 <Button size="sm" variant="tertiary" onPress={() => void signIn(server)}>
                   Sign in
@@ -171,7 +172,7 @@ export function Servers({ data, connection, perform }: ViewProps) {
               <RowMenu
                 label={`More for ${server.id}`}
                 items={[
-                  { label: "Choose projects", onAction: () => setAssign(server.id) },
+                  { label: "Choose groups and projects", onAction: () => setAssign(server.id) },
                   {
                     label: "Tools and limits",
                     onAction: () =>
@@ -200,6 +201,7 @@ export function Servers({ data, connection, perform }: ViewProps) {
       {add && (
         <FormModal
           title="Connect an MCP server"
+          size="lg"
           close={() => setAdd(false)}
           button={
             <>
@@ -210,87 +212,104 @@ export function Servers({ data, connection, perform }: ViewProps) {
           submit={(f) =>
             void perform(async () => {
               // The daemon turns the name into the id and tool prefix, and connects to a hosted server right away.
+              const projects = chosenProjects(f);
               const added = await control(connection, "mcp add", {
                 name,
                 target: preset || (mode === "http" ? field(f, "url") : undefined),
                 command: !preset && mode === "stdio" ? field(f, "command") : undefined,
-                perSession: f.get("perSession") === "on",
+                perSession: worktree,
                 headers: field(f, "headers"),
+                ...(projects.length && { projects }),
               });
               setAdd(false);
-              setAssign(added.id);
+              if (!data.daemon.projectAssignments) setAssign(added.id);
               if (added.needsLogin && added.gcloud) {
                 await signInTo(connection, "gcloud");
                 toast(signInStarted("gcloud"));
               } else if (added.needsLogin) {
                 await startLogin(added.id);
                 toast(SIGN_IN);
-              } else toast("Server added. Choose where to use it.");
+              } else toast(projects.length ? "Server added and assigned" : "Server added without assignments");
             })
           }
         >
-          <Choice
-            label="Preset"
-            value={preset || custom}
-            onChange={(key) => {
-              const next = key === custom ? "" : String(key);
-              const prevLabel = selectedPreset?.label;
-              const nextPreset = presets.find((p) => p.id === next);
-              if (!name.trim() || name === prevLabel) setName(nextPreset?.label ?? "");
-              setPreset(next);
-            }}
-            options={[{ id: custom, label: "Custom server" }, ...presets]}
-          />
-          <Field
-            label="Name"
-            isRequired
-            value={name}
-            onChange={setName}
-            placeholder="e.g. PostHog Work"
-            description={
-              slugify(name)
-                ? `Agents see its tools as ${slugify(name)}__…`
-                : "Any name. Agents see a short tool prefix made from it."
-            }
-          />
-          {preset ? (
-            <p className="note">{selectedPreset?.note ?? selectedPreset?.url ?? "Runs a local MCP command."}</p>
-          ) : (
-            <>
+          <div className="assignment-setup">
+            <div>
               <Choice
-                label="Connection type"
-                value={mode}
-                onChange={(key) => setMode(String(key))}
-                options={[
-                  { id: "http", label: "HTTP server" },
-                  { id: "stdio", label: "Local command" },
-                ]}
+                label="Preset"
+                value={preset || custom}
+                onChange={(key) => {
+                  const next = key === custom ? "" : String(key);
+                  const prevLabel = selectedPreset?.label;
+                  const nextPreset = presets.find((p) => p.id === next);
+                  if (!name.trim() || name === prevLabel) setName(nextPreset?.label ?? "");
+                  setPreset(next);
+                }}
+                options={[{ id: custom, label: "Custom server" }, ...presets]}
               />
-              {mode === "http" ? (
-                <Field label="Server URL" name="url" type="url" isRequired placeholder="https://example.com/mcp" />
+              <Field
+                label="Name"
+                isRequired
+                value={name}
+                onChange={setName}
+                placeholder="e.g. PostHog Work"
+                description={
+                  slugify(name)
+                    ? `Agents see its tools as ${slugify(name)}__…`
+                    : "Any name. Agents see a short tool prefix made from it."
+                }
+              />
+              {preset ? (
+                <p className="note">{selectedPreset?.note ?? selectedPreset?.url ?? "Runs a local MCP command."}</p>
               ) : (
                 <>
-                  <Field
-                    label="Command"
-                    name="command"
-                    isRequired
-                    placeholder="npx -y @modelcontextprotocol/server-filesystem"
+                  <Choice
+                    label="Connection type"
+                    value={mode}
+                    onChange={(key) => setMode(String(key))}
+                    options={[
+                      { id: "http", label: "HTTP server" },
+                      { id: "stdio", label: "Local command" },
+                    ]}
                   />
-                  <Check name="perSession">Start separately in each session's worktree</Check>
+                  {mode === "http" ? (
+                    <Field label="Server URL" name="url" type="url" isRequired placeholder="https://example.com/mcp" />
+                  ) : (
+                    <>
+                      <Field
+                        label="Command"
+                        name="command"
+                        isRequired
+                        placeholder="npx -y @modelcontextprotocol/server-filesystem"
+                      />
+                      <Check isSelected={perSession} onChange={setPerSession}>
+                        Start separately in each session's worktree
+                      </Check>
+                    </>
+                  )}
                 </>
               )}
-            </>
-          )}
-          {(preset ? !!selectedPreset?.url : mode === "http") && (
-            <Disclosure summary="Extra headers" detail="Optional HTTP headers sent with every request">
-              <Field
-                multiline
-                label="Headers"
-                name="headers"
-                placeholder={"Authorization: Bearer …\nx-project-id: …"}
+              {(preset ? !!selectedPreset?.url : mode === "http") && (
+                <Disclosure summary="Extra headers" detail="Optional HTTP headers sent with every request">
+                  <Field
+                    multiline
+                    label="Headers"
+                    name="headers"
+                    placeholder={"Authorization: Bearer …\nx-project-id: …"}
+                  />
+                </Disclosure>
+              )}
+            </div>
+            {data.daemon.projectAssignments ? (
+              <ProjectChecks
+                {...props}
+                selected={[]}
+                server={{ id: slugify(name), mode: worktree ? "perSession" : "shared" }}
               />
-            </Disclosure>
-          )}
+            ) : (
+              <p className="note">On this daemon version, choose projects after connecting.</p>
+            )}
+          </div>
         </FormModal>
       )}
       {tools && (
@@ -298,17 +317,13 @@ export function Servers({ data, connection, perform }: ViewProps) {
       )}
       {assigning && (
         <AssignProjects
+          {...props}
+          server={assigning}
+          selected={usage.get(assigning.id)?.direct ?? []}
           title={`Where ${assigning.label ?? assigning.id} is used`}
           close={() => setAssign(undefined)}
-          save={(change) =>
-            void perform(async () => {
-              await control(connection, "mcp projects", { id: assigning.id, ...change });
-              setAssign(undefined);
-            }, "Saved. Running sessions pick up the change.")
-          }
-        >
-          <ServerProjectChecks data={data} server={assigning} />
-        </AssignProjects>
+          save={(change) => control(connection, "mcp projects", { id: assigning.id, ...change })}
+        />
       )}
       {rename && (
         <FormModal

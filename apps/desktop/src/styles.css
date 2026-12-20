@@ -683,6 +683,51 @@ select.factory-select:not(.factory-select-wrap > select) {
 .checklist .item {
   min-height: 40px;
 }
+.assignments legend {
+  width: 100%;
+}
+.assignments > .field {
+  margin-bottom: 8px;
+}
+.assignments .rows {
+  max-height: min(32vh, 280px);
+}
+.assignments .item {
+  width: 100%;
+  padding-block: 8px;
+}
+.assignment-heading {
+  padding: 6px 14px;
+  background: var(--default);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+}
+.assignments .group-foot {
+  margin-top: 6px;
+}
+/* Keep the submit button in view while the assignments scroll, even at the default window height. */
+@media (min-width: 720px) {
+  .dialog:has(.assignment-setup > .assignments) {
+    max-width: 52rem;
+  }
+  .assignment-setup:has(> .assignments) {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 24px;
+  }
+  .assignment-setup .assignments .rows {
+    max-height: min(36vh, 300px);
+  }
+}
+@media (max-height: 640px) {
+  .modal__container:has(.assignment-setup, .group-form) {
+    padding-block: 12px;
+  }
+  .assignment-setup .skill-md textarea {
+    min-height: 180px;
+  }
+}
 /* The project form's list of servers or skills: one scrolling group, under its tabs. */
 .picker {
   max-height: 320px;
@@ -695,6 +740,9 @@ select.factory-select:not(.factory-select-wrap > select) {
 }
 .project-form > .rows {
   margin-bottom: 14px;
+}
+.group-form .picker {
+  max-height: clamp(140px, 100vh - 412px, 320px);
 }
 .project-form .tabs__tab {
   gap: 6px;

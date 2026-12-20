@@ -78,7 +78,10 @@ test("a virtual project answers stateless JSON requests with its servers and ski
       { path: "template.md", data: Buffer.from("# Template").toString("base64") },
     ],
   });
-  saveProject(s, "@grok", { mcp: { linear: "linear", fs: "fs" }, skills: ["release-notes"] });
+  const project = { id: "@grok", mcp: { linear: "linear", fs: "fs" }, skills: ["release-notes"] };
+  expect(() => saveProject(s, project.id, project)).toThrow("worktree");
+  // An older machine could save this mapping. Even then a public endpoint must ignore it.
+  s.put("project", project.id, { ...project, inheritDefaults: false });
   const gateway = new Gateway(s);
   cleanup.push(() => gateway.close());
   const call = async (body: string) => {
