@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.57.0](https://github.com/HansKristoffer/agentgate/compare/v0.56.4...v0.57.0) (2026-12-20)
+
+
+### Features
+
+* **projects:** choose groups when connecting MCP servers and adding skills ([#259](https://github.com/HansKristoffer/agentgate/issues/259)) ([6dbb60a](https://github.com/HansKristoffer/agentgate/commit/6dbb60a9ec75e924f1b1329f5d987c560da42170))
+
 ## [0.56.4](https://github.com/HansKristoffer/agentgate/compare/v0.56.3...v0.56.4) (2026-12-18)
 
 
