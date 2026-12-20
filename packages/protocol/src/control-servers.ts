@@ -15,7 +15,14 @@ export interface ServerTuning {
 /** The MCP servers family's control operations the app calls, by name (see control.ts). */
 export interface ServerOps {
   "mcp add": {
-    input: { name: string; target?: string; command?: string; perSession?: boolean; headers?: string };
+    input: {
+      name: string;
+      target?: string;
+      command?: string;
+      perSession?: boolean;
+      headers?: string;
+      projects?: string[];
+    };
     /** `gcloud`: it signs in with the shared gcloud login, not its own MCP login. */
     result: { id: string; needsLogin: boolean; gcloud?: boolean };
   };

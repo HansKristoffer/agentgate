@@ -15,7 +15,9 @@ import {
 } from "../src/mcp/gateway.ts";
 import { fromPreset, newInstance, preset } from "../src/mcp/templates.ts";
 import { Store, type McpInstance } from "../src/store.ts";
+import { peers, pullPeer } from "../src/sync.ts";
 import { cleanup, closedPort, onCleanup, shimClient, testDaemon } from "./fixtures/daemon.ts";
+import { addPeer } from "./fixtures/store.ts";
 import { removeTmp, tmp } from "./fixtures/tmp.ts";
 import { until } from "./fixtures/until.ts";
 
@@ -140,6 +142,27 @@ function upstream(methods: string[] = []) {
   servers.push(server);
   return `http://127.0.0.1:${server.port}/mcp`;
 }
+
+test("a hosted server connects only after its assignments succeed and serves group sessions on a peer", async () => {
+  const { s, op, serve } = testDaemon();
+  const methods: string[] = [];
+  const input = { name: "Team Docs", target: upstream(methods), projects: ["group:team"] };
+  expect((await op("mcp add", input)).status).toBe(400);
+  expect(methods).toEqual([]);
+  await op("project set", { id: "group:team", members: ["org/app"] });
+  expect((await op("mcp add", input, "tailnet")).body).toMatchObject({ id: "team-docs", needsLogin: false });
+  expect(methods).toContain("tools/list");
+  expect(s.get("project", "org/app")?.mcp).toEqual({});
+  const peer = testDaemon({ node: "remote" });
+  addPeer(peer.s, s.nodeId, serve().url);
+  addPeer(s, peer.s.nodeId, peer.serve().url);
+  await pullPeer(peer.s, peers(peer.s)[0]!);
+  const { client } = await shimClient(peer.serve().url, { AGENTGATE_PROJECT: "org/app" }, {}, tmp());
+  expect((await client.listTools()).tools.map((t) => t.name)).toContain("team-docs__echo");
+  expect((await peer.words("project", "set", "org/app", "--leave", "team")).body.code).toBe(0);
+  await pullPeer(s, peers(s)[0]!);
+  expect(aliasesFor(s, "org/app")).toEqual({});
+});
 
 /** A served daemon whose project o/r maps the upstream as `up`, and MCP sessions through shims for it. */
 async function setup(instance: Partial<McpInstance> = {}, methods: string[] = []) {

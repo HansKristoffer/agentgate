@@ -91,6 +91,7 @@ export function system(ctx: Ctx) {
       daemon: {
         version: packageInfo.version,
         build: process.env.AGENTGATE_BUILD ?? "development",
+        projectAssignments: true,
         providers: providerCapabilities(),
         lag: lag(),
       },

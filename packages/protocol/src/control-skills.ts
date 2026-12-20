@@ -5,7 +5,7 @@ export interface SkillOps {
   /** Fetches a source and holds what it found for ten minutes under `token`, for `skills add` to install. */
   "skills preview": { input: { source: string; skill?: string }; result: SkillPreviewResponse };
   "skills add": { input: { token: string; ids: string[]; projects?: string[] }; result: { installed: string[] } };
-  "skills new": { input: { id: string; skillMd: string }; result: null };
+  "skills new": { input: { id: string; skillMd: string; projects?: string[] }; result: null };
   /** `revision` is the one the editor opened; a newer one refuses the save. */
   "skills edit": { input: { id: string; skillMd: string; revision?: string }; result: null };
   "skills rm": { input: { id: string }; result: null };

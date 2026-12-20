@@ -14,6 +14,8 @@ export interface ProjectOps {
       mcp?: Record<string, string | null>;
       skills?: string[];
       members?: string[];
+      /** Only memberships the repository joined or left. Each group's other members are kept. */
+      groups?: { add: string[]; remove: string[] };
       inheritDefaults?: boolean;
       revision?: string;
     };

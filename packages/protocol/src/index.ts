@@ -28,6 +28,8 @@ export * from "./handoff.ts";
 export * from "./health.ts";
 
 export const API_VERSION = 6;
+/** Earlier machines skip group records and catch up after upgrading. */
+export const PROJECT_GROUP_PROTOCOL = 19;
 export const accountSchema = z.object({
   id: z.string(),
   provider: providerSchema,
@@ -340,6 +342,7 @@ export interface Preset {
   url?: string;
   command?: string;
   args?: string[];
+  mode?: ServerSummary["mode"];
   note?: string;
   /** A heading the app lists the preset under, e.g. a vendor with several servers. */
   group?: string;
@@ -534,6 +537,8 @@ export const statusSchema = z.object({
   daemon: z.object({
     version: z.string(),
     build: z.string(),
+    /** Accepts projects while creating a server or skill, and groups while saving a repository. */
+    projectAssignments: z.boolean().optional(),
     providers: z.object({ claude: capabilitiesSchema, codex: capabilitiesSchema, cursor: capabilitiesSchema }),
     /** How late the daemon's event loop ran over the last minute (lag.ts). Absent when no probe runs. */
     lag: z.object({ worstMs: z.number(), p99Ms: z.number() }).optional(),

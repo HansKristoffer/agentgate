@@ -3,7 +3,7 @@ import { realpathSync } from "node:fs";
 import { relative as relativePath, resolve } from "node:path";
 import { FILES_ROOT, checkoutProject, fileContent, listFiles } from "../checkout-files.ts";
 import { revision } from "../configuration.ts";
-import { isProjectGroup, isRepository, projectSkills } from "@agentgate/protocol";
+import { groupsFor, isProjectGroup, isRepository, projectSkills } from "@agentgate/protocol";
 import { aliasesFor } from "../mcp/gateway.ts";
 import { endpointUrl, showRemote } from "../remote.ts";
 import { canonicalProject, projectGroups, store, type Store } from "../store.ts";
@@ -16,16 +16,17 @@ export const commands = [
     help: [["project ls | show <owner/repo|group:name>", "projects, and everything one is configured with"]],
     async run() {
       const s = initialized(store());
-      for (const p of s.list("project")) {
+      const projects = s.list("project");
+      const groups = projects.filter((p) => isProjectGroup(p.id));
+      for (const p of projects) {
         const aliases = Object.entries(p.mcp)
           .map(([a, i]) => `${a}=${i}`)
           .join(" ");
         const skills = p.skills.length ? `  skills: ${p.skills.join(",")}` : "";
-        const detail = isProjectGroup(p.id)
-          ? `  members: ${p.members?.join(",") || "none"}`
-          : p.id !== "*" && !p.inheritDefaults
-            ? "  (no * defaults)"
-            : "";
+        const from = groupsFor(groups, p.id);
+        let detail = isProjectGroup(p.id) ? `  members: ${p.members?.join(",") || "none"}` : "";
+        if (from.length) detail += `  groups: ${from.map((g) => g.id).join(",")}`;
+        if (isRepository(p.id) && !p.inheritDefaults) detail += "  (no global MCP servers)";
         console.log(`${p.id.padEnd(32)} ${aliases}${skills}${detail}`);
       }
     },
@@ -35,7 +36,8 @@ export const commands = [
     help: [],
     async run(rest) {
       const s = initialized(store());
-      for (const line of showProject(s, rest[0] ?? die("project show <owner/repo>"))) console.log(line);
+      for (const line of showProject(s, rest[0] ?? die("project show <owner/repo|group:name|*|@name>")))
+        console.log(line);
     },
   }),
   cliCommand({
@@ -108,7 +110,7 @@ export function showProject(s: Store, project: string): string[] {
   const groups = projectGroups(s, id);
   if (p && isProjectGroup(id)) lines.push(`members          ${p.members?.join(", ") || "none"}`);
   if (groups.length) lines.push(`groups           ${groups.map((g) => g.id).join(", ")}`);
-  if (p && isRepository(id)) lines.push(`defaults         ${p.inheritDefaults ? "on" : "off"} (* servers and skills)`);
+  if (p && isRepository(id)) lines.push(`defaults         ${p.inheritDefaults ? "on" : "off"} (global MCP servers)`);
   for (const [alias, inst] of Object.entries(aliasesFor(s, id)))
     lines.push(`${alias.padEnd(16)} → ${inst}${s.get("mcp", inst) ? "" : "  (missing)"}`);
   const login = s.get("login", "infisical");
@@ -120,7 +122,8 @@ export function showProject(s: Store, project: string): string[] {
   if (files.length) lines.push("files:", ...files.map((f) => `  ${f.path.padEnd(38)} ${f.updatedAt}`));
   const skills = projectSkills(p, groups);
   if (skills.length) lines.push(`skills           ${skills.join(", ")}`);
-  if (p?.skillRepos.length) lines.push(`skill repos      ${p.skillRepos.join(", ")}`);
+  const reposInUse = new Set([...(p?.skillRepos ?? []), ...groups.flatMap((g) => g.skillRepos)]);
+  if (reposInUse.size) lines.push(`skill repos      ${[...reposInUse].join(", ")}`);
   // What `project set --if-revision` names to refuse a change made since.
   if (p) lines.push(`revision ${revision(s, "project", id)}`);
   return lines;

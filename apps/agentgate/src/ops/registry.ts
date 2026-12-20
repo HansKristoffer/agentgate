@@ -1,4 +1,5 @@
 import type { ControlOps } from "@agentgate/protocol/control";
+import type { ProjectChange } from "@agentgate/protocol";
 import { parseArgs, type ParseArgsOptionsConfig } from "node:util";
 import { z } from "zod";
 import type { Ctx } from "../daemon.ts";
@@ -111,6 +112,22 @@ export function parseWords<const O extends ParseArgsOptionsConfig>(args: string[
   } catch (e) {
     throw new UserError(e instanceof Error ? e.message : "");
   }
+}
+
+/** The three `projects` commands accept either the full list or just the changes, like the app. */
+export function projectWords(args: string[]): { name: string; change: ProjectChange } {
+  const { positionals, values } = parseWords(args, {
+    add: { type: "string", multiple: true },
+    remove: { type: "string", multiple: true },
+  });
+  const [name, ...projects] = positionals;
+  if (!name) throw new UserError();
+  if (!values.add && !values.remove) return { name, change: { projects } };
+  if (projects.length) throw new UserError("Use --add and --remove without a replacement project list");
+  const { add = [], remove = [] } = values;
+  const added = new Set(add.map((p) => p.toLowerCase()));
+  if (remove.some((p) => added.has(p.toLowerCase()))) throw new UserError("Cannot add and remove the same project");
+  return { name, change: { add, remove } };
 }
 
 /** The word `on` or `off`; any other prints the usage. */

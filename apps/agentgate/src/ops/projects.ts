@@ -4,6 +4,7 @@ import {
   definitionSize,
   groupMembersSchema,
   isProjectGroup,
+  isRepository,
   projectGroupIdSchema,
   LARGE_TOOL_DEFINITION,
   projectIdSchema,
@@ -33,7 +34,7 @@ import { scanRepos } from "../git.ts";
 import { deleteProject, disableRemote, enableRemote, regenerate, rotateSecret } from "../remote.ts";
 import { runProcess } from "../runtime.ts";
 import { canonicalProject, projectDeleted, projectGroups, type Store } from "../store.ts";
-import { asUserError, controlOp, onOff, plainOr, UserError } from "./registry.ts";
+import { asUserError, controlOp, onOff, parseWords, plainOr, UserError } from "./registry.ts";
 import { toolList } from "./servers.ts";
 import { expandHome } from "../files.ts";
 
@@ -87,20 +88,24 @@ type GroupAction = "create" | "add" | "remove";
 
 /** Only explicit additions can create repositories. A group can reach us before its members over sync. */
 function groupMembers(s: Store, before: readonly string[], members: string[], action?: GroupAction) {
-  const result = new Map<string, string>();
-  if (action === "add" || action === "remove") {
-    for (const id of before) result.set(id.toLowerCase(), id);
-  }
+  const previous = new Map(before.map((id) => [id.toLowerCase(), id]));
+  const result = new Map(action === "add" || action === "remove" ? previous : []);
   if (action === "remove") {
     for (const id of members) result.delete(id.toLowerCase());
     return [...result.values()];
   }
-  const known = new Map(s.list("project").map((p) => [p.id.toLowerCase(), p.id]));
+  let known: Map<string, string> | undefined;
   for (const repo of members) {
     const key = repo.toLowerCase();
-    const id = known.get(key) ?? result.get(key) ?? repo;
-    if (!known.has(key)) {
-      if (!action && (projectDeleted(s, repo) || before.includes(repo))) {
+    // The repository editor has already saved the canonical id. Only look up alternate spellings when needed.
+    if (s.has("project", repo)) {
+      result.set(key, repo);
+      continue;
+    }
+    known ??= new Map(s.list("project").map((p) => [p.id.toLowerCase(), p.id]));
+    const id = known.get(key) ?? previous.get(key) ?? repo;
+    if (!known.has(key) && (action || !previous.has(key))) {
+      if (!action && projectDeleted(s, repo)) {
         throw new UserError(`${repo} is no longer available. Refresh the project list and try again.`);
       }
       s.put("project", id, { id });
@@ -114,8 +119,10 @@ function groupMembers(s: Store, before: readonly string[], members: string[], ac
 /** Changes a project, creating it when new. `mcp` names only the tool prefixes to change; null removes one. */
 function setProject(s: Store, input: ControlOps["project set"]["input"], action?: GroupAction) {
   return s.transaction(() => {
-    const { mcp, revision: expected, ...fields } = input;
+    const { mcp, groups, revision: expected, ...fields } = input;
+    if (groups && !isRepository(fields.id)) throw new UserError("Only repositories can join a project group");
     const current = s.get("project", canonicalProject(s, fields.id));
+    if (!current && groups?.remove.length) throw new UserError(`No repository ${fields.id}`);
     if (fields.members) {
       if (!isProjectGroup(fields.id)) throw new UserError("Only project groups can have members");
       if (action === "add" || action === "remove") {
@@ -129,17 +136,37 @@ function setProject(s: Store, input: ControlOps["project set"]["input"], action?
         Object.entries({ ...current?.mcp, ...mcp }).filter((e): e is [string, string] => typeof e[1] === "string"),
       );
     const saved = saveProject(s, fields.id, { ...fields, ...(merged && { mcp: merged }) }, expected);
+    if (groups) {
+      // Membership lives on the group. Apply only the changes the repository editor made to its latest members.
+      const leaving = new Set(groups.remove);
+      for (const id of new Set([...groups.add, ...groups.remove])) {
+        const remove = leaving.has(id);
+        if (remove && groups.add.includes(id)) throw new UserError(`Cannot both join and leave ${id}`);
+        const group = s.get("project", id);
+        if (!group) {
+          if (remove) continue;
+          throw new UserError(`No project group ${id}`);
+        }
+        const members = groupMembers(s, group.members ?? [], [saved.id], remove ? "remove" : "add");
+        saveProject(s, id, { members });
+      }
+    }
     return { id: saved.id, revision: revision(s, "project", saved.id) };
   });
 }
 
 controlOp({
   name: "project set",
-  summary: "map tool prefixes to servers (prefix= removes one); --if-revision <r> refuses if changed since show",
+  summary:
+    "map tool prefixes (prefix= removes one) or join and leave groups. --if-revision <r> checks for changes since show",
   input: z
     .object({
       id: assignmentIdSchema,
       members: groupMembersSchema.optional(),
+      groups: z
+        .object({ add: z.array(projectGroupIdSchema).max(5000), remove: z.array(projectGroupIdSchema).max(5000) })
+        .strict()
+        .optional(),
       mcp: z.record(z.string().max(200), z.string().max(200).nullable()).optional(),
       // Optional, so a caller that does not know skills cannot clear them.
       skills: z.array(skillIdSchema).max(5000).optional(),
@@ -154,18 +181,27 @@ controlOp({
     return saved;
   },
   terminal: {
-    usage: "project set <project> <prefix>=<server> ...",
+    usage: "project set <project> [<prefix>=<server> ...] [--join <group> ...] [--leave <group> ...]",
     parse(args) {
-      const { value: revision, rest } = option(args, "if-revision");
-      const [project, ...pairs] = rest;
-      if (!project || !pairs.length) throw new UserError();
+      const { values, positionals } = parseWords(args, {
+        "if-revision": { type: "string" },
+        join: { type: "string", multiple: true },
+        leave: { type: "string", multiple: true },
+      });
+      const [project, ...pairs] = positionals;
+      if (!project || (!pairs.length && !values.join && !values.leave)) throw new UserError();
       const mcp: Record<string, string | null> = {};
       for (const pair of pairs) {
         const [alias, server, ...extra] = pair.split("=");
         if (!alias || server === undefined || extra.length) throw new UserError(`Not a prefix=server pair: ${pair}`);
         mcp[alias] = server || null;
       }
-      return { input: { id: project, mcp, ...(revision && { revision }) } };
+      const group = (name: string) => (isProjectGroup(name) ? name : `group:${name}`);
+      const groups =
+        values.join || values.leave
+          ? { add: (values.join ?? []).map(group), remove: (values.leave ?? []).map(group) }
+          : undefined;
+      return { input: { id: project, mcp: pairs.length ? mcp : undefined, groups, revision: values["if-revision"] } };
     },
     print: (saved) => [`${saved.id} saved (revision ${saved.revision})`],
   },

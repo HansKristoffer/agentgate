@@ -62,9 +62,9 @@ export const commands = [
         return;
       }
       if (!sub || sub === "ls") {
+        const projects = s.list("project");
         for (const skill of sk.skillSummaries(s)) {
-          const projectIds = s
-            .list("project")
+          const projectIds = projects
             .filter((project) => project.skills.includes(skill.id))
             .map((project) => project.id);
           const source = skill.source ?? "(hand-written)";

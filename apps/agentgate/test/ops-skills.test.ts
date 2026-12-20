@@ -74,6 +74,22 @@ test("an install uses the reviewed preview, and an expired one is never fetched 
   expect((await op("skills add", { token: other.token, ids: ["x"] })).status).toBe(409);
 });
 
+test("skills new accepts repeated --project choices in the CLI and still allows an unassigned skill", async () => {
+  const { s, serve, words } = daemon();
+  const file = join(tmp(), "SKILL.md");
+  await Bun.write(file, "Check the release.");
+  await words("project", "group", "create", "team");
+  const run = (id: string, ...args: string[]) => cli(tmp(), serve().port, "skills", "new", id, "--file", file, ...args);
+  const added = await run("release", "--project", "group:team", "--project", "org/android");
+  expect(added.code).toBe(0);
+  expect(added.out).toContain("group:team");
+  expect(added.out).not.toContain("agentgate skills projects");
+  const edit = await cli(tmp(), serve().port, "skills", "edit", "release", "--file", file);
+  expect(edit.out.trim()).toBe("saved release");
+  expect((await run("later")).out).toContain("agentgate skills projects later");
+  for (const id of ["group:team", "org/android"]) expect(s.get("project", id)?.skills).toEqual(["release"]);
+});
+
 test("an edit opened before a newer save is refused, and a new skill cannot replace one", async () => {
   const { s, op } = daemon();
   expect((await op("skills new", { id: "x", skillMd: "first" })).status).toBe(200);
@@ -103,4 +119,16 @@ test("the app moves a repository's skills by what it changed, and only disconnec
 
   expect((await op("skills repo rm", { url: REPO })).status).toBe(200);
   expect(skillRepoSummaries(s)).toEqual([]);
+});
+
+test("the CLI can share a synced skill repository with a group and keep its existing projects", async () => {
+  const { s, words } = daemon();
+  setSkillRepoProjects(s, REPO, ["owner/app"]);
+  await words("project", "group", "create", "team");
+  const change = (...args: string[]) => words("skills", "repo", "projects", REPO, ...args);
+  expect((await change("--add", "group:team")).body.code).toBe(0);
+  expect(skillRepoSummaries(s)[0]?.projects).toEqual(["group:team", "owner/app"]);
+  expect((await change("--remove", "owner/app")).body.code).toBe(0);
+  expect((await change("--remove", "group:team")).status).toBe(400);
+  expect(skillRepoSummaries(s)[0]?.projects).toEqual(["group:team"]);
 });

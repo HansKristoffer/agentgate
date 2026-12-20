@@ -1,7 +1,6 @@
 import {
   assignmentIdSchema,
   definitionSize,
-  isVirtual,
   LARGE_TOOL_DEFINITION,
   projectChangeSchema,
   slugify,
@@ -26,7 +25,7 @@ import {
   type Store,
   type Stored,
 } from "../store.ts";
-import { asUserError, controlOp, parseWords, plainMessage, UserError } from "./registry.ts";
+import { asUserError, controlOp, parseWords, plainMessage, projectWords, UserError } from "./registry.ts";
 
 /** The MCP servers family's control operations. None is loopback-only: a remote node's servers are managed from the
  * app as its own are. */
@@ -165,7 +164,7 @@ export function deleteInstance(s: Store, id: string) {
  * already has it keeps its tool prefix; a new mapping uses the server's id. */
 export function changeServerProjects(s: Store, id: string, change: ProjectChange) {
   s.transaction(() => {
-    const inst = server(s, id);
+    server(s, id);
     const mapped = s.list("project").filter((p) => Object.values(p.mcp).includes(id));
     const remove = new Set("remove" in change ? change.remove.map((p) => canonicalProject(s, p)) : []);
     const projects =
@@ -180,10 +179,7 @@ export function changeServerProjects(s: Store, id: string, change: ProjectChange
     for (const target of targets) {
       const p = s.get("project", target);
       if (p && Object.values(p.mcp).includes(id)) continue;
-      if (isVirtual(target) && inst.mode === "perSession") {
-        throw new Error(`${id} starts in each session's worktree, which ${target} does not have`);
-      }
-      const taken = p?.mcp[id];
+      const taken = p && Object.hasOwn(p.mcp, id) && p.mcp[id];
       if (taken) throw new Error(`${target} already uses the tool prefix ${id} for ${taken}`);
       saveProject(s, target, { mcp: { ...p?.mcp, [id]: id } });
     }
@@ -276,6 +272,7 @@ controlOp({
         .max(16 * 1024)
         .optional(),
       perSession: z.boolean().optional(),
+      projects: z.array(assignmentIdSchema).max(5000).optional(),
       headers: z
         .string()
         .max(16 * 1024)
@@ -286,7 +283,12 @@ controlOp({
   async run(input, { s }) {
     if (!input.target && !input.command) throw new UserError("Give a URL, a preset or a command");
     const inst = asUserError(
-      () => createInstance(s, input),
+      () =>
+        s.transaction(() => {
+          const created = createInstance(s, input);
+          if (input.projects?.length) changeServerProjects(s, created.id, { add: input.projects, remove: [] });
+          return created;
+        }),
       // A TypeError from `URL` or `Headers` can quote a URL with its credentials.
       (e) => plainMessage(e) ?? (e instanceof TypeError ? "Check the server's URL and headers" : undefined),
     );
@@ -295,12 +297,14 @@ controlOp({
     return { id: inst.id, needsLogin: login, gcloud: usesGcloud(inst) || undefined };
   },
   terminal: {
-    usage: 'mcp add <name> <url|preset> [--header "Name: value" ...] | --command "npx …" [--per-session]',
+    usage:
+      'mcp add <name> (<url|preset> [--header "Name: value" ...] | --command "npx …" [--per-session]) [--project <owner/repo|group:name|*> ...]',
     parse(args) {
       const { values, positionals } = parseWords(args, {
         header: { type: "string", multiple: true },
         command: { type: "string" },
         "per-session": { type: "boolean" },
+        project: { type: "string", multiple: true },
       });
       const [name, target, ...extra] = positionals;
       if (!name || extra.length || (!target && !values.command)) throw new UserError();
@@ -310,15 +314,18 @@ controlOp({
           target,
           command: values.command,
           perSession: values["per-session"],
+          projects: values.project,
           headers: values.header?.join("\n"),
         },
       };
     },
-    print({ id, needsLogin, gcloud }) {
+    print({ id, needsLogin, gcloud }, { input }) {
       return [
         `added ${id}`,
         ...(needsLogin ? [`${id} needs a login: ${gcloud ? GCLOUD_SIGN_IN : `agentgate mcp login ${id}`}`] : []),
-        `use it with: agentgate mcp projects ${id} <owner/repo|group:name|*>`,
+        input.projects?.length
+          ? `used in ${input.projects.join(", ")}`
+          : `use it with: agentgate mcp projects ${id} <owner/repo|group:name|*>`,
       ];
     },
   },
@@ -387,7 +394,7 @@ controlOp({
 
 controlOp({
   name: "mcp projects",
-  summary: "the projects that use a server (* is Global defaults)",
+  summary: "replace a server's assignments or change individual ones (* is Global defaults)",
   input: z.union([
     projectChangeSchema.options[0].extend({ id: serverId }),
     projectChangeSchema.options[1].extend({ id: serverId }),
@@ -398,11 +405,10 @@ controlOp({
     return { projects: s.list("project").flatMap((p) => (Object.values(p.mcp).includes(name) ? [p.id] : [])) };
   },
   terminal: {
-    usage: "mcp projects <name> [<owner/repo|group:name|*> ...]",
+    usage: "mcp projects <name> [<owner/repo|group:name|*> ...] | [--add <project> ...] [--remove <project> ...]",
     parse(args) {
-      const [name, ...projects] = parseWords(args, {}).positionals;
-      if (!name) throw new UserError();
-      return { input: { id: name, projects } };
+      const { name, change } = projectWords(args);
+      return { input: { id: name, ...change } };
     },
     print: ({ projects }, { input }) => [
       projects.length ? `${input.id} is used in ${projects.join(", ")}` : `${input.id} is in no project`,

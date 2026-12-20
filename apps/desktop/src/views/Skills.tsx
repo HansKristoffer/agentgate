@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { truncate, typedSwitch } from "hanzio";
 import { ArrowRight, FileText, FolderGit2, Plus, Sparkles } from "lucide-react";
-import { slugify, type SkillPreview, type SkillSearchResult } from "@agentgate/protocol";
+import { slugify, type SkillPreviewResponse, type SkillSearchResult } from "@agentgate/protocol";
 import { Button, Input, TextField, toast } from "@heroui/react";
 import {
   Badge,
@@ -22,7 +22,8 @@ import {
   usePending,
   useSearch,
 } from "../components/ui.tsx";
-import { AssignProjects, ProjectChecks } from "../components/Assignments.tsx";
+import { AssignProjects, chosenProjects, ProjectChecks } from "../components/Assignments.tsx";
+import { projectLabel, projectUsage, toggleChoice } from "../project-assignment.ts";
 import type { ViewProps } from "../types.ts";
 import { control, request } from "../api.ts";
 import { ago, askFirst, field, idPath, confirmDelete } from "./utils.ts";
@@ -35,14 +36,13 @@ description: What this skill does, and when the agent should use it.
 Instructions for the agent.
 `;
 const size = (bytes: number) => (bytes < 1024 ? `${bytes} B` : `${Math.round(bytes / 1024)} KB`);
-const places = (ids: string[]) =>
-  ids.includes("*") ? "Every session" : ids.length ? ids.join(", ") : "Not linked to any project yet";
+const places = (ids: string[]) => ids.map((id) => (id === "*" ? "Every session" : projectLabel(id)));
 /** The projects a skill is linked into, as tags; Global defaults puts it in every session. */
 function Where({ ids }: { ids: string[] }) {
-  if (!ids.length) return <small>Not linked to any project yet</small>;
+  if (!ids.length) return <small>Not assigned yet</small>;
   return (
     <div className="uses">
-      <Tags icon={FolderGit2} title="Projects" tags={ids.includes("*") ? ["Every session"] : ids} />
+      <Tags icon={FolderGit2} title="Groups and projects" tags={places(ids)} />
     </div>
   );
 }
@@ -59,16 +59,12 @@ const sourceMeta = (source: string | undefined, bytes: number) => {
   return `${repoName(source).replace(/\.git$/, "")} · ${sz}`;
 };
 
-export function Skills({ data, connection, perform }: ViewProps) {
+export function Skills(props: ViewProps) {
+  const { data, connection, perform } = props;
   const pending = usePending();
   const [add, setAdd] = useState<"browse" | "source" | "repo" | "write">();
   const [results, setResults] = useState<SkillSearchResult[]>();
-  const [preview, setPreview] = useState<{
-    source: string;
-    skill?: string;
-    token: string;
-    skills: SkillPreview[];
-  }>();
+  const [preview, setPreview] = useState<SkillPreviewResponse & { source: string; selected: Set<string> }>();
   const [editor, setEditor] = useState<Editor>();
   const [instructions, setInstructions] = useState<{ text: string; revision?: string }>();
   const defaults = data.projects.find((p) => p.id === "*");
@@ -78,24 +74,17 @@ export function Skills({ data, connection, perform }: ViewProps) {
   const [assign, setAssign] = useState<string>();
   const [repoAssign, setRepoAssign] = useState<string>();
   const assignedRepo = data.skillRepos.find((r) => r.url === repoAssign);
-  const search = useSearch(data.skills, (k) => `${k.id} ${k.description}`);
-  const usedByMap = useMemo(() => {
-    const map = new Map<string, string[]>();
-    for (const p of data.projects) {
-      for (const id of p.skills) {
-        const list = map.get(id);
-        if (list) list.push(p.id);
-        else map.set(id, [p.id]);
-      }
-    }
-    return map;
-  }, [data.projects]);
+  const usage = useMemo(() => projectUsage(data.projects, "skills"), [data.projects]);
+  const search = useSearch(data.skills, (k) =>
+    [k.id, k.description, k.source, ...(usage.get(k.id)?.search ?? [])].join(" "),
+  );
   const repoUrls = useMemo(() => new Set(data.skillRepos.map((r) => r.url)), [data.skillRepos]);
   const load = (source: string, skill?: string) =>
     perform(async () => {
       const fetched = await control(connection, "skills preview", { source, skill });
       setAdd(undefined);
-      setPreview({ source, skill, ...fetched });
+      const selected = fetched.skills.filter((k) => !k.conflict && (fetched.skills.length === 1 || !k.installed));
+      setPreview({ source, ...fetched, selected: new Set(selected.map((k) => k.id)) });
     });
   const editorForm = (draft: Editor) => (
     <form
@@ -110,35 +99,45 @@ export function Skills({ data, connection, perform }: ViewProps) {
           if (!id) throw new Error("Use at least one letter or digit in the name");
           if (!draft.id && data.skills.some((k) => k.id === id)) throw new Error(`${id} already exists`);
           if (draft.id) await control(connection, "skills edit", { id, skillMd, revision: draft.revision });
-          else await control(connection, "skills new", { id, skillMd });
+          else {
+            const projects = chosenProjects(f);
+            await control(connection, "skills new", { id, skillMd, ...(projects.length && { projects }) });
+          }
           setEditor(undefined);
           setAdd(undefined);
-          if (!draft.id) setAssign(id);
+          if (!draft.id && !data.daemon.projectAssignments) setAssign(id);
         }, "Skill saved");
       }}
     >
-      {!draft.id && (
-        <Field
-          label="Name"
-          isRequired
-          value={skillName}
-          onChange={setSkillName}
-          placeholder="e.g. Release checklist"
-          description={
-            slugify(skillName)
-              ? `Agents see it as ${slugify(skillName)}.`
-              : "Any name. Agents see a short version of it."
-          }
-        />
-      )}
-      <Field
-        multiline
-        className="field skill-md"
-        label="SKILL.md"
-        name="skillMd"
-        isRequired
-        defaultValue={draft.skillMd}
-      />
+      <div className="assignment-setup">
+        <div>
+          {!draft.id && (
+            <Field
+              label="Name"
+              isRequired
+              value={skillName}
+              onChange={setSkillName}
+              placeholder="e.g. Release checklist"
+              description={
+                slugify(skillName)
+                  ? `Agents see it as ${slugify(skillName)}.`
+                  : "Any name. Agents see a short version of it."
+              }
+            />
+          )}
+          <Field
+            multiline
+            className="field skill-md"
+            label="SKILL.md"
+            name="skillMd"
+            isRequired
+            defaultValue={draft.skillMd}
+          />
+        </div>
+        {!draft.id && data.daemon.projectAssignments && (
+          <ProjectChecks {...props} selected={[]} skills={[slugify(skillName)]} />
+        )}
+      </div>
       <Button type="submit" size="sm">
         Save skill
       </Button>
@@ -255,12 +254,12 @@ export function Skills({ data, connection, perform }: ViewProps) {
       <Panel
         foot={`Project skills are linked into ${data.checkouts.length} local ${data.checkouts.length === 1 ? "checkout" : "checkouts"} on this machine. A repository is added when a session starts in it, or when you scan a folder in Projects.`}
       >
-        {data.skills.length > 6 && (
+        {(data.skills.length > 6 || search.query) && (
           <div className="item">
             <SearchField
               search={search}
               label="Search skills"
-              placeholder={`Search ${data.skills.length} skills`}
+              placeholder="Search skills, sources, groups or repositories"
               className="field grow"
             />
           </div>
@@ -271,8 +270,8 @@ export function Skills({ data, connection, perform }: ViewProps) {
             <Sparkles size={22} />
             <strong>Install your first skill</strong>
             <p>
-              Browse skills.sh, add one from a GitHub repository or folder, or write your own. Then choose which
-              projects use it.
+              Browse skills.sh, add one from a GitHub repository or folder, or write your own. Choose which groups and
+              projects use it before you save.
             </p>
           </Empty>
         )}
@@ -290,12 +289,17 @@ export function Skills({ data, connection, perform }: ViewProps) {
               </div>
               {skill.description && <small className="clamp-2">{skill.description}</small>}
               <small>{sourceMeta(skill.source, skill.size)}</small>
-              <Where ids={usedByMap.get(skill.id) ?? []} />
+              <Where ids={usage.get(skill.id)?.direct ?? []} />
             </div>
+            {!usage.get(skill.id)?.direct.length && (
+              <Button size="sm" variant="tertiary" onPress={() => setAssign(skill.id)}>
+                Assign
+              </Button>
+            )}
             <RowMenu
               label={`More for ${skill.id}`}
               items={[
-                { label: "Choose projects", onAction: () => setAssign(skill.id) },
+                { label: "Choose groups and projects", onAction: () => setAssign(skill.id) },
                 // A skill with a source follows it; only hand-written skills can be edited.
                 !skill.source && {
                   label: "Edit",
@@ -352,7 +356,8 @@ export function Skills({ data, connection, perform }: ViewProps) {
                   )}
                 </div>
                 <small>
-                  {places(repo.projects)} · {repo.skills.length} {repo.skills.length === 1 ? "skill" : "skills"} ·{" "}
+                  {places(repo.projects).join(", ")} · {repo.skills.length}{" "}
+                  {repo.skills.length === 1 ? "skill" : "skills"} ·{" "}
                   {repo.syncedAt ? `checked ${ago(repo.syncedAt)}` : "not checked on this machine yet"}
                 </small>
                 {repo.error && <small className="danger">{repo.error}</small>}
@@ -396,7 +401,7 @@ export function Skills({ data, connection, perform }: ViewProps) {
                       ),
                     };
                   }),
-                  { label: "Choose projects", onAction: () => setRepoAssign(repo.url) },
+                  { label: "Choose groups and projects", onAction: () => setRepoAssign(repo.url) },
                   {
                     label: "Disconnect",
                     danger: true,
@@ -500,26 +505,30 @@ export function Skills({ data, connection, perform }: ViewProps) {
                 onSubmit={(e) => {
                   e.preventDefault();
                   const f = new FormData(e.currentTarget);
-                  const projects = f.getAll("project") as string[];
                   void perform(async () => {
-                    if (!projects.length) throw new Error("Choose every session or at least one project");
+                    const projects = chosenProjects(f);
+                    if (!projects.length) throw new Error("Choose Every session, a group or a project");
                     await control(connection, "skills repo add", { url: field(f, "url"), projects });
                     setAdd(undefined);
                   }, "Repository connected");
                 }}
               >
-                <Field
-                  label="Repository"
-                  name="url"
-                  isRequired
-                  description="Agentgate syncs all skills in .claude/skills/, .agents/skills/ and skills/ at the root of a public repository."
-                  placeholder="https://github.com/owner/repo"
-                />
-                <p className="note">
-                  Skills can run scripts in your sessions and are copied to every paired machine. New commits are
-                  installed automatically, so connect only repositories you trust.
-                </p>
-                <ProjectChecks data={data} selected={[]} />
+                <div className="assignment-setup">
+                  <div>
+                    <Field
+                      label="Repository"
+                      name="url"
+                      isRequired
+                      description="Agentgate syncs all skills in .claude/skills/, .agents/skills/ and skills/ at the root of a public repository."
+                      placeholder="https://github.com/owner/repo"
+                    />
+                    <p className="note">
+                      Skills can run scripts in your sessions and are copied to every paired machine. New commits are
+                      installed automatically, so connect only repositories you trust.
+                    </p>
+                  </div>
+                  <ProjectChecks {...props} syncedRepo selected={[]} />
+                </div>
                 <Button type="submit" size="sm">
                   <Plus size={15} />
                   Connect
@@ -532,19 +541,18 @@ export function Skills({ data, connection, perform }: ViewProps) {
       )}
       {repoAssign && (
         <AssignProjects
+          {...props}
+          syncedRepo
+          skills={assignedRepo?.skills}
+          selected={assignedRepo?.projects ?? []}
           title={`Where ${repoName(repoAssign)} is used`}
-          note="All of the repository's skills are linked to the projects you add and unlinked from the ones you remove."
+          note="All of the repository's skills are linked to the groups and projects you add and unlinked from the ones you remove."
           close={() => setRepoAssign(undefined)}
-          save={(change, chosen) =>
-            void perform(async () => {
-              if (!chosen.length) throw new Error("Choose at least one project, or disconnect the repository");
-              await control(connection, "skills repo projects", { url: repoAssign, change });
-              setRepoAssign(undefined);
-            }, "Saved. New sessions pick it up.")
-          }
-        >
-          <ProjectChecks data={data} skills={assignedRepo?.skills} selected={assignedRepo?.projects ?? []} />
-        </AssignProjects>
+          save={(change, chosen) => {
+            if (!chosen.length) throw new Error("Choose at least one group or project, or disconnect the repository");
+            return control(connection, "skills repo projects", { url: repoAssign, change });
+          }}
+        />
       )}
       {preview && (
         <FormModal
@@ -557,14 +565,14 @@ export function Skills({ data, connection, perform }: ViewProps) {
             </>
           }
           submit={(f) => {
-            const ids = f.getAll("skill") as string[];
+            const ids = [...preview.selected];
             void perform(
               async () => {
                 if (!ids.length) throw new Error("Choose at least one skill");
                 await control(connection, "skills add", {
                   token: preview.token,
                   ids,
-                  projects: f.getAll("project") as string[],
+                  projects: chosenProjects(f),
                 });
                 setPreview(undefined);
               },
@@ -572,64 +580,59 @@ export function Skills({ data, connection, perform }: ViewProps) {
             );
           }}
         >
-          <p className="note">
-            Skills can run scripts in your sessions and are copied to every paired machine. Install only sources you
-            trust.
-          </p>
-          <fieldset className="checklist">
-            <legend>Skills</legend>
-            <div className="rows">
-              {preview.skills.map((k) => (
-                <Check
-                  className="item"
-                  key={k.id}
-                  name="skill"
-                  value={k.id}
-                  isDisabled={!!k.conflict}
-                  defaultSelected={!k.conflict && (preview.skills.length === 1 || !k.installed)}
-                >
-                  <span className="grow">
-                    <span className="row">
-                      <strong>{k.id}</strong>
-                      {k.installed && <Badge>{k.conflict ?? "Installed · updates it"}</Badge>}
-                      {k.security &&
-                        Object.entries(k.security)
-                          .filter(([key]) => key !== "details")
-                          .map(([key, value]) => (
-                            <Badge key={key} good={/^(safe|low|0 alerts)$/i.test(value)}>
-                              {key}: {value}
-                            </Badge>
-                          ))}
-                    </span>
-                    {k.description && <small className="clamp-2">{k.description}</small>}
-                    <small>
-                      {k.files} {k.files === 1 ? "file" : "files"} · {size(k.size)}
-                    </small>
-                  </span>
-                </Check>
-              ))}
+          <div className="assignment-setup">
+            <div>
+              <p className="note">
+                Skills can run scripts in your sessions and are copied to every paired machine. Install only sources you
+                trust.
+              </p>
+              <fieldset className="checklist">
+                <legend>Skills</legend>
+                <div className="rows">
+                  {preview.skills.map((k) => (
+                    <Check
+                      className="item"
+                      key={k.id}
+                      isDisabled={!!k.conflict}
+                      isSelected={preview.selected.has(k.id)}
+                      onChange={(on) => setPreview({ ...preview, selected: toggleChoice(preview.selected, k.id, on) })}
+                    >
+                      <span className="grow">
+                        <span className="row">
+                          <strong>{k.id}</strong>
+                          {k.installed && <Badge>{k.conflict ?? "Installed · updates it"}</Badge>}
+                          {k.security &&
+                            Object.entries(k.security)
+                              .filter(([key]) => key !== "details")
+                              .map(([key, value]) => (
+                                <Badge key={key} good={/^(safe|low|0 alerts)$/i.test(value)}>
+                                  {key}: {value}
+                                </Badge>
+                              ))}
+                        </span>
+                        {k.description && <small className="clamp-2">{k.description}</small>}
+                        <small>
+                          {k.files} {k.files === 1 ? "file" : "files"} · {size(k.size)}
+                        </small>
+                      </span>
+                    </Check>
+                  ))}
+                </div>
+              </fieldset>
             </div>
-          </fieldset>
-          <ProjectChecks data={data} selected={[]} skills={preview.skills.map((k) => k.id)} />
+            <ProjectChecks {...props} selected={[]} skills={[...preview.selected]} />
+          </div>
         </FormModal>
       )}
       {assign && (
         <AssignProjects
+          {...props}
+          skills={[assign]}
+          selected={usage.get(assign)?.direct ?? []}
           title={`Where ${assign} is used`}
           close={() => setAssign(undefined)}
-          save={(change) =>
-            void perform(async () => {
-              await control(connection, "skills projects", { id: assign, change });
-              setAssign(undefined);
-            }, "Saved. New sessions pick it up.")
-          }
-        >
-          <ProjectChecks
-            data={data}
-            skills={[assign]}
-            selected={data.projects.filter((p) => p.skills.includes(assign)).map((p) => p.id)}
-          />
-        </AssignProjects>
+          save={(change) => control(connection, "skills projects", { id: assign, change })}
+        />
       )}
       {editor && (
         <Modal title={`Edit ${editor.id}`} size="lg" close={() => setEditor(undefined)}>

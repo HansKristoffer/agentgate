@@ -3,7 +3,7 @@ import { CircleHelp, ExternalLink, Pin, Plus } from "lucide-react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { typedSwitch } from "hanzio";
 import { Button } from "@heroui/react";
-import type { AccountStatus, BatchResult, DesktopStatus, Provider } from "@agentgate/protocol";
+import type { AccountStatus, BatchResult, DesktopStatus, Provider, Settings } from "@agentgate/protocol";
 import { useAccountLogin, useClaudeCodeLogin } from "../components/Login.tsx";
 import {
   Badge,
@@ -33,17 +33,11 @@ import { control, request } from "../api.ts";
 import { accountProblem, accountState } from "@agentgate/protocol/attention";
 import { AccountQuota, QuotaNotes } from "../features/proxy/AccountQuota.tsx";
 import { AccountPolicy } from "../features/proxy/AccountPolicy.tsx";
-import { field, providerName, providerOptions, toolName, confirmDelete, planName } from "./utils.ts";
+import { field, providerName, providerOptions, toolName, confirmDelete, planName, strategyLabel } from "./utils.ts";
 
-/** What a provider's sessions use: Automatic, or the pinned account while it has room. With Claude Desktop on this Mac,
- * pinning an account also moves Desktop to it; Automatic leaves Desktop where it is, since every switch restarts it. */
-function poolSummary(accounts: AccountStatus[], app?: DesktopStatus) {
+/** A pin takes precedence while the account is available. The configured strategy still applies to the rest. */
+function poolSummary(accounts: AccountStatus[], strategy: Settings["strategy"], app?: DesktopStatus) {
   const pinned = accounts.find((a) => a.account.pinned);
-  if (pinned) {
-    const desktop =
-      app && usable(app.logins.find((l) => l.accountId === pinned.account.id)) ? " · Claude Desktop too" : "";
-    return `Pinned to ${pinned.account.label} while it has room${desktop}`;
-  }
   const desktop = !app
     ? ""
     : typedSwitch(app.mode, {
@@ -51,7 +45,12 @@ function poolSummary(accounts: AccountStatus[], app?: DesktopStatus) {
         "other-gateway": () => " · Claude Desktop uses another gateway",
         "signed-in": () => (app.current ? ` · Claude Desktop on ${nameOf(app.current)}` : ""),
       });
-  return `Automatic · prefers the account with the most room${desktop}`;
+  const selection = !pinned
+    ? strategyLabel[strategy]
+    : accountProblem(pinned)
+      ? `${strategyLabel[strategy]} · pin resumes when ${pinned.account.label} is available`
+      : `Pinned to ${pinned.account.label} while it has room`;
+  return selection + desktop;
 }
 
 export function Accounts({ data, connection, perform, local, desktop }: ViewProps) {
@@ -98,7 +97,7 @@ export function Accounts({ data, connection, perform, local, desktop }: ViewProp
   const unsaved = app?.mode === "signed-in" && app.current && !app.current.saved ? app.current : undefined;
   /** An expired token is not a missing login: this machine refreshes it on the next request, or the machine holding it
    * does and sync brings it here. */
-  const needsLogin = (a: AccountStatus) => accountState(a).kind === "needs-login";
+  const needsLogin = (a: AccountStatus) => a.account.enabled && accountState(a).kind === "needs-login";
   /** Only states that need attention get a badge; a working account needs none, and a missing login shows Sign in again instead. */
   const problem = (a: AccountStatus) => (needsLogin(a) ? undefined : accountProblem(a));
   const isPinned = (a: AccountStatus) => {
@@ -108,7 +107,7 @@ export function Accounts({ data, connection, perform, local, desktop }: ViewProp
   const pinnable = (a: AccountStatus) => a.account.enabled && !needsLogin(a);
   const pinTitle = (a: AccountStatus) =>
     isPinned(a)
-      ? "Pinned. Click to go back to automatic."
+      ? `Pinned. Click to unpin and use ${strategyLabel[data.settings.strategy]}.`
       : !a.account.enabled
         ? "Enable this account to pin it"
         : needsLogin(a)
@@ -123,7 +122,9 @@ export function Accounts({ data, connection, perform, local, desktop }: ViewProp
           await control(connection, pinned ? "accounts pin" : "accounts unpin", { id: a.account.id });
           saved = true;
         },
-        pinned ? `${a.account.label} pinned` : `${providerName(a.account.provider)} is back on automatic`,
+        pinned
+          ? `${a.account.label} pinned`
+          : `${providerName(a.account.provider)} · ${strategyLabel[data.settings.strategy]}`,
       );
     } finally {
       setOptimisticPin((prev) => {
@@ -220,6 +221,7 @@ export function Accounts({ data, connection, perform, local, desktop }: ViewProp
             data.accounts.some((a) => a.account.provider === provider)
               ? poolSummary(
                   data.accounts.filter((a) => a.account.provider === provider),
+                  data.settings.strategy,
                   provider === "claude" ? app : undefined,
                 )
               : typedSwitch(provider, {
@@ -269,7 +271,9 @@ export function Accounts({ data, connection, perform, local, desktop }: ViewProp
                           .join(" · ")}
                       </small>
                     </div>
-                    {a.active && a.account.enabled && !localLoginFor(a) && <Badge good>In {toolName(provider)}</Badge>}
+                    {a.active && a.account.enabled && !accountProblem(a) && !localLoginFor(a) && (
+                      <Badge good>In {toolName(provider)}</Badge>
+                    )}
                     {app?.mode === "signed-in" && app.current?.accountId === a.account.id && (
                       <Badge good>In Claude Desktop</Badge>
                     )}

@@ -159,37 +159,49 @@ The proxy provides quota freshness and reset visibility, searchable **Activity**
 
 ## Project groups
 
-In **Projects → New group**, give the group a name and choose its repositories. Pick MCP servers and skills there, or select the group under **Choose projects** on a server, skill or synced skill repository. Edit the group to add another repository later. It gets the same servers and skills automatically.
+Create a group in **Projects → New group** or under **Use in** while connecting an MCP server, writing or installing a skill, or connecting a synced skill repository. Each repository you add to the group gets its servers and skills automatically. Edit the group or open a repository's **Groups** tab to change membership.
 
-You can create and edit groups while other machines are on older versions. Machines running agentgate before v0.56.0 skip groups and catch up after you update them. Rename MCP servers on an updated machine so group assignments follow the new name.
+Machines running agentgate before v0.56.0 skip groups. Keep direct assignments until those machines have updated and caught up. Rename MCP servers on an updated machine so group assignments follow the new name.
+
+To turn an existing list of repositories into a group, open **⋯ → Choose groups and projects → New group** on a server or skill. The selected repositories are already checked. **Create group** saves the group and selects it in the original form. **Clear duplicates** removes direct selections covered by the group, keeping custom tool prefixes. Review the selection and save.
 
 ```sh
 agentgate project group create team org/web org/api
-agentgate mcp projects docs group:team
-agentgate skills projects review group:team
-agentgate project group add team org/mobile
+agentgate mcp projects docs --add group:team
+agentgate skills projects review --add group:team
+agentgate project set org/mobile --join team
 agentgate project show group:team
-agentgate project group remove team org/web
+agentgate project set org/web --leave team
+agentgate project group add team org/web org/docs
+agentgate project group remove team org/docs
 agentgate project rm group:team
 ```
 
-The two `projects` commands replace the assignment list, so include any other projects or groups you want to keep. Removing a member or deleting a group leaves each repository's own assignments and its other groups intact. If several MCP servers use the same tool prefix, the repository's own mapping wins, then the first group in alphabetical order, then global defaults. Virtual projects keep their own explicit assignments.
+Use `project set` with repeated `--join` or `--leave` to change one repository's groups. Use `project group add` or `project group remove` to change several members of one group.
+
+On `mcp projects`, `skills projects` and `skills repo projects`, repeat `--add` and `--remove` to change individual assignments. Passing plain project names replaces the whole list.
+
+Removing a member or deleting a group leaves each repository's own assignments and its other groups intact. If several MCP servers use the same tool prefix, the repository's own mapping wins, then the first group in alphabetical order, then global defaults. Virtual projects keep their own explicit assignments.
 
 ## MCP servers per repo
 
-In the native app (MCP servers), paste a server's URL and a name and click **Connect**, then choose the projects that use it (**Global defaults** puts it in every repository). If the server uses MCP OAuth, the browser opens to sign in; its callback completes in the daemon, which connects to the server and shows it as available. agentgate keeps the login, refreshes it, and syncs it to your other machines. **Choose projects** in a server's ⋯ menu changes where it is used later. Presets cover common hosted servers (PostHog, Linear, Sentry, Notion, Supabase, Stripe, Vercel, Cloudflare, Neon, Railway, Context7, and Intercom for US and EU workspaces), Figma through its desktop app, a per-worktree filesystem server, and Infisical, which signs in with the [Infisical machine identity](#a-second-machine-eg-an-always-on-server) set under **Shared logins**. Figma's hosted server only accepts the coding tools on its own list, so the Figma preset connects to the desktop app's server instead: in the Figma desktop app, open a file, switch to Dev Mode and click **Enable desktop MCP server** (it needs a Dev or Full seat on a paid plan). Each machine reaches the Figma app running on itself. The **Google** presets are Firebase, a local server that signs in with `firebase login` on each machine, and Google's hosted Firestore, Cloud Logging, Developer Knowledge and Cloud CLI servers. Google's servers don't support MCP OAuth sign-in, so they use the [gcloud login under **Shared logins**](#a-second-machine-eg-an-always-on-server) instead: sign in once with **Sign in** on one of them or `agentgate logins signin gcloud`, and every machine can reach them. Google bills the calls to that login's quota project; set it with `gcloud auth application-default set-quota-project <project>` and share the login again. Servers that take an API key instead get it under **Extra headers** (`Authorization: Bearer …`); the same field pins a server to one project (`x-posthog-project-id: 12345`).
+In **MCP servers → Connect server**, enter a URL and a name, choose groups or individual projects under **Use in**, then click **Connect server**. **Global defaults** includes every repository that hasn't opted out. You can leave the server unassigned and choose later from **⋯ → Choose groups and projects**.
 
-From the CLI:
+If the server uses MCP OAuth, the browser opens to sign in. The daemon completes the connection, refreshes the login and syncs it to your other machines.
+
+Presets cover common hosted servers (PostHog, Linear, Sentry, Notion, Supabase, Stripe, Vercel, Cloudflare, Neon, Railway, Context7, and Intercom for US and EU workspaces), Figma through its desktop app, a per-worktree filesystem server, and Infisical, which signs in with the [Infisical machine identity](#a-second-machine-eg-an-always-on-server) set under **Shared logins**. Figma's hosted server only accepts the coding tools on its own list, so the Figma preset connects to the desktop app's server instead: in the Figma desktop app, open a file, switch to Dev Mode and click **Enable desktop MCP server** (it needs a Dev or Full seat on a paid plan). Each machine reaches the Figma app running on itself. The **Google** presets are Firebase, a local server that signs in with `firebase login` on each machine, and Google's hosted Firestore, Cloud Logging, Developer Knowledge and Cloud CLI servers. Google's servers don't support MCP OAuth sign-in, so they use the [gcloud login under **Shared logins**](#a-second-machine-eg-an-always-on-server) instead: sign in once with **Sign in** on one of them or `agentgate logins signin gcloud`, and every machine can reach them. Google bills the calls to that login's quota project; set it with `gcloud auth application-default set-quota-project <project>` and share the login again. Servers that take an API key instead get it under **Extra headers** (`Authorization: Bearer …`); the same field pins a server to one project (`x-posthog-project-id: 12345`).
+
+On the CLI, repeat `--project` to choose several groups or repositories when you add a server.
 
 ```sh
-agentgate mcp add geysier https://app.geysier.com/api/mcp   # says so when the server needs a login
+agentgate mcp add geysier https://app.geysier.com/api/mcp --project Geysier/gey-mono --project Geysier/gey-fw
 agentgate mcp login geysier                   # sign in; the daemon receives the callback
 agentgate mcp add posthog-lullu posthog --header "x-posthog-project-id: 12345"
 agentgate mcp add fs filesystem               # presets: agentgate mcp presets
 agentgate mcp add mytool --command "npx -y @some/mcp-server" [--per-session]
 
 agentgate mcp projects fs '*'                 # * = Global defaults, in every repository
-agentgate mcp projects geysier Geysier/gey-mono Geysier/gey-fw
+agentgate mcp ls                             # connections and direct assignments
 agentgate project set Lullu-ai/lullu posthog=posthog-lullu   # under a tool prefix of your own
 agentgate project show Lullu-ai/lullu   # its servers, Infisical profile, setup command, synced files and skills
 agentgate mcp test posthog-lullu
@@ -210,13 +222,13 @@ A tool result longer than 20,000 characters is cut there, with a note telling th
 
 ## Skills per repo
 
-Skills are installed once and synced to every machine like MCP servers; you choose which repos use each one. In the native app, **Skills → Add skills** offers each source as a tab: **skills.sh** searches the [skills.sh](https://skills.sh) directory, **Source** uses the pinned `skills@1.7.0` CLI and accepts (`owner/repo`, `owner/repo@skill`, a Git or GitHub URL, a folder), and **Write** writes a SKILL.md by hand. Then pick **Every session**, project groups or individual repos.
+Skills are installed once and synced to every machine like MCP servers; you choose which repos use each one. In the native app, **Skills → Add skills** offers each source as a tab: **skills.sh** searches the [skills.sh](https://skills.sh) directory, **Source** uses the pinned `skills@1.7.0` CLI and accepts (`owner/repo`, `owner/repo@skill`, a Git or GitHub URL, a folder), and **Write** writes a SKILL.md by hand. Under **Use in**, pick **Every session**, project groups or individual repos before you save or install. On the CLI, repeat `--project` to choose more than one.
 
 ```sh
 agentgate skills find postgres
 agentgate skills add vercel-labs/agent-skills --skill web-design-guidelines --project Lullu-ai/lullu
 agentgate skills add ./my-skill --project '*'
-agentgate skills new release-notes --file SKILL.md
+agentgate skills new release-notes --file SKILL.md --project group:team --project org/docs
 agentgate skills projects web-design-guidelines Lullu-ai/lullu other/repo
 agentgate skills update                     # refetch every installed skill now (the daemon does it hourly)
 agentgate skills prepare .                  # wait for checkout links before launching an agent

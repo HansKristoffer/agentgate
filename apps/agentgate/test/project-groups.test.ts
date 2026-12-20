@@ -16,6 +16,83 @@ function setup() {
   return d;
 }
 
+test("a new server and a hand-written skill can go straight to a group and individual repositories", async () => {
+  const { s, op, words } = setup();
+  await words("project", "group", "create", "team", "Org/Web");
+  const added = await words(
+    "mcp",
+    "add",
+    "Repo files",
+    "filesystem",
+    "--project",
+    "group:team",
+    "--project",
+    "org/other",
+  );
+  expect(added.body.code).toBe(0);
+  expect(added.body.lines.join(" ")).toContain("group:team");
+  expect(added.body.lines.join(" ")).not.toContain("use it with");
+  expect(
+    (await op("skills new", { id: "review", skillMd: "Review.", projects: ["group:team", "org/other"] }, "tailnet"))
+      .status,
+  ).toBe(200);
+  expect(s.get("project", "Org/Web")).toMatchObject({ mcp: {}, skills: [] });
+  await words("project", "group", "add", "team", "org/api");
+  for (const repo of ["org/web", "org/api", "org/other"]) {
+    expect(aliasesFor(s, repo)).toEqual({ "repo-files": "repo-files" });
+    expect(showProject(s, repo)).toContain("skills           review");
+  }
+  await words("project", "group", "remove", "team", "org/api");
+  expect(aliasesFor(s, "org/api")).toEqual({});
+  expect(showProject(s, "org/api").join(" ")).not.toContain("review");
+});
+
+test("a rejected assignment leaves neither the new item nor partial mappings behind", async () => {
+  const { s, op } = setup();
+  await op("project set", { id: "group:team", members: [], mcp: { files: "docs" } });
+  const before = s.seq();
+  for (const [target, reason] of [
+    ["group:team", "tool prefix"],
+    ["group:gone", "No project group"],
+    ["@public", "worktree"],
+  ] as const) {
+    const result = await op("mcp add", { name: "files", target: "filesystem", projects: ["org/first", target] });
+    expect(result).toEqual({ status: 400, body: { error: expect.stringContaining(reason) } });
+    expect(s.has("mcp", "files")).toBe(false);
+  }
+  const skill = await op("skills new", { id: "review", skillMd: "Review.", projects: ["org/first", "group:gone"] });
+  expect(skill).toEqual({ status: 400, body: { error: expect.stringContaining("No project group") } });
+  expect(s.has("skill", "review")).toBe(false);
+  expect(s.has("project", "org/first")).toBe(false);
+  expect(s.get("project", "group:team")?.mcp).toEqual({ files: "docs" });
+  expect(s.seq()).toBe(before);
+});
+
+test("the CLI can add and remove groups without replacing the other assignments", async () => {
+  const { s, op, words } = setup();
+  await words("project", "group", "create", "team", "org/site");
+  await words("project", "set", "org/keep", "kb=docs");
+  await op("skills new", { id: "review", skillMd: "Review.", projects: ["org/keep"] });
+  for (const [family, item] of [
+    ["mcp", "docs"],
+    ["skills", "review"],
+  ] as const) {
+    const change = (...args: string[]) => words(family, "projects", item, ...args);
+    expect((await change("--add", "group:team", "--add", "org/old")).body.code).toBe(0);
+    expect((await change("--remove", "ORG/OLD", "--add", "org/new")).body.code).toBe(0);
+    const before = s.seq();
+    expect((await change("org/replace", "--add", "org/mixed")).body.code).toBe(2);
+    expect((await change("--add", "Org/New", "--remove", "org/new")).body.code).toBe(2);
+    expect(s.seq()).toBe(before);
+  }
+  expect(s.get("project", "org/keep")).toMatchObject({ mcp: { kb: "docs" }, skills: ["review"] });
+  for (const id of ["group:team", "org/new"]) {
+    expect(s.get("project", id)).toMatchObject({ mcp: { docs: "docs" }, skills: ["review"] });
+  }
+  expect(s.get("project", "org/old")).toMatchObject({ mcp: {}, skills: [] });
+  expect(aliasesFor(s, "org/site")).toEqual({ docs: "docs" });
+});
+
 test("a group passes existing and later assignments to its current repositories without copying them", async () => {
   const { s, op, words } = setup();
   const id = "group:team";
@@ -105,6 +182,83 @@ test("a server still syncing keeps its group prefixes until explicitly unassigne
   expect((await op("project set", { id, mcp: { extra: "pending" } })).status).toBe(400);
   expect((await op("project set", { id, mcp: { kb: null, search: null } })).status).toBe(200);
   expect(s.get("project", id)?.mcp).toEqual({ docs: "docs" });
+});
+
+test("a repository can join or leave groups without rewriting someone else's changes", async () => {
+  const { s, op, words } = setup();
+  await op("project set", { id: "group:one", members: [], mcp: { kb: "docs" } });
+  await op("project set", { id: "group:two", members: [] });
+  const added = await words("project", "set", "Org/App", "--join", "one", "mine=docs");
+  expect(added.body.code).toBe(0);
+  expect(aliasesFor(s, "org/app")).toEqual({ mine: "docs", kb: "docs" });
+  const opened = revision(s, "project", "Org/App");
+  await words("project", "group", "add", "one", "org/another");
+  await words("project", "group", "create", "elsewhere", "org/app");
+  const edited = await op(
+    "project set",
+    {
+      id: "org/app",
+      revision: opened,
+      groups: { add: ["group:two"], remove: ["group:one"] },
+    },
+    "tailnet",
+  );
+  expect(edited.status).toBe(200);
+  expect(aliasesFor(s, "org/app")).toEqual({ mine: "docs" });
+  expect(s.get("project", "group:one")?.members).toEqual(["org/another"]);
+  expect(s.get("project", "group:two")?.members).toEqual(["Org/App"]);
+  expect(s.get("project", "group:elsewhere")?.members).toEqual(["Org/App"]);
+  expect((await words("project", "set", "org/app", "--leave", "two")).body.code).toBe(0);
+  expect(s.get("project", "group:two")?.members).toEqual([]);
+});
+
+test("membership changes on a repository are atomic and cannot add virtual projects or recreate groups", async () => {
+  const { s, op, words } = setup();
+  await words("project", "group", "create", "team");
+  const before = s.seq();
+  for (const id of ["*", "@public", "group:other"]) {
+    expect((await op("project set", { id, groups: { add: ["group:team"], remove: [] } })).status).toBe(400);
+  }
+  for (const groups of [
+    { add: ["group:team", "group:gone"], remove: [] },
+    { add: ["org/other"], remove: [] },
+    { add: ["group:team"], remove: ["group:team"] },
+  ]) {
+    expect((await op("project set", { id: "org/app", mcp: { docs: "docs" }, groups })).status).toBe(400);
+  }
+  expect(s.seq()).toBe(before);
+  expect(s.get("project", "group:team")?.members).toEqual([]);
+  expect(s.has("project", "org/app")).toBe(false);
+  expect(s.has("project", "group:gone")).toBe(false);
+});
+
+test("leaving a group cannot create a missing repository or undo a deletion", async () => {
+  const { s, words } = setup();
+  await words("project", "group", "create", "team", "Org/App");
+  await words("project", "rm", "Org/App");
+  const before = s.seq();
+  for (const repo of ["org/app", "org/unknown"]) {
+    expect((await words("project", "set", repo, "--leave", "team")).status).toBe(400);
+    expect(s.has("project", repo)).toBe(false);
+  }
+  expect(s.seq()).toBe(before);
+});
+
+test("editing a group preserves a member that has not synced without creating the repository", async () => {
+  const { s, op } = setup();
+  const id = "group:team";
+  s.put("project", id, { id, members: ["Org/Pending"] });
+  s.put("project", "org/app", { id: "org/app" });
+  const result = await op("project set", {
+    id,
+    revision: revision(s, "project", id),
+    members: ["org/pending", "Org/App"],
+    mcp: { kb: "docs" },
+  });
+  expect(result.status).toBe(200);
+  expect(s.get("project", id)?.members).toEqual(["Org/Pending", "org/app"]);
+  expect(s.has("project", "Org/Pending")).toBe(false);
+  expect(s.has("project", "org/pending")).toBe(false);
 });
 
 test("groups can be created and edited while other machines are still on older versions", async () => {

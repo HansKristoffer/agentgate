@@ -12,6 +12,7 @@ import {
   loginSchema,
   usageSourceSchema,
   MAX_RECORD,
+  PROJECT_GROUP_PROTOCOL,
   SHELL_VAR_NAME,
   type Topic,
 } from "@agentgate/protocol";
@@ -424,7 +425,7 @@ export class Store {
       if (
         this.db.query("select 1 from peers where cursor > 0").get() &&
         !this.local("sync:projectGroups") &&
-        (this.get("node", this.nodeId)?.protocol ?? 0) < 19
+        (this.get("node", this.nodeId)?.protocol ?? 0) < PROJECT_GROUP_PROTOCOL
       ) {
         this.db.run("update peers set cursor = 0");
         this.setLocal("sync:projectGroups", "1");
