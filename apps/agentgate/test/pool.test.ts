@@ -1,7 +1,7 @@
 import { afterAll, afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { Credentials } from "../src/credentials.ts";
 import { CLAUDE, claude, parseUsage } from "../src/llm/claude.ts";
-import { cool, cooldowns } from "../src/llm/policy.ts";
+import { cool, cooldowns, resetCooldown } from "../src/llm/policy.ts";
 import { accountStatus, proxy, unknownQuota } from "../src/llm/pool.ts";
 import { Quotas, recordUsage } from "../src/llm/quota.ts";
 import { providers } from "../src/llm/providers.ts";
@@ -665,4 +665,51 @@ test("an account rests after two failures in a row, and an answer in between sta
     expect(await request()).toBe(200);
     expect(activeAccount.get(s, "claude")).toBe("b");
   });
+});
+
+test("an account the provider refuses hands the request to the next one, and is skipped for that model", async () => {
+  const asked: string[] = [];
+  const refusing = new Set(["tok-a"]);
+  const server = Bun.serve({
+    port: 0,
+    fetch: (req) => {
+      const token = req.headers.get("authorization")!.replace("Bearer ", "");
+      asked.push(token);
+      return refusing.has(token)
+        ? Response.json({ error: { type: "permission_error", message: `${token} is suspended` } }, { status: 403 })
+        : Response.json({});
+    },
+  });
+  CLAUDE.api = `http://127.0.0.1:${server.port}`;
+  try {
+    expect((await send()).status).toBe(200);
+    expect((await send()).status).toBe(200);
+    expect(asked).toEqual(["tok-a", "tok-b", "tok-b"]);
+
+    // When every account refuses, the client sees the provider's own words, and no account is benched for it.
+    resetCooldown(s, "a");
+    refusing.add("tok-b");
+    const res = await send();
+    expect(res.status).toBe(403);
+    expect(await res.text()).toContain("is suspended");
+    expect([...cooldowns(s, "a"), ...cooldowns(s, "b")]).toEqual([]);
+
+    // When the other account is only out of quota, the client hears when that resets.
+    refusing.delete("tok-b");
+    const resetsAt = Date.now() + 3600_000;
+    const windows = [{ name: "7d", usedPct: 100, resetsAt }];
+    s.put("usage", "b", { accountId: "b", observedAt: Date.now(), observedBy: "n1", windows, status: "exhausted" });
+    const waiting = await send();
+    expect(waiting.status).toBe(429);
+    expect(Number(waiting.headers.get("retry-after"))).toBeGreaterThan(3000);
+
+    // A path that is about one account is not asked of another.
+    asked.length = 0;
+    const profile = new Request("http://x/", { headers: { authorization: "Bearer agentgate" } });
+    expect((await proxy(s, creds, claude, profile, "/api/oauth/profile")).status).toBe(403);
+    expect(asked).toHaveLength(1);
+  } finally {
+    CLAUDE.api = `http://127.0.0.1:${upstream.port}`;
+    server.stop(true);
+  }
 });
