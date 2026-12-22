@@ -653,3 +653,30 @@ test("a T3 Code server on another orchestration protocol fails with an update me
     "T3 Code on a uses a newer protocol; update agentgate",
   );
 });
+
+test("a project in a folder of its repository moves the whole checkout, and keeps the destination's own ignored files", async () => {
+  const r = repos("a", "b");
+  const write = (dir: string, file: string, text: string) => {
+    mkdirSync(join(dir, file, ".."), { recursive: true });
+    writeFileSync(join(dir, file), text);
+  };
+  for (const dir of [r.a, r.b]) write(dir, "packages/app/keep.txt", "");
+  write(r.a, "packages/app/page.ts", "page\n");
+  write(r.a, "packages/shared/util.ts", "util\n");
+  write(r.a, "packages/app/.env", "from a\n");
+  write(r.b, "packages/app/.env", "b's own\n");
+  rmSync(join(r.b, "packages/app/keep.txt"));
+  const head = sh(r.a, "rev-parse", "HEAD");
+  const [appA, appB] = [join(r.a, "packages/app"), join(r.b, "packages/app")];
+
+  const snap = await snapshot(appA, "h1", head);
+  expect(await createBundle(appA, "h1", snap.sha, join(r.root, "a.bundle"))).toBe(true);
+  expect(await fetchBundle(appB, join(r.root, "a.bundle"), "h1")).toBe(true);
+  expect(await moveToSource(appB, "main", head, snap)).toEqual({ replaced: ["packages/app/.env"] });
+  expect(readFileSync(join(appB, "page.ts"), "utf8")).toBe("page\n");
+  expect(readFileSync(join(r.b, "packages/shared/util.ts"), "utf8")).toBe("util\n");
+  expect(readFileSync(join(appB, ".env"), "utf8")).toBe("from a\n");
+  expect(sh(r.b, "show", "stash@{0}^3:packages/app/.env")).toBe("b's own");
+  expect(await stashIfUnchanged(appA, snap, "sent")).toBe(true);
+  expect(sh(r.a, "status", "--porcelain")).toBe("");
+});

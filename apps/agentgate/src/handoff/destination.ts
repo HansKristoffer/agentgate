@@ -8,6 +8,7 @@ import { originOf, parseRemote } from "../git.ts";
 import { killGroup, sleep, outputLine } from "../runtime.ts";
 import {
   addWorktree,
+  checkoutTop,
   dropRef,
   dropStash,
   ensureCommit,
@@ -529,7 +530,7 @@ async function apply(h: Handoffs, job: DestJob<"apply">) {
 
       await placeEdits(h, job, cwd);
       // Fill synced files before setup for repos without buncargo (buncargo repos pull after setup installs buncargo).
-      if (!existsSync(join(cwd, "dev.config.ts"))) await fillFiles(h, job, cwd);
+      if (!existsSync(join(await checkoutTop(cwd), "dev.config.ts"))) await fillFiles(h, job, cwd);
 
       // Run setup once after the arriving code and env files are in place, overlapping with place and import.
       if (st.created || (await manifestsChanged(cwd, before, m.snapshot.sha))) {
@@ -557,6 +558,7 @@ async function placeEdits(h: Handoffs, job: DestJob<"apply">, cwd: string) {
   const st = job.state;
   const edits = carried(st.manifest);
   if (!edits.length) return;
+  cwd = await checkoutTop(cwd);
   const key = await checkoutKey(cwd);
   const kept = edits.filter(
     (path) =>
@@ -789,6 +791,7 @@ async function fillFiles(h: Handoffs, job: DestJob<"apply" | "continue">, cwd: s
   const root = h.options.filesRoot;
   if (!root || st.filled) return;
   try {
+    cwd = await checkoutTop(cwd);
     const key = await checkoutKey(cwd);
     if (st.created) rememberCheckout(h.s, cwd, key);
     await fillCheckout(root, cwd, key);
