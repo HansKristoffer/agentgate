@@ -192,7 +192,8 @@ class InstanceAuth implements OAuthClientProvider {
   }
 }
 
-export async function refreshMcp(s: Store, id: string, force = false): Promise<McpCredential> {
+/** `background` when nobody here waits for the token (`refreshOwned`). */
+export async function refreshMcp(s: Store, id: string, force = false, background = false): Promise<McpCredential> {
   const credential = s.get("mcpCredential", id);
   if (!credential?.tokens || credential.needsLogin) throw new NeedsLogin(`${id}: needs a login`);
   const requested = s.get("refreshRequest", `mcpCredential:${id}`)?.tokenHash === tokenHash(credential);
@@ -222,6 +223,7 @@ export async function refreshMcp(s: Store, id: string, force = false): Promise<M
     },
     () => syncAll(s),
     force || requested,
+    background,
   );
   // Only a committed refresh can fix a failed sign-in. A healthy connection stays healthy across renewals.
   if (
@@ -355,6 +357,6 @@ export async function tickMcp(s: Store, signal?: AbortSignal) {
     if (signal?.aborted) break;
     if (c.needsLogin || !c.tokens) continue;
     reclaimHolder(s, "mcpCredential", c.instanceId, c);
-    await refreshMcp(s, c.instanceId).catch(() => {});
+    await refreshMcp(s, c.instanceId, false, true).catch(() => {});
   }
 }

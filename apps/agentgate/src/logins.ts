@@ -248,7 +248,7 @@ export async function refreshLogin(s: Store, id: string, pull: () => Promise<unk
   const valid = l.expiresAt === undefined || l.expiresAt > s.now();
   if (!canRefresh(s, l) && !(requested && l.holder === s.nodeId) && valid) return;
   const refresh = ADAPTERS[l.id].refresh;
-  await refreshOwned(s, "login", id, (c) => refresh(c, s), pull, requested);
+  await refreshOwned(s, "login", id, (c) => refresh(c, s), pull, requested, true);
 }
 
 /** One minute's round of every held login, as tickMcp does for MCP logins. `pull` hears from the other machines. */

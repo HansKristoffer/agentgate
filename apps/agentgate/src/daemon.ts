@@ -331,7 +331,7 @@ export async function serve(
       // Use the ordinary refresh path, including its lease and shutdown drain, as soon as a peer asks.
       for (const { targetKind, targetId } of requestedRefreshes(s)) {
         if (targetKind === "credential") void ctx.creds.token(targetId).catch(() => {});
-        else if (targetKind === "mcpCredential") void refreshMcp(s, targetId).catch(() => {});
+        else if (targetKind === "mcpCredential") void refreshMcp(s, targetId, false, true).catch(() => {});
         else void refreshLogin(s, targetId).catch(() => {});
       }
     }

@@ -479,7 +479,7 @@ test("a refresh failure stops showing once newer tokens arrive", async () => {
 
 /** An MCP login whose tokens live five minutes, held by `holder`, and its server. `use` is what a tick or a call does with
  * it: renew it when it is due, else return the copy there is. */
-function shortLived(s: Store, holder: string) {
+function shortLived(s: Store, holder: string, url = "https://mcp.example.test/mcp") {
   let renewed = 0;
   const issue = () => ({
     expiresAt: T + 5 * MIN,
@@ -494,7 +494,7 @@ function shortLived(s: Store, holder: string) {
     id: "m",
     template: "custom",
     transport: "http",
-    url: "https://mcp.example.test/mcp",
+    url,
   });
   s.put("mcpCredential", "m", { instanceId: "m", holder, ...issue() });
   const refresh = async (c: Data<"mcpCredential"> | Stored<Data<"mcpCredential">>) => {
@@ -547,4 +547,56 @@ test("a holder just back from sleep does not renew an expired short-lived token 
     noteSyncTurn(srv);
   }
   expect((await login.use(srv, offline)).tokens?.access_token).toBe("short-1");
+});
+
+test("a login for a server on another machine is not taken over while that machine is offline", async () => {
+  const login = shortLived(srv, "srv", "http://localhost:23373/mcp");
+  pull(mac, srv);
+  syncFor(mac, 10 * MIN);
+  await expect(login.use(mac, async () => ["srv is not reachable"])).rejects.toThrow(
+    "waiting for the credential holder",
+  );
+  expect(login.renewals()).toBe(0);
+});
+
+test("a login that keeps failing is tried less and less in the background, and within a minute when a call needs it", async () => {
+  shortLived(srv, "srv");
+  T += 5 * MIN;
+  let tries = 0;
+  const attempt = (background: boolean) =>
+    refreshOwned(
+      srv,
+      "mcpCredential",
+      "m",
+      async () => {
+        tries++;
+        throw new Error("connection refused");
+      },
+      async () => {},
+      false,
+      background,
+    ).catch(() => {});
+  const twoHours = async () => {
+    for (let minute = 0; minute < 120; minute++) {
+      syncFor(srv, MIN);
+      await attempt(true);
+    }
+  };
+  await twoHours();
+  // After 1, 2, 4, 8, 16, 32 and 60 minutes; before, once a minute.
+  expect(tries).toBeLessThanOrEqual(8);
+  syncFor(srv, MIN);
+  const before = tries;
+  await attempt(false);
+  expect(tries).toBe(before + 1);
+
+  // New tokens start the count over.
+  const current = srv.get("mcpCredential", "m")!;
+  srv.put("mcpCredential", "m", { ...current, tokens: { ...current.tokens!, access_token: "newer" } });
+  tries = 0;
+  for (let minute = 0; minute < 4; minute++) {
+    syncFor(srv, MIN);
+    await attempt(true);
+  }
+  expect(tries).toBe(3);
 });

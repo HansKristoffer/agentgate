@@ -99,7 +99,8 @@ long gone and refreshes with a token the holder already rotated, which gets the 
 counts as syncing only once it reaches the last page. A newer token could still be waiting on the next page.
 The holder itself pulls before refreshing when it has not been syncing (back
 from sleep, it may have been taken over and its refresh token rotated), and waits while nobody answers during its first
-two minutes awake (`awakeFor`). A refused refresh token is never sent again, and marks the login as needing a sign-in
+two minutes awake (`awakeFor`). A login for a server on a loopback address stays with the machine it was made on, since the address is another
+server elsewhere. A refused refresh token is never sent again, and marks the login as needing a sign-in
 only once every machine answered or this one has been awake two minutes, since another may hold the newer copy. A local lease stops the CLI and daemon on one machine from
 refreshing at once. During a network partition two nodes can still race; that is accepted, not solved.
 

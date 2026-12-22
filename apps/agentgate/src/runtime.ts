@@ -109,6 +109,10 @@ export async function fetchJson(
   return readJson(res.body, maxBytes, deadline);
 }
 
+/** Whether `url` names this machine, whichever machine asks. */
+export const isLoopback = (url: string | undefined) =>
+  ["localhost", "127.0.0.1", "[::1]"].includes(URL.parse(url ?? "")?.hostname ?? "");
+
 /** Stop waiting for headers while allowing an established response stream to continue. */
 export async function fetchHeaders(
   url: string | URL | Request,
