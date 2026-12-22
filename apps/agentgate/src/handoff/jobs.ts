@@ -216,8 +216,8 @@ export class Handoffs {
   starting = new Set<string>();
   /** Setup scripts started on this node, per job, with their outcome; the destination waits for them before continuing the agent. */
   setups = new Map<string, Promise<{ warnings: string[]; timings: HandoffTiming[] }>>();
-  /** Their processes, stopped on close: a restart runs an unfinished setup again. */
-  setupProcesses = new Set<{ pid: number; kill(signal?: number | NodeJS.Signals): void }>();
+  /** Their processes, one per job at a time, stopped on close: a restart runs an unfinished setup again. */
+  setupProcesses = new Map<string, { pid: number; kill(signal?: number | NodeJS.Signals): void }>();
   /** Bytes each destination job holds on disk, kept up by its chunks (routes.ts). Counted from disk once per daemon
    * run, and shared by the Tailscale and relay routes, which one handoff may switch between. */
   readonly received = new Map<string, number>();
@@ -423,7 +423,7 @@ export class Handoffs {
   /** Waits for step loops; setup scripts keep running on their own. */
   async close() {
     this.stop.abort();
-    for (const child of this.setupProcesses) killGroup(child);
+    for (const child of this.setupProcesses.values()) killGroup(child);
     await Promise.allSettled([...this.running]);
   }
 

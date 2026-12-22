@@ -800,6 +800,77 @@ test("a failure on the destination before import aborts, leaves the source as it
   expect(requeued(a)).toHaveLength(2);
 });
 
+test("a retry after a failed handoff brings the newer code and runs the setup the first attempt still owed", async () => {
+  const r = repos("a", "b");
+  const setupLog = join(r.root, "setup.log");
+  const go = join(r.root, "go");
+  const a = await node("a", r.a),
+    // Waits for `go`, so the first attempt's setup is still running when that attempt fails.
+    b = await node("b", r.b, {
+      server: true,
+      setup: `while [ ! -f ${go} ]; do sleep 0.02; done; echo ran >> ${setupLog}`,
+    });
+  pair(a, b);
+  const wtA = join(r.root, "wt-a");
+  sh(r.a, "worktree", "add", wtA, "-b", "feature", "main");
+  const commit = (file: string, text: string, ...flags: string[]) => {
+    writeFileSync(join(wtA, file), text);
+    sh(wtA, "add", file);
+    sh(wtA, "commit", "-m", file, ...flags);
+  };
+  commit("feature.txt", "v1\n");
+  writeFileSync(join(wtA, "notes.txt"), "first notes\n");
+  session(a, wtA, ["hello"]);
+  const thread = a.t3.addThread({ projectId: a.project.id, sessionId: SID, branch: "feature", worktreePath: wtA });
+
+  // The code arrives, then the import finds nothing.
+  const home = b.t3.homePath;
+  b.t3.homePath = tmp();
+  const first = await requestHandoff(a.h, { threadId: thread.id, to: "b" });
+  expect((await done(a, first.handoffId)).step).toBe("failed");
+  expect((await done(b, first.handoffId, "destination")).state.codeTaken).toBe(true);
+
+  // Meanwhile the thread's commit is amended and its notes change on a.
+  b.t3.homePath = home;
+  commit("feature.txt", "v2\n", "--amend");
+  writeFileSync(join(wtA, "notes.txt"), "newer notes\n");
+  writeFileSync(go, "");
+  const second = await requestHandoff(a.h, { threadId: thread.id, to: "b" });
+  expect((await done(a, second.handoffId)).step).toBe("done");
+  const there = await done(b, second.handoffId, "destination");
+  expect(there.state.warnings).toEqual([]);
+  const wtB = b.t3.threads.get(`import:claudeAgent:${SID}`)!.worktreePath!;
+  expect(readFileSync(join(wtB, "feature.txt"), "utf8")).toBe("v2\n");
+  expect(readFileSync(join(wtB, "notes.txt"), "utf8")).toBe("newer notes\n");
+  expect(sh(wtB, "stash", "list")).toBe("");
+  // The first attempt's setup was stopped with it, and the second ran it to the end.
+  expect(readFileSync(setupLog, "utf8")).toBe("ran\n");
+});
+
+test("a retry keeps what was changed in the destination's worktree after the failed attempt", async () => {
+  const r = repos("a", "b");
+  const a = await node("a", r.a),
+    b = await node("b", r.b, { server: true });
+  pair(a, b);
+  const wtA = join(r.root, "wt-a");
+  sh(r.a, "worktree", "add", wtA, "-b", "feature", "main");
+  writeFileSync(join(wtA, "notes.txt"), "from a\n");
+  session(a, wtA, ["hello"]);
+  const thread = a.t3.addThread({ projectId: a.project.id, sessionId: SID, branch: "feature", worktreePath: wtA });
+  const home = b.t3.homePath;
+  b.t3.homePath = tmp();
+  const first = await requestHandoff(a.h, { threadId: thread.id, to: "b" });
+  await done(a, first.handoffId);
+  const wtB = (await done(b, first.handoffId, "destination")).state.cwd!;
+
+  b.t3.homePath = home;
+  writeFileSync(join(wtB, "notes.txt"), "edited on b\n");
+  const second = await requestHandoff(a.h, { threadId: thread.id, to: "b" });
+  expect((await done(a, second.handoffId)).step).toBe("done");
+  expect((await done(b, second.handoffId, "destination")).state.warnings.join()).toContain("Kept b's code");
+  expect(readFileSync(join(wtB, "notes.txt"), "utf8")).toBe("edited on b\n");
+});
+
 test("queued messages are named when the agent could not be continued on the destination", async () => {
   const r = repos("a", "b");
   const a = await node("a", r.a),
