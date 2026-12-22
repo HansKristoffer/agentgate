@@ -148,7 +148,9 @@ export function Settings({ data, connection, perform, local, desktop }: ViewProp
                       ))
                     ) {
                       const result = await restoreFile(connection, path);
-                      setOutput(`Restored ${result.restored} records`);
+                      setOutput(
+                        `Restored ${result.restored} records${result.kept ? `. Left ${result.kept} that are current here, such as working logins` : ""}`,
+                      );
                     }
                   })
                 }

@@ -321,12 +321,12 @@ export const commands = [
   }),
   cliCommand({
     name: "import-backup",
-    help: [["import-backup backup.json", "restore a backup into this store"]],
+    help: [["import-backup backup.json", "restore a backup into this store; logins that work here stay"]],
     async run([sub]) {
       const s = store();
-      return console.log(
-        `restored ${importBackup(s, await Bun.file(sub ?? die("import-backup <file>")).json())} records`,
-      );
+      const { restored, kept } = importBackup(s, await Bun.file(sub ?? die("import-backup <file>")).json());
+      const left = kept ? `; left ${kept} that are current here, such as working logins` : "";
+      return console.log(`restored ${restored} records${left}`);
     },
   }),
   cliCommand({

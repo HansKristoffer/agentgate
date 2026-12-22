@@ -235,7 +235,7 @@ async fn import_backup(connection: Connection, path: PathBuf) -> Result<Value, S
     let data: Value = serde_json::from_slice(&bytes)
         .map_err(|_| "Choose a valid Agentgate JSON backup".to_string())?;
     if serde_json::to_vec(&data).map_err(|e| e.to_string())?.len() > 16 * 1024 * 1024 {
-        return Err("This backup exceeds the app's 16 MiB restore limit. Use agentgate import <backup-file> on the daemon's machine.".into());
+        return Err("This backup exceeds the app's 16 MiB restore limit. Use agentgate import-backup <backup-file> on the daemon's machine.".into());
     }
     send(&connection, "/backup", "POST", Some(data)).await
 }
