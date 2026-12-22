@@ -15,7 +15,7 @@ agentgate accounts quota account-a account-b
 agentgate accounts verify account-a
 agentgate accounts models account-a
 agentgate accounts refresh account-a
-agentgate accounts verify account-a --probe --model claude-sonnet-4-5
+agentgate accounts verify account-a --probe --model claude-sonnet-5-6
 agentgate accounts reset-cooldown account-a
 ```
 
@@ -38,7 +38,7 @@ Model aliases resolve before selection, scope checks, and upstream preparation. 
 Settings and account editors preserve drafts and save using opaque record revisions. A stale save is refused; reload the current settings and reapply your edits. Account overrides and pool policy sync; cooldowns, model snapshots, affinity, and request diagnostics stay local. Revision checks serialize changes to one local record; disconnected replicas still resolve using existing last-writer-wins rules.
 
 ```sh
-agentgate proxy route claude --model claude-sonnet-4-5
+agentgate proxy route claude --model claude-sonnet-5-6
 agentgate settings show
 agentgate settings set --file /absolute/path/patch.json
 agentgate accounts policy account-a --file /absolute/path/policy.json
@@ -52,7 +52,7 @@ Example settings patch:
   "sessionAffinity": true,
   "bootstrapTimeoutMs": 60000,
   "maxAccounts": 3,
-  "aliases": [{ "provider": "claude", "alias": "work-model", "target": "claude-sonnet-4-5" }]
+  "aliases": [{ "provider": "claude", "alias": "work-model", "target": "claude-sonnet-5-6" }]
 }
 ```
 
