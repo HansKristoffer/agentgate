@@ -191,7 +191,9 @@ export const settingsSchema = z.object({
     .max(256 * 1024 * 1024)
     .default(16 * 1024 * 1024),
   strategy: z.enum(["automatic", "priority", "round-robin"]).default("automatic"),
-  sessionAffinity: z.boolean().default(false),
+  /** Newer Claude models read their earlier reasoning only in the account that wrote it, and no account shares its
+   * prompt cache, so a session that moves without need pays for both. */
+  sessionAffinity: z.boolean().default(true),
   affinityTtlMs: z.number().int().min(1000).max(86400000).default(1800000),
   maxAccounts: z.number().int().min(1).max(1000).default(100),
   bootstrapTimeoutMs: z.number().int().min(1000).max(900000).default(660000),

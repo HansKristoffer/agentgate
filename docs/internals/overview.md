@@ -90,7 +90,8 @@ Nodes upgrade independently, so a new field or kind must not break a node on the
 ## Credential refresh
 
 Some providers rotate refresh tokens, so two nodes refreshing the same credential log each other out.
-Each credential has a holder node that refreshes it (`credentials.ts` `canRefresh`). Other nodes ask
+Each credential has a holder node that refreshes it (`credentials.ts` `canRefresh`), 30 minutes before it expires or
+in the last quarter of a shorter-lived token's life. Other nodes ask
 through a synced refresh request, and take over only when the holder has been unseen for more than two
 minutes and the token is close to expiry, and only after syncing for two minutes themselves: a laptop
 waking briefly from sleep (macOS dark wakes), or one whose relay pulls are failing, otherwise sees the holder as
@@ -98,7 +99,8 @@ long gone and refreshes with a token the holder already rotated, which gets the 
 counts as syncing only once it reaches the last page. A newer token could still be waiting on the next page.
 The holder itself pulls before refreshing when it has not been syncing (back
 from sleep, it may have been taken over and its refresh token rotated), and waits while nobody answers during its first
-two minutes awake (`awakeFor`). A refused refresh token is never sent again, and marks the login as needing a sign-in
+two minutes awake (`awakeFor`). A login for a server on a loopback address stays with the machine it was made on, since the address is another
+server elsewhere. A refused refresh token is never sent again, and marks the login as needing a sign-in
 only once every machine answered or this one has been awake two minutes, since another may hold the newer copy. A local lease stops the CLI and daemon on one machine from
 refreshing at once. During a network partition two nodes can still race; that is accepted, not solved.
 
@@ -121,6 +123,9 @@ unknown owner returns 409 so the client starts over. User-facing controls are in
 
 Provider and MCP traffic, and the control API without a token, are served on loopback only. The daemon
 rejects foreign `Host` headers (DNS rebinding), and the control API and `/mcp` refuse any request with `Origin` or
-Fetch Metadata headers, so a web page cannot use them. The provider proxies do not check those headers yet. On the tailnet listener the control API requires the admin bearer token
-and peer sync (`/peer`) its peer tokens; the proxy and MCP endpoints are never served there. Code that is reachable from the relay, such as remote MCP endpoints, must be called
+Fetch Metadata headers, so a web page cannot use them. The provider proxies refuse web pages too, preflights
+included: a provider's own CORS answer would otherwise let any site use the accounts. They let through what an app
+built on Chromium can send and a page cannot: `Sec-Fetch-Site: none`, or an origin with the app's own scheme. On the tailnet
+listener the control API requires the admin bearer token and peer sync (`/peer`) its peer tokens; the proxy and MCP
+endpoints are never served there. Code that is reachable from the relay, such as remote MCP endpoints, must be called
 directly and never through a loopback listener, so it cannot borrow loopback trust.

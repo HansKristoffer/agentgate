@@ -79,6 +79,9 @@ fn client() -> Result<&'static reqwest::Client, String> {
             reqwest::Client::builder()
                 // Never forward the admin token to a redirect target.
                 .redirect(reqwest::redirect::Policy::none())
+                // Nor to a proxy from the system settings or the environment: a daemon is on this machine or on the
+                // tailnet, and its plain HTTP would show the proxy the token and env files.
+                .no_proxy()
                 .connect_timeout(Duration::from_secs(10))
                 .build()
                 .map_err(|e| e.to_string())
@@ -235,7 +238,7 @@ async fn import_backup(connection: Connection, path: PathBuf) -> Result<Value, S
     let data: Value = serde_json::from_slice(&bytes)
         .map_err(|_| "Choose a valid Agentgate JSON backup".to_string())?;
     if serde_json::to_vec(&data).map_err(|e| e.to_string())?.len() > 16 * 1024 * 1024 {
-        return Err("This backup exceeds the app's 16 MiB restore limit. Use agentgate import <backup-file> on the daemon's machine.".into());
+        return Err("This backup exceeds the app's 16 MiB restore limit. Use agentgate import-backup <backup-file> on the daemon's machine.".into());
     }
     send(&connection, "/backup", "POST", Some(data)).await
 }
@@ -357,7 +360,9 @@ async fn refresh_daemon() -> Result<(), String> {
     if tokio::fs::read(&installed).await.ok().as_ref() == Some(&bundled) {
         return Ok(());
     }
-    run_cli(&install_binary()?, &["service", "install"])
+    // Not `service install`: that writes this app's short PATH into the service, and a Node from nvm or fnm would no
+    // longer be found by servers that start with npx.
+    run_cli(&install_binary()?, &["service", "restart"])
         .await
         .map(drop)
 }

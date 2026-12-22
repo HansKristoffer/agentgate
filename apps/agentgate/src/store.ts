@@ -776,6 +776,8 @@ function newer(a: Version, b: Version): boolean {
 let shared: Store | undefined;
 export const store = () => (shared ??= new Store());
 
+const PLACEHOLDER_URL = "https://configure.invalid/mcp";
+const PLACEHOLDER_COMMAND = "configure-command";
 /** A public inventory deliberately omits all arbitrary strings that may carry credentials. */
 function publicMcp(inst: McpInstance) {
   return {
@@ -787,8 +789,8 @@ function publicMcp(inst: McpInstance) {
     secrets: {},
     fields: {},
     ...(inst.transport === "http"
-      ? { url: "https://configure.invalid/mcp", headers: {} }
-      : { command: "configure-command", args: [], env: {} }),
+      ? { url: PLACEHOLDER_URL, headers: {} }
+      : { command: PLACEHOLDER_COMMAND, args: [], env: {} }),
   };
 }
 
@@ -812,6 +814,24 @@ export function exportBackup(s: Store, secrets = true) {
   return { agentgate: 4, secrets, exportedAt: new Date(s.now()).toISOString(), from: s.nodeId, records };
 }
 
+/** Kinds a running setup keeps current by itself. A backup only fills in the ones missing here: its refresh tokens may
+ * have been used since, and a restored copy wins on every paired machine, which would sign them all out. */
+const LIVE_KINDS: Kind[] = ["credential", "mcpCredential", "refreshRequest", "login", "node", "usage", "tokens"];
+
+/** Whether a restore leaves the record here as it is. */
+function keeps(s: Store, { kind, id, data }: { kind: Kind; id: string; data: Data<Kind> }) {
+  // A machine removed since the backup stays removed; an old record of it would hold back features on the others.
+  if (kind === "node") return !!s.record(kind, id);
+  const here = s.get(kind, id);
+  if (!here) return false;
+  if (LIVE_KINDS.includes(kind)) return !("needsLogin" in here && here.needsLogin);
+  // An inventory (`export --no-secrets`) names servers without their address or command.
+  const { url, command } = kind === "mcp" ? (data as McpInstance) : {};
+  return url === PLACEHOLDER_URL || command === PLACEHOLDER_COMMAND;
+}
+
+/** Restores a backup over what is here: configuration comes from the backup, working logins stay. Returns how many
+ * records it restored and how many it left alone. */
 export function importBackup(s: Store, input: unknown) {
   const backup = z
     .object({
@@ -826,15 +846,24 @@ export function importBackup(s: Store, input: unknown) {
     .parse(input);
   const records = backup.records.map((r) => ({ ...r, data: parseData(r.kind, r.id, r.data) }));
   return s.transaction(() => {
+    let kept = 0;
     for (const r of records) {
-      if (r.kind === "mcp") {
+      if (keeps(s, r)) {
+        kept++;
+      } else if (r.kind === "mcp") {
         const { oauth, ...config } = r.data as McpInstance;
         s.put("mcp", r.id, config);
-        if (oauth) s.put("mcpCredential", r.id, { ...oauth, instanceId: r.id, holder: s.nodeId });
+        if (oauth && !s.get("mcpCredential", r.id)) {
+          s.put("mcpCredential", r.id, { ...oauth, instanceId: r.id, holder: s.nodeId });
+        }
+      } else if (r.kind === "project") {
+        // The endpoint's keys and the env files are secrets an inventory leaves out, and newer here in any other backup.
+        const { remote, files } = s.get("project", r.id) ?? {};
+        s.put("project", r.id, { ...(r.data as Data<"project">), ...(remote && { remote }), ...(files && { files }) });
       } else {
         s.put(r.kind, r.id, r.data);
       }
     }
-    return records.length;
+    return { restored: records.length - kept, kept };
   });
 }

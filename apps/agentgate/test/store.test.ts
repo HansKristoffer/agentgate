@@ -334,3 +334,61 @@ test("a record read from the store cannot be changed, since later reads share it
   expect(s.get("project", "acme/web")).toMatchObject({ skills: ["a"], inheritDefaults: true });
   s.close();
 });
+
+/** A store in use, and a backup of it from before its logins were renewed and its setup changed. */
+function backedUp(secrets: boolean) {
+  const s = new Store(":memory:");
+  s.setLocal("node", "n");
+  const login = (accessToken: string) => ({ accountId: "a", accessToken, refreshToken: `r-${accessToken}` });
+  const mcp = { id: "m", template: "custom", transport: "http" as const, url: "https://x/mcp" };
+  const tokens = (access_token: string) => ({
+    instanceId: "m",
+    holder: "n",
+    tokens: { access_token, token_type: "b" },
+  });
+  s.put("account", "a", { id: "a", provider: "claude", label: "old label" });
+  s.put("credential", "a", { ...login("old"), expiresAt: 1, holder: "n" });
+  s.put("mcp", "m", mcp);
+  s.put("mcpCredential", "m", tokens("old"));
+  s.put("node", "gone", { id: "gone", protocol: 1 });
+  s.put("project", "@web", { id: "@web", mcp: { m: "m" } });
+  const backup = JSON.parse(JSON.stringify(exportBackup(s, secrets)));
+  s.put("account", "a", { id: "a", provider: "claude", label: "new label" });
+  s.put("credential", "a", { ...login("new"), expiresAt: 2, holder: "n" });
+  s.put("mcpCredential", "m", tokens("new"));
+  s.del("node", "gone");
+  const key = (n: number) => "k".repeat(n);
+  const remote = { key: key(22), secret: key(43), token: key(43), enabled: true, servedBy: "n", relay: "https://r" };
+  s.put("project", "@web", { id: "@web", mcp: {}, remote });
+  return { s, backup };
+}
+
+test("restoring a backup brings configuration back and leaves working logins, machines and endpoints alone", () => {
+  const { s, backup } = backedUp(true);
+  const result = importBackup(s, backup);
+  expect(s.get("account", "a")?.label).toBe("old label");
+  expect(s.get("project", "@web")).toMatchObject({ mcp: { m: "m" }, remote: { servedBy: "n" } });
+  expect(s.get("credential", "a")?.accessToken).toBe("new");
+  expect(s.get("mcpCredential", "m")?.tokens?.access_token).toBe("new");
+  expect(s.get("node", "gone")).toBeUndefined();
+  expect(result).toEqual({ restored: backup.records.length - 3, kept: 3 });
+
+  // A login that ended or was removed here comes back from the backup.
+  s.put("credential", "a", { ...s.get("credential", "a")!, needsLogin: true });
+  s.del("mcpCredential", "m");
+  importBackup(s, backup);
+  expect(s.get("credential", "a")).toMatchObject({ accessToken: "old" });
+  expect(s.get("mcpCredential", "m")?.tokens?.access_token).toBe("old");
+  s.close();
+});
+
+test("restoring an inventory without secrets adds missing servers and never blanks one that is set up", () => {
+  const { s, backup } = backedUp(false);
+  importBackup(s, backup);
+  expect(s.get("mcp", "m")?.url).toBe("https://x/mcp");
+  expect(s.get("project", "@web")?.remote).toBeDefined();
+  s.del("mcp", "m");
+  importBackup(s, backup);
+  expect(s.get("mcp", "m")?.url).toBe("https://configure.invalid/mcp");
+  s.close();
+});

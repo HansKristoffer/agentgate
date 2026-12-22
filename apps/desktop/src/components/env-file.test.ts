@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { emptyRow, envProblem, parseEnv, pastedRows, serializeEnv, withRows } from "./env-file.ts";
+import { emptyRow, envChanges, envProblem, parseEnv, pastedRows, serializeEnv, withRows } from "./env-file.ts";
 
 const FILE = `# Registry tokens
 export GITHUB_PACKAGES_AUTH_TOKEN = "ghp_old"
@@ -54,4 +54,17 @@ test("pasted KEY=value lines become rows, and a plain value stays a paste", () =
     ["B", "2"],
   ]);
   expect(pastedRows("ghp_plain_token")).toBeUndefined();
+});
+
+test("a save holds only what was edited, so variables another machine changed meanwhile stay", () => {
+  const row = (key: string, value: string) => ({ ...emptyRow(), key, value });
+  const opened = { KEEP: "1", EDIT: "old", RENAME: "x", REMOVE: "y" };
+  const rows = [row("KEEP", "1"), row("EDIT", "new"), row("RENAMED", "x"), row("ADD", "z"), emptyRow()];
+  expect(envChanges(opened, rows)).toEqual({ EDIT: "new", RENAMED: "x", ADD: "z", RENAME: null, REMOVE: null });
+  expect(
+    envChanges(
+      opened,
+      Object.entries(opened).map(([k, v]) => row(k, v)),
+    ),
+  ).toEqual({});
 });

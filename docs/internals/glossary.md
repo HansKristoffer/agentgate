@@ -39,7 +39,7 @@ Terms whose meaning matters across agentgate. Constraints belong in the [overvie
 | Holder             | The node responsible for refreshing a credential.                                        |
 | Refresh request    | A synced record asking the holder to refresh a specific token.                           |
 | Cooldown           | A backoff for an account or model, kept on this node only.                               |
-| Session affinity   | An optional mapping from a session to an account, kept on this node only.                |
+| Session affinity   | The account a session stays on while it can serve, kept on this node only.               |
 | Continuation owner | The account that served a Codex response, kept on this node only.                        |
 
 ## MCP and projects

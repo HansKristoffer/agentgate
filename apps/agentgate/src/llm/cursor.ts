@@ -274,8 +274,10 @@ async function includedSpend(accessToken: string, since: number, until: number, 
     30_000,
     4 * 1024 * 1024,
   );
-  const rows = record(body)?.dailySpend ?? record(body)?.daily_spend;
-  if (!Array.isArray(rows)) throw new Error("Unrecognized Cursor included usage");
+  const answer = record(body);
+  // Protobuf's JSON leaves an empty list out, so a week without included usage names none.
+  const rows = answer?.dailySpend ?? answer?.daily_spend ?? [];
+  if (!answer || !Array.isArray(rows)) throw new Error("Unrecognized Cursor included usage");
   return rows;
 }
 

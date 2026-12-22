@@ -56,7 +56,11 @@ controlOp({
       }
       if (stdin === undefined) throw new UserError("Pipe the value in");
       // A piped value usually ends with the newline echo or a file added.
-      return { input: { vars: { [name]: stdin.replace(/\r?\n$/, "") } } };
+      const value = stdin.replace(/\r?\n$/, "");
+      // Usually a command before the pipe that failed: saving it would lose the value on every machine.
+      if (!value)
+        throw new UserError(`The value is empty, so ${name} was left as it was. To remove it: env rm ${name}`);
+      return { input: { vars: { [name]: value } } };
     },
     print: ({ names }) => [`${names.join(", ")} set on every machine`],
   },

@@ -16,6 +16,7 @@ import { z } from "zod";
 import { atomicWrite, backupOriginal, readJsonFile, readText, writeJson } from "./files.ts";
 import { defineLocal } from "./local-state.ts";
 import { claudeJsonIn, readClaudeLogin } from "./claude-local.ts";
+import { runProcess } from "./runtime.ts";
 import { CONFIG_DIR, liveOnly, LOCAL_URL, PORT, type Store } from "./store.ts";
 
 export const CLAUDE_DIR = join(CONFIG_DIR, "claude");
@@ -214,6 +215,28 @@ export function editClaudeEnv(dir: string, edit: (env: Record<string, unknown>) 
   return true;
 }
 
+/** How many characters Claude Code keeps of a server's instructions: 4,096 unless this says otherwise, which the merged
+ * instructions of every server share (`instructionsBudget` in mcp/gateway.ts). */
+export const MCP_TEXT_LIMIT = "CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH";
+/** Claude Code uses the one number for tool descriptions as well, and this is its default for those loaded through tool
+ * search, so none of them gets shorter. */
+const RAISED_TEXT_LIMIT = "16384";
+/** Claude Code's version, a seam for tests; undefined when it is not installed or does not say. */
+export const claudeCode = {
+  async version(): Promise<string | undefined> {
+    const bin = Bun.which("claude");
+    const r = bin ? await runProcess([bin, "--version"], { timeoutMs: 10_000 }).catch(() => undefined) : undefined;
+    return r?.ok ? r.out.match(/^\d+\.\d+\.\d+/)?.[0] : undefined;
+  },
+};
+/** The environment that makes room for every server's instructions. An older Claude Code ignores it and keeps 4,096
+ * characters whatever agentgate sends, so there it would cost the last servers all of theirs. */
+async function textLimitEnv(): Promise<Record<string, string>> {
+  const version = await claudeCode.version();
+  const reads = !!version && version.localeCompare("2.1.280", "en", { numeric: true }) >= 0;
+  return reads ? { [MCP_TEXT_LIMIT]: RAISED_TEXT_LIMIT } : {};
+}
+
 /** The token Claude Code sends when it has no login of its own; the proxy replaces it with a pool account's. */
 export const PLACEHOLDER_TOKEN = "agentgate";
 
@@ -251,6 +274,7 @@ export async function setup(paths = { claude: CLAUDE_DIR, codex: CODEX_DIR }): P
   cfg.mcpServers = { ...cfg.mcpServers, agentgate: { type: "stdio", ...agentgateServer() } };
   cfg.hasCompletedOnboarding = true;
   settings.env = {
+    ...(await textLimitEnv()),
     ...settings.env,
     ANTHROPIC_BASE_URL: `${LOCAL_URL}/anthropic`,
     ANTHROPIC_AUTH_TOKEN: PLACEHOLDER_TOKEN,
@@ -557,12 +581,14 @@ export async function primary(on: boolean, dir = PRIMARY_CLAUDE_DIR): Promise<st
   await mcp(on, dir);
   if (on) {
     const ownLogin = await ownClaudeLogin(dir, Date.now());
+    const textLimit = await textLimitEnv();
     editClaudeEnv(dir, (env) => {
       if (!existsSync(undo)) {
         const previous = { hadValue: Object.hasOwn(env, "ANTHROPIC_BASE_URL"), value: env.ANTHROPIC_BASE_URL };
         atomicWrite(undo, JSON.stringify(previous));
       }
       env.ANTHROPIC_BASE_URL = CLAUDE_URL;
+      for (const [name, value] of Object.entries(textLimit)) env[name] ??= value;
       proxyAuth(env, ownLogin);
       return true;
     });
@@ -576,6 +602,7 @@ export async function primary(on: boolean, dir = PRIMARY_CLAUDE_DIR): Promise<st
       else delete env.ANTHROPIC_BASE_URL;
     }
     if (env.ANTHROPIC_AUTH_TOKEN === PLACEHOLDER_TOKEN) delete env.ANTHROPIC_AUTH_TOKEN;
+    if (env[MCP_TEXT_LIMIT] === RAISED_TEXT_LIMIT) delete env[MCP_TEXT_LIMIT];
     return true;
   });
   if (!restored) return `No agentgate setup change to undo in ${file}.`;

@@ -4,7 +4,7 @@ import { Button, toast } from "@heroui/react";
 import { SHELL_VAR_NAME } from "@agentgate/protocol";
 import { Badge, Modal, Panel, RowMenu } from "../components/ui.tsx";
 import { EnvRows, ShowValues } from "../components/EnvFileEditor.tsx";
-import { emptyRow, envProblem, type EnvRow } from "../components/env-file.ts";
+import { emptyRow, envChanges, envProblem, type EnvRow } from "../components/env-file.ts";
 import type { ViewProps } from "../types.ts";
 import { control } from "../api.ts";
 import { ago, askFirst } from "./utils.ts";
@@ -14,6 +14,7 @@ import { ago, askFirst } from "./utils.ts";
 export function ShellVariables({ data, connection, perform, local }: ViewProps) {
   const shell = data.shellVars;
   const [editing, setEditing] = useState<EnvRow[]>();
+  const [opened, setOpened] = useState<Record<string, string>>({});
   const [shown, setShown] = useState(false);
   const [problem, setProblem] = useState<string>();
   if (!shell) return null;
@@ -39,15 +40,13 @@ export function ShellVariables({ data, connection, perform, local }: ViewProps) 
       const rows = Object.entries(values).map(([key, value]) => ({ ...emptyRow(), key, value }));
       setProblem(undefined);
       setShown(false);
+      setOpened(values);
       setEditing(rows.length ? rows : [emptyRow()]);
     });
   const save = (rows: EnvRow[]) => {
     const wrong = envProblem(rows, SHELL_VAR_NAME);
     if (wrong) return setProblem(wrong);
-    const filled = rows.filter((r) => r.key || r.value);
-    const seen = new Set(filled.map((r) => r.key));
-    const next: Record<string, string | null> = Object.fromEntries(filled.map((r) => [r.key, r.value]));
-    for (const v of vars) if (!seen.has(v.name)) next[v.name] = null;
+    const next = envChanges(opened, rows);
     if (!Object.keys(next).length) return setEditing(undefined);
     void perform(async () => {
       await control(connection, "env set", { vars: next });

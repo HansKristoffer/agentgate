@@ -138,7 +138,7 @@ export function system(ctx: Ctx) {
   app.post("/backup", async (c) => {
     local(c.env.listener);
     const backup = await json(c.req.raw);
-    return c.json({ restored: await shown(() => importBackup(s, backup), plainMessage) });
+    return c.json(await shown(() => importBackup(s, backup), plainMessage));
   });
   return app;
 }

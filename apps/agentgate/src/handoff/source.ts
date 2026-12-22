@@ -5,7 +5,7 @@ import { promisify } from "node:util";
 import { gzip as gzipCallback } from "node:zlib";
 import { dirname, join } from "node:path";
 import { sleep } from "../runtime.ts";
-import { createBundle, describe, snapshot, stashIfUnchanged } from "./code.ts";
+import { checkoutTop, createBundle, describe, snapshot, stashIfUnchanged } from "./code.ts";
 import { z } from "zod";
 import {
   PeerError,
@@ -375,8 +375,9 @@ async function pack(h: Handoffs, job: SourceJob<"package">) {
   await timed(h.s, st.timings, "package", async () => {
     // HEAD may have moved since resolve if the agent committed before stopping; the bundle is built from now.
     const code = await describe(st.cwd);
+    const top = await checkoutTop(st.cwd);
     st.headSha = code.headSha;
-    st.snapshot = await snapshot(st.cwd, job.id, code.headSha, await storeFiles(h, job));
+    st.snapshot = await snapshot(top, job.id, code.headSha, await storeFiles(h, job, top));
 
     const out = join(h.dir(job.id), "out");
     rmSync(out, { recursive: true, force: true });
@@ -389,10 +390,10 @@ async function pack(h: Handoffs, job: SourceJob<"package">) {
       mkdirSync(dirname(join(out, "session", file)), { recursive: true });
       await copyFile(join(located.root, file), join(out, "session", file));
     }
-    const edits = await carriedFiles(h, job);
+    const edits = await carriedFiles(h, job, top);
     for (const path of edits) {
       mkdirSync(dirname(join(out, "checkout-files", path)), { recursive: true });
-      await copyFile(join(st.cwd, path), join(out, "checkout-files", path));
+      await copyFile(join(top, path), join(out, "checkout-files", path));
     }
     const paths = [
       ...(st.bundle ? ["bundle"] : []),
@@ -433,22 +434,22 @@ function listedFiles(h: Handoffs, remoteUrl: string) {
 }
 
 /** The files the file store manages for this checkout; they travel through it, never in the snapshot. */
-async function storeFiles(h: Handoffs, job: SourceJob<"package">): Promise<string[]> {
+async function storeFiles(h: Handoffs, job: SourceJob<"package">, top: string): Promise<string[]> {
   const root = h.options.filesRoot;
   const listed = listedFiles(h, job.state.remoteUrl);
   if (!root || !listed) return [];
   // A checkout the file store cannot list leaves its managed files out of the snapshot.
-  return managedFiles(root, job.state.cwd, listed).catch(() => []);
+  return managedFiles(root, top, listed).catch(() => []);
 }
 
 /** Gitignored files the checkout changed from its file store (checkout-files.ts): the thread's own `.env.local` edits.
  * Never what fails a handoff; they stay here with a warning instead. */
-async function carriedFiles(h: Handoffs, job: SourceJob<"package">): Promise<string[]> {
+async function carriedFiles(h: Handoffs, job: SourceJob<"package">, top: string): Promise<string[]> {
   const st = job.state;
   const root = h.options.filesRoot;
   if (!root) return [];
   try {
-    return await localEdits(root, st.cwd, listedFiles(h, st.remoteUrl) ?? []);
+    return await localEdits(root, top, listedFiles(h, st.remoteUrl) ?? []);
   } catch (e) {
     st.warnings.push(`Changes to gitignored files stayed on ${h.s.nodeId}: ${getErrorMessage(e)}`);
     return [];
@@ -587,7 +588,9 @@ async function failBeforeImport(h: Handoffs, job: SourceJob, message: string, gi
       const { runs } = await projection(call, job.thread);
       for (const [i, id] of ids.entries()) {
         const text = st.queued?.[i];
-        if (!text || runs.find((r) => r.userMessageId === id)?.status !== "cancelled") continue;
+        const status = runs.find((r) => r.userMessageId === id)?.status;
+        // T3 Code leaves a cancelled queued message out of its answer, so one that is missing was cancelled too.
+        if (!text || (status && status !== "cancelled")) continue;
         await sendMessage(call, job.thread, text, "queue_after_active");
       }
     });

@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { afterAll, beforeEach, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -8,6 +8,7 @@ import {
   agentEnvironment,
   antigravityMcp,
   antigravityRouted,
+  claudeCode,
   codexConfig,
   cursorMcp,
   keepMcp,
@@ -23,6 +24,36 @@ import {
   toolsState,
 } from "../src/setup.ts";
 import { CONFIG_DIR, DEV, devPort, PORT, Store } from "../src/store.ts";
+
+// No Claude Code, whatever this machine has.
+const { version } = claudeCode;
+beforeEach(() => void (claudeCode.version = async () => undefined));
+afterAll(() => void (claudeCode.version = version));
+
+test("setup makes room for every server's instructions only where Claude Code can use it, and takes it back", async () => {
+  const LIMIT = "CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH";
+  const dir = mkdtempSync(join(tmpdir(), "agentgate-primary-")),
+    file = join(dir, "settings.json");
+  const limit = () => JSON.parse(readFileSync(file, "utf8")).env?.[LIMIT];
+  try {
+    claudeCode.version = async () => "2.1.279";
+    await primary(true, dir);
+    expect(limit()).toBeUndefined();
+    claudeCode.version = async () => "2.1.280";
+    await primary(true, dir);
+    expect(limit()).toBe("16384");
+    await primary(false, dir);
+    expect(limit()).toBeUndefined();
+
+    // The user's own value stays.
+    writeFileSync(file, JSON.stringify({ env: { [LIMIT]: "9000" } }));
+    await primary(true, dir);
+    await primary(false, dir);
+    expect(limit()).toBe("9000");
+  } finally {
+    rmSync(dir, { recursive: true });
+  }
+});
 
 test("setup preserves unrelated Codex/Claude configuration and is repeatable", async () => {
   const dir = mkdtempSync(join(tmpdir(), "agentgate-setup-"));

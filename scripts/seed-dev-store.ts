@@ -1,7 +1,8 @@
 // Seeds this checkout's dev store from a scrubbed copy of the live one, so the dev daemon has real
-// accounts, MCP servers, projects, skills and activity to show. Credentials, shared logins, MCP secrets, peers, relay
-// membership, registered checkouts and other node-local state stay behind: the dev daemon must never refresh a real
-// token, sync with a real machine, or link skills into a real repository.
+// accounts, MCP servers, projects, skills and activity to show. Credentials, shared logins, MCP secrets, env files,
+// remote endpoint keys, peers, relay membership, registered checkouts and other node-local state stay behind: the dev
+// daemon must never refresh a real token, sync with a real machine, delete a real endpoint, or link skills into a real
+// repository.
 // Usage, with the dev daemon stopped: bun scripts/seed-dev-store.ts [--force]
 import { Database } from "bun:sqlite";
 import { existsSync, mkdirSync, rmSync } from "node:fs";
@@ -32,15 +33,31 @@ export function scrubDevStore(s: Store) {
     }[]) {
       const { secrets: _secrets, headers: _headers, env: _env, ...config } = JSON.parse(row.data);
       s.db.run("update records set data = ? where kind = 'mcp' and id = ?", [
-        JSON.stringify({ ...config, secrets: {} }),
+        JSON.stringify({ ...config, ...(config.url && { url: withoutCredentials(config.url) }), secrets: {} }),
         row.id,
       ]);
+    }
+    for (const row of s.db.query("select id, data from records where kind = 'project' and deleted = 0").all() as {
+      id: string;
+      data: string;
+    }[]) {
+      const { remote: _remote, files: _files, ...project } = JSON.parse(row.data);
+      s.db.run("update records set data = ? where kind = 'project' and id = ?", [JSON.stringify(project), row.id]);
     }
 
     s.setLocal("node", "dev");
     s.setLocal("adminToken", crypto.randomUUID().replace(/-/g, ""));
     s.put("node", "dev", { id: "dev", alwaysOn: false, protocol: NODE_PROTOCOL });
   });
+  // What was deleted stays readable in the file's free pages until it is rewritten.
+  s.db.run("vacuum");
+  s.db.run("pragma wal_checkpoint(truncate)");
+}
+
+/** The address without what may carry a credential: its user, password and query. */
+function withoutCredentials(url: string) {
+  const u = URL.parse(url);
+  return u ? `${u.origin}${u.pathname}` : "https://configure.invalid/mcp";
 }
 
 async function main() {

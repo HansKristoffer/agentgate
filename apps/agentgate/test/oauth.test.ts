@@ -355,16 +355,20 @@ test("an MCP token endpoint that is briefly down keeps the valid token instead o
   s.close();
 });
 
-test("an always-on node takes over an MCP login that has no expiry, without refreshing it", async () => {
+test("an always-on node takes over an MCP login that has no expiry, but not one for a server on another machine", async () => {
   const s = new Store(":memory:");
   s.setLocal("node", "srv");
   s.put("node", "srv", { id: "srv", alwaysOn: true });
   s.put("node", "mac", { id: "mac" });
-  s.put("mcp", "fake", newInstance({ id: "fake", url: `http://127.0.0.1:${server.port}/mcp` }));
   const tokens = { access_token: "at-never-expires", refresh_token: "rt-never-expires", token_type: "Bearer" };
-  s.put("mcpCredential", "fake", { instanceId: "fake", holder: "mac", tokens });
+  const urls = { hosted: "https://mcp.example.test/mcp", local: "http://127.0.0.1:23373/mcp" };
+  for (const [id, url] of Object.entries(urls)) {
+    s.put("mcp", id, newInstance({ id, url }));
+    s.put("mcpCredential", id, { instanceId: id, holder: "mac", tokens });
+  }
   await tickMcp(s);
-  expect(s.get("mcpCredential", "fake")).toMatchObject({ holder: "srv", tokens });
+  expect(s.get("mcpCredential", "hosted")).toMatchObject({ holder: "srv", tokens });
+  expect(s.get("mcpCredential", "local")).toMatchObject({ holder: "mac", tokens });
   s.close();
 });
 

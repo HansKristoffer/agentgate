@@ -55,6 +55,10 @@ const maybe = async (cwd: string, args: string[], env?: Record<string, string>) 
   const r = await run(cwd, args, env);
   return r.ok ? r.out.trim() : undefined;
 };
+/** The checkout `cwd` is in. A T3 Code project can be one folder of a repository, but its code moves as a whole: git
+ * prints paths from the top, and a pathspec or an ignored file listing covers only the folder it runs in. */
+export const checkoutTop = (cwd: string) => git(cwd, ["rev-parse", "--show-toplevel"]);
+
 const hasCommit = async (cwd: string, sha: string) => (await run(cwd, ["cat-file", "-e", `${sha}^{commit}`])).ok;
 
 const ref = (id: string) => `refs/agentgate/handoff/${id}`;
@@ -167,6 +171,7 @@ async function worktreeTrees(cwd: string, withIgnored = true, skip: string[] = [
 
 /** `skip` names ignored files that travel another way, such as the file store's env files. */
 export async function snapshot(cwd: string, id: string, headSha: string, skip: string[] = []): Promise<Snapshot> {
+  cwd = await checkoutTop(cwd);
   const { plain, full } = await worktreeTrees(cwd, true, skip);
   if (full === (await git(cwd, ["rev-parse", `${headSha}^{tree}`]))) return { sha: headSha, uncommitted: false };
   const sha = await git(cwd, ["commit-tree", full, "-p", headSha, "-m", `agentgate handoff ${id}`], IDENTITY);
@@ -249,6 +254,7 @@ export async function moveToSource(
     restoring = () => {},
   }: { resumed?: boolean; sentHead?: string; restoring?: () => void } = {},
 ): Promise<{ kept?: string; replaced: string[] }> {
+  cwd = await checkoutTop(cwd);
   const keep = (kept: string) => ({ kept, replaced: [] });
   if (!resumed && (await git(cwd, ["status", "--porcelain"])) !== "") return keep("it has uncommitted changes");
   const current = await git(cwd, ["rev-parse", "--abbrev-ref", "HEAD"]);
@@ -290,6 +296,7 @@ export async function moveToSource(
  * Only when it still is exactly what was sent, so nothing that exists only here moves. */
 export async function stashIfUnchanged(cwd: string, snap: Snapshot, message: string): Promise<boolean> {
   if (!snap.uncommitted) return false;
+  cwd = await checkoutTop(cwd);
   if ((await maybe(cwd, ["rev-parse", "HEAD"])) !== (await maybe(cwd, ["rev-parse", `${snap.sha}^`]))) return false;
   // Ignored files are not stashed, so only the rest must be unchanged: a log written since does not matter.
   if (

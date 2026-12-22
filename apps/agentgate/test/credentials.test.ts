@@ -2,10 +2,10 @@ import { afterAll, afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Credentials, NeedsLogin, tokenHash } from "../src/credentials.ts";
+import { canRefresh, Credentials, NeedsLogin, refreshOwned, tokenHash } from "../src/credentials.ts";
 import { CLAUDE, claude } from "../src/llm/claude.ts";
 import { accountStatus } from "../src/llm/pool.ts";
-import { Store } from "../src/store.ts";
+import { Store, type Data, type Stored } from "../src/store.ts";
 import { noteSyncRound, noteSyncTurn } from "../src/sync.ts";
 import { addPeer, copyRecords } from "./fixtures/store.ts";
 
@@ -475,4 +475,128 @@ test("a refresh failure stops showing once newer tokens arrive", async () => {
   await credsFor(mac, () => srv).refresh("a");
   pull(srv, mac);
   expect(accountStatus(srv, srv.get("account", "a")!).refreshError).toBeUndefined();
+});
+
+/** An MCP login whose tokens live five minutes, held by `holder`, and its server. `use` is what a tick or a call does with
+ * it: renew it when it is due, else return the copy there is. */
+function shortLived(s: Store, holder: string, url = "https://mcp.example.test/mcp") {
+  let renewed = 0;
+  const issue = () => ({
+    expiresAt: T + 5 * MIN,
+    tokens: {
+      access_token: `short-${renewed}`,
+      refresh_token: `short-rt-${renewed}`,
+      token_type: "Bearer",
+      expires_in: 300,
+    },
+  });
+  s.put("mcp", "m", {
+    id: "m",
+    template: "custom",
+    transport: "http",
+    url,
+  });
+  s.put("mcpCredential", "m", { instanceId: "m", holder, ...issue() });
+  const refresh = async (c: Data<"mcpCredential"> | Stored<Data<"mcpCredential">>) => {
+    renewed++;
+    return { ...(c as Data<"mcpCredential">), ...issue() };
+  };
+  const use = async (on: Store, hear: () => Promise<unknown> = async () => {}) => {
+    const c = on.get("mcpCredential", "m")!;
+    if (!canRefresh(on, c) && c.expiresAt! > on.now()) return c;
+    return refreshOwned(on, "mcpCredential", "m", refresh, hear, false);
+  };
+  return { use, renewals: () => renewed };
+}
+
+test("a token that lives five minutes is renewed in its last quarter, not on every tick and call", async () => {
+  const login = shortLived(srv, "srv");
+  noteSyncRound(srv);
+  for (let minute = 0; minute < 60; minute++) {
+    syncFor(srv, MIN);
+    for (let calls = 0; calls < 3; calls++) await login.use(srv);
+  }
+  // About one renewal per four minutes; before, there was one for each of the 240 uses.
+  expect(login.renewals()).toBeGreaterThanOrEqual(12);
+  expect(login.renewals()).toBeLessThanOrEqual(15);
+});
+
+test("a short-lived token is taken over from an offline holder only once it nears its end", async () => {
+  const login = shortLived(srv, "srv");
+  pull(mac, srv);
+  const offline = async () => ["srv is not reachable"];
+  // srv went quiet, and mac has listened long enough, but its copy is good for another two and a half minutes.
+  syncFor(mac, 2.5 * MIN);
+  expect((await login.use(mac, offline)).holder).toBe("srv");
+  expect(login.renewals()).toBe(0);
+  syncFor(mac, 1.5 * MIN);
+  expect((await login.use(mac, offline)).holder).toBe("mac");
+  expect(login.renewals()).toBe(1);
+});
+
+test("a holder just back from sleep does not renew an expired short-lived token before it could hear of a newer one", async () => {
+  const login = shortLived(srv, "srv");
+  const offline = async () => ["mac is not reachable"];
+  T += 60 * MIN;
+  noteSyncTurn(srv);
+  await expect(login.use(srv, offline)).rejects.toThrow("waiting to hear from the other machines");
+  expect(login.renewals()).toBe(0);
+  // Two minutes awake without an answer: the others are offline, and the holder goes on.
+  for (const end = T + 2 * MIN; T < end;) {
+    T += 15_000;
+    noteSyncTurn(srv);
+  }
+  expect((await login.use(srv, offline)).tokens?.access_token).toBe("short-1");
+});
+
+test("a login for a server on another machine is not taken over while that machine is offline", async () => {
+  const login = shortLived(srv, "srv", "http://localhost:23373/mcp");
+  pull(mac, srv);
+  syncFor(mac, 10 * MIN);
+  await expect(login.use(mac, async () => ["srv is not reachable"])).rejects.toThrow(
+    "waiting for the credential holder",
+  );
+  expect(login.renewals()).toBe(0);
+});
+
+test("a login that keeps failing is tried less and less in the background, and within a minute when a call needs it", async () => {
+  shortLived(srv, "srv");
+  T += 5 * MIN;
+  let tries = 0;
+  const attempt = (background: boolean) =>
+    refreshOwned(
+      srv,
+      "mcpCredential",
+      "m",
+      async () => {
+        tries++;
+        throw new Error("connection refused");
+      },
+      async () => {},
+      false,
+      background,
+    ).catch(() => {});
+  const twoHours = async () => {
+    for (let minute = 0; minute < 120; minute++) {
+      syncFor(srv, MIN);
+      await attempt(true);
+    }
+  };
+  await twoHours();
+  // After 1, 2, 4, 8, 16, 32 and 60 minutes; before, once a minute.
+  expect(tries).toBeLessThanOrEqual(8);
+  syncFor(srv, MIN);
+  const before = tries;
+  await attempt(false);
+  expect(tries).toBe(before + 1);
+
+  // New tokens start the count over.
+  const current = srv.get("mcpCredential", "m")!;
+  srv.put("mcpCredential", "m", { ...current, tokens: { ...current.tokens!, access_token: "newer" } });
+  tries = 0;
+  for (let minute = 0; minute < 4; minute++) {
+    syncFor(srv, MIN);
+    await attempt(true);
+  }
+  expect(tries).toBe(3);
 });

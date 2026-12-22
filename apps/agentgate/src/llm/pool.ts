@@ -12,7 +12,7 @@ import { revision } from "../configuration.ts";
 import { defineLocal } from "../local-state.ts";
 import { BodyTooLarge, MAX_PROXY_BODY, fetchHeaders, readBody, sleep, streamBody, sha256Hex } from "../runtime.ts";
 import { sent, type Account, type Credential, type Data, type Store } from "../store.ts";
-import { Budget, cool, cooldowns, retryAfterMs } from "./policy.ts";
+import { answered, Budget, cool, cooldowns, retryAfterMs, strike } from "./policy.ts";
 import { PLACEHOLDER_TOKEN } from "../setup.ts";
 import { classify, type Provider, type ProviderName } from "./provider.ts";
 import { exhausted, recordUsage, quotaHealth, QUOTA_STALE, relevant } from "./quota.ts";
@@ -33,6 +33,9 @@ import { Telemetry, bestEffort, streamObserver } from "./telemetry.ts";
 
 /** Rate-limit waits up to this long retry the same account; longer ones move to the next account. */
 const SHORT_RATE_WAIT = 5000;
+
+/** How long a streamed reply's headers may take. Codex can need 28 s to start a reply it then finishes. */
+const HEADER_TIMEOUT = 120_000;
 
 /** Since when a provider's responses have carried no quota headers, per provider. */
 const quotaUnknown = defineLocal("quotaUnknown:", z.string(), { topic: "status" });
@@ -76,7 +79,7 @@ export async function proxy(
   provider: Provider,
   req: Request,
   path: string,
-  limits = { headerTimeout: 30000, streamIdle: 300000, maxBody: MAX_PROXY_BODY },
+  limits = { headerTimeout: HEADER_TIMEOUT, streamIdle: 300000, maxBody: MAX_PROXY_BODY },
   options: { accountId?: string } = {},
 ): Promise<Response> {
   // The client's own credentials: telemetry redacts them from anything it stores.
@@ -217,6 +220,10 @@ export async function proxy(
   const loginFailed = new Set<string>();
   /** The last upstream rate-limit rejection, returned once no other account can take the request. */
   let rateLimited: { text: string; headers: Headers } | undefined;
+  /** The last refusal of an account as a whole (a suspended or unpaid one, or a plan without the model), returned the
+   * same way, and the accounts refused so far. */
+  let refused: { status: number; text: string; headers: Headers } | undefined;
+  const refusedAccounts: string[] = [];
   let waited = false;
   let accountCount = 0;
   for (;;) {
@@ -229,14 +236,20 @@ export async function proxy(
         failed(429, "rate");
         return new Response(rateLimited.text, { status: 429, headers: rateLimited.headers });
       }
-      if (requiredAccount) return error(409, "selected account cannot serve this continuation or probe", "stateful");
-      if (own) return passthrough();
+      if (requiredAccount && !refused)
+        return error(409, "selected account cannot serve this continuation or probe", "stateful");
+      if (own && !requiredAccount) return passthrough();
       const reset = earliestReset(s, provider.name, model);
       const enabled = s.list("account").filter((a) => a.provider === provider.name && a.enabled);
       const loginBlocked = (a: Account) =>
         loginFailed.has(a.id) || !s.get("credential", a.id) || !!s.get("credential", a.id)?.needsLogin;
       const eligible = enabled.filter((a) => !eligibility(s, a, model).some(isModelReason));
-      const usable = eligible.filter((a) => !loginBlocked(a));
+      const usable = eligible.filter((a) => !loginBlocked(a) && !refusedAccounts.includes(a.id));
+      // An account that is only out of quota or cooling can serve later, which tells the client more than the refusal.
+      if (refused && (requiredAccount || !usable.length)) {
+        failed(refused.status, "request");
+        return new Response(refused.text, { status: refused.status, headers: refused.headers });
+      }
       // Only when logins are why nothing could serve: an account skipped for quota or a cooldown still owes the client
       // its 429 and retry-after, or a wait for its reset.
       if (!enabled.length || enabled.every(loginBlocked) || (eligible.length && !usable.length))
@@ -293,6 +306,7 @@ export async function proxy(
       loginFailed.add(account.id);
       continue;
     }
+    const othersCanServe = () => !!route(s, provider.name, requestedModel, { exclude: new Set([account.id]) }).account;
     let authRetried = false;
     let rateRetries = 0;
     for (;;) {
@@ -314,7 +328,7 @@ export async function proxy(
         attempt.headersMs = Math.round(elapsed());
         attempt.failure = req.signal.aborted ? "cancelled" : budget.signal.aborted ? "budget" : "transient";
         telemetry.saveAttempt(attempt);
-        if (!budget.signal.aborted) cool(s, account.id, "transient", s.now() + 15000);
+        if (!budget.signal.aborted) strike(s, account.id, othersCanServe);
         return error(
           req.signal.aborted ? 408 : 502,
           "upstream unreachable or timed out; outcome uncertain",
@@ -331,7 +345,8 @@ export async function proxy(
         } else if (observed) quotaUnknown.set(s, provider.name, undefined);
       });
       // Rejections whose body says why: the failure is read from it.
-      if (res.status === 429 || res.status === 401 || res.status === 400 || res.status === 404) {
+      if ([400, 401, 402, 403, 404, 429].includes(res.status)) {
+        answered(s, account.id);
         let text = "";
         try {
           text = new TextDecoder().decode(
@@ -406,13 +421,24 @@ export async function proxy(
           tried.add(account.id);
           break;
         }
+        // Nothing ran, so another account replays nothing. Only on the paths the pool shares: elsewhere the answer is
+        // about this one account.
+        if ((res.status === 402 || res.status === 403) && provider.pooled(path)) {
+          refused = { status: res.status, text, headers: cleanHeaders(res.headers) };
+          refusedAccounts.push(account.id);
+          tried.add(account.id);
+          break;
+        }
         failed(res.status, failure);
         return new Response(text, { status: res.status, headers: cleanHeaders(res.headers) });
       }
       if (!res.ok) attempt.failure = classify(provider, res.status, res.headers, "");
-      if (attempt.failure === "transient") cool(s, account.id, "transient", s.now() + 15000);
+      if (attempt.failure === "transient") strike(s, account.id, othersCanServe);
+      else answered(s, account.id);
       telemetry.saveAttempt(attempt);
       if (observed) observe(account.id, observed);
+      // Another account took what these refused, so the refusal was theirs: skip them for this model for a while.
+      if (res.ok && model) for (const id of refusedAccounts) cool(s, id, "model", s.now() + 300000, model);
       if (res.ok && activeAccount.get(s, provider.name) !== account.id) {
         bestEffort("local state", () => activeAccount.set(s, provider.name, account.id));
         log(account.id, "active subscription changed");

@@ -1,9 +1,10 @@
 import { isHeldLogin, type HeldLoginId, type LoginRecord } from "@agentgate/protocol";
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
+import { exponentialBackoff } from "hanzio";
 import { encodeBase64Url, randomToken, sha256 } from "hanzio/crypto";
 import type { ProviderName } from "./llm/provider.ts";
-import { sleep, Shown, Unavailable, readText, sha256Hex } from "./runtime.ts";
+import { isLoopback, sleep, Shown, Unavailable, readText, sha256Hex } from "./runtime.ts";
 import { defineLocal, perStore } from "./local-state.ts";
 import { refreshHash, rotatedAway, rotations, type Credential, type Data, type Store, type Stored } from "./store.ts";
 import { awakeFor, lastSeen, listeningFor } from "./sync.ts";
@@ -54,10 +55,15 @@ const login = (c: Owned) =>
 const identity = (c: Owned) => `${login(c)}${c.holder}`;
 /** How long a failed refresh is not tried again while the token it failed for is still in use. */
 const REFRESH_BACKOFF = MIN;
+/** The same for a refresh nobody here is waiting for, after `tries` failures in a row: twice as long each time, up to an
+ * hour, as a login that cannot be renewed was tried about 800 times a day and each try asks every machine for a newer
+ * copy. A shared login waits ten minutes at most: only the background renews it. */
+const backgroundBackoff = (kind: OwnedKind, tries: number) =>
+  exponentialBackoff(tries, { baseMs: REFRESH_BACKOFF, maxMs: (kind === "login" ? 10 : 60) * MIN, jitter: false });
 /** Per `<kind>:<id>`. */
 const failures = defineLocal(
   "refreshError:",
-  z.object({ at: z.number(), tokenHash: z.string(), error: z.string().optional() }),
+  z.object({ at: z.number(), tokenHash: z.string(), error: z.string().optional(), tries: z.number().optional() }),
   { topic: "status" },
 );
 /** Per `<kind>:<id>`: the hash of a refresh token its provider refused, never sent again. */
@@ -86,12 +92,26 @@ const heard = (pull: () => Promise<unknown>) =>
     () => false,
   );
 
+/** How long before it expires a token is renewed: `most`, or a quarter of its life where that is shorter. One that lives
+ * five minutes would otherwise always be due, and be renewed on every tick and before every call. Only MCP logins say
+ * how long their tokens live; the other kinds' live for hours. */
+function lead(c: object, most: number) {
+  const seconds = "tokens" in c ? (c as Data<"mcpCredential">).tokens?.expires_in : undefined;
+  return seconds ? Math.min(most, (seconds * 1000) / 4) : most;
+}
+
+/** Whether a login is for a server on a loopback address. That is another server on every machine, so a machine that takes
+ * the login over from the one it was made on can never renew it. */
+const isForOneMachine = (s: Store, c: object) =>
+  "instanceId" in c && isLoopback(s.get("mcp", (c as Data<"mcpCredential">).instanceId)?.url);
+
 export function canRefresh(s: Store, c: { holder: string; expiresAt?: number }, force = false): boolean {
-  if (c.holder === s.nodeId) return force || (c.expiresAt ?? Infinity) - s.now() < 30 * MIN;
+  if (c.holder === s.nodeId) return force || (c.expiresAt ?? Infinity) - s.now() < lead(c, 30 * MIN);
+  if (isForOneMachine(s, c)) return false;
   // Take over only after syncing for a while without hearing from the holder. A node just back from sleep sees the
   // holder as long gone, and holds a refresh token the holder may already have rotated; using it gets the login
   // revoked for every machine.
-  const expiring = force || (c.expiresAt ?? Infinity) - s.now() < 10 * MIN;
+  const expiring = force || (c.expiresAt ?? Infinity) - s.now() < lead(c, 10 * MIN);
   return expiring && s.now() - lastSeen(s, c.holder) > 2 * MIN && listeningFor(s) >= 2 * MIN;
 }
 
@@ -99,6 +119,7 @@ export function canRefresh(s: Store, c: { holder: string; expiresAt?: number }, 
  * the machine that is around when it expires. A token without an expiry is never near one, as in `canRefresh`. */
 export function reclaimHolder(s: Store, kind: OwnedKind, id: string, c: Owned) {
   if (!s.get("node", s.nodeId)?.alwaysOn || c.holder === s.nodeId || s.get("node", c.holder)?.alwaysOn) return;
+  if (isForOneMachine(s, c)) return;
   // The scan may have waited on earlier logins. A deletion, replacement or rotation since then wins.
   s.transaction(() => {
     const current = owned(s, kind, id);
@@ -122,7 +143,8 @@ function requestRefresh(s: Store, kind: OwnedKind, id: string, c: Owned) {
   s.put("refreshRequest", key, { targetKind: kind, targetId: id, tokenHash: tokenHash(c), requestedAt: s.now() });
 }
 
-/** Ownership, cross-process lease and guarded persistence shared by both OAuth integrations. */
+/** Ownership, cross-process lease and guarded persistence shared by both OAuth integrations. `background` when nobody
+ * here waits for the token: a tick, or another machine's request. */
 export function refreshOwned<K extends OwnedKind>(
   s: Store,
   kind: K,
@@ -130,6 +152,7 @@ export function refreshOwned<K extends OwnedKind>(
   refresh: (c: Stored<OwnedOf<K>>) => Promise<OwnedOf<K>>,
   pull: () => Promise<unknown>,
   force = true,
+  background = false,
 ): Promise<OwnedOf<K> | Stored<OwnedOf<K>>> {
   const active = flights(s);
   const key = `${kind}:${id}`;
@@ -163,7 +186,7 @@ export function refreshOwned<K extends OwnedKind>(
       // A holder back from sleep lands here with the taker's copy, pulled above. Unless a refresh was forced (a 401, or
       // a request for these tokens), a valid copy serves; the holder only needs asking once it nears expiry.
       if (valid && !force) {
-        if ((c.expiresAt ?? Infinity) - s.now() < 10 * MIN) requestRefresh(s, kind, id, c);
+        if ((c.expiresAt ?? Infinity) - s.now() < lead(c, 10 * MIN)) requestRefresh(s, kind, id, c);
         return c;
       }
       requestRefresh(s, kind, id, c);
@@ -171,7 +194,8 @@ export function refreshOwned<K extends OwnedKind>(
     }
     // These tokens just failed to refresh: retrying on every request would hold each one on a failing token endpoint.
     const failed = refreshFailure(s, kind, id);
-    if (failed && s.now() - failed.at < REFRESH_BACKOFF) {
+    const wait = background ? backgroundBackoff(kind, failed?.tries ?? 1) : REFRESH_BACKOFF;
+    if (failed && s.now() - failed.at < wait) {
       if (c.expiresAt && c.expiresAt > s.now()) return c;
       throw new Unavailable(`${id}: token refresh failed`);
     }
@@ -250,6 +274,7 @@ export function refreshOwned<K extends OwnedKind>(
           at: s.now(),
           tokenHash: tokenHash(original),
           error: "token refresh failed; retrying while the current token is valid",
+          tries: (failed?.tries ?? 0) + 1,
         });
         if (!alreadyRefused) {
           const note = refused

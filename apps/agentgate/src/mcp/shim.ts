@@ -11,11 +11,13 @@ import {
   callTool,
   connect,
   connectionKey,
+  instructionsBudget,
   mergeInstructions,
   mergedServer,
   retryDelay,
   type Source,
 } from "./gateway.ts";
+import { MCP_TEXT_LIMIT } from "../setup.ts";
 import { mcpFetch } from "./oauth.ts";
 
 /** The daemon answered 404 for this session: it forgot the session (idle sweep or restart) before running the request. */
@@ -44,6 +46,9 @@ export async function buildShim(
   const handshake = options.handshakeMs ?? 5000;
   const project = await detectProject(cwd, env);
   const q = `project=${encodeURIComponent(project)}`;
+  // Claude Code starts the shim with its own environment. An older daemon ignores the extra parameter.
+  const textLimit = env[MCP_TEXT_LIMIT];
+  const mcpQuery = textLimit ? `${q}&instructions=${encodeURIComponent(textLimit)}` : q;
   // Too late for this session's skills (agents read them before starting MCP servers), but it lets the
   // daemon link project skills into this repo's worktrees ahead of the next session.
   if (project !== "*")
@@ -141,7 +146,7 @@ export async function buildShim(
     return (flight ??= (async () => {
       if (!daemon) {
         const client = new Client({ name: SHIM_CLIENT_NAME, version: VERSION });
-        const t = new StreamableHTTPClientTransport(new URL(`${daemonUrl}/mcp?${q}`), {
+        const t = new StreamableHTTPClientTransport(new URL(`${daemonUrl}/mcp?${mcpQuery}`), {
           fetch: async (url, init) => {
             // A call's (a POST's) headers come when the tool finishes; the handshake keeps its own deadline below.
             const res = await mcpFetch(url, init, handshake);
@@ -206,20 +211,24 @@ export async function buildShim(
     await ensure().catch(() => {});
     return [...(daemon ? [toDaemon(daemon)] : []), ...Array.from(children.keys(), (a) => child(a)!)];
   };
-  server = mergedServer(daemon ? mergeInstructions(await sources()) : DAEMON_DOWN, sources, {
-    onError: (alias, e) => console.error(`agentgate: ${alias || "daemon"}: ${e}`),
-    // Shared calls are checked in the daemon. A per-session call goes straight to the child, so read its
-    // current mapping and allowlist here even if a change notification hasn't arrived yet.
-    resolveSource: async (alias) => {
-      if (alias) {
-        if (!children.has(alias)) return;
-        await ensure();
-        return child(alias);
-      }
-      if (!daemon) await ensure().catch(() => {});
-      return daemon && toDaemon(daemon);
+  server = mergedServer(
+    daemon ? mergeInstructions(await sources(), undefined, instructionsBudget(textLimit)) : DAEMON_DOWN,
+    sources,
+    {
+      onError: (alias, e) => console.error(`agentgate: ${alias || "daemon"}: ${e}`),
+      // Shared calls are checked in the daemon. A per-session call goes straight to the child, so read its
+      // current mapping and allowlist here even if a change notification hasn't arrived yet.
+      resolveSource: async (alias) => {
+        if (alias) {
+          if (!children.has(alias)) return;
+          await ensure();
+          return child(alias);
+        }
+        if (!daemon) await ensure().catch(() => {});
+        return daemon && toDaemon(daemon);
+      },
     },
-  });
+  );
   let closing: Promise<void> | undefined;
   const close = () =>
     (closing ??= (async () => {

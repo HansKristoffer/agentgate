@@ -30,6 +30,7 @@ export type FakeThread = {
   branch: string | null;
   worktreePath: string | null;
   archivedAt: string | null;
+  deletedAt?: string | null;
   updatedAt: string;
   runs: Run[];
   settledOverride?: "settled" | "active" | null;
@@ -98,9 +99,11 @@ export function fakeT3(options: { claudeDir: string; codexDir?: string; protocol
       worktreePath: t.worktreePath,
       activeProviderThreadId: `pt-${t.id}`,
       archivedAt: t.archivedAt,
+      // Like upstream: a deleted thread still answers, and a queued message that was cancelled is left out.
+      deletedAt: t.deletedAt ?? null,
       settledOverride: t.settledOverride ?? null,
     },
-    runs: t.runs,
+    runs: t.runs.filter((r) => r.status !== "cancelled" || r.queuePosition === undefined),
     messages: t.conversation ?? [],
     providerThreads: [
       {
@@ -112,7 +115,7 @@ export function fakeT3(options: { claudeDir: string; codexDir?: string; protocol
     ],
   });
   const snapshot = () => {
-    const all = [...threads.values()];
+    const all = [...threads.values()].filter((t) => !t.deletedAt);
     return {
       threads: all.filter((t) => !t.archivedAt).map(shellThread),
       archivedThreads: all.filter((t) => t.archivedAt).map(shellThread),

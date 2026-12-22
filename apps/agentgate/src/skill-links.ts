@@ -100,6 +100,21 @@ function sameDir(a: string, b: string): boolean {
   }
 }
 
+/** Changes when an entry appears in or leaves one of `dirs`, or a folder itself is replaced. Undefined when one cannot be
+ * read. */
+function folderStamp(...dirs: string[]): string | undefined {
+  try {
+    return dirs
+      .map((dir) => {
+        const st = statSync(dir, { throwIfNoEntry: false });
+        return st ? `${st.ino}:${st.mtimeMs}` : "none";
+      })
+      .join("|");
+  } catch {
+    return undefined;
+  }
+}
+
 /** `.claude/skills/x → ../../.agents/skills/x` or the reverse: a mirror, whether we or the skills CLI made it. */
 function isMirror(path: string) {
   try {
@@ -215,6 +230,8 @@ export class SkillLinks {
     string,
     { rev: string; files: { path: string; size: number; executable: boolean; digest: string; mtime?: number }[] }
   >();
+  /** Worktrees that get no skills and hold none of ours, by path, with their skill folders' stamp when last read. */
+  private idle = new Map<string, string>();
   private errors: SkillHealth["errors"] = [];
   private retries: ReturnType<typeof syncSoon>;
   private closed = false;
@@ -546,6 +563,7 @@ export class SkillLinks {
     const records = this.s.list("project");
     const groups = records.filter((p) => isProjectGroup(p.id));
     const projects = new Map(records.map((p) => [p.id.toLowerCase(), p]));
+    const idle = new Map<string, string>();
     for (const [main, project] of Object.entries(checkouts)) {
       this.attempt(main, () => {
         const common = join(main, ".git");
@@ -572,6 +590,14 @@ export class SkillLinks {
         for (const [i, tree] of trees.entries()) {
           const agentsDir = join(tree, ".agents", "skills");
           const claudeDir = join(tree, ".claude", "skills");
+          // Reading every folder of every worktree held the daemon up for half a second with hundreds of them, and
+          // most get no skills. One a pass left with none of ours is skipped until its folders change.
+          const stamp = wanted.length ? undefined : folderStamp(agentsDir, claudeDir);
+          if (stamp !== undefined && this.idle.get(tree) === stamp) {
+            idle.set(tree, stamp);
+            continue;
+          }
+          const failed = this.errors.length;
           this.attempt(agentsDir, () =>
             ignoreLinks(agentsDir, this.write(agentsDir, { source: root, wanted, conflict: recordConflict })),
           );
@@ -580,6 +606,8 @@ export class SkillLinks {
               ignoreLinks(claudeDir, this.linkDir(root, claudeDir, wanted, conflicts, kept)),
             );
           }
+          const after = wanted.length || this.errors.length > failed ? undefined : folderStamp(agentsDir, claudeDir);
+          if (after !== undefined) idle.set(tree, after);
         }
         // Mirrors stay visible: they are relative, so committing them gives every clone both agents' skills.
         exclude(common, wanted);
@@ -588,6 +616,7 @@ export class SkillLinks {
         }
       });
     }
+    this.idle = idle;
     for (const dir of this.manifests.keys()) {
       if (dirname(dir) !== root && !existsSync(dirname(dir))) this.manifests.delete(dir);
     }

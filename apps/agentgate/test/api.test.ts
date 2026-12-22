@@ -3,6 +3,9 @@ import { afterAll, afterEach, expect, test } from "bun:test";
 import { API_VERSION, changesSchema, statusSchema, type Status } from "@agentgate/protocol";
 import type { makeCtx } from "../src/daemon.ts";
 import { newInstance } from "../src/mcp/templates.ts";
+import { CLAUDE } from "../src/llm/claude.ts";
+import { CODEX } from "../src/llm/codex.ts";
+import { CURSOR } from "../src/llm/cursor.ts";
 import { route } from "../src/llm/routing.ts";
 import { writeSkillMd } from "../src/skills.ts";
 import { exportBackup } from "../src/store.ts";
@@ -307,6 +310,64 @@ test("browser-origin reads, JSON writes and preflights are rejected before any s
     expect(preflight.headers.get("access-control-allow-origin")).toBeNull();
   }
   expect(s.list("mcp")).toEqual([]);
+});
+
+test("web pages cannot use the provider proxies, and coding tools still can", async () => {
+  const { s, call } = fixture();
+  const reached: string[] = [];
+  // Answers a preflight the way Anthropic's API does: any origin may call it and read the reply.
+  const upstream = Bun.serve({
+    port: 0,
+    fetch: (req) => {
+      reached.push(`${req.method} ${new URL(req.url).pathname}`);
+      return Response.json({}, { headers: { "access-control-allow-origin": "*" } });
+    },
+  });
+  const originals = [CLAUDE.api, CODEX.api, CURSOR.api] as const;
+  CLAUDE.api = CODEX.api = CURSOR.api = `http://127.0.0.1:${upstream.port}`;
+  onCleanup(() => {
+    [CLAUDE.api, CODEX.api, CURSOR.api] = originals;
+    upstream.stop(true);
+  });
+  for (const provider of ["claude", "codex", "cursor"] as const) {
+    const expiresAt = Date.now() + 3600_000;
+    s.put("account", `pool-${provider}`, { id: `pool-${provider}`, provider, label: provider });
+    s.put("credential", `pool-${provider}`, {
+      accountId: `pool-${provider}`,
+      accessToken: "t",
+      refreshToken: "r",
+      expiresAt,
+      holder: s.nodeId,
+    });
+  }
+  const paths = ["/anthropic/v1/messages", "/codex/backend-api/codex/responses", "/cursor/agent.v1.AgentService/Run"];
+  const pages: Record<string, string>[] = [
+    { origin: "https://evil.test", "sec-fetch-site": "cross-site" },
+    { origin: "http://localhost:3000" },
+    { origin: "null" },
+    { "sec-fetch-site": "same-site" },
+    { origin: "chrome-extension://abc" },
+  ];
+  for (const path of paths) {
+    for (const headers of pages) {
+      for (const method of ["OPTIONS", "POST", "GET"]) {
+        const res = await call(path, method, method === "POST" ? { model: "m" } : undefined, "loopback", headers);
+        expect(res.status).toBe(403);
+        expect(res.headers.get("access-control-allow-origin")).toBeNull();
+      }
+    }
+  }
+  expect(reached).toEqual([]);
+
+  const tools: Record<string, string>[] = [
+    {},
+    { "sec-fetch-site": "none" },
+    { origin: "app://desktop", "sec-fetch-site": "cross-site" },
+  ];
+  for (const headers of tools) {
+    expect((await call(paths[0]!, "POST", { model: "m" }, "loopback", headers)).status).toBe(200);
+  }
+  expect(reached).toHaveLength(tools.length);
 });
 
 test("status contains native data and omits provider, peer and MCP secrets", async () => {

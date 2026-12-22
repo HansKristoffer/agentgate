@@ -15,7 +15,7 @@ agentgate accounts quota account-a account-b
 agentgate accounts verify account-a
 agentgate accounts models account-a
 agentgate accounts refresh account-a
-agentgate accounts verify account-a --probe --model claude-sonnet-4-5
+agentgate accounts verify account-a --probe --model claude-sonnet-5-6
 agentgate accounts reset-cooldown account-a
 ```
 
@@ -23,11 +23,11 @@ Resetting local backoff clears transport/model cooldowns, while provider quota a
 
 ## Routing and policy
 
-Settings provides Automatic, Priority, and Round robin strategies. Eligible pinned accounts take precedence. Automatic uses first the account whose quota would otherwise go unused soonest: the one whose longest window (the weekly one, for Claude and Codex) resets first. Accounts at or above the switch threshold come last, priority breaks ties, and the active account keeps serving while its reset is within half an hour of the soonest. Optional session affinity prefers an eligible account for a recognized Claude or Codex session, or a Cursor conversation id. Affinity has a TTL and a 2,000-entry bound on each node. In-flight counts are diagnostic; they impose no additional concurrency limit.
+Settings provides Automatic, Priority, and Round robin strategies. Eligible pinned accounts take precedence. Automatic uses first the account whose quota would otherwise go unused soonest: the one whose longest window (the weekly one, for Claude and Codex) resets first. Accounts at or above the switch threshold come last, priority breaks ties, and the active account keeps serving while its reset is within half an hour of the soonest. Session affinity, on unless you turn it off, keeps a recognized Claude or Codex session, or a Cursor conversation, on the account it started with while that account can serve it: newer Claude models can read their earlier reasoning only there, and the prompt cache does not follow a session to another account. Affinity has a TTL and a 2,000-entry bound on each node. In-flight counts are diagnostic; they impose no additional concurrency limit.
 
 Cursor agent runs (`Run`, `RunSSE`, `RunPoll`) and the model-status probe are pooled the same way as Claude and Codex requests. Point the Cursor CLI at this daemon with `CURSOR_API_BASE_URL` set to `http://127.0.0.1:<port>/cursor`. Cursor quota is the billing-cycle read, not response headers. Other Cursor calls keep a caller's own login.
 
-Quota exhaustion switches accounts. A rate-limit rejection retries the same account only when `Retry-After` is five seconds or less and retries remain; otherwise the request moves to the next account, and the client gets the 429 only when no account is left. A 401 permits one coordinated refresh. `Retry-After` is a minimum: an account is not used again before it ends. Credential acquisition, header waits, backoff, authentication retry, and account changes share one startup deadline. The defaults allow three rate retries, 100 accounts, and 660 seconds for startup, retaining the existing exhaustion wait of at most ten minutes. The normal header timeout remains 30 seconds and stream idle timeout five minutes. Request bodies are limited to 128 MiB.
+Quota exhaustion switches accounts. A rate-limit rejection retries the same account only when `Retry-After` is five seconds or less and retries remain; otherwise the request moves to the next account, and the client gets the 429 only when no account is left. A 401 permits one coordinated refresh. A 402 or 403, such as a suspended account or a plan without the model, moves the request to the next account; if every account refuses, the client gets the provider's answer. `Retry-After` is a minimum: an account is not used again before it ends. Credential acquisition, header waits, backoff, authentication retry, and account changes share one startup deadline. The defaults allow three rate retries, 100 accounts, and 660 seconds for startup, retaining the existing exhaustion wait of at most ten minutes. A streamed reply has two minutes to start and may then pause for up to five. An account that fails twice in a row without answering anything in between rests for 15 seconds, unless no other account could take over. Request bodies are limited to 128 MiB.
 
 Uncertain network outcomes and interrupted streams are never replayed across accounts. Codex continuations stay with the recorded response owner; unknown, expired, or unavailable ownership returns 409, asking the client to start a new response. Response ownership is node-local and expires after one hour or a daemon restart. Requests with an original client login retain passthrough/fallback behavior.
 
@@ -38,7 +38,7 @@ Model aliases resolve before selection, scope checks, and upstream preparation. 
 Settings and account editors preserve drafts and save using opaque record revisions. A stale save is refused; reload the current settings and reapply your edits. Account overrides and pool policy sync; cooldowns, model snapshots, affinity, and request diagnostics stay local. Revision checks serialize changes to one local record; disconnected replicas still resolve using existing last-writer-wins rules.
 
 ```sh
-agentgate proxy route claude --model claude-sonnet-4-5
+agentgate proxy route claude --model claude-sonnet-5-6
 agentgate settings show
 agentgate settings set --file /absolute/path/patch.json
 agentgate accounts policy account-a --file /absolute/path/policy.json
@@ -49,10 +49,10 @@ Example settings patch:
 ```json
 {
   "strategy": "round-robin",
-  "sessionAffinity": true,
+  "sessionAffinity": false,
   "bootstrapTimeoutMs": 60000,
   "maxAccounts": 3,
-  "aliases": [{ "provider": "claude", "alias": "work-model", "target": "claude-sonnet-4-5" }]
+  "aliases": [{ "provider": "claude", "alias": "work-model", "target": "claude-sonnet-5-6" }]
 }
 ```
 

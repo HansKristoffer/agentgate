@@ -41,7 +41,8 @@ const server = Bun.serve({
     }
     if (url.pathname.endsWith("/GetDailySpendByCategory")) {
       dailyCalls.push(await req.json());
-      return Response.json({ dailySpend: includedDaily });
+      // Protobuf's JSON leaves an empty list out.
+      return Response.json(includedDaily.length ? { dailySpend: includedDaily } : {});
     }
     if (url.pathname === "/usage") {
       cookies.push(req.headers.get("cookie") ?? "");

@@ -206,14 +206,18 @@ export function app(ctx: Ctx) {
     return;
   });
 
+  // The provider's own CORS answers pass through the proxy, so without this a web page could use the accounts and read
+  // the replies.
+  const noWebPages: MiddlewareHandler<Env> = async (c, next) =>
+    fromWebPage(c.req.raw) ? c.json({ error: "Use a coding tool, not a web page" }, 403) : next();
   // Each node serves its own clients: the proxy, the MCP endpoint and secrets never go out on the tailnet.
-  app.all("/anthropic/*", loopbackOnly, (c) =>
+  app.all("/anthropic/*", loopbackOnly, noWebPages, (c) =>
     proxy(s, ctx.creds, providers.claude, cancellable(c.req.raw), pathAfter(c.req.url, "/anthropic")),
   );
-  app.all("/codex/*", loopbackOnly, (c) =>
+  app.all("/codex/*", loopbackOnly, noWebPages, (c) =>
     proxy(s, ctx.creds, providers.codex, cancellable(c.req.raw), pathAfter(c.req.url, "/codex")),
   );
-  app.all("/cursor/*", loopbackOnly, (c) =>
+  app.all("/cursor/*", loopbackOnly, noWebPages, (c) =>
     proxy(s, ctx.creds, providers.cursor, cancellable(c.req.raw), pathAfter(c.req.url, "/cursor")),
   );
   // MCP clients are programs, never web pages: a page could otherwise record projects or run tools here.
@@ -270,6 +274,15 @@ export function newWorktree(ctx: Pick<Ctx, "s" | "skills" | "files">, path: stri
 /** Browsers send these on every request a page makes; the CLI, the app's Rust client and MCP clients never do. */
 const fromBrowser = (req: Request) => !!(req.headers.get("origin") || req.headers.get("sec-fetch-site"));
 
+/** Whether a page or an extension in a browser sent this. Narrower than `fromBrowser`: a desktop app built on Chromium,
+ * which a coding tool may be, sends `Sec-Fetch-Site: none` or an origin with its own scheme, and no page can send either. */
+const fromWebPage = (req: Request) => {
+  const origin = req.headers.get("origin");
+  if (origin) return /^(https?:|null$|[a-z-]+-extension:)/i.test(origin);
+  const site = req.headers.get("sec-fetch-site");
+  return !!site && site !== "none";
+};
+
 function pathAfter(url: string, prefix: string) {
   const u = new URL(url);
   return u.pathname.slice(prefix.length) + u.search;
@@ -318,7 +331,7 @@ export async function serve(
       // Use the ordinary refresh path, including its lease and shutdown drain, as soon as a peer asks.
       for (const { targetKind, targetId } of requestedRefreshes(s)) {
         if (targetKind === "credential") void ctx.creds.token(targetId).catch(() => {});
-        else if (targetKind === "mcpCredential") void refreshMcp(s, targetId).catch(() => {});
+        else if (targetKind === "mcpCredential") void refreshMcp(s, targetId, false, true).catch(() => {});
         else void refreshLogin(s, targetId).catch(() => {});
       }
     }

@@ -5,9 +5,11 @@ import { basename, join } from "node:path";
 import { handoffTimingSchema, safePath, type HandoffJob } from "@agentgate/protocol";
 import { z } from "zod";
 import { originOf, parseRemote } from "../git.ts";
+import { defineLocal } from "../local-state.ts";
 import { killGroup, sleep, outputLine } from "../runtime.ts";
 import {
   addWorktree,
+  checkoutTop,
   dropRef,
   dropStash,
   ensureCommit,
@@ -15,6 +17,7 @@ import {
   git,
   manifestsChanged,
   moveToSource,
+  stashIfUnchanged,
   worktrees,
 } from "./code.ts";
 import { defaultHome, sessionNote, timed, type DestJob, type DestStep, type Handoffs } from "./jobs.ts";
@@ -91,6 +94,20 @@ const carried = (m: Manifest) =>
   m.files.filter((f) => checkoutFile(f.path)).map((f) => f.path.slice(CHECKOUT_FILES.length));
 export type Manifest = z.infer<typeof manifestSchema>;
 
+/** Code a failed attempt wrote into a checkout for a session. */
+const leftCode = z.object({ sessionId: z.string(), headSha: sha, snapshot: manifestSchema.shape.snapshot });
+/** What a failed attempt left in a checkout, by its path, for the next handoff that uses it. */
+const leftovers = defineLocal(
+  "handoff:left:",
+  z.object({
+    /** The checkout was made for that attempt. */
+    created: z.boolean().optional(),
+    /** Setup did not finish there. */
+    needsSetup: z.boolean().optional(),
+    code: leftCode.optional(),
+  }),
+);
+
 const timings = z.array(handoffTimingSchema);
 /** What a destination job knows, filled in step by step. */
 const begun = z.object({
@@ -105,6 +122,8 @@ const begun = z.object({
   setupCommand: z.string().optional(),
   /** The checkout was cloned or created here, so later file store updates reach it too. */
   created: z.boolean().optional(),
+  /** What an earlier, failed attempt wrote into the checkout (`leftovers`). */
+  earlier: leftCode.optional(),
   /** Whether the checkout moved onto the source's code; the source parks its sent changes only then. */
   codeTaken: z.boolean().optional(),
   /** Apply began writing the source's files into the checkout: after a restart, the changes there came from the source. */
@@ -277,7 +296,22 @@ export function start(h: Handoffs, id: string, source: string, manifest: Manifes
 export function abort(h: Handoffs, job: DestJob) {
   if (["import", "continue", "done"].includes(job.step) || job.state.live)
     throw new T3Error("the thread was already imported here");
-  if (job.step !== "failed") h.fail(job, "aborted by the source");
+  if (job.step !== "failed") failHere(h, job, "aborted by the source");
+}
+
+/** Ends a job before the thread lives here, noting what it left in the checkout. Without the note, the next attempt
+ * takes the thread's own older code for this machine's work and leaves newer code on the source, and takes a worktree
+ * that was never set up for one that is ready. */
+function failHere(h: Handoffs, job: DestJob, message: string) {
+  if (!h.fail(job, message)) return;
+  const setup = h.setupProcesses.get(job.id);
+  if (setup) killGroup(setup);
+  h.setups.delete(job.id);
+  const { cwd, manifest: m, created, codeTaken, earlier } = job.state;
+  if (!cwd) return;
+  const needsSetup = created || job.state.needsSetup;
+  const code = codeTaken && m ? { sessionId: m.sessionId, headSha: m.headSha, snapshot: m.snapshot } : earlier;
+  if (needsSetup || code) leftovers.set(h.s, cwd, { created, needsSetup, code });
 }
 
 export async function runDestination(h: Handoffs, id: string) {
@@ -319,14 +353,15 @@ export async function runDestination(h: Handoffs, id: string) {
       const message = `${job.step} on ${h.s.nodeId}: ${getErrorMessage(e)}`;
       // Imported: the thread lives here now, and a failure must not make the source take it back.
       if (job.step === "continue" || job.state.live) {
-        const queued = job.step === "import" ? (job.state.manifest.queued?.length ?? 0) : 0;
+        const sent = job.step === "continue" ? (job.state.requeued ?? 0) : 0;
+        const queued = (job.state.manifest?.queued?.length ?? 0) - sent;
         job.state.warnings.push(
           `${message}; the thread is here, continue it in T3 Code` +
-            (queued ? ` (${queued} queued message${queued === 1 ? " was" : "s were"} not sent again)` : ""),
+            (queued > 0 ? ` (${queued} queued message${queued === 1 ? " was" : "s were"} not sent again)` : ""),
         );
         rmSync(h.dir(job.id), { recursive: true, force: true });
         h.advance(job, "done");
-      } else h.fail(job, message);
+      } else failHere(h, job, message);
       return;
     }
   }
@@ -420,7 +455,12 @@ async function workspace(h: Handoffs, job: DestJob<"prepare" | "apply">, main: s
   const p = st.prepare;
   const use = (cwd: string) => {
     st.cwd = cwd;
+    const left = leftovers.get(h.s, cwd);
+    st.created ||= left?.created;
+    st.needsSetup ||= left?.needsSetup;
+    st.earlier = left?.code;
     h.save(job);
+    leftovers.set(h.s, cwd, undefined);
   };
 
   if (!p.worktree) return use(main);
@@ -462,11 +502,11 @@ function startSetup(h: Handoffs, id: string, command: string | undefined, main: 
         });
         // A setup still running at its timeout (fifteen minutes unless set) is stopped with its group.
         const timer = setTimeout(() => killGroup(child), h.options.setupTimeoutMs ?? 15 * 60_000);
-        h.setupProcesses.add(child);
+        h.setupProcesses.set(id, child);
         const stderr = new Response(child.stderr).text();
         const code = await child.exited;
         clearTimeout(timer);
-        h.setupProcesses.delete(child);
+        h.setupProcesses.delete(id);
         // Done when the script exits: something it left running in the background may hold stderr open for good.
         const err = await Promise.race([stderr, sleep(1000).then(() => "")]);
         if (code !== 0) {
@@ -503,7 +543,11 @@ async function apply(h: Handoffs, job: DestJob<"apply">) {
     if (!cwd) throw new T3Error("could not create a worktree for the thread");
 
     const before = await git(cwd, ["rev-parse", "HEAD"]);
-    const sentHead = cwd !== main ? h.s.local(sessionNote.head(m.sessionId)) : undefined;
+    // Parked only while it is exactly what that attempt wrote; a change made here since is this machine's own.
+    const earlier = st.earlier?.sessionId === m.sessionId ? st.earlier : undefined;
+    const parkedEarlier = `agentgate: left by a failed handoff (${job.id})`;
+    if (earlier && !st.restoring) await stashIfUnchanged(cwd, earlier.snapshot, parkedEarlier);
+    const sentHead = cwd !== main ? (earlier?.headSha ?? h.s.local(sessionNote.head(m.sessionId))) : undefined;
     const { kept, replaced } = await moveToSource(cwd, m.branch, m.headSha, m.snapshot, {
       resumed: st.restoring,
       sentHead,
@@ -526,12 +570,14 @@ async function apply(h: Handoffs, job: DestJob<"apply">) {
         );
       }
 
+      // The source still had those changes and has sent them again, or newer ones.
+      if (earlier) await dropStash(cwd, parkedEarlier);
       await placeEdits(h, job, cwd);
       // Fill synced files before setup for repos without buncargo (buncargo repos pull after setup installs buncargo).
-      if (!existsSync(join(cwd, "dev.config.ts"))) await fillFiles(h, job, cwd);
+      if (!existsSync(join(await checkoutTop(cwd), "dev.config.ts"))) await fillFiles(h, job, cwd);
 
       // Run setup once after the arriving code and env files are in place, overlapping with place and import.
-      if (st.created || (await manifestsChanged(cwd, before, m.snapshot.sha))) {
+      if (st.created || st.needsSetup || (await manifestsChanged(cwd, before, m.snapshot.sha))) {
         st.needsSetup = true;
         h.save(job);
         startSetup(h, job.id, st.setupCommand, main, cwd);
@@ -556,6 +602,7 @@ async function placeEdits(h: Handoffs, job: DestJob<"apply">, cwd: string) {
   const st = job.state;
   const edits = carried(st.manifest);
   if (!edits.length) return;
+  cwd = await checkoutTop(cwd);
   const key = await checkoutKey(cwd);
   const kept = edits.filter(
     (path) =>
@@ -578,18 +625,20 @@ async function placeEdits(h: Handoffs, job: DestJob<"apply">, cwd: string) {
  * thread this node created itself. */
 async function knownThread(h: Handoffs, call: Call, importId: string, sessionId: string) {
   // A candidate counts only while T3 still has its thread; a failed read means it does not.
-  for (const id of [h.s.local(sessionNote.thread(sessionId)), `import:${importId}:${sessionId}`]) {
-    if (
-      id &&
-      (await projection(call, id).then(
-        () => true,
-        () => false,
-      ))
-    )
-      return id;
+  for (const id of [h.s.local(sessionNote.thread(sessionId)), importedThread(importId, sessionId)]) {
+    if (id && (await threadHere(call, id)) === "yes") return id;
   }
   return undefined;
 }
+
+/** The id T3 gives the thread it makes for an imported session. */
+const importedThread = (importId: string, sessionId: string) => `import:${importId}:${sessionId}`;
+
+const threadHere = (call: Call, id: string) =>
+  projection(call, id).then(
+    (p) => (p.thread.deletedAt ? "deleted" : "yes"),
+    () => "no",
+  );
 
 /** The same provider instance as on the source when this T3 Code has one by that id, else the driver's default one. */
 async function instance(h: Handoffs, call: Call, st: DestJob<"place">["state"], driver: SessionDriver) {
@@ -657,7 +706,14 @@ async function importThread(h: Handoffs, job: DestJob<"import">) {
         }
       }
       const threadId = st.threadId;
-      if (!threadId) throw new T3Error(`T3 Code on ${h.s.nodeId} did not import the session`);
+      if (!threadId) {
+        const deleted = (await threadHere(call, importedThread(importId, m.sessionId))) === "deleted";
+        throw new T3Error(
+          deleted
+            ? `this thread was deleted in T3 Code on ${h.s.nodeId}, which does not import its session a second time`
+            : `T3 Code on ${h.s.nodeId} did not import the session`,
+        );
+      }
       if (st.imported) live();
       else await copyHistory(h, job, threadId);
 
@@ -779,6 +835,7 @@ async function fillFiles(h: Handoffs, job: DestJob<"apply" | "continue">, cwd: s
   const root = h.options.filesRoot;
   if (!root || st.filled) return;
   try {
+    cwd = await checkoutTop(cwd);
     const key = await checkoutKey(cwd);
     if (st.created) rememberCheckout(h.s, cwd, key);
     await fillCheckout(root, cwd, key);

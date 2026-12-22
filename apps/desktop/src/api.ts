@@ -54,7 +54,7 @@ export const saveConnection = (connection: Connection) => invoke<void>("save_con
 export const backupFile = (connection: Connection, path: string, secrets: boolean) =>
   invoke<void>("export_backup", { connection, path, secrets });
 export const restoreFile = (connection: Connection, path: string) =>
-  invoke<{ restored: number }>("import_backup", { connection, path });
+  invoke<{ restored: number; kept?: number }>("import_backup", { connection, path });
 export const desktopStatus = (connection: Connection) => request<DesktopStatus>(connection, "/desktop");
 
 const FACTORY_PORT = 4440;

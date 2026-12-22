@@ -41,7 +41,25 @@ export function cool(s: Store, accountId: string, reason: Failure, retryAt: numb
   if (next.retryAt !== prev?.retryAt || next.reason !== prev.reason) s.bump("status");
 }
 
+/** Transient failures in a row per account, since the provider last answered through it. */
+const strikes = perStore(() => new Map<string, number>());
+
+/** The provider answered through this account, so an earlier failure was that request's and not the account's. */
+export const answered = (s: Store, accountId: string) => void strikes(s).delete(accountId);
+
+/** Counts a transient failure, and rests the account for 15 seconds after two in a row. One says little about it: the
+ * provider may be overloaded, or one reply slow while the account answers others. An account no other could stand in
+ * for is never rested, since that refuses every session at once for one bad request. */
+export function strike(s: Store, accountId: string, othersCanServe: () => boolean) {
+  const failures = (strikes(s).get(accountId) ?? 0) + 1;
+  strikes(s).set(accountId, failures);
+  if (failures < 2 || !othersCanServe()) return;
+  strikes(s).delete(accountId);
+  cool(s, accountId, "transient", s.now() + 15_000);
+}
+
 export function resetCooldown(s: Store, accountId: string) {
+  strikes(s).delete(accountId);
   const m = timers(s);
   const before = m.size;
   for (const [key, c] of m) if (c.accountId === accountId) m.delete(key);
