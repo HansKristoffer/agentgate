@@ -12,7 +12,7 @@ import { revision } from "../configuration.ts";
 import { defineLocal } from "../local-state.ts";
 import { BodyTooLarge, MAX_PROXY_BODY, fetchHeaders, readBody, sleep, streamBody, sha256Hex } from "../runtime.ts";
 import { sent, type Account, type Credential, type Data, type Store } from "../store.ts";
-import { Budget, cool, cooldowns, retryAfterMs } from "./policy.ts";
+import { answered, Budget, cool, cooldowns, retryAfterMs, strike } from "./policy.ts";
 import { PLACEHOLDER_TOKEN } from "../setup.ts";
 import { classify, type Provider, type ProviderName } from "./provider.ts";
 import { exhausted, recordUsage, quotaHealth, QUOTA_STALE, relevant } from "./quota.ts";
@@ -33,6 +33,9 @@ import { Telemetry, bestEffort, streamObserver } from "./telemetry.ts";
 
 /** Rate-limit waits up to this long retry the same account; longer ones move to the next account. */
 const SHORT_RATE_WAIT = 5000;
+
+/** How long a streamed reply's headers may take. Codex can need 28 s to start a reply it then finishes. */
+const HEADER_TIMEOUT = 120_000;
 
 /** Since when a provider's responses have carried no quota headers, per provider. */
 const quotaUnknown = defineLocal("quotaUnknown:", z.string(), { topic: "status" });
@@ -76,7 +79,7 @@ export async function proxy(
   provider: Provider,
   req: Request,
   path: string,
-  limits = { headerTimeout: 30000, streamIdle: 300000, maxBody: MAX_PROXY_BODY },
+  limits = { headerTimeout: HEADER_TIMEOUT, streamIdle: 300000, maxBody: MAX_PROXY_BODY },
   options: { accountId?: string } = {},
 ): Promise<Response> {
   // The client's own credentials: telemetry redacts them from anything it stores.
@@ -293,6 +296,7 @@ export async function proxy(
       loginFailed.add(account.id);
       continue;
     }
+    const othersCanServe = () => !!route(s, provider.name, requestedModel, { exclude: new Set([account.id]) }).account;
     let authRetried = false;
     let rateRetries = 0;
     for (;;) {
@@ -314,7 +318,7 @@ export async function proxy(
         attempt.headersMs = Math.round(elapsed());
         attempt.failure = req.signal.aborted ? "cancelled" : budget.signal.aborted ? "budget" : "transient";
         telemetry.saveAttempt(attempt);
-        if (!budget.signal.aborted) cool(s, account.id, "transient", s.now() + 15000);
+        if (!budget.signal.aborted) strike(s, account.id, othersCanServe);
         return error(
           req.signal.aborted ? 408 : 502,
           "upstream unreachable or timed out; outcome uncertain",
@@ -332,6 +336,7 @@ export async function proxy(
       });
       // Rejections whose body says why: the failure is read from it.
       if (res.status === 429 || res.status === 401 || res.status === 400 || res.status === 404) {
+        answered(s, account.id);
         let text = "";
         try {
           text = new TextDecoder().decode(
@@ -410,7 +415,8 @@ export async function proxy(
         return new Response(text, { status: res.status, headers: cleanHeaders(res.headers) });
       }
       if (!res.ok) attempt.failure = classify(provider, res.status, res.headers, "");
-      if (attempt.failure === "transient") cool(s, account.id, "transient", s.now() + 15000);
+      if (attempt.failure === "transient") strike(s, account.id, othersCanServe);
+      else answered(s, account.id);
       telemetry.saveAttempt(attempt);
       if (observed) observe(account.id, observed);
       if (res.ok && activeAccount.get(s, provider.name) !== account.id) {

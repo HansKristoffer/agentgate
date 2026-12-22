@@ -600,3 +600,69 @@ test("requests a stopped daemon left pending are marked interrupted", () => {
   expect(requests(s).requests.find((r) => r.id === left)?.outcome).toBe("interrupted");
   expect(requests(s, { outcome: "pending" }).requests).toEqual([]);
 });
+
+/** Requests to a fake upstream that misbehaves for the accounts whose token is in `broken`: it never starts its reply when
+ * `stall`, and otherwise answers 500. */
+async function withFaults(stall: boolean, run: (broken: Set<string>, request: () => Promise<number>) => Promise<void>) {
+  const broken = new Set<string>();
+  const faulty = Bun.serve({
+    port: 0,
+    idleTimeout: 0,
+    fetch: (req) => {
+      if (!broken.has(req.headers.get("authorization")!.replace("Bearer ", ""))) return Response.json({});
+      return stall ? new Promise<Response>(() => {}) : new Response("", { status: 500 });
+    },
+  });
+  CLAUDE.api = `http://127.0.0.1:${faulty.port}`;
+  const request = async () => {
+    const res = await proxy(
+      s,
+      creds,
+      claude,
+      new Request("http://x/", {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: "Bearer agentgate" },
+        body: JSON.stringify({ model: "claude-opus-5-6", stream: true }),
+      }),
+      "/v1/messages",
+      { headerTimeout: broken.size && stall ? 50 : 30_000, streamIdle: 30_000, maxBody: 1024 },
+    );
+    await res.text();
+    return res.status;
+  };
+  try {
+    await run(broken, request);
+  } finally {
+    CLAUDE.api = `http://127.0.0.1:${upstream.port}`;
+    faulty.stop(true);
+  }
+}
+
+test("one slow reply does not take the only account away from other sessions", async () => {
+  s.del("account", "b");
+  await withFaults(true, async (broken, request) => {
+    broken.add("tok-a");
+    expect(await request()).toBe(502);
+    expect(await request()).toBe(502);
+    expect(cooldowns(s, "a")).toEqual([]);
+    broken.clear();
+    expect(await request()).toBe(200);
+  });
+});
+
+test("an account rests after two failures in a row, and an answer in between starts the count over", async () => {
+  await withFaults(false, async (broken, request) => {
+    broken.add("tok-a");
+    expect(await request()).toBe(500);
+    broken.clear();
+    expect(await request()).toBe(200);
+    broken.add("tok-a");
+    expect(await request()).toBe(500);
+    expect(cooldowns(s, "a")).toEqual([]);
+    expect(await request()).toBe(500);
+    expect(cooldowns(s, "a")).toMatchObject([{ reason: "transient" }]);
+    // Account b takes over while a rests.
+    expect(await request()).toBe(200);
+    expect(activeAccount.get(s, "claude")).toBe("b");
+  });
+});
