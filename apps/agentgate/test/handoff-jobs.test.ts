@@ -334,6 +334,31 @@ const codexThread = (n: Node, t: Partial<FakeThread> = {}) =>
     ...t,
   });
 
+test("a thread handed back to a machine where its copy was deleted lands in a new thread, or stays where it is", async () => {
+  const r = repos("a", "b");
+  const a = await node("a", r.a, { server: true }),
+    b = await node("b", r.b, { server: true });
+  pair(a, b);
+  session(a, r.a, ["hello"]);
+  const thread = a.t3.addThread({ projectId: a.project.id, sessionId: SID, branch: "main" });
+  const importId = `import:claudeAgent:${SID}`;
+  const there = await requestHandoff(a.h, { threadId: thread.id, to: "b" });
+  expect((await done(a, there.handoffId)).step).toBe("done");
+
+  a.t3.threads.get(thread.id)!.deletedAt = new Date().toISOString();
+  const back = await requestHandoff(b.h, { threadId: importId, to: "a" });
+  expect((await done(b, back.handoffId)).step).toBe("done");
+  expect(a.t3.threads.get(importId)).toMatchObject({ archivedAt: null, sessionId: SID });
+
+  // T3 Code never imports a session twice, so once its import on b was deleted too, the thread stays on a.
+  b.t3.threads.get(importId)!.deletedAt = new Date().toISOString();
+  const again = await requestHandoff(a.h, { threadId: importId, to: "b" });
+  const refused = await done(a, again.handoffId);
+  expect(refused.step).toBe("failed");
+  expect(refused.error).toContain("this thread was deleted in T3 Code on b");
+  expect(a.t3.threads.get(importId)!.archivedAt).toBeNull();
+});
+
 test("a Codex thread moves with its rollout, lands as T3's Codex import, and comes back with what was said there", async () => {
   const r = repos("a", "b");
   const a = await node("a", r.a),

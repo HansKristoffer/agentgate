@@ -96,6 +96,8 @@ const projectionSchema = z
         worktreePath: z.string().nullable(),
         activeProviderThreadId: z.string().nullable(),
         archivedAt: z.string().nullable(),
+        /** T3 still answers for a thread the user deleted, but shows it nowhere. */
+        deletedAt: z.string().nullable().optional(),
         settledOverride: z.enum(["settled", "active"]).nullable().optional(),
       })
       .passthrough(),

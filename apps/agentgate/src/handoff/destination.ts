@@ -579,18 +579,20 @@ async function placeEdits(h: Handoffs, job: DestJob<"apply">, cwd: string) {
  * thread this node created itself. */
 async function knownThread(h: Handoffs, call: Call, importId: string, sessionId: string) {
   // A candidate counts only while T3 still has its thread; a failed read means it does not.
-  for (const id of [h.s.local(sessionNote.thread(sessionId)), `import:${importId}:${sessionId}`]) {
-    if (
-      id &&
-      (await projection(call, id).then(
-        () => true,
-        () => false,
-      ))
-    )
-      return id;
+  for (const id of [h.s.local(sessionNote.thread(sessionId)), importedThread(importId, sessionId)]) {
+    if (id && (await threadHere(call, id)) === "yes") return id;
   }
   return undefined;
 }
+
+/** The id T3 gives the thread it makes for an imported session. */
+const importedThread = (importId: string, sessionId: string) => `import:${importId}:${sessionId}`;
+
+const threadHere = (call: Call, id: string) =>
+  projection(call, id).then(
+    (p) => (p.thread.deletedAt ? "deleted" : "yes"),
+    () => "no",
+  );
 
 /** The same provider instance as on the source when this T3 Code has one by that id, else the driver's default one. */
 async function instance(h: Handoffs, call: Call, st: DestJob<"place">["state"], driver: SessionDriver) {
@@ -658,7 +660,14 @@ async function importThread(h: Handoffs, job: DestJob<"import">) {
         }
       }
       const threadId = st.threadId;
-      if (!threadId) throw new T3Error(`T3 Code on ${h.s.nodeId} did not import the session`);
+      if (!threadId) {
+        const deleted = (await threadHere(call, importedThread(importId, m.sessionId))) === "deleted";
+        throw new T3Error(
+          deleted
+            ? `this thread was deleted in T3 Code on ${h.s.nodeId}, which does not import its session a second time`
+            : `T3 Code on ${h.s.nodeId} did not import the session`,
+        );
+      }
       if (st.imported) live();
       else await copyHistory(h, job, threadId);
 
