@@ -90,7 +90,8 @@ Nodes upgrade independently, so a new field or kind must not break a node on the
 ## Credential refresh
 
 Some providers rotate refresh tokens, so two nodes refreshing the same credential log each other out.
-Each credential has a holder node that refreshes it (`credentials.ts` `canRefresh`). Other nodes ask
+Each credential has a holder node that refreshes it (`credentials.ts` `canRefresh`), 30 minutes before it expires or
+in the last quarter of a shorter-lived token's life. Other nodes ask
 through a synced refresh request, and take over only when the holder has been unseen for more than two
 minutes and the token is close to expiry, and only after syncing for two minutes themselves: a laptop
 waking briefly from sleep (macOS dark wakes), or one whose relay pulls are failing, otherwise sees the holder as

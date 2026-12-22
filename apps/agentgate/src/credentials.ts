@@ -86,12 +86,20 @@ const heard = (pull: () => Promise<unknown>) =>
     () => false,
   );
 
+/** How long before it expires a token is renewed: `most`, or a quarter of its life where that is shorter. One that lives
+ * five minutes would otherwise always be due, and be renewed on every tick and before every call. Only MCP logins say
+ * how long their tokens live; the other kinds' live for hours. */
+function lead(c: object, most: number) {
+  const seconds = "tokens" in c ? (c as Data<"mcpCredential">).tokens?.expires_in : undefined;
+  return seconds ? Math.min(most, (seconds * 1000) / 4) : most;
+}
+
 export function canRefresh(s: Store, c: { holder: string; expiresAt?: number }, force = false): boolean {
-  if (c.holder === s.nodeId) return force || (c.expiresAt ?? Infinity) - s.now() < 30 * MIN;
+  if (c.holder === s.nodeId) return force || (c.expiresAt ?? Infinity) - s.now() < lead(c, 30 * MIN);
   // Take over only after syncing for a while without hearing from the holder. A node just back from sleep sees the
   // holder as long gone, and holds a refresh token the holder may already have rotated; using it gets the login
   // revoked for every machine.
-  const expiring = force || (c.expiresAt ?? Infinity) - s.now() < 10 * MIN;
+  const expiring = force || (c.expiresAt ?? Infinity) - s.now() < lead(c, 10 * MIN);
   return expiring && s.now() - lastSeen(s, c.holder) > 2 * MIN && listeningFor(s) >= 2 * MIN;
 }
 
@@ -163,7 +171,7 @@ export function refreshOwned<K extends OwnedKind>(
       // A holder back from sleep lands here with the taker's copy, pulled above. Unless a refresh was forced (a 401, or
       // a request for these tokens), a valid copy serves; the holder only needs asking once it nears expiry.
       if (valid && !force) {
-        if ((c.expiresAt ?? Infinity) - s.now() < 10 * MIN) requestRefresh(s, kind, id, c);
+        if ((c.expiresAt ?? Infinity) - s.now() < lead(c, 10 * MIN)) requestRefresh(s, kind, id, c);
         return c;
       }
       requestRefresh(s, kind, id, c);
