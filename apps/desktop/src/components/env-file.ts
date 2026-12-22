@@ -47,6 +47,17 @@ export function withRows(rows: readonly EnvRow[], added: EnvRow[]): EnvRow[] {
   return [...rows.slice(0, at), ...added, ...rows.slice(at)];
 }
 
+/** What the rows change against the values the editor opened with: a value to set, or null to remove. Everything else is
+ * left out, so a save cannot undo what another machine changed meanwhile. */
+export function envChanges(opened: Record<string, string>, rows: readonly EnvRow[]): Record<string, string | null> {
+  const now = new Map(rows.filter((r) => r.key).map((r) => [r.key, r.value]));
+  const removed = Object.keys(opened).filter((key) => !now.has(key));
+  return Object.fromEntries([
+    ...[...now].filter(([key, value]) => opened[key] !== value),
+    ...removed.map((key) => [key, null] as const),
+  ]);
+}
+
 /** Why the rows cannot be saved: a nameless value, a name `names` does not allow, or a name used twice. */
 export function envProblem(rows: readonly EnvRow[], names = ENV_KEY): string | undefined {
   const seen = new Set<string>();
