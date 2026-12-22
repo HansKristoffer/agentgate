@@ -713,3 +713,20 @@ test("an account the provider refuses hands the request to the next one, and is 
     server.stop(true);
   }
 });
+
+test("a running session stays on its account when another one's quota becomes the next to expire", async () => {
+  const quota = (id: string, hours: number) => {
+    const windows = [{ name: "7d", usedPct: 10, resetsAt: Date.now() + hours * 3600_000 }];
+    s.put("usage", id, { accountId: id, observedAt: Date.now(), observedBy: "n1", windows, status: "ok" });
+  };
+  const session = (id: string) => send(undefined, { "x-claude-code-session-id": id });
+  quota("a", 24);
+  quota("b", 48);
+  modes = { "tok-a": "unmetered", "tok-b": "unmetered" };
+  await (await session("running")).text();
+  // Account a's week starts over, so b's quota is now the one that would go unused first.
+  quota("a", 7 * 24);
+  await (await session("running")).text();
+  await (await session("new")).text();
+  expect(seen).toEqual(["tok-a", "tok-a", "tok-b"]);
+});
