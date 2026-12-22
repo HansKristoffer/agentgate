@@ -27,7 +27,7 @@ jobs:
       created: ${{ steps.release.outputs.release_created }}
       tag: ${{ steps.release.outputs.tag_name }}
     steps:
-      - uses: googleapis/release-please-action@v4
+      - uses: googleapis/release-please-action@5c625bfb5d1ff62eadeeb3772007f7f66fdcf071 # v4.4.1
         id: release
   publish:
     needs: release-please
@@ -47,14 +47,14 @@ jobs:
         run: |
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       # npm.ts imports targets.ts, so both go into one folder.
       - name: Keep package recovery tools
         run: mkdir -p "$RUNNER_TEMP/npm" && cp scripts/npm.ts scripts/targets.ts "$RUNNER_TEMP/npm/"
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           ref: ${{ env.TAG }}
-      - uses: oven-sh/setup-bun@v2 # the version is packageManager in package.json
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0; the version is packageManager in package.json
       - run: node -e 'if (require("./package.json").version !== process.env.TAG.slice(1)) process.exit(1)'
       - run: bun install --frozen-lockfile
       - run: bun run typecheck
@@ -82,7 +82,7 @@ jobs:
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
       - run: codesign --verify --strict dist/agentgate-darwin-arm64 dist/agentgate-darwin-x64
       - run: bun scripts/smoke.ts dist/agentgate-darwin-arm64
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: "24"
       # The script skips versions already on npm, so a failed run can be rerun.

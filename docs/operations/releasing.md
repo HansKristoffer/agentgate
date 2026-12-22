@@ -10,6 +10,8 @@ If publication fails, manually run Release with the existing release tag. An exi
 
 The hosted relay is not part of a release: deploy it ([the relay](relay.md#deploying-and-self-hosting)) before releasing a daemon that uses a new relay route.
 
+The workflows name every action by commit hash, because the release job holds the signing keys and a tag can be moved. To update one, change the hash and the version in its comment together.
+
 See [running agentgate](running.md#distribution-checks) for the live checks CI cannot do.
 
 ## What a release builds
