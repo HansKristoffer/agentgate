@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.57.1](https://github.com/HansKristoffer/agentgate/compare/v0.57.0...v0.57.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* slow replies no longer block every session, and 21 more fixes from a full audit ([#261](https://github.com/HansKristoffer/agentgate/issues/261)) ([1451947](https://github.com/HansKristoffer/agentgate/commit/14519476b8cce7f322f7a16e5023773e5b63bab1))
+
 ## [0.57.0](https://github.com/HansKristoffer/agentgate/compare/v0.56.4...v0.57.0) (2026-12-20)
 
 
