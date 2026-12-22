@@ -549,6 +549,12 @@ controlOp({
       const [path, ...extra] = rest;
       if (!path || extra.length || !cwd) throw new UserError();
       if (stdin === undefined) throw new UserError("Pipe the new contents in");
+      // Usually a command before the pipe that failed: saving it would empty the file on every machine.
+      if (!stdin.trim()) {
+        throw new UserError(
+          `The new contents are empty, so ${path} was left as it was. To stop syncing it: project files rm ${path}`,
+        );
+      }
       return { input: { cwd, path, content: stdin, ...(sha256 && { sha256 }) } };
     },
     print({ project, checkouts }) {

@@ -8,7 +8,7 @@ import { recordUsage } from "../src/llm/quota.ts";
 import { newInstance } from "../src/mcp/templates.ts";
 import { asUserError, controlOp, controlOps, UserError } from "../src/ops/index.ts";
 import { renameInstance } from "../src/ops/servers.ts";
-import { Store } from "../src/store.ts";
+import { NODE_PROTOCOL, Store } from "../src/store.ts";
 import { cleanup, cli, closedPort, onCleanup, testDaemon } from "./fixtures/daemon.ts";
 import { removeTmp, tmp } from "./fixtures/tmp.ts";
 
@@ -276,4 +276,24 @@ test("an operation's unexpected error answers a fixed 500 and keeps its text out
   expect(res).toEqual({ status: 500, body: { error: "request failed" } });
   expect(logged).toHaveBeenCalled();
   expect(JSON.stringify(logged.mock.calls)).not.toContain("sk-secret-value");
+});
+
+test("an empty pipe changes nothing: a failed command before it must not wipe a secret on every machine", async () => {
+  const { s, call } = testDaemon();
+  s.put("node", "a", { id: "a", protocol: NODE_PROTOCOL });
+  s.put("shellVar", "TOKEN", { id: "TOKEN", value: "secret" });
+  const terminal = async (words: string[], stdin: string) =>
+    (await (await call("/api/ops-terminal", "POST", { words, stdin, cwd: "/tmp" })).json()) as {
+      code: number;
+      lines: string[];
+    };
+  for (const stdin of ["", "\n", "\r\n"]) {
+    const answer = await terminal(["env", "set", "TOKEN"], stdin);
+    expect(answer.code).toBe(2);
+    expect(answer.lines[0]).toContain("env rm TOKEN");
+    expect((await terminal(["project", "files", "set", ".env"], stdin)).lines[0]).toContain("left as it was");
+  }
+  expect(s.get("shellVar", "TOKEN")?.value).toBe("secret");
+  expect((await terminal(["env", "set", "TOKEN"], "new\n")).code).toBe(0);
+  expect(s.get("shellVar", "TOKEN")?.value).toBe("new");
 });
