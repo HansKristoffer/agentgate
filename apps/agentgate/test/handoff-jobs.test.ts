@@ -775,6 +775,22 @@ test("a failure on the destination before import aborts, leaves the source as it
   expect(requeued(a)).toHaveLength(2);
 });
 
+test("queued messages are named when the agent could not be continued on the destination", async () => {
+  const r = repos("a", "b");
+  const a = await node("a", r.a),
+    b = await node("b", r.b, { server: true });
+  pair(a, b);
+  session(a, r.a, ["hello"]);
+  const thread = queuedThread(a);
+  b.t3.failCommands.add("message.dispatch");
+
+  const { handoffId } = await requestHandoff(a.h, { threadId: thread.id, to: "b" });
+  expect((await done(a, handoffId)).step).toBe("done");
+  const there = await done(b, handoffId, "destination");
+  expect(there.step).toBe("done");
+  expect(there.state.warnings.join()).toContain("2 queued messages were not sent again");
+});
+
 test("a handoff waiting for a destination that never got it can be cancelled; the thread and its queue stay", async () => {
   const r = repos("a", "b");
   // B never sees the manifest, so it never imports, and A waits for it.

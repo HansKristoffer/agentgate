@@ -319,10 +319,11 @@ export async function runDestination(h: Handoffs, id: string) {
       const message = `${job.step} on ${h.s.nodeId}: ${getErrorMessage(e)}`;
       // Imported: the thread lives here now, and a failure must not make the source take it back.
       if (job.step === "continue" || job.state.live) {
-        const queued = job.step === "import" ? (job.state.manifest.queued?.length ?? 0) : 0;
+        const sent = job.step === "continue" ? (job.state.requeued ?? 0) : 0;
+        const queued = (job.state.manifest?.queued?.length ?? 0) - sent;
         job.state.warnings.push(
           `${message}; the thread is here, continue it in T3 Code` +
-            (queued ? ` (${queued} queued message${queued === 1 ? " was" : "s were"} not sent again)` : ""),
+            (queued > 0 ? ` (${queued} queued message${queued === 1 ? " was" : "s were"} not sent again)` : ""),
         );
         rmSync(h.dir(job.id), { recursive: true, force: true });
         h.advance(job, "done");

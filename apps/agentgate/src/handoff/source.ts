@@ -587,7 +587,9 @@ async function failBeforeImport(h: Handoffs, job: SourceJob, message: string, gi
       const { runs } = await projection(call, job.thread);
       for (const [i, id] of ids.entries()) {
         const text = st.queued?.[i];
-        if (!text || runs.find((r) => r.userMessageId === id)?.status !== "cancelled") continue;
+        const status = runs.find((r) => r.userMessageId === id)?.status;
+        // T3 Code leaves a cancelled queued message out of its answer, so one that is missing was cancelled too.
+        if (!text || (status && status !== "cancelled")) continue;
         await sendMessage(call, job.thread, text, "queue_after_active");
       }
     });
