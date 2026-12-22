@@ -124,7 +124,7 @@ describe("remote MCP endpoints", () => {
     const key = keyOf(6);
     await put(key, {});
     const node = await connect(key);
-    const held = [mcp(key), mcp(key), mcp(key), mcp(key)];
+    const held = [0, 1, 2, 3].map((id) => mcp(key, { jsonrpc: "2.0", id, method: "tools/list" }));
     const frames = [await node.next(), await node.next(), await node.next(), await node.next()];
     // An answer to an id the relay is not waiting for goes nowhere and keeps the socket open.
     node.ws.send(JSON.stringify({ t: "res", id: crypto.randomUUID(), status: 200, headers: {}, body: "{}" }));
@@ -133,7 +133,9 @@ describe("remote MCP endpoints", () => {
     expect(busy.headers.get("retry-after")).toBe("1");
     expect(await busy.json()).toMatchObject({ jsonrpc: "2.0", error: { message: "too many requests in flight" } });
     node.ws.send(JSON.stringify({ t: "res", id: frames[0].id, status: 503, headers: {}, body: "", retry: true }));
-    const retried = await held[0]!;
+    // Calls sent at once can arrive in any order, so the first frame need not be the first call's.
+    const first = JSON.parse(frames[0].body).id;
+    const retried = await held[first]!;
     expect(retried.status).toBe(503);
     expect(retried.headers.get("retry-after")).toBe("1");
 
@@ -142,7 +144,7 @@ describe("remote MCP endpoints", () => {
       method: "DELETE",
       headers: { authorization: `Bearer ${TOKEN}` },
     });
-    for (const r of held.slice(1)) {
+    for (const r of held.filter((_, id) => id !== first)) {
       const res = await r;
       expect(res.status).toBe(404);
       expect(await res.json()).toMatchObject({ jsonrpc: "2.0", error: { message: "no such endpoint" } });
