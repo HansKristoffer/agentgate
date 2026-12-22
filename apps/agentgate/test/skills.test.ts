@@ -5,6 +5,7 @@ import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   readlinkSync,
   realpathSync,
@@ -266,6 +267,33 @@ test("links follow project assignments, never touch foreign entries, and reach w
   } finally {
     links.close();
   }
+});
+
+test("a worktree without our skills is left alone until its folders change, and still gets one assigned later", () => {
+  const { dir, s, root, repo, links } = setup();
+  installSkills(s, "owner/pack", [fetched("alpha")]);
+  const folder = join(dir, "wt1", ".agents", "skills");
+  mkdirSync(join(folder, "own"), { recursive: true });
+  writeFileSync(join(folder, "own", "SKILL.md"), md("own"));
+  const before = new Date(1_700_000_000_000);
+  utimesSync(folder, before, before);
+  links.register(repo, "owner/repo");
+
+  // A link of ours that appears is taken out, as nothing is assigned here, once the folder shows a change.
+  symlinkSync(join(root, "alpha"), join(folder, "alpha"));
+  utimesSync(folder, before, before);
+  links.sync();
+  expect(existsSync(join(folder, "alpha"))).toBe(true);
+  utimesSync(folder, new Date(), new Date());
+  links.sync();
+  expect(readdirSync(folder)).toEqual(["own"]);
+
+  setSkillProjects(s, "alpha", ["owner/repo"]);
+  links.sync();
+  expect(existsSync(join(folder, "alpha", "SKILL.md"))).toBe(true);
+  setSkillProjects(s, "alpha", []);
+  links.sync();
+  expect(readdirSync(folder)).toEqual(["own"]);
 });
 
 test("repository mirroring reaches worktrees and preserves committed links after source removal", () => {
