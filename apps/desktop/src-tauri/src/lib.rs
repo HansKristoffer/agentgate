@@ -360,7 +360,9 @@ async fn refresh_daemon() -> Result<(), String> {
     if tokio::fs::read(&installed).await.ok().as_ref() == Some(&bundled) {
         return Ok(());
     }
-    run_cli(&install_binary()?, &["service", "install"])
+    // Not `service install`: that writes this app's short PATH into the service, and a Node from nvm or fnm would no
+    // longer be found by servers that start with npx.
+    run_cli(&install_binary()?, &["service", "restart"])
         .await
         .map(drop)
 }
