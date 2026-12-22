@@ -79,6 +79,9 @@ fn client() -> Result<&'static reqwest::Client, String> {
             reqwest::Client::builder()
                 // Never forward the admin token to a redirect target.
                 .redirect(reqwest::redirect::Policy::none())
+                // Nor to a proxy from the system settings or the environment: a daemon is on this machine or on the
+                // tailnet, and its plain HTTP would show the proxy the token and env files.
+                .no_proxy()
                 .connect_timeout(Duration::from_secs(10))
                 .build()
                 .map_err(|e| e.to_string())
