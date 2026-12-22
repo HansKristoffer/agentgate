@@ -121,6 +121,9 @@ unknown owner returns 409 so the client starts over. User-facing controls are in
 
 Provider and MCP traffic, and the control API without a token, are served on loopback only. The daemon
 rejects foreign `Host` headers (DNS rebinding), and the control API and `/mcp` refuse any request with `Origin` or
-Fetch Metadata headers, so a web page cannot use them. The provider proxies do not check those headers yet. On the tailnet listener the control API requires the admin bearer token
-and peer sync (`/peer`) its peer tokens; the proxy and MCP endpoints are never served there. Code that is reachable from the relay, such as remote MCP endpoints, must be called
+Fetch Metadata headers, so a web page cannot use them. The provider proxies refuse web pages too, preflights
+included: a provider's own CORS answer would otherwise let any site use the accounts. They let through what an app
+built on Chromium can send and a page cannot: `Sec-Fetch-Site: none`, or an origin with the app's own scheme. On the tailnet
+listener the control API requires the admin bearer token and peer sync (`/peer`) its peer tokens; the proxy and MCP
+endpoints are never served there. Code that is reachable from the relay, such as remote MCP endpoints, must be called
 directly and never through a loopback listener, so it cannot borrow loopback trust.
