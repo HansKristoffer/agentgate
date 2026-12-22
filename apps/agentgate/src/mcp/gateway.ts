@@ -371,6 +371,13 @@ const toolsOf = (src: Source, fresh = false) => (src.tools ? src.tools(fresh) : 
  * that, so the merged text, with its headings and cut notes, still fits.
  */
 const INSTRUCTIONS_BUDGET = 4000;
+/** The budget for a client that keeps `limit` characters: what `setup` or the user set for Claude Code (MCP_TEXT_LIMIT in
+ * setup.ts), which the shim passes on. */
+export function instructionsBudget(limit: string | null | undefined): number {
+  const chars = Number(limit);
+  // As much under the limit as the default stays under Claude Code's own.
+  return Number.isInteger(chars) && chars >= 1000 ? Math.min(chars, 64 * 1024) - 96 : INSTRUCTIONS_BUDGET;
+}
 const INSTRUCTIONS_CUT = "\n[… agentgate cut the rest to fit the instructions limit]";
 
 /**
@@ -881,12 +888,14 @@ export class Gateway {
     const project = params.get("project") || "*";
     if (project !== "*" && !projectIdSchema.safeParse(project).success)
       return new Response("invalid project", { status: 400 });
-    const instructions = mergeInstructions(await this.localSources(project, this.sessionWait), (aliases) => {
+    const onTrim = (aliases: string[]) => {
       const key = `${project} ${aliases.join(" ")}`;
       if (this.trimmed.has(key)) return;
       this.trimmed.add(key);
       this.s.event("mcp", "", `${project}: instructions of ${aliases.join(", ")} cut to fit`);
-    });
+    };
+    const budget = instructionsBudget(params.get("instructions"));
+    const instructions = mergeInstructions(await this.localSources(project, this.sessionWait), onTrim, budget);
     const tools = this.toolsKey(project);
     const usage = { lastUsed: this.s.now(), calls: 0 };
     const server = mergedServer(instructions, () => this.localSources(project), {

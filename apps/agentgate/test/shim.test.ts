@@ -78,6 +78,20 @@ test("Antigravity can list and call tools after adding its own MCP prefix", asyn
   expect((await client.listTools()).tools.map((t) => t.name)).toContain(`directory__${tool}`);
 });
 
+test("a session gets as much of its servers' instructions as its Claude Code keeps", async () => {
+  const instructions = "A line about when to use this server.\n".repeat(100);
+  const server = (id: string) => ({ ...newInstance({ id, url: fakeUpstream(id) }), instructions });
+  const { url } = daemonWith({ one: server("one"), two: server("two") });
+  const length = async (limit?: string) => {
+    const env = { AGENTGATE_PROJECT: "*", ...(limit && { CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH: limit }) };
+    return (await shimClient(url, env)).client.getInstructions()!.length;
+  };
+  expect(await length()).toBeLessThanOrEqual(4000);
+  expect(await length("16384")).toBeGreaterThan(2 * instructions.trim().length);
+  expect(await length("2000")).toBeLessThanOrEqual(2000);
+  expect(await length("not a number")).toBeLessThanOrEqual(4000);
+});
+
 test("each repo reaches its own instance under the same alias; * servers reach both; mapping changes notify", async () => {
   const { s, ctx, serve } = testDaemon();
   const add = (id: string, url: string, projectId: string) =>
