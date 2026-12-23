@@ -38,6 +38,8 @@ const TRIPLES: Record<string, string> = {
   "darwin-arm64": "aarch64-apple-darwin",
   "darwin-x64": "x86_64-apple-darwin",
 };
+/** Without it no program compiles for an Intel Mac: https://github.com/anomalyco/blood/issues/179. */
+const OPTIONS: Record<string, string[]> = { "darwin-x64": ["--lto", "full"] };
 const buildable = Object.keys(TRIPLES).filter((t) => t === host || (host === "darwin-arm64" && t === "darwin-x64"));
 
 const env = {
@@ -119,7 +121,19 @@ export async function mcpProgram(target: string): Promise<string> {
   const blood = await compiler();
   mkdirSync(join(root, "dist/mcp"), { recursive: true });
   await inCopy(async (dir) => {
-    await run([blood, "build", "shim.main", "--target", TRIPLES[target]!, "-o", join(dir, "program")], dir);
+    await run(
+      [
+        blood,
+        "build",
+        "shim.main",
+        "--target",
+        TRIPLES[target]!,
+        ...(OPTIONS[target] ?? []),
+        "-o",
+        join(dir, "program"),
+      ],
+      dir,
+    );
     chmodSync(join(dir, "program"), 0o755);
     const fresh = `${file}.${process.pid}`;
     cpSync(join(dir, "program"), fresh);

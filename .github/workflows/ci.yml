@@ -48,6 +48,7 @@ jobs:
   # tests, the Intel Mac's under Rosetta.
   mcp:
     strategy:
+      fail-fast: false
       matrix:
         include:
           - os: ubuntu-24.04-arm
