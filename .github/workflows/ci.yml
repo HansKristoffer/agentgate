@@ -41,7 +41,7 @@ jobs:
         run: bun run --filter @agentgate/relay test:workers
       - if: runner.os == 'Linux'
         run: bun run build:frontend
-      - run: bun build apps/agentgate/src/cli.ts --compile --minify --outfile dist/agentgate
+      - run: bun scripts/targets.ts dist/agentgate
       - run: bun scripts/smoke.ts dist/agentgate
 
   # What check doesn't run on: `agentgate mcp` is compiled for each platform by a young compiler, so each one runs its
