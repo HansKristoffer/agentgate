@@ -1,9 +1,9 @@
-import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
+import { Client } from "@modelcontextprotocol/client";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { app, makeCtx, type Ctx, type Listener } from "../../src/daemon.ts";
-import { buildShim } from "../../src/mcp/shim.ts";
 import { Store } from "../../src/store.ts";
+import { MCP, mcpHome, mcpTransport } from "./mcp-program.ts";
 
 const stops: (() => unknown)[] = [];
 /** Runs `fn` once the current test ends, newest first. A test file using this fixture runs `afterEach(cleanup)`. */
@@ -99,20 +99,36 @@ export function testDaemon(
   return { s, ctx, handler, call, op, words, serve, requests };
 }
 
-/** An MCP client connected through a shim for `url`, as a coding tool's session would be; closed after the test. */
+interface Timings {
+  reconnectMs?: number;
+  handshakeMs?: number;
+}
+
+/** An MCP client connected through an `agentgate mcp` to the daemon at `url`, as a coding tool's session would be; closed
+ * after the test. */
 export async function shimClient(
   url: string,
   env: Record<string, string>,
-  options: Parameters<typeof buildShim>[3] = {},
+  options: Timings = {},
   cwd = tmpdir(),
   client = new Client({ name: "t", version: "0" }),
 ) {
-  const shim = await buildShim(cwd, url, env, options);
-  const [a, b] = InMemoryTransport.createLinkedPair();
-  await Promise.all([shim.server.connect(a), client.connect(b)]);
-  onCleanup(() => shim.close());
+  const { port } = new URL(url);
+  const transport = mcpTransport([...MCP, port], { ...programEnv(url, mcpHome(), options), ...env }, cwd);
   onCleanup(() => client.close());
-  return { client, shim };
+  await client.connect(transport);
+  return { client, pid: transport.pid! };
+}
+
+/** The environment that points an `agentgate mcp` at the test daemon on `url`. */
+export function programEnv(url: string, home: string, options: Timings = {}) {
+  return {
+    AGENTGATE_HOME: home,
+    AGENTGATE_PORT: new URL(url).port,
+    AGENTGATE_DEV: "1",
+    ...(options.reconnectMs && { AGENTGATE_MCP_RECONNECT_MS: String(options.reconnectMs) }),
+    ...(options.handshakeMs && { AGENTGATE_MCP_HANDSHAKE_MS: String(options.handshakeMs) }),
+  };
 }
 
 /** The CLI from this checkout, with its own home and the daemon port given. */

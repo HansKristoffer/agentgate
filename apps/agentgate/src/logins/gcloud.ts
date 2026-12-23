@@ -53,7 +53,7 @@ export function localAdc(s?: Store) {
 
 type Adc = z.infer<typeof adcSchema>;
 // The account lookup, health check and MCP can all ask at once. A definitive refusal applies to every use of
-// this refresh token, including after a restart. A standalone shim has no store.
+// this refresh token, including after a restart. A session's own server connects without the store.
 const exchanges = new Map<string, ReturnType<typeof exchange>>();
 const refused = defineLocal("gcloud:refused:", z.boolean());
 const shimRefusals = new Set<string>();

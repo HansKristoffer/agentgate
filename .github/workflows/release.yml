@@ -29,9 +29,35 @@ jobs:
     steps:
       - uses: googleapis/release-please-action@5c625bfb5d1ff62eadeeb3772007f7f66fdcf071 # v4.4.1
         id: release
-  publish:
+  # `agentgate mcp` for Linux, which only a Linux machine of the same kind builds. publish builds the macOS ones.
+  mcp:
     needs: release-please
     if: always() && (needs.release-please.outputs.created == 'true' || github.event_name == 'workflow_dispatch')
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x64
+          - os: ubuntu-24.04-arm
+            target: linux-arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: ${{ inputs.tag || needs.release-please.outputs.tag }}
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0; the version is packageManager in package.json
+      - run: sudo apt-get update && sudo apt-get install -y musl-dev
+      # A release up to 0.57, published again, has no such program.
+      - if: hashFiles('scripts/mcp.ts') != ''
+        run: bun run build:mcp
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: mcp-${{ matrix.target }}
+          path: dist/mcp/
+  publish:
+    needs: [release-please, mcp]
+    if: always() && needs.mcp.result == 'success' && (needs.release-please.outputs.created == 'true' || github.event_name == 'workflow_dispatch')
     # macOS, to sign the macOS binaries with codesign. CI covers the Linux binaries.
     runs-on: macos-latest
     timeout-minutes: 20
@@ -48,15 +74,23 @@ jobs:
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      # npm.ts imports targets.ts, so both go into one folder.
+      # npm.ts imports targets.ts, and that mcp.ts, so they go into one folder.
       - name: Keep package recovery tools
-        run: mkdir -p "$RUNNER_TEMP/npm" && cp scripts/npm.ts scripts/targets.ts "$RUNNER_TEMP/npm/"
+        run: mkdir -p "$RUNNER_TEMP/npm" && cp scripts/npm.ts scripts/targets.ts scripts/mcp.ts "$RUNNER_TEMP/npm/"
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           ref: ${{ env.TAG }}
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0; the version is packageManager in package.json
       - run: node -e 'if (require("./package.json").version !== process.env.TAG.slice(1)) process.exit(1)'
       - run: bun install --frozen-lockfile
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: mcp-*
+          path: dist/mcp
+          merge-multiple: true
+      # Before the signing certificate is here.
+      - if: hashFiles('scripts/mcp.ts') != ''
+        run: bun run build:mcp
       - run: bun run typecheck
       - run: bun test
       # Into a temporary keychain that scripts/build.ts signs from. Fail rather than publish unsigned binaries.

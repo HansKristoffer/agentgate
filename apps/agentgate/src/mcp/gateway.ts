@@ -27,9 +27,11 @@ import { revision } from "../configuration.ts";
 import { defineLocal } from "../local-state.ts";
 import { infisicalMcpEnv } from "../logins.ts";
 import { killGroup, sha256Hex, sleep, Unavailable } from "../runtime.ts";
+import { MCP_TEXT_LIMIT } from "../setup.ts";
 import { canonicalProject, projectGroups, type McpInstance, type Store } from "../store.ts";
 import { gcloudFetch, signsInWithGcloud, usesGcloud } from "./google.ts";
 import { CALL_LIMIT, authenticatedFetch, mcpFetch } from "./oauth.ts";
+import { SessionServers, type Place } from "./session-servers.ts";
 import { skillsSource } from "./skills.ts";
 import { resolve } from "./templates.ts";
 
@@ -57,6 +59,12 @@ export function aliasesFor(s: Store, project: string): Record<string, string> {
   if (isVirtual(project) || isProjectGroup(project)) return { ...p?.mcp };
   const defaults = !p || p.inheritDefaults ? (s.get("project", "*")?.mcp ?? {}) : {};
   return { ...defaults, ...projectServers(p, projectGroups(s, p?.id ?? project)) };
+}
+
+/** The servers that a session in `project` has to itself, by alias. */
+export function sessionServersFor(s: Store, project: string): Map<string, McpInstance> {
+  const mapped = Object.entries(aliasesFor(s, project)).map(([alias, id]) => [alias, s.get("mcp", id)] as const);
+  return new Map(mapped.flatMap(([alias, inst]) => (inst?.mode === "perSession" ? [[alias, inst]] : [])));
 }
 
 /** Whether this node last reached the server, from Test or a gateway connection. Node-local: a local command or a
@@ -145,14 +153,15 @@ function resolved(inst: McpInstance, s?: Store) {
   return r;
 }
 
-/** Values an error's text must not show: the daemon's env, and the server's env, headers, secrets, arguments, URL
- * and OAuth tokens. */
-function secretValues(inst: McpInstance, s?: Store): string[] {
+/** Values an error's text must not show: the env of the daemon and of the session (`env`), and the server's env, headers,
+ * secrets, arguments, URL and OAuth tokens. */
+function secretValues(inst: McpInstance, s?: Store, env?: Record<string, string>): string[] {
   const r = resolved(inst, s);
   const credential = s?.get("mcpCredential", inst.id);
   const url = r.url ? URL.parse(r.url) : null;
   return [
     ...Object.values({ ...process.env, ...r.env, ...r.headers, ...inst.secrets }),
+    ...Object.values(env ?? {}),
     ...r.args,
     ...(url ? [r.url, url.username, url.password, ...url.searchParams.values()] : []),
     credential?.tokens?.access_token,
@@ -169,12 +178,12 @@ const redact = (text: string, secrets: string[]) => secrets.reduce((t, v) => t.r
 const errorText = (e: unknown, secrets: string[]) =>
   redact(e instanceof SdkHttpError ? `HTTP ${e.status}` : getErrorMessage(e), secrets).slice(0, 300);
 
-/** Connect to an instance; with a store, record the outcome as its health and use the instance's OAuth login
- * (refreshing it when needed). Fails with a `ConnectError`. */
-export async function connect(inst: McpInstance, cwd?: string, s?: Store): Promise<Client> {
+/** Connect to an instance, whose command runs in `place` or else as the daemon does. With a store, record the outcome as
+ * its health and use the instance's OAuth login (refreshing it when needed). Fails with a `ConnectError`. */
+export async function connect(inst: McpInstance, place?: Place, s?: Store): Promise<Client> {
   const started = s && binding(s, inst.id);
   try {
-    const client = await open(inst, cwd, s);
+    const client = await open(inst, place, s);
     if (s && started === binding(s, inst.id)) recordHealth(s, inst.id, { ok: true });
     return client;
   } catch (e) {
@@ -202,8 +211,13 @@ export class StdioTransport implements Transport {
     private cwd?: string,
   ) {}
 
-  get pid() {
-    return this.child?.pid;
+  /** Asks the whole group to end now, before `close` has waited for it to. */
+  terminate() {
+    try {
+      if (this.child?.pid) process.kill(-this.child.pid, "SIGTERM");
+    } catch {
+      // already exited
+    }
   }
 
   start() {
@@ -269,7 +283,7 @@ export class StdioTransport implements Transport {
   }
 }
 
-async function open(inst: McpInstance, cwd?: string, s?: Store): Promise<Client> {
+async function open(inst: McpInstance, place?: Place, s?: Store): Promise<Client> {
   const r = resolved(inst, s);
   const client = new Client({ name: "agentgate", version: VERSION });
   let transport: StdioTransport | StreamableHTTPClientTransport;
@@ -286,12 +300,13 @@ async function open(inst: McpInstance, cwd?: string, s?: Store): Promise<Client>
     });
   } else {
     if (!r.command) throw new ConnectError("failed", `${inst.id}: no command`);
-    if (!Bun.which(r.command))
+    const env = { ...(place?.env ?? process.env), ...r.env };
+    if (!Bun.which(r.command, { PATH: env.PATH ?? "", cwd: place?.cwd }))
       throw new ConnectError(
         "failed",
         `${inst.id}: '${r.command}' is not installed (install Node for npx or uv for uvx)`,
       );
-    transport = new StdioTransport(r.command, r.args ?? [], { ...process.env, ...r.env }, cwd);
+    transport = new StdioTransport(r.command, r.args ?? [], env, place?.cwd);
   }
   try {
     const pending = client.connect(transport, { timeout: 10000 });
@@ -320,7 +335,7 @@ async function open(inst: McpInstance, cwd?: string, s?: Store): Promise<Client>
     const root = causes(e).at(-1);
     if (kind === "failed" && r.transport === "http" && !(root instanceof SdkError || root instanceof ProtocolError))
       kind = "unreachable";
-    const secrets = secretValues(inst, s);
+    const secrets = secretValues(inst, s, place?.env);
     const tail = stderr.trim() && `; stderr: ${redact(stderr.trim(), secrets).slice(-500)}`;
     throw new ConnectError(kind, `${inst.id}: ${errorText(e, secrets)}${tail}`);
   }
@@ -328,7 +343,7 @@ async function open(inst: McpInstance, cwd?: string, s?: Store): Promise<Client>
 
 /** Connects, lists the tools and disconnects, recording the outcome as the server's health. */
 export async function serverTools(s: Store, inst: McpInstance): Promise<Tool[]> {
-  const client = await connect(inst, process.cwd(), s);
+  const client = await connect(inst, undefined, s);
   try {
     return await listAllTools(client);
   } finally {
@@ -346,8 +361,8 @@ async function listAllTools(c: Client): Promise<Tool[]> {
 /** The `_meta` key that names the client calling through agentgate, such as Claude Code, for the server's history. */
 const CALLER_META_KEY = "dev.agentgate/client";
 
-/** The shim's own name toward the daemon: a caller through it is named by the shim, never as the shim. */
-export const SHIM_CLIENT_NAME = "agentgate-shim";
+/** The name `agentgate mcp` had toward the daemon up to 0.57: a caller through it is named by it, never as it. */
+const SHIM_CLIENT_NAME = "agentgate-shim";
 
 export interface Source {
   alias: string; // '' passes tool names through unchanged
@@ -358,8 +373,7 @@ export interface Source {
   /**
    * The tools from a kept list unless `fresh`. Only the daemon's shared upstream connections keep theirs (`Gateway.tools`):
    * they are the remote servers whose listing is slow, and they say when their tools change. Without it the client is
-   * asked every time: local sources (the shim's daemon, per-session children, the built-in tools) can change without
-   * a notice, and a listing is how the shim notices a restarted daemon.
+   * asked every time: local sources (per-session servers, the built-in tools) can change without a notice.
    */
   tools?: (fresh: boolean) => Promise<Tool[]>;
 }
@@ -372,7 +386,7 @@ const toolsOf = (src: Source, fresh = false) => (src.tools ? src.tools(fresh) : 
  */
 const INSTRUCTIONS_BUDGET = 4000;
 /** The budget for a client that keeps `limit` characters: what `setup` or the user set for Claude Code (MCP_TEXT_LIMIT in
- * setup.ts), which the shim passes on. */
+ * setup.ts). */
 export function instructionsBudget(limit: string | null | undefined): number {
   const chars = Number(limit);
   // As much under the limit as the default stays under Claude Code's own.
@@ -624,7 +638,8 @@ export function mergedServer(
 
 /**
  * The request's `_meta` with the calling client named under `CALLER_META_KEY`, so the server behind agentgate can
- * tell Claude Code from Codex. A name already there, which the shim set, stays; the shim itself is never the name.
+ * tell Claude Code from Codex. A name already there, which an `agentgate mcp` up to 0.57 set, stays; its own is never the
+ * name.
  */
 function withCaller(meta: Record<string, unknown> | undefined, caller: Implementation | undefined) {
   if (!caller || caller.name === SHIM_CLIENT_NAME || meta?.[CALLER_META_KEY]) return meta;
@@ -679,7 +694,7 @@ export const retryDelay = (failures: number, baseMs = 30_000) =>
 /** A connect skipped because the server failed recently; already logged when it failed. */
 class Backoff extends Error {}
 
-/** The daemon side: shared upstream connections, and one merged server per shim session. */
+/** The daemon side: shared upstream connections, and one merged server per session. */
 export class Gateway {
   upstreams = new Map<string, Upstream>();
   private sessions = new Map<
@@ -692,6 +707,11 @@ export class Gateway {
       usage: { lastUsed: number; calls: number };
       /** What the session's tool list depends on (`toolsKey`), as of its last notice. */
       tools: string;
+      /** Its own servers, for a session that `agentgate mcp` started. */
+      own?: SessionServers;
+      /** Its open notification streams: while there is one, the coding tool is there. */
+      streams: number;
+      gone?: ReturnType<typeof setTimeout>;
     }
   >();
   private trimmed = new Set<string>();
@@ -701,9 +721,12 @@ export class Gateway {
   /** agentgate's own tools for local sessions, set by the daemon. Never offered on a virtual project's public endpoint. */
   builtin?: () => Promise<Source>;
   private builtinSource?: Promise<Source>;
-  /** How long a new session waits for its servers to connect: the shim gives up on the handshake after 5 s, and one
-   * slow or hung server must not cost the session every tool. */
+  /** How long a new session waits for its servers to connect: `agentgate mcp` gives up on the handshake after 5 s, and
+   * one slow or hung server must not cost the session every tool. */
   sessionWait = 3000;
+  /** How long a session without a notification stream keeps its own servers. `agentgate mcp` asks for the stream again
+   * after a second, and one that was killed never does. */
+  goneAfter = 30_000;
 
   constructor(private s: Store) {}
 
@@ -872,7 +895,7 @@ export class Gateway {
     return this.projectSources(project, await this.builtinTools().catch(() => undefined), { wait });
   }
 
-  /** Streamable HTTP endpoint for shims: `/mcp?project=owner/repo`. */
+  /** Streamable HTTP endpoint of the sessions, and for programs that start one with `/mcp?project=owner/repo`. */
   async handle(req: Request): Promise<Response> {
     const sid = req.headers.get("mcp-session-id");
     if (sid) {
@@ -880,28 +903,95 @@ export class Gateway {
       if (!sess) return Response.json(rpcError(-32001, "session not found"), { status: 404 });
       // A streamed response returns before its call ends; the call counts itself (`activity`) until then.
       sess.usage.lastUsed = this.s.now();
-      return sess.transport.handleRequest(req);
+      const response = await sess.transport.handleRequest(req);
+      if (req.method === "GET" && response.ok) this.streaming(sid, req.signal);
+      return response;
     }
-    if (this.closed) return new Response("gateway stopped", { status: 503 });
-    if (this.sessions.size >= 256) return new Response("too many MCP sessions", { status: 503 });
     const params = new URL(req.url).searchParams;
     const project = params.get("project") || "*";
     if (project !== "*" && !projectIdSchema.safeParse(project).success)
       return new Response("invalid project", { status: 400 });
+    return this.start(req, project, params.get("instructions"));
+  }
+
+  /**
+   * Starts the session of an `agentgate mcp`: `initialize` is what the coding tool said, and gets its answer. The
+   * session's own servers run in `place`.
+   */
+  async startSession(project: string, place: Place, initialize: unknown): Promise<Response> {
+    const own = new SessionServers(
+      place,
+      () => sessionServersFor(this.s, project),
+      (alias, e) => this.s.event("mcp", alias, this.failure(project, alias, e, place.env)),
+    );
+    const request = new Request("http://127.0.0.1/mcp", {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+      body: JSON.stringify(initialize),
+    });
+    return this.start(request, project, place.env[MCP_TEXT_LIMIT], own);
+  }
+
+  /** Counts a session's open notification stream. */
+  private streaming(id: string, signal: AbortSignal) {
+    const sess = this.sessions.get(id);
+    if (!sess) return;
+    sess.streams++;
+    clearTimeout(sess.gone);
+    const ended = () => {
+      if (!--sess.streams) this.leaving(id);
+    };
+    if (signal.aborted) ended();
+    else signal.addEventListener("abort", ended, { once: true });
+  }
+
+  /** Ends a session with servers of its own unless it opens a notification stream within `goneAfter`. */
+  private leaving(id: string) {
+    const sess = this.sessions.get(id);
+    if (!sess?.own || this.closed) return;
+    clearTimeout(sess.gone);
+    sess.gone = setTimeout(() => {
+      if (sess.streams) return;
+      if (sess.usage.calls) this.leaving(id);
+      else void sess.server.close().catch(() => {});
+    }, this.goneAfter);
+  }
+
+  private async start(req: Request, project: string, textLimit: string | null | undefined, own?: SessionServers) {
+    if (this.closed) return new Response("gateway stopped", { status: 503 });
+    if (this.sessions.size >= 256) return new Response("too many MCP sessions", { status: 503 });
     const onTrim = (aliases: string[]) => {
       const key = `${project} ${aliases.join(" ")}`;
       if (this.trimmed.has(key)) return;
       this.trimmed.add(key);
       this.s.event("mcp", "", `${project}: instructions of ${aliases.join(", ")} cut to fit`);
     };
-    const budget = instructionsBudget(params.get("instructions"));
-    const instructions = mergeInstructions(await this.localSources(project, this.sessionWait), onTrim, budget);
+    let announce = () => {};
+    const starting = own?.reconcile().then(() => announce());
+    const [shared] = await Promise.all([
+      this.localSources(project, this.sessionWait),
+      starting && Promise.race([starting, sleep(this.sessionWait)]),
+    ]);
+    if (this.closed) {
+      await own?.close();
+      return new Response("gateway stopped", { status: 503 });
+    }
+    const known = [...shared, ...(own?.sources() ?? [])];
+    const instructions = mergeInstructions(known, onTrim, instructionsBudget(textLimit));
     const tools = this.toolsKey(project);
     const usage = { lastUsed: this.s.now(), calls: 0 };
-    const server = mergedServer(instructions, () => this.localSources(project), {
-      onError: (alias, e) => this.s.event("mcp", alias, this.failure(project, alias, e)),
-      resolveSource: async (alias) =>
-        alias === BUILTIN_ALIAS && this.builtin ? this.builtinTools() : this.source(project, alias),
+    const sources = async () => {
+      const [shared] = await Promise.all([this.localSources(project), own?.reconcile()]);
+      return [...shared, ...(own?.sources() ?? [])];
+    };
+    const server = mergedServer(instructions, sources, {
+      onError: (alias, e) => this.s.event("mcp", alias, this.failure(project, alias, e, own?.place.env)),
+      resolveSource: async (alias) => {
+        if (alias === BUILTIN_ALIAS && this.builtin) return this.builtinTools();
+        if (!own || !sessionServersFor(this.s, project).has(alias)) return this.source(project, alias);
+        await own.reconcile();
+        return own.source(alias);
+      },
       activity: (delta) => {
         usage.calls += delta;
         usage.lastUsed = this.s.now();
@@ -913,15 +1003,29 @@ export class Gateway {
           `${c.tool} ${c.ms} ms, ${c.chars} chars${c.cut ? `, cut to ${c.cut}` : ""}${c.failed ? ", failed" : ""}`,
         ),
     });
+    // Servers still starting when the session does show up later.
+    if (own && known.length < shared.length + sessionServersFor(this.s, project).size)
+      announce = () => void server.sendToolListChanged().catch(() => {});
     const transport = new WebStandardStreamableHTTPServerTransport({
       sessionIdGenerator: () => crypto.randomUUID(),
       onsessioninitialized: (id) => {
         this.seen(project);
-        this.sessions.set(id, { transport, server, project, tools, usage });
+        this.sessions.set(id, { transport, server, project, tools, usage, own, streams: 0 });
+        // One that stopped waiting for this answer never opens a stream either.
+        this.leaving(id);
       },
-      onsessionclosed: (id) => void this.sessions.delete(id),
     });
-    transport.onclose = () => transport.sessionId && this.sessions.delete(transport.sessionId);
+    transport.onclose = () => {
+      const id = transport.sessionId;
+      if (id) {
+        clearTimeout(this.sessions.get(id)?.gone);
+        this.sessions.delete(id);
+      }
+      if (!own) return;
+      const closing = own.close();
+      this.closing.add(closing);
+      void closing.finally(() => this.closing.delete(closing));
+    };
     await server.connect(transport);
     try {
       const response = await transport.handleRequest(req);
@@ -1022,9 +1126,9 @@ export class Gateway {
   }
 
   /** A source's error for the log: without an HTTP body, redacted with its server's values. */
-  private failure(project: string, alias: string, e: unknown) {
+  private failure(project: string, alias: string, e: unknown, env?: Record<string, string>) {
     const inst = this.s.get("mcp", aliasesFor(this.s, project)[alias] ?? "");
-    return `${project}: ${errorText(e, inst ? secretValues(inst, this.s) : [])}`;
+    return `${project}: ${errorText(e, inst ? secretValues(inst, this.s, env) : [])}`;
   }
 
   /** What a session's tool list depends on: its project's mapping, the mapped servers' settings and which are signed
@@ -1060,6 +1164,8 @@ export class Gateway {
         if (key === session.tools) continue;
         session.tools = key;
       }
+      // Stops the servers it no longer has even if the tool never asks for its tools again.
+      void session.own?.reconcile();
       session.server.sendToolListChanged().catch(() => {});
     }
   }
@@ -1083,9 +1189,14 @@ export class Gateway {
         this.upstreams.delete(id);
         tasks.push(this.retire(u));
       }
-    // A session nobody has called for half an hour is closed.
+    // A session nobody has called for half an hour is closed. A tool that still listens gets a new one with its next
+    // call, but servers of its own would lose what they hold.
     for (const [id, session] of this.sessions)
-      if (!session.usage.calls && this.s.now() - session.usage.lastUsed > 30 * 60_000) {
+      if (
+        !(session.own?.sources().length && session.streams) &&
+        !session.usage.calls &&
+        this.s.now() - session.usage.lastUsed > 30 * 60_000
+      ) {
         this.sessions.delete(id);
         tasks.push(session.server.close().catch(() => {}));
       }
@@ -1120,6 +1231,8 @@ export class Gateway {
     for (const { server } of this.sessions.values()) tasks.push(server.close());
     if (this.builtinSource) tasks.push(this.builtinSource.then((src) => src.client.close()));
     await Promise.allSettled(tasks);
+    // The sessions' own servers, which closing the sessions above started to end.
+    await Promise.allSettled([...this.closing]);
     this.upstreams.clear();
     this.retired.clear();
     this.sessions.clear();

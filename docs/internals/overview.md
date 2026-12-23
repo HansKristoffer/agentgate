@@ -22,23 +22,42 @@ other topic stays unseen until something else bumps it. Paired machines follow e
 
 ## MCP gateway
 
-Each shim session reaches the daemon at `/mcp`, and the daemon holds one shared connection per upstream server
-([gateway.ts](../../apps/agentgate/src/mcp/gateway.ts)).
+The daemon does the work of every session: it holds one shared connection per upstream server
+([gateway.ts](../../apps/agentgate/src/mcp/gateway.ts)), and runs the servers a session has to itself
+([session-servers.ts](../../apps/agentgate/src/mcp/session-servers.ts)). Each session reaches it through `agentgate mcp`,
+[a small program](#agentgate-mcp).
 
 - Shared upstream connections keep their tool list, listed once when they connect and dropped when the server sends
   `notifications/tools/list_changed`, reconnects or its configuration or sign-in changes. A client can call a tool
-  before a change notification arrives, so the daemon checks shared calls against the current mapping and allowlist,
-  and the shim checks calls to its own children. Asking every upstream on each
-  tools/list cost a session 650-800 ms, bound by the slowest server. Local sources (the shim's daemon, per-session
-  children, the built-in tools) are asked every time: their lists can change without a notice, and a listing is how
-  a shim notices a restarted daemon.
+  before a change notification arrives, so each call is checked against the current mapping and allowlist. Asking every
+  upstream on each tools/list cost a session 650-800 ms, bound by the slowest server. Per-session servers and the
+  built-in tools are asked every time: their lists can change without a notice.
 - One listing runs at a time per session, so parallel first calls share it. A call for a tool the kept lists don't
   have asks once more before answering that the tool is unavailable.
 - Each forwarded `tools/call` names the client that made it, from the session's `initialize`, under `_meta`
   `dev.agentgate/client` (`{ name, title, version }`), so a server behind agentgate can tell Claude Code from Codex.
-  A name the shim already set stays; the shim never names itself.
 - To give a repo's sessions fewer tools, map that project to only the servers it needs (project mappings,
   `aliasesFor`); its sessions then list and load only those.
+
+### agentgate mcp
+
+Every session of every coding tool keeps an `agentgate mcp` running, so it is a program of its own, written in Blood
+([blood/](../../apps/agentgate/blood)): it takes under 1 MB where a Bun process takes about 30. It passes messages on, and
+keeps the session going while the daemon restarts. It holds no other logic, so that none has to exist in two languages:
+put a change to what sessions get in the daemon.
+
+- Tool configs keep `agentgate mcp`. The compiled binary carries the program, writes it to `bin/` in the agentgate home
+  and becomes it with `execve` ([program.ts](../../apps/agentgate/src/mcp/program.ts)), so none of Bun's memory stays.
+- A session starts with `POST /api/session`: the tool's `initialize`, the folder and the environment. Per-session servers
+  run with those, not the daemon's. A daemon that restarted starts them again, so they lose what they held in memory.
+- A call is sent once. Only a 404 for a session the daemon no longer knows, which it answers before running anything,
+  lets it be sent once more.
+- An open notification stream is how the daemon knows that the tool is still there. A session without one loses its own
+  servers after 30 s.
+- [`scripts/mcp.ts`](../../scripts/mcp.ts) builds it with a compiler pinned by hash. On Linux it is linked with musl,
+  because a build against the build machine's glibc does not start on older distributions. Do not use Blood's TLS or
+  cryptography, which are unaudited: the program only talks to loopback.
+- `/api/shim` and `/api/checkout` serve sessions that an `agentgate mcp` up to 0.57 started before an update.
 
 ## Records and convergence
 

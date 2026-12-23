@@ -11,6 +11,18 @@ export function parseRemote(url: string): string | undefined {
   return parts && parts.length >= 2 ? parts.slice(-2).join("/") : undefined;
 }
 
+/** A session's project: AGENTGATE_PROJECT, else the git origin of its folder as owner/repo, else `*`, for which only the
+ * defaults apply. */
+export async function detectProject(cwd: string, env: Record<string, string>): Promise<string> {
+  if (env.AGENTGATE_PROJECT) return env.AGENTGATE_PROJECT;
+  // Claude Desktop starts MCP servers with a reduced PATH.
+  const git = Bun.which("git", { PATH: env.PATH ?? "" }) ?? (process.platform === "darwin" ? "/usr/bin/git" : "git");
+  const r = await runProcess([git, "remote", "get-url", "origin"], { cwd, env, timeoutMs: 5000 }).catch(
+    () => undefined,
+  );
+  return (r?.ok && parseRemote(r.out)) || "*";
+}
+
 /**
  * A checkout's origin URL as configured (no `insteadOf` rewriting), or "". A main checkout's `.git/config` is read
  * rather than spawning git, since T3 project sync asks for every project every 30 s. A worktree, whose `.git` is a

@@ -5,7 +5,7 @@ import { serverStatus, tuningNotes } from "../ops/servers.ts";
 import { LOCAL_URL, store } from "../store.ts";
 import { cliCommand, die, initialized } from "./common.ts";
 
-/** `mcp presets|ls|login`; the shim (`mcp` alone) starts in cli.ts, and the writes are operations (ops/servers.ts). */
+/** `mcp presets|ls|login`; `mcp` alone starts in mcp/program.ts, and the writes are operations (ops/servers.ts). */
 export const commands = [
   cliCommand({
     name: "mcp",

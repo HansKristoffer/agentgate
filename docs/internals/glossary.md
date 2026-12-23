@@ -46,8 +46,8 @@ Terms whose meaning matters across agentgate. Constraints belong in the [overvie
 
 | Term            | Meaning                                                                                                                         |
 | --------------- | ------------------------------------------------------------------------------------------------------------------------------- |
-| MCP instance    | A configured MCP server. `shared` runs once per daemon; `perSession` starts one per session worktree.                           |
-| Shim            | The stdio `agentgate mcp` process Claude Code, Codex, or Cursor starts; it connects the session to the gateway.                 |
+| MCP instance    | A configured MCP server. `shared` runs once per daemon; `perSession` starts one per session, in its folder.                     |
+| Shim            | The stdio `agentgate mcp` program Claude Code, Codex, or Cursor starts; it connects the session to the gateway.                 |
 | Project         | A GitHub repository (`owner/repo`) or `*`, mapping aliases to MCP instances and listing skills.                                 |
 | Project group   | A `group:name` project record whose repositories inherit its MCP mappings and skills while they are members.                    |
 | Virtual project | A project with id `@slug`: no repository, no `*` defaults, and it can have a remote endpoint.                                   |

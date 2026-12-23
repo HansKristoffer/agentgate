@@ -28,6 +28,14 @@ jobs:
         run: bun fmt --no-script --check .
       - if: runner.os == 'Linux'
         run: bun run typecheck
+      # The Blood compiler, which scripts/mcp.ts downloads and checks.
+      - uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: ~/.cache/agentgate
+          key: blood-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/mcp.ts') }}
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-dev
+      - run: bun run build:mcp
       - run: bun test
       - if: runner.os == 'Linux'
         run: bun run --filter @agentgate/relay test:workers
@@ -35,6 +43,33 @@ jobs:
         run: bun run build:frontend
       - run: bun build apps/agentgate/src/cli.ts --compile --minify --outfile dist/agentgate
       - run: bun scripts/smoke.ts dist/agentgate
+
+  # What check doesn't run on: `agentgate mcp` is compiled for each platform by a young compiler, so each one runs its
+  # tests, the Intel Mac's under Rosetta.
+  mcp:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-24.04-arm
+          - os: macos-latest
+            target: darwin-x64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    env:
+      AGENTGATE_TEST_MCP: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0; the version is packageManager in package.json
+      - run: bun install --frozen-lockfile
+      # The Blood compiler, which scripts/mcp.ts downloads and checks.
+      - uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: ~/.cache/agentgate
+          key: blood-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/mcp.ts') }}
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-dev
+      - run: bun run build:mcp
+      - run: bun test apps/agentgate/test/mcp-program.test.ts apps/agentgate/test/shim.test.ts apps/agentgate/test/gateway.test.ts
 
   # Whether the app's native side needs building. check already typechecks and builds the frontend and compiles the
   # daemon, so a PR that leaves the Rust crate and its build inputs alone skips the macOS Rust jobs. Pushes to main
@@ -53,7 +88,7 @@ jobs:
           script: |
             if (context.eventName === 'push') return core.setOutput('native', String(!context.payload.head_commit?.message.startsWith('chore(main): release ')));
             if (context.eventName !== 'pull_request') return core.setOutput('native', 'true');
-            const native = /^(apps\/desktop\/(src-tauri\/|package\.json$)|bun\.lock$|scripts\/(desktop-prepare|check-native|targets)\.ts$|\.github\/workflows\/ci\.yml$)/;
+            const native = /^(apps\/desktop\/(src-tauri\/|package\.json$)|bun\.lock$|scripts\/(desktop-prepare|check-native|targets|mcp)\.ts$|\.github\/workflows\/ci\.yml$)/;
             const files = await github.paginate(github.rest.pulls.listFiles, { ...context.repo, pull_number: context.payload.pull_request.number });
             core.setOutput('native', String(files.some((f) => native.test(f.filename) || native.test(f.previous_filename ?? ''))));
 

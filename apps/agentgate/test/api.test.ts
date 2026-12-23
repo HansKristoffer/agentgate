@@ -1,7 +1,7 @@
 import { revision } from "../src/configuration.ts";
 import { afterAll, afterEach, expect, test } from "bun:test";
 import { API_VERSION, changesSchema, statusSchema, type Status } from "@agentgate/protocol";
-import type { makeCtx } from "../src/daemon.ts";
+import type { Listener, makeCtx } from "../src/daemon.ts";
 import { newInstance } from "../src/mcp/templates.ts";
 import { CLAUDE } from "../src/llm/claude.ts";
 import { CODEX } from "../src/llm/codex.ts";
@@ -12,6 +12,7 @@ import { exportBackup } from "../src/store.ts";
 import { Telemetry } from "../src/llm/telemetry.ts";
 import { CheckoutFiles, readStore } from "../src/checkout-files.ts";
 import { cleanup, onCleanup, testDaemon } from "./fixtures/daemon.ts";
+import { until } from "./fixtures/until.ts";
 import { repos, tmp, removeTmp } from "./fixtures/git.ts";
 import { parseRemote } from "../src/git.ts";
 import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -563,6 +564,35 @@ test("checkout writes validate JSON and are loopback only", async () => {
   expect(registered).toBe(0);
   expect((await call("/api/checkout", "POST", body)).status).toBe(200);
   expect(registered).toBe(1);
+});
+
+test("a session starts from this machine only, never from a web page, and registers its checkout", async () => {
+  const { call, ctx } = fixture();
+  const registered: unknown[] = [];
+  ctx.skills.register = (...args) => {
+    registered.push(args);
+    return "/repo";
+  };
+  const initialize = {
+    jsonrpc: "2.0",
+    id: 1,
+    method: "initialize",
+    params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "t", version: "0" } },
+  };
+  const body = { cwd: "/", env: { AGENTGATE_PROJECT: "owner/repo" }, initialize };
+  const start = async (body: unknown, listener?: Listener, headers?: Record<string, string>) =>
+    (await call("/api/session", "POST", body, listener, headers)).status;
+  expect(await start(body, "tailnet", { authorization: "Bearer admin-secret" })).toBe(404);
+  expect(await start(body, "loopback", { origin: "https://example.com" })).toBe(403);
+  expect(await start(body, "loopback", { "content-type": "text/plain" })).toBe(415);
+  expect(await start({ ...body, env: { AGENTGATE_PROJECT: "invalid" } })).toBe(400);
+  expect(await start({ ...body, initialize: { ...initialize, method: "tools/list" } })).toBe(400);
+  expect(ctx.gateway["sessions"].size).toBe(0);
+  expect(await start(body)).toBe(200);
+  expect(ctx.gateway["sessions"].size).toBe(1);
+  await until(() => registered.length, "the checkout to be registered");
+  expect(registered).toEqual([["/", "owner/repo"]]);
+  await ctx.gateway.close();
 });
 
 test("omitted project skills preserve explicit assignments and malformed status fails validation", async () => {

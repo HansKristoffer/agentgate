@@ -1,4 +1,5 @@
 #!/usr/bin/env bun
+import "./mcp/program.ts"; // first: for `agentgate mcp` it becomes another program before the rest loads
 import type { ParseArgsOptionsConfig } from "node:util";
 import { getErrorMessage } from "hanzio";
 import packageInfo from "../../../package.json";
@@ -66,9 +67,6 @@ async function main() {
   // A registered operation parses its own words (ops/).
   const op = terminalOpFor(argv);
   if (op) return runOp(op, argv);
-  // The shim, which Claude Code, Codex, Cursor and Antigravity start as `agentgate mcp`, must never block or print to
-  // stdout: it speaks MCP there. Only the word alone starts it, so `mcp typo` prints the help instead of waiting.
-  if (argv.length === 1 && argv[0] === "mcp") return (await import("./mcp/shim.ts")).runShim();
 
   let parsed;
   try {

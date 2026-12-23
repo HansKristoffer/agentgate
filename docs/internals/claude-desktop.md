@@ -27,4 +27,4 @@ and key is kept in `DESKTOP`. The user guide is [Using Agentgate with Claude Des
   switch instead of being erased. Logins from a different cookie schema or Desktop major version are
   refused before Desktop is quit.
 - The first backup uses `VACUUM INTO`, so data still in the WAL is included.
-- Desktop starts MCP servers with a reduced PATH, so the shim falls back to `/usr/bin/git`.
+- Desktop starts MCP servers with a reduced PATH, so `detectProject` falls back to `/usr/bin/git`.

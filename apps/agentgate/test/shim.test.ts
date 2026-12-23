@@ -6,10 +6,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { app, makeCtx } from "../src/daemon.ts";
 import { parseRemote } from "../src/git.ts";
-import { DAEMON_DOWN } from "../src/mcp/shim.ts";
 import { newInstance } from "../src/mcp/templates.ts";
 import type { McpInstance } from "../src/store.ts";
-import { cleanup, closeCtx, closedPort, onCleanup, shimClient, testDaemon } from "./fixtures/daemon.ts";
+import { cleanup, closeCtx, closedPort, onCleanup, programEnv, shimClient, testDaemon } from "./fixtures/daemon.ts";
+import { isolated, mcpHome, SOURCE_MCP } from "./fixtures/mcp-program.ts";
 import { removeTmp, tmp } from "./fixtures/tmp.ts";
 import { until } from "./fixtures/until.ts";
 
@@ -39,7 +39,7 @@ function daemonWith(servers: Record<string, McpInstance>, project = "*") {
 test("a daemon that is down gives an empty but valid server", async () => {
   const { client } = await shimClient("http://127.0.0.1:1", { AGENTGATE_PROJECT: "o/r" });
   expect((await client.listTools()).tools).toEqual([]);
-  expect(client.getInstructions()).toBe(DAEMON_DOWN);
+  expect(client.getInstructions()).toStartWith("agentgate daemon is not running on this machine");
 });
 
 // Upstream MCP servers, stopped once the file is done.
@@ -163,11 +163,14 @@ await import(${JSON.stringify(join(import.meta.dir, "fixtures", "mcp.ts"))});`;
   const { url } = daemonWith({
     stubborn: newInstance({ id: "stubborn", command: process.execPath, args: ["-e", server], mode: "perSession" }),
   });
-  const shimModule = join(import.meta.dir, "..", "src", "mcp", "shim.ts");
-  const shim = Bun.spawn(
-    [process.execPath, "-e", `await (await import(${JSON.stringify(shimModule)})).runShim("${url}")`],
-    { cwd, env: { ...process.env, AGENTGATE_PROJECT: "*" }, stdin: "pipe", stdout: "pipe", stderr: "ignore" },
-  );
+  const home = mcpHome();
+  const shim = Bun.spawn(SOURCE_MCP, {
+    cwd,
+    env: isolated({ ...programEnv(url, home), AGENTGATE_PROJECT: "*" }),
+    stdin: "pipe",
+    stdout: "pipe",
+    stderr: "ignore",
+  });
   let pid: number | undefined;
   onCleanup(() => {
     shim.kill("SIGKILL");
@@ -191,7 +194,13 @@ await import(${JSON.stringify(join(import.meta.dir, "fixtures", "mcp.ts"))});`;
   pid = Number(await Bun.file(pidFile).text());
   shim.kill("SIGTERM");
   await shim.exited;
-  expect(() => process.kill(pid!, 0)).toThrow();
+  await until(() => {
+    try {
+      return !process.kill(pid!, 0);
+    } catch {
+      return true;
+    }
+  }, "the server to end");
 });
 
 /** An upstream that counts its tools/list requests, answers them after `delayMs`, and echoes who called. Its `hold`
@@ -339,7 +348,7 @@ test("a running shim polls for a daemon that starts late or restarts, and only w
   const reconnected = new Promise<void>((r) =>
     client.setNotificationHandler("notifications/tools/list_changed", () => r()),
   );
-  let reads = 0;
+  let starts = 0;
   // A daemon for the same store on the port the shim knows; stopped by the test or after it.
   const start = () => {
     const ctx = makeCtx(s),
@@ -348,7 +357,7 @@ test("a running shim polls for a daemon that starts late or restarts, and only w
       hostname: "127.0.0.1",
       port,
       fetch: (req) => {
-        if (new URL(req.url).pathname === "/api/shim") reads++;
+        if (new URL(req.url).pathname === "/api/session") starts++;
         return handler.fetch(req, { listener: "loopback" });
       },
     });
@@ -366,9 +375,9 @@ test("a running shim polls for a daemon that starts late or restarts, and only w
   const recovered = () => until(async () => (await client.listTools()).tools.length, "the shim to recover");
   // Nothing but the timer asks for the daemon here.
   await reconnected;
-  // Ten poll intervals pass while connected: the reconnect read the configuration once, the timer never.
+  // Ten poll intervals pass while connected: it started one session, and the timer no more.
   await Bun.sleep(100);
-  expect(reads).toBe(1);
+  expect(starts).toBe(1);
   await recovered();
   await stop();
   start();
@@ -394,7 +403,7 @@ test("per-session children use each worktree, reconcile mappings, and forward ca
   const { client } = await shimClient(url, { AGENTGATE_PROJECT: "*" }, {}, cwd);
   const result = await client.callTool({ name: "local__cwd" });
   expect((result.content as { text: string }[])[0]!.text).toBe(realpathSync(cwd));
-  // The change can land before the daemon's notification reaches this shim.
+  // The change can land before the daemon tells anyone.
   s.put("mcp", "local", { ...s.get("mcp", "local")!, tools: ["slow"] });
   expect((await client.callTool({ name: "local__cwd" })).isError).toBe(true);
   const abort = new AbortController();

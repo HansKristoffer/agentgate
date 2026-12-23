@@ -40,7 +40,7 @@ Domain terms (account, pool, holder, record, peer, relay group, project, virtual
 
 ## The ways to hurt yourself
 
-1. **Touching the live install.** `~/.config/agentgate` is the developer's real store, with working logins for their subscriptions. Some providers rotate refresh tokens, so a dev daemon that refreshes a copied token logs the real install out. Running from a source checkout uses the checkout's gitignored `.agentgate` and a port derived from its path (`store.ts`), so leave `AGENTGATE_HOME` and `AGENTGATE_PORT` unset. Reading the live store is fine; use `bun run seed-dev-store` to copy it (see Test data). Never point a daemon at it, open it read-write, or clean it up.
+1. **Touching the live install.** `~/.config/agentgate` is the developer's real store, with working logins for their subscriptions. Some providers rotate refresh tokens, so a dev daemon that refreshes a copied token logs the real install out. Running from a source checkout uses the checkout's gitignored `.agentgate` and a port derived from its path (`home.ts`), so leave `AGENTGATE_HOME` and `AGENTGATE_PORT` unset. Reading the live store is fine; use `bun run seed-dev-store` to copy it (see Test data). Never point a daemon at it, open it read-write, or clean it up.
 2. **Changing the machine's real setup.** The developer's live daemon runs as the `dev.agentgate` launchd/systemd service on port `7878`, and their own `~/.claude`, `~/.codex` and Claude Desktop may route through it. Checkout code refuses `service install|start|stop`, `setup --primary|--mcp` and Claude Desktop switching (`liveOnly` in `store.ts`). Do not work around that guard, and never run an installed `agentgate` binary to test a change.
 3. **Killing by pattern.** Never `pkill -f agentgate`, `pkill bun` or kill a PID found by matching a name or path. The live service and other worktrees' dev servers match the same patterns. Kill only a PID you captured when you started the process.
 4. **Leaking secrets.** Keep tokens, the admin token, pairing codes, relay invites and remote endpoint secrets out of logs, test fixtures, commits, screenshots and replies. Never run `relay rotate`, `unpair` or `relay leave` against a real install.
@@ -60,7 +60,7 @@ The most common defect is a change that works on the path you tested and is miss
 
 ## Running it
 
-- `bun install` installs. T3 worktrees get this from the `t3.json` setup script.
+- `bun install` installs. T3 worktrees get this from the `t3.json` setup script. `agentgate mcp` is built on first use by its tests and the build scripts, or with `bun run build:mcp`; that needs Clang 16 or later, and on Linux musl (`apt install clang musl-dev`).
 - `bun run dev` runs this checkout's daemon from source plus the desktop app (Tauri, needs Rust and Xcode tools) pointed at it. It prints the port and state folder. `bun start` runs only the daemon.
 - `bun run cli -- <command>` runs the CLI against the checkout's state.
 - Stop what you started, by the PID or terminal session you kept. See rule 3.
@@ -107,13 +107,13 @@ Most code changes do not need a documentation change. Agents can read the code.
 
 ## How it works
 
-The daemon (`daemon.ts`) serves three kinds of traffic on loopback: the provider proxies that Claude Code and Codex send model requests to (`llm/`), the MCP gateway that per-session shims connect to (`mcp/`), and the JSON control API used by the CLI and app (`api.ts`, `api/`). The proxy picks an account from the pool by quota, policy and pin, and moves to another when one is exhausted. Everything a user configures is a typed record in the store (`store.ts`) with a revision; nodes exchange record changes directly over Tailscale (`sync.ts`) or as encrypted entries through the Cloudflare relay (`relay.ts`, `apps/relay`), and merge them by last-writer-wins. Token refreshes are coordinated through a holder per credential plus a local lease, so paired machines do not race each other for a rotating token.
+The daemon (`daemon.ts`) serves three kinds of traffic on loopback: the provider proxies that Claude Code and Codex send model requests to (`llm/`), the MCP gateway that each session's `agentgate mcp` connects to (`mcp/`), and the JSON control API used by the CLI and app (`api.ts`, `api/`). The proxy picks an account from the pool by quota, policy and pin, and moves to another when one is exhausted. Everything a user configures is a typed record in the store (`store.ts`) with a revision; nodes exchange record changes directly over Tailscale (`sync.ts`) or as encrypted entries through the Cloudflare relay (`relay.ts`, `apps/relay`), and merge them by last-writer-wins. Token refreshes are coordinated through a holder per credential plus a local lease, so paired machines do not race each other for a rotating token.
 
 Architecture and its constraints: [docs/internals/overview.md](docs/internals/overview.md).
 
 ## Where code lives
 
-- `apps/agentgate` (`@agentgate/daemon`) is the daemon and CLI. `llm/` is the provider proxies and pool, `mcp/` the gateway and shims, `ops/` the control operations the CLI and app both call (`operations.ts` keeps the few helpers several of them share).
+- `apps/agentgate` (`@agentgate/daemon`) is the daemon and CLI. `llm/` is the provider proxies and pool, `mcp/` the gateway, `blood/` the `agentgate mcp` program in Blood that sessions start, `ops/` the control operations the CLI and app both call (`operations.ts` keeps the few helpers several of them share).
 - `apps/desktop` is the Tauri app. React views in `src/views`, shared UI in `src/components/ui.tsx`, Rust commands in `src-tauri/src/lib.rs`. All HTTP goes through Rust.
 - `apps/relay` is the Cloudflare Worker and Durable Object relay. It stores ciphertext and has no sync logic.
 - `apps/site` is the static Astro landing page.
