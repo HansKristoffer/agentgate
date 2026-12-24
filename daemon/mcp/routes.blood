@@ -1,0 +1,274 @@
+/// The gateway over HTTP: `/mcp` for local sessions, `/api/session` for the ones `agentgate mcp` starts, the public
+/// endpoint of a virtual project, and the presets and sign-ins of servers.
+namespace mcp
+
+const MAX_BATCH: u64 = 100
+/// MCP requests keep their own limit, whatever the relay enforces.
+const MAX_REMOTE_REQUEST: u64 = 256 * 1024
+/// What a request without the header speaks.
+const OLD_PROTOCOL: str = "2025-03-26"
+
+priv fn sse(message: str) -> str { "event: message\ndata: $message\n\n" }
+priv fn stream_headers(session: str) -> http.ClientHeaders {
+    web.headers([("Content-Type", "text/event-stream"), ("Cache-Control", "no-cache, no-transform"), ("X-Accel-Buffering", "no"), ("mcp-session-id", session.clone())])
+}
+/// Writes to a session's event stream, which starts with the first of it: a client whose connection breaks before then
+/// knows at once that nothing came, instead of waiting for the rest.
+priv fn say(mut x: web.Exchange, session: str, text: str) needs { web.Sockets } fails { web.Gone } {
+    x.start(200, stream_headers(session))?
+    x.chunk(text)?
+}
+priv fn refuse(mut x: web.Exchange, status: u16, code: i64, message: str) needs { web.Sockets } {
+    x.json(status, "{\"jsonrpc\":\"2.0\",\"error\":${rpc.error_of(code, message)},\"id\":null}")
+}
+const REFUSED: i64 = -32000
+const NO_SESSION: i64 = -32001
+
+/// Browsers send these on every request a page makes; coding tools, our CLI and the app never do.
+priv fn is_browser(r: web.Request) -> bool { !(r.header("origin") ?? "").is_empty() || !(r.header("sec-fetch-site") ?? "").is_empty() }
+
+/// Whether a request calls a tool, which may take half an hour. Only its text is looked at: a wrong guess costs nothing.
+pub fn is_call(r: web.Request) -> bool {
+    r.path == "/mcp" && r.method == "POST" && std.bytes.find(r.body, 0, r.body.len(), b"tools/call") < r.body.len()
+}
+
+@derive(std.Json)
+priv struct Own { alias: str, instance: protocol.Mcp }
+/// The gateway's routes. False for a path it does not have.
+pub fn route(mut x: web.Exchange) -> bool needs { handoff.All, link.All, skills.Memory } fails { kit.Error } {
+    let local = x.req.listener == .Loopback
+    match x.req.path {
+        "/mcp" if local => handle(mut x)?
+        "/api/session" if local && x.req.method == "POST" => start_session(mut x)?
+        // Sessions that an `agentgate mcp` up to 0.57 started before an update still ask for their own servers, which it
+        // runs itself.
+        "/api/shim" if local && x.req.method == "GET" => {
+            let all = session_servers_for(x.req.param("project") ?? "*")?.entries()
+            x.json(200, std.json.encode([Own { alias: a.clone(), instance: m.clone() } for (a, m) in all]))
+        }
+        "/oauth/callback" if x.req.method == "GET" => finish_login(mut x)?
+        "/api/presets" if x.req.method == "GET" => x.json(200, std.json.encode(templates.presets()))
+        path => {
+            let .Some(m) = web.matches("/api/servers/:id/login", path) else { return false }
+            if x.req.method != "POST" { return false }
+            start_login(m[0], mut x)?
+        }
+    }
+    true
+}
+
+/// Answers /mcp for a local session, and starts one for a program that asks with `/mcp?project=owner/repo`.
+priv fn handle(mut x: web.Exchange) needs { handoff.All, link.All, skills.Memory } fails { kit.Error } {
+    // MCP clients are programs, never web pages: a page could otherwise record projects or run tools here.
+    if is_browser(x.req) { x.error(403, "Use an MCP client"); return }
+    if x.req.header("mcp-session-id") is .Some(id) {
+        let .Some(s) = Sessions.enter(id, kit.now()) else { refuse(mut x, 404, NO_SESSION, "session not found"); return }
+        match x.req.method {
+            "POST" => serve_post(s, mut x),
+            "GET" => serve_stream(s, mut x),
+            "DELETE" => { end_session(id); x.reply(200, http.ClientHeaders.new(), []) },
+            _ => refuse(mut x, 405, REFUSED, "Method not allowed."),
+        }
+        return
+    }
+    let project = if (x.req.param("project") ?? "").is_empty() { "*" } else { x.req.param("project") ?? "*" }
+    if !protocol.is_project_id(project) { x.text(400, "invalid project"); return }
+    if x.req.method != "POST" { refuse(mut x, 400, REFUSED, "Bad Request: Server not initialized"); return }
+    let .Some(messages) = read_post(mut x) else { return }
+    let first = rpc.read(messages[0])
+    if messages.len() != 1 || !(first is .Some(m) && m.method == "initialize" && !m.id.is_empty()) { refuse(mut x, 400, REFUSED, "Bad Request: Server not initialized"); return }
+    start(mut x, project, .None, x.req.param("instructions"), messages[0])?
+}
+
+/// The messages of a POST, or none when it was refused.
+priv fn read_post(mut x: web.Exchange) -> Option<Vec<str>> needs { web.Sockets } {
+    let accept = x.req.header("accept") ?? ""
+    if !accept.contains("application/json") || !accept.contains("text/event-stream") {
+        refuse(mut x, 406, REFUSED, "Not Acceptable: Client must accept both application/json and text/event-stream")
+        return .None
+    }
+    if wire.media_type(x.req.headers) != "application/json" {
+        refuse(mut x, 415, REFUSED, "Unsupported Media Type: Content-Type must be application/json")
+        return .None
+    }
+    let body = std.text.from_utf8_lossy(x.req.body)
+    let messages: Vec<str> = if body.trim().starts_with("[") { rpc.elements(body) } else { [body] }
+    if messages.len() > MAX_BATCH { refuse(mut x, 400, rpc.INVALID_REQUEST, "Invalid Request: Batch must not exceed $MAX_BATCH messages"); return .None }
+    for m in messages { if rpc.read(m) is .None { refuse(mut x, 400, rpc.PARSE_ERROR, "Parse error: Invalid JSON"); return .None } }
+    if messages.is_empty() { refuse(mut x, 400, rpc.INVALID_REQUEST, "Invalid Request"); return .None }
+    .Some(messages)
+}
+/// False, and refused, for a protocol version we do not speak.
+priv fn check_version(mut x: web.Exchange) -> bool needs { web.Sockets } {
+    let v = x.req.header("mcp-protocol-version") ?? OLD_PROTOCOL
+    if rpc.speaks(v) { return true }
+    refuse(mut x, 400, REFUSED, "Bad Request: Unsupported protocol version: ${protocol.first_units(v, 40)} (supported versions: ${std.text.join([p.clone() for p in rpc.PROTOCOLS], ", ")})")
+    false
+}
+
+/// Starts a session and answers its `initialize`. A server that does not connect in time is left out for now; one of the
+/// session's own is announced when it arrives.
+priv fn start(mut x: web.Exchange, project: str, place: Option<link.Place>, limit: Option<str>, hello: str)
+    needs { store.Writes, web.Sockets, home.Home, work.Queue, link.Links, Sessions, std.sys.Random, std.sys.Stdio } fails { kit.Error }
+{
+    let info = rpc.raw_at(hello, ["params", "clientInfo"])
+    let s = Session {
+        id: kit.uuid(), project: project.clone(), place: place.clone(), client: rpc.text_at(info, ["name"]), caller: caller_of(info),
+        tools_key: tools_key(project)?,
+    }
+    if !Sessions.add(s, kit.now()) { x.text(503, "too many MCP sessions"); return }
+    let t = Turn { who: .Session(s.clone()) }
+    let from = t.sources(session_wait_ms()) catch { e => { end_session(s.id); fail e } }
+    if place is .Some(_) && !t.missing.is_empty() {
+        Sessions.set_late(s.id)
+        // One that came between the wait and the line above.
+        for c in own_servers(s)? { if c.claim is .Ready(_) && t.missing.contains(c.alias) { Sessions.arrived(s.id) } }
+    }
+    seen(project)?
+    // A client that stopped waiting for this answer never opens a stream either.
+    if place is .Some(_) { leave_later(s.id) }
+    x.reply(200, stream_headers(s.id), sse(greeting(hello, t.instructions(from, limit))))
+}
+/// The answer to the `initialize` that `hello` is.
+priv fn greeting(hello: str, instructions: str) -> str {
+    rpc.response(rpc.member(hello, "id"), .Result(rpc.initialized(rpc.text_at(hello, ["params", "protocolVersion"]), instructions)))
+}
+/// A repository's first session creates its project, so the app can list it. Later ones write nothing: every write
+/// raises the synced revision, which would let a busy machine outrank another machine's offline edit.
+priv fn seen(project: str) needs { store.Writes } fails { kit.Error } {
+    if project == "*" { return }
+    let fast = store.canonical_project(project)?
+    if store.has(.Project, fast)? { return }
+    db.tx({ =>
+        let id = store.canonical_project(project)?
+        if !store.has(.Project, id)? { let _ = store.put(protocol.Project.new(id))? }
+    })?
+}
+
+@derive(std.Json)
+priv struct StartInput { cwd: str, env: Map<str, str>, initialize: std.json.Value }
+/// `POST /api/session`: how `agentgate mcp` starts its session, with where it runs and what the coding tool said, which
+/// this answers. From then on it speaks MCP with /mcp.
+priv fn start_session(mut x: web.Exchange)
+    needs { kit.Machine, store.Writes, web.Sockets, work.Queue, link.Links, Sessions, std.sys.Random, std.sys.Stdio } fails { kit.Error }
+{
+    if is_browser(x.req) { x.error(403, "Use the Agentgate app or CLI"); return }
+    let input = std.json.decode_bytes<StartInput>(x.req.body) catch { b => fail protocol.bad(b.path() ?? "", "expected ${b.expected}") }
+    protocol.need(!input.cwd.is_empty() && input.cwd.len() <= 4096, "cwd", "must have 1 to 4096 characters")?
+    protocol.need(store.str_in(input.initialize, "method") == .Some("initialize"), "initialize", "is not an initialize request")?
+    let project = git.detect_project(input.cwd, input.env)?
+    if !protocol.is_project_id(project) { x.error(400, "invalid project"); return }
+    let limit = input.env.lookup(instructions.LIMIT_VAR)
+    start(mut x, project, .Some(link.Place { cwd: input.cwd.clone(), env: input.env.clone() }), limit, input.initialize.encode())?
+    // Too late for this session's skills, which agents read before they start MCP servers, but that repository's worktrees
+    // get their project skills before the next session starts.
+    if project != "*" && x.status() == 200 { work.soon(.McpCheckout { project: project.clone(), cwd: input.cwd.clone() }) }
+}
+
+priv fn serve_post(s: Session, mut x: web.Exchange) needs { handoff.All, link.All, skills.Memory } {
+    let .Some(messages) = read_post(mut x) else { return }
+    let requests: Vec<(rpc.Message, str)> = []
+    for text in messages {
+        let .Some(m) = rpc.read(text) else { continue }
+        if m.method == "initialize" { refuse(mut x, 400, rpc.INVALID_REQUEST, "Invalid Request: Server already initialized"); return }
+        if m.method == "notifications/cancelled" { Sessions.cancel(s.id, rpc.raw_at(text, ["params", "requestId"])) }
+        if !m.method.is_empty() && !m.id.is_empty() { requests.push((m, rpc.member(text, "params"))) }
+    }
+    if !check_version(mut x) { return }
+    if requests.is_empty() { x.reply(202, http.ClientHeaders.new(), []); return }
+    let t = Turn { who: .Session(s.clone()) }
+    if requests.len() == 1 {
+        let (m, params) = requests[0].clone()
+        if t.respond(m, params, mut x) is .Some(answer) {
+            if !x.answered() { x.reply(200, stream_headers(s.id), sse(answer)); return }
+            say(mut x, s.id, sse(answer)) catch { _ => return }
+        }
+    } else {
+        for (m, params) in requests {
+            if t.respond(m, params, mut x) is .Some(answer) { say(mut x, s.id, sse(answer)) catch { _ => return } }
+        }
+    }
+    // Every request may have been given up on.
+    x.start(200, stream_headers(s.id)) ?? ()
+    x.finish()
+}
+/// The response to one request, or none when its client gave up on it.
+priv fn Turn.respond(mut t: Turn, m: rpc.Message, params: str, mut x: web.Exchange) -> Option<str>
+    needs { handoff.All, link.All, skills.Memory }
+{
+    let o: rpc.Outcome = match m.method {
+        "ping" => .Result("{}")
+        "tools/list" => match (try t.list(false)) {
+            .Ok(all) => .Result("{\"tools\":[${std.text.join([o.definition.clone() for o in all], ",")}]}")
+            .Err(e) => .Error(rpc.error_of(rpc.INTERNAL_ERROR, e.shown() ?? "the tools could not be listed"))
+        }
+        "tools/call" => t.call(m.id, params, mut x)?
+        _ => rpc.no_such_method()
+    }
+    .Some(rpc.response(m.id, o))
+}
+
+/// Opens the notification stream of a session, which tells it when its tools changed for as long as both are there. The
+/// server keeps it open and asks `news` for what to say.
+priv fn serve_stream(s: Session, mut x: web.Exchange) needs { web.Sockets, home.Home, work.Queue, Sessions, std.sys.Clock } {
+    if !(x.req.header("accept") ?? "").contains("text/event-stream") { refuse(mut x, 406, REFUSED, "Not Acceptable: Client must accept text/event-stream"); return }
+    if !check_version(mut x) { return }
+    if !Sessions.open_stream(s.id) { refuse(mut x, 409, REFUSED, "Conflict: Only one SSE stream is allowed per session"); return }
+    x.start(200, stream_headers(s.id)) ?? ()
+    if !x.stay(s.id) { x.finish(); stream_left(s.id) }
+}
+/// What a session's open stream says next, empty for nothing; none once the session is over.
+pub fn news(session: str) -> Option<str> needs { Sessions } {
+    if Sessions.take_notice(session)? { .Some(sse(rpc.notification(rpc.LIST_CHANGED))) } else { .Some("") }
+}
+pub fn stream_left(session: str) needs { home.Home, work.Queue, Sessions, std.sys.Clock } {
+    Sessions.close_stream(session, kit.now())
+    leave_later(session)
+}
+
+/// Answers a public endpoint's request, for a virtual project, with none of loopback's trust: plain JSON, no session,
+/// the project's shared servers and its skills. Never reachable through an HTTP listener. Returns the
+/// prefixes of the servers that failed, for the endpoint's status.
+pub fn answer_remote(project: str, mut x: web.Exchange) -> Vec<str> needs { handoff.All, link.All, skills.Memory } fails { kit.Error } {
+    if x.req.body.len() > MAX_REMOTE_REQUEST { refuse(mut x, 413, REFUSED, "request too large"); return [] }
+    let body = std.text.from_utf8_lossy(x.req.body)
+    if body.trim().starts_with("[") { refuse(mut x, 400, rpc.INVALID_REQUEST, "JSON-RPC batches are not supported"); return [] }
+    let .Some(m) = rpc.read(body) else { refuse(mut x, 400, rpc.PARSE_ERROR, "Parse error"); return [] }
+    let t = Turn { who: .Endpoint(project.clone()) }
+    if m.method == "initialize" && !m.id.is_empty() {
+        let from = t.sources(0)?
+        x.json(200, greeting(body, t.instructions(from, .None)))
+    } else {
+        if !check_version(mut x) { return [] }
+        if m.id.is_empty() || m.method.is_empty() { x.reply(202, http.ClientHeaders.new(), []); return [] }
+        x.json(200, t.respond(m, rpc.member(body, "params"), mut x) ?? fail kit.Error.Cancelled)
+    }
+    protocol.unique(t.missing)
+}
+
+@derive(std.Json)
+priv struct Started { url: str, ok: bool }
+/// Starts a sign-in to a server. It returns to the address the caller reached this daemon on, which is why this is no
+/// operation.
+priv fn start_login(id: str, mut x: web.Exchange)
+    needs { web.Sockets, home.Home, db.Db, http.Client, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { kit.Error }
+{
+    if !store.has(.Mcp, id)? { fail kit.not_found("server") }
+    let host = x.req.header("host") ?? "127.0.0.1:${home.port()}"
+    x.json(200, std.json.encode(Started { url: oauth.start_login(id, "http://$host/oauth/callback")?, ok: false }))
+}
+/// Browser-only landing page of a sign-in, also of one a headless CLI started.
+priv fn finish_login(mut x: web.Exchange) needs { store.Writes, web.Sockets, work.Queue, http.Client } fails { kit.Error } {
+    let code = x.req.param("code") ?? ""
+    let state = x.req.param("state") ?? ""
+    if x.req.param("error") is .Some(_) || code.is_empty() || state.is_empty() { x.text(400, "Login failed. Return to Agentgate and start again."); return }
+    match (try oauth.finish_login(state, code, x.req.param("iss"))) {
+        .Err(_) => x.text(400, "Login failed or expired. Return to Agentgate and start again."),
+        .Ok(id) => {
+            // Connect once signed in, so the server shows as available without a test, over the connection sessions will
+            // use, and after this page has its answer.
+            work.soon(.McpLook(id.clone()))
+            x.text(200, "Logged in. You can close this window and return to Agentgate.")
+        },
+    }
+}

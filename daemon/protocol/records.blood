@@ -1,0 +1,322 @@
+/// Everything a user configures, one struct per record kind. They sync between machines, so a field only ever gets
+/// added, and an older machine drops the ones it does not know.
+namespace protocol
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Provider { Claude, Codex, Cursor }
+pub const PROVIDERS: [Provider; 3] = [Provider.Claude, Provider.Codex, Provider.Cursor]
+pub fn Provider.id(p: Provider) -> str { match p { .Claude => "claude", .Codex => "codex", .Cursor => "cursor" } }
+pub fn Provider.from_id(s: str) -> Option<Provider> {
+    match s { "claude" => .Some(.Claude), "codex" => .Some(.Codex), "cursor" => .Some(.Cursor), _ => .None }
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct ModelPolicy {
+    @std.Json(omit_empty: true) pub retry_limit: Option<u64> = .None
+    @std.Json(omit_empty: true) pub allow_models: Option<Vec<str>> = .None
+    @std.Json(omit_empty: true) pub exclude_models: Option<Vec<str>> = .None
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Account {
+    pub id: str
+    pub provider: Provider
+    pub label: str
+    @std.Json(omit_empty: true) pub email: Option<str> = .None
+    @std.Json(omit_empty: true) pub plan: Option<str> = .None
+    pub enabled: bool = true
+    pub priority: f64 = 0.0
+    @std.Json(omit_empty: true) pub pinned: Option<bool> = .None
+    @std.Json(omit_empty: true) pub policy: Option<ModelPolicy> = .None
+}
+pub fn Account.is_pinned(a: Account) -> bool { a.pinned == .Some(true) }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Credential {
+    pub account_id: str
+    pub access_token: str
+    pub refresh_token: str
+    pub expires_at: i64
+    @std.Json(omit_empty: true) pub account_uuid: Option<str> = .None
+    /// Claude: the organization the login is for. One person (account_uuid) can be in several.
+    @std.Json(omit_empty: true) pub organization_uuid: Option<str> = .None
+    @std.Json(omit_empty: true) pub chatgpt_account_id: Option<str> = .None
+    pub holder: str
+    @std.Json(omit_empty: true) pub needs_login: Option<bool> = .None
+}
+/// The provider ended this login: only signing in again helps.
+pub fn Credential.is_dead(c: Credential) -> bool { c.needs_login == .Some(true) }
+
+/// MCP OAuth state: the client registration and the tokens as the server gave them.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct OAuth {
+    @std.Json(omit_empty: true) pub redirect_uri: Option<str>
+    @std.Json(omit_empty: true) pub client: Option<std.json.Value>
+    @std.Json(omit_empty: true) pub tokens: Option<std.json.Value>
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct McpCredential {
+    @std.Json(omit_empty: true) pub redirect_uri: Option<str>
+    @std.Json(omit_empty: true) pub client: Option<std.json.Value>
+    @std.Json(omit_empty: true) pub tokens: Option<std.json.Value>
+    pub instance_id: str
+    pub holder: str
+    @std.Json(omit_empty: true) pub expires_at: Option<i64>
+    @std.Json(omit_empty: true) pub needs_login: Option<bool>
+    @std.Json(omit_empty: true) pub login_id: Option<str>
+}
+
+/// Asks a credential's holder to refresh one token.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct RefreshRequest {
+    pub target_kind: str
+    pub target_id: str
+    pub token_hash: str
+    pub requested_at: i64
+}
+
+@derive(Eq, std.Json)
+@std.Json(tag: "kind", rename_all: "lowercase")
+pub enum QuotaScope { Account, Family { family: str }, Model { model: str } }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct QuotaWindow {
+    pub name: str
+    pub used_pct: f64
+    @std.Json(omit_empty: true) pub resets_at: Option<i64> = .None
+    @std.Json(omit_empty: true) pub duration_ms: Option<i64> = .None
+    @std.Json(omit_empty: true) pub scope: Option<QuotaScope> = .None
+    @std.Json(omit_empty: true) pub inferred_reset: Option<bool> = .None
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum UsageStatus { Ok, Limited, Exhausted }
+/// Where an account's usage was last read: a model response's headers, a usage poll, or `accounts exhaust`.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum UsageSource { Headers, Poll, Manual }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Usage {
+    pub account_id: str
+    pub observed_at: i64
+    pub observed_by: str
+    pub windows: Vec<QuotaWindow>
+    pub status: UsageStatus
+    @std.Json(omit_empty: true) pub exhausted_until: Option<i64> = .None
+    @std.Json(omit_empty: true) pub source: Option<UsageSource> = .None
+}
+
+/// What one tool of a server gets: its own result limit, and arguments a call gets unless the agent passes them.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ToolOption {
+    @std.Json(omit_empty: true) pub max_result_chars: Option<u64>
+    @std.Json(omit_empty: true) pub defaults: Option<Map<str, std.json.Value>>
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Transport { Http, Stdio }
+/// `Shared` runs once per daemon; `PerSession` starts one per session, in its folder.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub enum Mode { Shared, PerSession }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Mcp {
+    pub id: str
+    /// The name the user typed, shown in the app; `id` is its slug and the tool prefix.
+    @std.Json(omit_empty: true) pub label: Option<str>
+    pub template: str
+    pub transport: Transport
+    @std.Json(omit_empty: true) pub url: Option<str>
+    @std.Json(omit_empty: true) pub headers: Option<Map<str, str>>
+    @std.Json(omit_empty: true) pub command: Option<str>
+    @std.Json(omit_empty: true) pub args: Option<Vec<str>>
+    @std.Json(omit_empty: true) pub env: Option<Map<str, str>>
+    @std.Json(default: true) pub secrets: Map<str, str>
+    @std.Json(default: true) pub fields: Map<str, str>
+    pub mode: Mode = .Shared
+    /// Only these tools (the server's names) are offered to agents; absent offers every tool.
+    @std.Json(omit_empty: true) pub tools: Option<Vec<str>>
+    /// Replaces the server's own instructions to agents; empty hides them.
+    @std.Json(omit_empty: true) pub instructions: Option<str>
+    /// Results longer than this many characters are cut; 0 never cuts. Absent: the gateway's own limit.
+    @std.Json(omit_empty: true) pub max_result_chars: Option<u64>
+    @std.Json(omit_empty: true) pub tool_options: Option<Map<str, ToolOption>>
+    /// Accepted only from old databases and backups.
+    @std.Json(omit_empty: true) pub oauth: Option<OAuth>
+}
+
+@derive(Eq, std.Json)
+pub struct SkillFile {
+    pub path: str
+    /// Base64.
+    pub data: str
+    @std.Json(omit_empty: true) pub executable: Option<bool>
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Skill {
+    pub id: str
+    pub description: str = ""
+    @std.Json(omit_empty: true) pub source: Option<str>
+    @std.Json(omit_empty: true) pub selector: Option<str>
+    @std.Json(omit_empty: true) pub hash: Option<str>
+    @std.Json(omit_empty: true) pub content_hash: Option<str>
+    @std.Json(omit_empty: true) pub size: Option<u64>
+    pub updated_at: i64
+    pub files: Vec<SkillFile>
+}
+
+/// A virtual project's public endpoint on the relay.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Remote {
+    /// Names the relay endpoint: `/mcp/<key>`.
+    pub key: str
+    /// What the client sends as `Authorization: Bearer <secret>`.
+    pub secret: str
+    /// What the serving node authenticates to the relay with.
+    pub token: str
+    pub enabled: bool
+    pub served_by: str
+    /// Relay base URL, fixed when the endpoint is created.
+    pub relay: str
+}
+
+/// A file a repository keeps out of Git, such as `.env.local`, as it travels between machines on the project record
+/// (docs/internals/checkout-files.md). A removed file stays as `deleted`, so an offline machine cannot bring it back.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct CheckoutFile {
+    pub path: str
+    @std.Json(omit_empty: true) pub data: Option<str>
+    pub updated_at: str
+    @std.Json(omit_empty: true) pub deleted: Option<bool>
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Project {
+    pub id: str
+    @std.Json(default: true) pub mcp: Map<str, str>
+    /// Only on group:<name> records. Members keep their own assignments.
+    @std.Json(omit_empty: true) pub members: Option<Vec<str>>
+    /// Skill ids linked into this repo's checkouts; on `*`, linked for every session.
+    @std.Json(default: true) pub skills: Vec<str>
+    /// GitHub repositories whose skills the daemon keeps installed and linked here.
+    @std.Json(default: true) pub skill_repos: Vec<str>
+    pub inherit_defaults: bool = true
+    @std.Json(omit_empty: true) pub remote: Option<Remote>
+    @std.Json(omit_empty: true) pub seen_at: Option<i64>
+    @std.Json(omit_empty: true) pub seen_on: Option<str>
+    /// A T3 Code project for this repo exists on some node, under this title; set once by T3 project sync.
+    @std.Json(omit_empty: true) pub t3_title: Option<str>
+    /// The repository's file store (gitignored files), synced to every machine.
+    @std.Json(omit_empty: true) pub files: Option<Vec<CheckoutFile>>
+    /// Paths `agentgate project files add` keeps in the file store, for repositories without buncargo.
+    @std.Json(omit_empty: true) pub file_list: Option<Vec<str>>
+    /// Global defaults only: the AGENTS.md every session reads, on every machine.
+    @std.Json(omit_empty: true) pub agents_md: Option<str>
+    /// The command T3 Code runs in each new worktree of this repository.
+    @std.Json(omit_empty: true) pub setup_script: Option<str>
+}
+pub fn Project.new(id: str) -> Project {
+    Project {
+        id: id.clone(), mcp: Map.new(), members: .None, skills: [], skill_repos: [], remote: .None, seen_at: .None,
+        seen_on: .None, t3_title: .None, files: .None, file_list: .None, agents_md: .None, setup_script: .None,
+    }
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct Routing { pub claude: bool, pub codex: bool }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Node {
+    pub id: str
+    @std.Json(omit_empty: true) pub url: Option<str>
+    pub always_on: bool = false
+    /// Sync features this node's daemon understands (`store.NODE_PROTOCOL`).
+    @std.Json(omit_empty: true) pub protocol: Option<u64>
+    /// The agentgate release this node's daemon last started as.
+    @std.Json(omit_empty: true) pub version: Option<str>
+    /// Whether this node's own ~/.claude and ~/.codex use agentgate (setup --primary).
+    @std.Json(omit_empty: true) pub routing: Option<Routing>
+    /// Shared logins that do not work on this node, by login id, and why. Written only by that node.
+    @std.Json(omit_empty: true) pub login_problems: Option<Map<str, str>>
+    /// The revision of each login in login_problems that the problem was found with, so a problem with a login since
+    /// replaced is not taken for one with the new login.
+    @std.Json(omit_empty: true) pub login_checked: Option<Map<str, i64>>
+    /// Whether this node's agentgate is connected to its T3 Code. Absent when the node has no T3 Code.
+    @std.Json(omit_empty: true) pub t3: Option<bool>
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Alias { pub provider: Provider, pub alias: str, pub target: str }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "kebab-case")
+pub enum Strategy { Automatic, Priority, RoundRobin }
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum WhenExhausted { Fail, Wait }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Settings {
+    pub threshold: f64 = 98.0
+    pub when_exhausted: WhenExhausted = .Fail
+    pub retry_limit: u64 = 3
+    pub log_retention: u64 = 5000
+    pub log_retention_bytes: u64 = 16_777_216
+    pub strategy: Strategy = .Automatic
+    /// Newer Claude models read their earlier reasoning only in the account that wrote it, and no account shares its
+    /// prompt cache, so a session that moves without need pays for both.
+    pub session_affinity: bool = true
+    pub affinity_ttl_ms: i64 = 1_800_000
+    pub max_accounts: u64 = 100
+    pub bootstrap_timeout_ms: u64 = 660_000
+    @std.Json(default: true) pub aliases: Vec<Alias>
+    pub codex_quota_polling: bool = false
+    /// Every node with T3 Code connected adds the GitHub projects the others' T3 Code has.
+    pub t3_project_sync: bool = false
+    /// A thread that comes back to a machine gets the messages it had elsewhere written into T3 Code's own database.
+    pub t3_handoff_history: bool = true
+}
+
+/// One node's hourly token totals for one UTC day, `<node>:<YYYY-MM-DD>`, written only by that node.
+@derive(Eq, std.Json)
+pub struct Tokens { pub id: str, pub node: str, pub rows: Vec<TokenRow> }
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct TokenRow {
+    pub hour: i64
+    pub provider: str
+    pub model: str
+    @std.Json(omit_empty: true) pub account: Option<str> = .None
+    pub input: i64
+    pub output: i64
+    pub cache_read: i64
+    pub cache_write: i64
+}
+
+/// A shell variable every node exports to its shells, by name.
+@derive(Eq, std.Json)
+pub struct ShellVar { pub id: str, pub value: str }

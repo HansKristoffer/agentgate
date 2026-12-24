@@ -1,0 +1,103 @@
+/// Shell variables shared with every machine, such as a registry token `pnpm install` reads. Each is a `shellVar`
+/// record; every node writes them all as `export` lines to shell-env.sh in its agentgate home, and every shell started
+/// afterwards reads the file fresh (`shell_hooks.blood`), so a change needs no restart.
+namespace shell_vars
+
+/// The node protocol that understands `shellVar` records.
+const PROTOCOL: u64 = 14
+/// Names the system, the shells or agentgate set: sharing one would break the machines that read it.
+const RESERVED: [str; 17] = [
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "PWD", "OLDPWD", "IFS", "PS1", "PS2", "PS4", "ENV", "BASH_ENV", "ZDOTDIR", "TERM", "SHLVL", "TMPDIR",
+]
+const RESERVED_PREFIXES: [str; 4] = ["LD_", "DYLD_", "BASH_FUNC_", "AGENTGATE_"]
+fn is_reserved(name: str) -> bool {
+    for r in RESERVED { if r == name { return true } }
+    for r in RESERVED_PREFIXES { if name.starts_with(r) { return true } }
+    false
+}
+
+/// The file of `export` lines, in this install's home.
+pub fn file() -> str needs { home.Home } { "${home.dir()}/shell-env.sh" }
+
+fn quote(v: str) -> str { "'${v.replace("'", "'\\''")}'" }
+
+/// NODE_OPTIONS is a list of flags a process extends for its children, as a dev tool adds a Node flag to it. A `bash -c`
+/// reads the file again through BASH_ENV, so replacing the list there would drop that flag: the shared value is added
+/// only when the list lacks it.
+fn export_line(name: str, value: str) -> str {
+    if name != "NODE_OPTIONS" || value.trim().is_empty() { return "export $name=${quote(value)}" }
+    "case \" $${$name-} \" in *${quote(" $value ")}*) ;; *) export $name=\"$${$name:+$$$name }\"${quote(value)} ;; esac"
+}
+
+/// The values, for editing on this machine.
+pub fn values(names: Option<Vec<str>>) -> Map<str, str> needs { db.Db } fails { kit.Error } {
+    let out: Map<str, str> = Map.new()
+    for v in store.list<protocol.ShellVar>()? {
+        if !(names is .Some(n) && !n.contains(v.id)) { out.insert(v.id.clone(), v.value.clone()) }
+    }
+    out
+}
+
+/// Sets each variable to its value, or removes it for none, on every machine.
+pub fn set(vars: Map<str, Option<str>>) -> Vec<str> needs { store.Writes } fails { kit.Error } {
+    let names = vars.keys()
+    names.sort()
+    if names.is_empty() { fail kit.user("Name a variable") }
+    let sets = false
+    for name in names {
+        if !protocol.is_shell_var(name) { fail kit.user("$name is not a variable name: use letters, digits and underscores, not starting with a digit") }
+        if is_reserved(name) { fail kit.user("$name is set by your system or by agentgate, so it can't be shared") }
+        if vars.lookup(name) is .Some(.Some(v)) {
+            sets = true
+            if v.contains("\0") { fail kit.user("$name holds a NUL byte, which shells cannot carry") }
+            if v.len() > 32 * 1024 { fail kit.user("$name is longer than 32 KB") }
+        }
+    }
+    db.tx({ =>
+        if sets { store.require_protocol(PROTOCOL, "can't keep shell variables")? }
+        for name in names {
+            let here = store.get<protocol.ShellVar>(name)?
+            if vars.lookup(name) is .Some(.Some(v)) {
+                if !(here is .Some(h) && h.value == v) { let _ = store.put(protocol.ShellVar { id: name.clone(), value: v.clone() })? }
+            } else if here is .Some(_) { store.del(.ShellVar, name)? }
+        }
+    })?
+    names
+}
+
+/// The file's text: one single-quoted `export` per variable (NODE_OPTIONS adds to its list), which every POSIX shell
+/// reads literally, then this machine's own local-env.sh beside it, for what only it needs (a Node version manager,
+/// JAVA_HOME) in shells that read no startup file. agentgate never writes that one.
+pub fn text() -> str needs { home.Home, db.Db } fails { kit.Error } {
+    let lines: Vec<str> = ["# Shell variables agentgate shares with every machine (agentgate env). This file is rewritten on every change."]
+    for v in store.list<protocol.ShellVar>()? { lines.push(export_line(v.id, v.value)) }
+    let local = quote("${home.dir()}/local-env.sh")
+    lines.push("# This machine's own additions, which agentgate leaves alone.")
+    lines.push("[ -r $local ] && . $local")
+    lines.push("")
+    std.text.join(lines, "\n")
+}
+/// Brings the file up to date. Returns whether it changed.
+pub fn write() -> bool needs { home.Home, db.Db, std.sys.Fs, std.sys.Random } fails { kit.Error } {
+    db.tx({ =>
+        let next = text()?
+        let changed = files.text(file()) != .Some(next.clone())
+        if changed { files.write(file(), next)? }
+        changed
+    })?
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Var { pub name: str, pub from: str, pub updated_at: i64 }
+/// The variables' names, never their values, and how this machine's shells read them.
+@derive(Eq, std.Json)
+pub struct Status { pub vars: Vec<Var>, pub setup: Setup }
+pub fn status() -> Status needs { home.Home, db.Db, logins.Machine, std.sys.Fs } fails { kit.Error } {
+    let vars: Vec<Var> = []
+    for v in store.list<protocol.ShellVar>()? {
+        if store.rec(.ShellVar, v.id)? is .Some(r) { vars.push(Var { name: v.id.clone(), from: r.node.clone(), updated_at: r.updated_at }) }
+    }
+    vars.sort_by { a, b => logins.by_locale(a.name, b.name) }
+    Status { vars, setup: current_setup()? }
+}

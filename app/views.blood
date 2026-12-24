@@ -1,0 +1,168 @@
+/// Which view does what: the one place that lists them all. To add a view, give it a file in `view/` and a line in each
+/// function here that it has something for.
+namespace views
+
+pub fn title(p: app.Page) -> str {
+    match p {
+        .Overview => "Overview", .Accounts => "Accounts", .Servers => "MCP servers", .Skills => "Skills", .Projects => "Projects",
+        .Machines => "Machines", .T3 => "T3 Code", .Factory => "Factory", .Activity => "Activity", .Settings => "Settings",
+    }
+}
+pub fn icon(p: app.Page) -> look.Icon {
+    match p {
+        .Overview => .LayoutDashboard, .Accounts => .Users, .Servers => .Boxes, .Skills => .Sparkles, .Projects => .FolderGit2,
+        .Machines => .Monitor, .T3 => .SquareTerminal, .Factory => .Factory, .Activity => .Activity, .Settings => .Settings,
+    }
+}
+/// The line under a page's title.
+pub fn about(m: app.Model, p: app.Page) -> str {
+    match p {
+        .Overview => if m.status is .Some(d) {
+            let online = d.nodes.count({ n => n.online })
+            let on = d.accounts.count({ a => a.account.enabled })
+            "${d.node} · ${words.count(on, "account", "accounts")} · $online/${words.count(d.nodes.len(), "machine", "machines")} online"
+        } else { "Subscription pool, token activity and health" }
+        .Accounts => "Shared pool for Claude, Codex, Cursor and Claude Desktop"
+        .Servers => "Shared MCP servers across your projects and machines"
+        .Skills => "Synced skills and global instructions across machines"
+        .Projects => "Repository groups, MCP servers, skills and env files"
+        .Machines => "Paired machines, relay sync and shared CLI logins"
+        .T3 => "Active threads across machines and one-click handoffs"
+        .Factory => view.factory.about(m)
+        .Activity => if m.status is .Some(d) { "Model requests routed by ${d.node} · prompts and credentials excluded" } else { "Model requests routed by this daemon · prompts and credentials excluded" }
+        .Settings => "Coding tools, pool policy, background service and backups"
+    }
+}
+/// Asks before a record is deleted everywhere.
+pub fn confirm_delete(name: str, move a: app.Act) -> app.Msg { .Ask(app.Question { text: "Delete $name? This removes it from every paired machine.", ok: "Delete", danger: true, then: [.Act(move a)] }) }
+/// The number beside a page in the sidebar.
+pub fn count(m: app.Model, d: data.Status, p: app.Page) -> Option<u64> {
+    match p {
+        .Accounts => .Some(d.accounts.len()), .Servers => .Some(d.servers.len()), .Skills => .Some(d.skills.len())
+        .Projects => .Some(d.projects.count({ p => p.id != "*" && !p.is_group() })), .Machines => .Some(d.nodes.len())
+        // What waits for the user there, once its page was open.
+        .Factory => if view.factory.waiting(m) > 0 { .Some(view.factory.waiting(m)) } else { .None }
+        _ => .None
+    }
+}
+
+/// The page. Called only while the daemon's status is known.
+pub fn page(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
+    match m.page {
+        .Overview => view.overview.page(m, d, mut v)
+        .Accounts => view.accounts.page(m, d, mut v)
+        .Machines => view.machines.page(m, d, mut v)
+        .Activity => view.activity.page(m, d, mut v)
+        .Settings => view.settings.page(m, d, mut v)
+        .Servers => view.servers.page(m, d, mut v)
+        .Skills => view.skills.page(m, d, mut v)
+        .Projects => view.projects.page(m, d, mut v)
+        .T3 => view.t3.page(m, d, mut v)
+        .Factory => view.factory.page(m, d, mut v)
+    }
+}
+/// The page's own buttons, at the right of its title.
+pub fn actions(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
+    match m.page {
+        .Accounts => view.accounts.actions(m, d, mut v)
+        .Servers => view.servers.actions(m, d, mut v)
+        .Skills => view.skills.actions(m, d, mut v)
+        .Machines => view.machines.actions(m, d, mut v)
+        .Activity => view.activity.actions(m, d, mut v)
+        .Projects => view.projects.actions(m, d, mut v)
+        .T3 => view.t3.actions(m, d, mut v)
+        .Factory => view.factory.actions(m, d, mut v)
+        _ => ()
+    }
+}
+/// The open dialog, when it is a view's.
+pub fn dialog(m: app.Model, d: data.Status, name: str, mut v: ui.View<app.Msg>) {
+    if assign.dialog(m, d, name, mut v) { return }
+    match m.page {
+        .Accounts => view.accounts.dialog(m, d, name, mut v)
+        .Servers => view.servers.dialog(m, d, name, mut v)
+        .Skills => view.skills.dialog(m, d, name, mut v)
+        .Machines => view.machines.dialog(m, d, name, mut v)
+        .Activity => view.activity.dialog(m, d, name, mut v)
+        .Settings => view.settings.dialog(m, d, name, mut v)
+        .Projects => view.projects.dialog(m, d, name, mut v)
+        .T3 => view.t3.dialog(m, d, name, mut v)
+        _ => ()
+    }
+}
+
+/// What the page wants read while it shows.
+pub fn reads(m: app.Model) -> Vec<feed.Read> {
+    match m.page {
+        .Overview => view.overview.reads(m), .Machines => view.machines.reads(m), .Activity => view.activity.reads(m), .Servers => view.servers.reads(m)
+        .Projects => view.projects.reads(m), .T3 => view.t3.reads(m), .Factory => view.factory.reads(m), _ => []
+    }
+}
+/// One of those reads has an answer with new data. False when it could not be read.
+pub fn arrived(mut m: app.Model, key: str, text: str) -> bool {
+    match m.page {
+        .Overview => view.overview.arrived(mut m, key, text), .Machines => view.machines.arrived(mut m, key, text), .Activity => view.activity.arrived(mut m, key, text)
+        .Servers => view.servers.arrived(mut m, key, text), .Projects => view.projects.arrived(mut m, key, text), .T3 => view.t3.arrived(mut m, key, text)
+        .Factory => view.factory.arrived(mut m, key, text), _ => true
+    }
+}
+/// The daemon's status is new.
+pub fn status(mut m: app.Model) {
+    view.accounts.status(mut m)
+    view.machines.status(mut m)
+    view.settings.status(mut m)
+    assign.status(mut m)
+    view.projects.status(mut m)
+    view.t3.status(mut m)
+    view.factory.status(mut m)
+}
+pub fn entered(mut m: app.Model) {
+    match m.page {
+        .Settings => view.settings.entered(mut m), .Activity => view.activity.entered(mut m), .Servers => view.servers.entered(mut m)
+        .Skills => view.skills.entered(mut m), .T3 => view.t3.entered(mut m), _ => ()
+    }
+}
+pub fn left(mut m: app.Model) {
+    // A page's dialog goes with it: another page may have one by the same name.
+    if m.dialog is .Some(.View(_)) { m.close() }
+    m.assign.back = ""
+    match m.page {
+        .Accounts => view.accounts.left(mut m), .Machines => view.shell_variables.done(mut m), .Projects => view.projects.left(mut m)
+        .T3 => view.t3.left(mut m), _ => ()
+    }
+}
+/// A field under this key has a new value.
+pub fn typed(mut m: app.Model, key: str) {
+    match m.page {
+        .Overview => view.overview.typed(mut m, key), .Activity => view.activity.typed(mut m, key), .Machines => view.machines.typed(mut m, key)
+        .Servers => view.servers.typed(mut m, key), .Skills => view.skills.typed(mut m, key), .Projects => view.projects.typed(mut m, key)
+        .Factory => view.factory.typed(mut m, key), _ => ()
+    }
+}
+/// A view's dialog was closed without finishing.
+pub fn closed(mut m: app.Model, name: str) {
+    assign.closed(mut m, name)
+    match m.page {
+        .Accounts => view.accounts.closed(mut m, name), .Machines => if name == view.shell_variables.DIALOG { view.shell_variables.done(mut m) }
+        .Projects => view.projects.closed(mut m, name), .T3 => view.t3.closed(mut m, name), _ => ()
+    }
+}
+/// Once a second.
+pub fn tick(mut m: app.Model) { match m.page { .Activity => view.activity.tick(mut m), _ => () } }
+/// The app connects to another daemon.
+pub fn forget(mut m: app.Model) {
+    m.overview = view.overview.State {}
+    m.accounts = view.accounts.State {}
+    m.machines = view.machines.State {}
+    m.activity = view.activity.State {}
+    m.settings = view.settings.State {}
+    m.assign = assign.State {}
+    m.servers = view.servers.State {}
+    m.skills = view.skills.State {}
+    view.shell_variables.done(mut m)
+    m.projects = view.projects.State {}
+    view.t3.forget(mut m)
+    m.factory = view.factory.State {}
+}
+/// An item of the menu bar item's menu was chosen.
+pub fn tray(mut m: app.Model, i: u64) { claude_desktop.chosen(mut m, i) }

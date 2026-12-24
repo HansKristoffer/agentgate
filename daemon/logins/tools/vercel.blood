@@ -1,0 +1,131 @@
+/// The Vercel CLI's login: `auth.json` in its data folder (`getGlobalPathConfig` in @vercel/cli-config), unless its
+/// `config.json` moved it to the system keyring. An OAuth login (`vercel login`) holds an access token, `expiresAt` in
+/// seconds and a refresh token. Vercel rotates the refresh token on every refresh and revokes the old one, so this is a
+/// held login: sharing hands the refresh token to agentgate, whose holder refreshes it for every machine (`credentials`),
+/// and every machine's auth.json, the sharing one's included, keeps the access token alone, so no CLI or @vercel/oidc
+/// ever refreshes it behind the holder's back. A token without a refresh token (an older login) is shared as it is.
+/// ponytail: the CLI also reads a legacy `~/.now` when its data folder is missing; that one is neither read nor written.
+namespace logins.vercel
+
+const KEYRING: str = "the Vercel CLI keeps its login in the system keyring; set \"credStorage\": \"file\" in its config.json, then vercel login"
+/// The Vercel CLI's OAuth client (`VERCEL_CLI_CLIENT_ID` in CLI 68), a public client, and the token endpoint
+/// https://vercel.com/.well-known/openid-configuration names.
+const CLIENT_ID: str = "cl_HYyOPBNtFMfHhaUn9L4QPfTZz6TP47bp"
+const TOKEN_ENDPOINT: str = "https://api.vercel.com/login/oauth/token"
+
+fn dir() -> str needs { home.Home, logins.Machine } {
+    if logins.Machine.is_mac() { return home.under("Library/Application Support/com.vercel.cli") }
+    let data = home.env("XDG_DATA_HOME") ?? ""
+    std.path.join(if data.is_empty() { home.under(".local/share") } else { data }, "com.vercel.cli")
+}
+
+@derive(std.Json)
+priv struct User { @std.Json(omit_empty: true) username: Option<str> }
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Auth {
+    token: str
+    @std.Json(omit_empty: true) expires_at: Option<i64>
+    @std.Json(omit_empty: true) refresh_token: Option<str>
+    @std.Json(omit_empty: true) cached_user: Option<User>
+}
+/// The refresh token, when there is one.
+fn Auth.refresh(a: Auth) -> Option<str> { if a.refresh_token is .Some(t) && !t.is_empty() { .Some(t.clone()) } else { .None } }
+fn Auth.name(a: Auth) -> str { if a.cached_user is .Some(u) { u.username.clone() ?? "" } else { "" } }
+
+fn local() -> Option<Auth> needs { home.Home, logins.Machine, std.sys.Fs } {
+    let a = files.json<Auth>("${dir()}/auth.json")?
+    let ok = !a.token.is_empty() && a.token.len() <= 4096 && (a.expires_at ?? 1) > 0 && a.name().len() <= 320
+    if ok { .Some(a) } else { .None }
+}
+fn in_keyring() -> bool needs { home.Home, logins.Machine, std.sys.Fs } {
+    let v = files.json<std.json.Value>("${dir()}/config.json")
+    v is .Some(c) && store.str_in(c, "credStorage") == .Some("keyring")
+}
+
+pub fn read() -> protocol.Login needs { kit.Machine, db.Db, logins.Machine } fails { kit.Error } {
+    if in_keyring() { fail kit.user(KEYRING) }
+    let cli = local()
+    let shared = logins.get(.Vercel)?
+    let held: Option<str> = if shared is .Some(.Vercel { refresh_token: .Some(t), .. }) { .Some(t.clone()) } else { .None }
+
+    // `vercel login` here writes a refresh token agentgate does not hold: a new login, which it takes over (and
+    // `is_stale` then strips from auth.json). Until then, the login it holds stays. One that Vercel already replaced for
+    // us is still there when auth.json could not be written: taking it back would lose the only working one.
+    let mine: Option<str> = if cli is .Some(c) { c.refresh() } else { .None }
+    let spent = mine is .Some(t) && (store.rotated_away(.Login, "vercel").get()? ?? []).contains(kit.sha256_hex(t))
+    if held.is_some() && (mine is .None || mine == held || spent) && shared is .Some(l) { return l.clone() }
+    let .Some(now) = cli else { fail kit.user("the Vercel CLI is not logged in (vercel login)") }
+
+    let account = now.name()
+    if account.is_empty() && shared is .Some(.Vercel { account: known, token, .. }) && token == now.token { account = known.clone() }
+    if account.is_empty() {
+        // Even whoami can rotate an expiring login. Only the copy it left on disk is safe to hand to the holder.
+        let r = programs.vercel(["whoami"])?
+        let .Some(after) = local() else { fail kit.user("the Vercel CLI is not logged in (vercel login)") }
+        now = after
+        account = now.name()
+        if account.is_empty() && r is .Some(x) && x.ok {
+            let lines = x.out.split("\n")
+            account = protocol.first_units(lines[lines.len() - 1].trim(), 320)
+        }
+    }
+    let refresh = now.refresh()
+    .Vercel {
+        from: store.node_id()?, account, token: now.token.clone(),
+        expires_at: if now.expires_at is .Some(s) { .Some(s.checked_mul(1000) ?? s) } else { .None },
+        holder: if refresh is .Some(_) { .Some(store.node_id()?) } else { .None }, refresh_token: refresh, needs_login: .None,
+    }
+}
+
+/// auth.json with the access token alone, below what the CLI starts the file with.
+@derive(std.Json)
+priv struct AccessOnly {
+    @std.Json(rename: "// Note") note: str = "This is your Vercel credentials file. DO NOT SHARE!"
+    @std.Json(rename: "// Docs") docs: str = "https://vercel.com/docs/projects/project-configuration/global-configuration#auth.json"
+    token: str
+    @std.Json(rename: "expiresAt", omit_empty: true) expires_at: Option<i64>
+}
+/// The access token alone into this machine's auth.json, so its CLI uses it and never refreshes.
+pub fn apply(from: str, token: str, expires_at: Option<i64>)
+    needs { home.Home, db.Db, logins.Machine, std.sys.Fs, std.sys.Random } fails { kit.Error }
+{
+    if in_keyring() { fail kit.user(KEYRING) }
+    // Another machine's `vercel login` is a session of its own, which overwriting would lose.
+    if from != store.node_id()? && local() is .Some(own) && own.refresh() is .Some(_) {
+        fail kit.user("the Vercel CLI here has a login of its own; vercel logout to use the shared one, or agentgate logins share vercel here to share this one")
+    }
+    let auth = AccessOnly { token: token.clone(), expires_at: if expires_at is .Some(at) { .Some(at / 1000) } else { .None } }
+    files.write_json("${dir()}/auth.json", js.of<AccessOnly>(auth))?
+}
+/// Whether auth.json needs the shared token again although the record did not change.
+pub fn is_stale(from: str, token: str, held: bool) -> bool needs { home.Home, db.Db, logins.Machine, std.sys.Fs } fails { kit.Error } {
+    if in_keyring() { return false }
+    let cli = local()
+    let behind = !(cli is .Some(c) && c.token == token)
+    let own = cli is .Some(c) && c.refresh() is .Some(_)
+    // On the sharing machine, a refresh token read leaves auth.json at once, and a held login's refreshed token goes in.
+    if from == store.node_id()? { return own || (held && behind) }
+    // Elsewhere, a login of that machine's own (`vercel login` there) is left alone; an emptied or older file gets the
+    // shared token again.
+    !own && behind
+}
+pub fn check(from: str, expires_at: Option<i64>, holder: Option<str>, needs_login: bool) -> Option<str> needs { std.sys.Clock } {
+    if needs_login { return .Some("Vercel refused the shared login; run vercel login on one machine, then agentgate logins share vercel there") }
+    if (expires_at ?? kit.now() + 1) > kit.now() { return .None }
+    // A held login lapses only while its holder is away; one without a refresh token cannot be renewed at all.
+    .Some(if holder is .Some(h) { "the shared Vercel token expired; $h refreshes it once it is online" }
+        else { "the shared Vercel token expired; run vercel login on $from, then agentgate logins share vercel" })
+}
+
+/// The login with new tokens for its refresh token. Only its holder calls this, with the lease (`credentials`).
+pub fn exchange(l: protocol.Login) -> protocol.Login needs { http.Client, std.sys.Clock } fails { kit.Error } {
+    let .Vercel { from, account, holder, refresh_token: .Some(old), .. } = l else { fail credentials.needs_login("${l.id().id()}: needs a login") }
+    let t = credentials.token_request(TOKEN_ENDPOINT, [("client_id", CLIENT_ID), ("grant_type", "refresh_token"), ("refresh_token", old.clone())], true)?
+    let .Some(token) = foreign.text(t, "access_token") else { fail kit.Error.Call { reason: "unreadable response", status: 0 } }
+    .Vercel {
+        from: from.clone(), account: account.clone(), token, refresh_token: .Some(foreign.text(t, "refresh_token") ?? old.clone()),
+        expires_at: if llm.seconds(foreign.number(t, "expires_in") ?? 0.0) is .Some(ms) { .Some(kit.now() + ms) } else { .None },
+        holder: holder.clone(), needs_login: .None,
+    }
+}

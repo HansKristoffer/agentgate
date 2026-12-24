@@ -1,0 +1,113 @@
+/// The `agentgate` program: the CLI, and the daemon as `agentgate serve`.
+namespace agentgate
+
+fn opened(c: home.Config) -> bsqlite.Database needs { std.sys.Fs } fails { kit.Error } {
+    files.make_dirs(c.dir)?
+    db.open(std.path.join(c.dir, "agentgate.db"))?
+}
+
+@derive(Copy)
+@repr(C)
+priv struct Limit { soft: u64, hard: u64 }
+priv extern service Limits {
+    @target(os: "linux", os: "macos") fn getrlimit(resource: i32, mut l: Limit) -> i32 fails { std.os.Errno } = "getrlimit"
+    @target(os: "linux", os: "macos") fn setrlimit(resource: i32, l: Limit) -> i32 fails { std.os.Errno } = "setrlimit"
+}
+/// Lets this process open more files than the 256 of a launchd agent or the 1024 of a systemd unit, as Bun does by
+/// itself: a session takes two for its stream and four for each server of its own, and past the limit nobody gets in.
+/// macOS refuses more than 10240 to a process whose own limit is unlimited.
+fn allow_files() needs { Limits } {
+    let files: i32 = if std.os.target() is .Linux { 7 } else { 8 }
+    let l = Limit { soft: 0, hard: 0 }
+    if (try Limits.getrlimit(files, mut l)) is .Err(_) { return }
+    for want in [65_536u64, 10_240] {
+        let next = std.num.min(want, l.hard)
+        if next <= l.soft || (try Limits.setrlimit(files, Limit { soft: next, hard: l.hard })) is .Ok(_) { return }
+    }
+}
+
+/// Apart from `main`, whose stack frame `agentgate mcp` keeps for as long as it runs: the daemon's state is most of it.
+@inline(never)
+fn serve(signals: std.sys.SignalWatcher) -> u8
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks, std.os.Libc, std.sys.ProcSys, std.sys.Env, std.sys.Signals } fails { kit.Error }
+{
+    let c = home.read()?
+    let d = opened(c)?
+    // A client that holds a change token from before a restart must see everything as changed.
+    let boot = kit.uuid()[0..8].clone()
+    provide { home.Home.Of(move c), db.Db.Live(move d), store.Changes.Live(move boot), work.Queue.Live(true), ag.Fresh, control.Live } {
+        store.prepare()?
+        daemon.serve(signals)?
+    }
+    0
+}
+@inline(never)
+fn command(argv: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks, std.os.Libc, std.sys.ProcSys, std.sys.Env } fails { kit.Error }
+{
+    let c = home.read()?
+    let d = opened(c)?
+    provide { home.Home.Of(move c), db.Db.Live(move d), store.Changes.Live("cli"), work.Queue.Live(false), ag.Fresh, control.Live } {
+        store.prepare()?
+        provide { ops.Wire.Daemon } { provide { control.Remote } { cli.run_argv(argv)? } }
+    }
+}
+
+/// The exit status; a failure's text goes to stderr.
+fn exit_status(done: Result<u8, kit.Error>) -> u8 needs { std.sys.Stdio } {
+    match done {
+        .Ok(code) => code
+        .Err(e) => {
+            let text = e.shown() ?? ""
+            std.sys.Stdio.eprintln(if text.is_empty() { e.logged() } else { text })
+            1
+        }
+    }
+}
+
+fn is_serve(argv: Vec<str>) -> bool {
+    if (try cli.read_command(argv)) is .Ok(p) { p.chosen is .Some(c) && c.command.name == "serve" && !p.words.has("help") } else { false }
+}
+
+/// `agentgate mcp`, which every session of a coding tool keeps running: no store, no threads and no HTTP client, which
+/// keeps it small.
+fn is_mcp(argv: Vec<str>) -> bool { argv.len() == 1 && argv[0] == "mcp" }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, std.sys.ProcSys } {
+        let argv = std.os.args()
+        if is_mcp(argv) {
+            let c = home.read() catch { e => { std.sys.Stdio.eprintln(e.shown() ?? "failed"); return 1 } }
+            return shim.main_loop(c.port)
+        }
+        if argv.len() == 1 && (argv[0] == "--version" || argv[0] == "-V" || argv[0] == "version") {
+            std.sys.Stdio.write_out("${update.VERSION}\n") ?? ()
+            return 0
+        }
+        if !is_serve(argv) {
+            if cli.answer_without_store(argv) is .Some(code) { return code }
+            return provide { std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(web.client_config()) } { exit_status(try command(argv)) }
+        }
+        // A client that leaves, or a closed log pipe, is an error of one write and not the end of the daemon.
+        std.sys.Process.ignore_sigpipe()
+        provide { Limits } { allow_files() }
+        // From before the first thread starts, so that every thread leaves these signals to the watcher.
+        let signals = std.sys.Signals.open([.Term, .Int]) catch { _ => { std.sys.Stdio.eprintln("cannot watch for signals"); return 1 } }
+        defer std.sys.Signals.close(move signals) ?? ()
+        let cfg = web.client_config()
+        provide { std.sys.Stdio.Stamped, std.tasks.PoolTasks, http.DnsLookup } {
+            provide { web.CachedDns } {
+                provide { http.Client.Reactor(cfg) } { provide { web.Shard0.Live } {
+                provide { http.Client.Reactor(cfg) } { provide { web.Shard1.Live } {
+                provide { http.Client.Reactor(cfg) } { provide { web.Shard2.Live } {
+                provide { http.Client.Reactor(cfg) } { provide { web.Shard3.Live } {
+                provide { http.Client.Reactor(cfg) } { provide { web.Shard4.Live } {
+                provide { http.Client.Reactor(cfg) } { provide { web.Shard5.Live } {
+                provide { http.Client.Reactor(cfg) } { provide { web.Shard6.Live } {
+                provide { http.Client.Reactor(cfg) } { provide { web.Shard7.Live } {
+                    provide { web.ShardedClient } { exit_status(try serve(signals)) }
+                } } } } } } } } } } } } } } } }
+            }
+        }
+    }
+}

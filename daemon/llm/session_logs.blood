@@ -1,0 +1,237 @@
+/// Token usage in the session logs Claude Code and Codex keep, one JSON object a line. Only counts, models and times are
+/// read. What each format repeats, copies or leaves out was learned from thousands of real logs (the npm package
+/// llm-usage-extraction, which this follows).
+namespace session_logs
+
+/// One model turn. `key` names it where the same turn can be in several files.
+@derive(Eq)
+pub struct Turn { pub at: i64, pub model: str, pub counts: llm.Counts, pub key: Option<str> = .None }
+
+const CHUNK: u64 = 1_048_576
+/// The longest line kept. A longer one is skipped to its end.
+const MAX_LINE: u64 = 64 * 1024 * 1024
+
+/// A log read a line at a time, so a file of any size takes little memory. A last line without its newline is still
+/// being written, and is left out.
+priv linear struct Lines { fd: std.os.Fd, at: u64, size: u64, max: u64, held: std.bytes.Bytes, from: u64, to: u64, scanned: u64, skipping: bool }
+
+priv fn open_lines(path: str, most: u64, max_line: u64) -> Lines needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    let size = std.sys.Fs.size(fd) catch { e => { std.sys.Fs.close_quiet(move fd); fail e } }
+    Lines {
+        fd: move fd, at: 0, size: std.num.min(size, most), max: max_line, held: std.bytes.Bytes.new(), from: 0, to: 0, scanned: 0, skipping: false,
+    }
+}
+/// Moves to the next line; false at the end.
+priv fn Lines.next(mut l: Lines) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    // What `to` pointed at was the newline.
+    if l.to > l.from || l.scanned > 0 { l.from = l.to + 1 }
+    l.scanned = std.num.max(l.from, l.scanned)
+    loop {
+        let n = l.held.len()
+        let found = if l.scanned < n { std.bytes.find_byte(l.held.view_of(), l.scanned, n, '\n') } else { n }
+        if found < n {
+            l.to = found
+            l.scanned = found + 1
+            if l.skipping { l.skipping = false; l.from = found + 1; continue }
+            return true
+        }
+        // The line goes on: keep only its part, and read more behind it.
+        l.held.consume(std.num.min(l.from, n))
+        l.from = 0
+        if l.held.len() > l.max { l.skipping = true; l.held.clear() }
+        l.scanned = l.held.len()
+        if l.at >= l.size { return false }
+        let got = std.sys.Fs.read_at(l.fd, l.at, std.num.min(CHUNK, l.size - l.at), mut l.held)?
+        if got == 0 { return false }
+        l.at += got
+    }
+}
+priv fn Lines.line(l: Lines) -> [u8] { l.held.view_of()[l.from..l.to] }
+priv fn close_lines(move l: Lines) needs { std.sys.Fs } {
+    let Lines { fd, .. } = move l
+    std.sys.Fs.close_quiet(move fd)
+}
+
+priv fn has(line: [u8], word: [u8]) -> bool { std.bytes.find(line, 0, line.len, word) < line.len }
+priv fn text(n: std.json.DocNode, key: str) -> str { if n.get(key) is .Some(v) { v.as_str() ?? "" } else { "" } }
+priv fn count(n: std.json.DocNode, key: str) -> Option<i64> {
+    if n.get(key) is .Some(v) { if v.is_number() { .Some(llm.count(v.as_f64() ?? 0.0)) } else { .None } } else { .None }
+}
+
+/// A Claude Code session's turns.
+pub fn claude(path: str) -> Vec<Turn> needs { std.sys.Fs, std.sys.Clock } fails { kit.Error } {
+    let out: Vec<Turn> = []
+    let seen: Map<str, u64> = Map.new()
+    each_line(path) { line =>
+        // Most of a log's bytes are tool results and attachments, which are not worth reading as JSON.
+        if has(line, b"\"usage\"") && has(line, b"\"type\":\"assistant\"") { claude_line(line, mut out, mut seen) }
+    }?
+    out
+}
+priv fn claude_line(line: [u8], mut out: Vec<Turn>, mut seen: Map<str, u64>) needs { std.sys.Clock } {
+    let doc = std.json.Doc.parse_bytes(line) ?? return
+    let root = doc.root()
+    let .Some(message) = root.get("message") else { return }
+    let .Some(usage) = message.get("usage") else { return }
+    let id = text(message, "id")
+    if text(root, "type") != "assistant" || id.is_empty() || !usage.is_object() { return }
+    let counts = llm.Counts {
+        input: count(usage, "input_tokens") ?? 0, output: count(usage, "output_tokens") ?? 0,
+        cache_read: count(usage, "cache_read_input_tokens") ?? 0, cache_write: count(usage, "cache_creation_input_tokens") ?? 0,
+    }
+    if counts.total() == 0 { return }
+    // One line per content block of a reply, all with its id, and only the last has the final output count.
+    let key = "$id:${text(root, "requestId")}"
+    if seen.lookup(key) is .Some(i) { out[i].counts = counts; return }
+    seen.insert(key.clone(), out.len())
+    let model = text(message, "model")
+    out.push(Turn { at: llm.millis(text(root, "timestamp")) ?? kit.now(), model: if model.is_empty() { "unknown" } else { model }, counts, key: .Some(key) })
+}
+
+/// Runs `take` on every line of a file.
+@inline
+priv fn each_line(path: str, take: [u8] -> () from { take }, most: u64 = 0xffff_ffff_ffff, max_line: u64 = MAX_LINE)
+    needs { std.sys.Fs } fails { kit.Error }
+{
+    let l = open_lines(path, most, max_line) catch { e => fail kit.io(e) }
+    let failed: Option<std.sys.IoError> = .None
+    loop {
+        match (try l.next()) { .Ok(true) => take(l.line()), .Ok(false) => break, .Err(e) => { failed = .Some(e.clone()); break } }
+    }
+    close_lines(move l)
+    if failed is .Some(e) { fail kit.io(e) }
+}
+
+/// Counts as Codex logs them: `input` includes what was cached or written to the cache.
+@derive(Copy, Eq)
+priv struct Raw { input: i64, output: i64, cached: i64, written: i64, reasoning: i64 }
+priv fn raw(n: std.json.DocNode) -> Raw {
+    Raw {
+        input: count(n, "input_tokens") ?? 0, output: count(n, "output_tokens") ?? 0,
+        cached: count(n, "cached_input_tokens") ?? count(n, "cache_read_input_tokens") ?? 0, written: count(n, "cache_write_input_tokens") ?? 0,
+        reasoning: count(n, "reasoning_output_tokens") ?? 0,
+    }
+}
+/// A forked session starts with a copy of its parent's log, written in one burst with new timestamps. The first gap
+/// longer than this ends the copy: a real reply takes at least a round trip to the model.
+const SEED_GAP_MS: i64 = 1500
+/// How far ahead the first turn's model is looked for.
+const LOOK_AHEAD: u64 = 32 * 1024 * 1024
+
+priv struct Rollout {
+    path: str
+    model: str
+    looked: bool
+    /// The session's running totals, and whether one was logged yet.
+    totals: Raw
+    counted: bool
+    copying: bool
+    last_at: Option<i64>
+    out: Vec<Turn>
+}
+/// A Codex session's turns.
+pub fn codex(path: str) -> Vec<Turn> needs { std.sys.Fs, std.sys.Clock } fails { kit.Error } {
+    let r = Rollout {
+        path: path.clone(), model: "", looked: false, totals: Raw { input: 0, output: 0, cached: 0, written: 0, reasoning: 0 }, counted: false,
+        copying: false, last_at: .None, out: [],
+    }
+    each_line(path) { line =>
+        if r.copying || has(line, b"\"token_count\"") || has(line, b"\"turn_context\"") || has(line, b"\"session_meta\"") { codex_line(line, mut r) }
+    }?
+    r.out.clone()
+}
+priv fn codex_line(line: [u8], mut r: Rollout) needs { std.sys.Fs, std.sys.Clock } {
+    let doc = std.json.Doc.parse_bytes(line) ?? return
+    let root = doc.root()
+    let at = llm.millis(text(root, "timestamp"))
+    if r.copying && at is .Some(now) && r.last_at is .Some(before) { if now - before > SEED_GAP_MS { r.copying = false } }
+    if at is .Some(_) { r.last_at = at }
+    let kind = text(root, "type")
+    let .Some(payload) = root.get("payload") else { return }
+    if kind == "session_meta" { if !text(payload, "forked_from_id").is_empty() { r.copying = true }; return }
+    if kind == "turn_context" { let m = model_in(payload); if !m.is_empty() { r.model = m }; return }
+    if kind != "event_msg" || text(payload, "type") != "token_count" { return }
+    let .Some(info) = payload.get("info") else { return }
+    let last = usage_in(info, "last_token_usage")
+    let total = usage_in(info, "total_token_usage")
+    if last is .None && total is .None { return }
+
+    let before = r.totals
+    if total is .Some(t) {
+        // Some versions log a request twice. A real one always moves the running total.
+        let moved = Raw { written: before.written, ..t } != before
+        if r.counted && !moved { return }
+        r.counted = true
+    }
+    let turn = if last is .Some(l) { l } else { since(total ?? before, before) }
+    r.totals = total ?? Raw {
+        input: before.input + turn.input, output: before.output + turn.output, cached: before.cached + turn.cached,
+        written: before.written + turn.written, reasoning: before.reasoning + turn.reasoning,
+    }
+    // The copied history was its parent's to count.
+    if r.copying || (turn.input == 0 && turn.output == 0 && turn.cached == 0 && turn.written == 0 && turn.reasoning == 0) { return }
+
+    let named = model_in(payload)
+    if !named.is_empty() { r.model = named }
+    if r.model.is_empty() && !r.looked {
+        r.looked = true
+        r.model = first_model(r.path) ?? ""
+    }
+    let cached = std.num.min(turn.cached, turn.input)
+    let written = std.num.min(turn.written, std.num.max(0, turn.input - cached))
+    r.out.push(Turn {
+        at: at ?? kit.now(), model: if r.model.is_empty() { "unknown" } else { r.model.clone() },
+        counts: llm.Counts { input: std.num.max(0, turn.input - cached - written), output: turn.output, cache_read: cached, cache_write: written },
+    })
+}
+priv fn usage_in(info: std.json.DocNode, key: str) -> Option<Raw> {
+    if info.get(key) is .Some(n) { if n.is_object() { .Some(raw(n)) } else { .None } } else { .None }
+}
+/// One request's share of a running total. A total that went down started over.
+priv fn since(t: Raw, before: Raw) -> Raw {
+    let d = Raw {
+        input: t.input - before.input, output: t.output - before.output, cached: t.cached - before.cached, written: t.written - before.written,
+        reasoning: t.reasoning - before.reasoning,
+    }
+    if d.input < 0 || d.output < 0 || d.cached < 0 || d.reasoning < 0 { return t }
+    if d.written < 0 { d.written = t.written }
+    d
+}
+/// The model a line names, in any of the places versions have put it.
+priv fn model_in(payload: std.json.DocNode) -> str {
+    if payload.get("info") is .Some(info) {
+        for key in ["model", "model_name"] { let m = text(info, key); if !m.is_empty() { return m } }
+        if info.get("metadata") is .Some(m) { let name = text(m, "model"); if !name.is_empty() { return name } }
+    }
+    let own = text(payload, "model")
+    if !own.is_empty() { return own }
+    for key in ["output", "metadata"] { if payload.get(key) is .Some(m) { let name = text(m, "model"); if !name.is_empty() { return name } } }
+    ""
+}
+/// Codex can log usage before the turn that names its model, further down the same file. A later turn may have switched
+/// models, so only the first one answers.
+priv fn first_model(path: str) -> str needs { std.sys.Fs } fails { kit.Error } {
+    let found: Option<str> = .None
+    each_line(path, { line => if found is .None && has(line, b"\"turn_context\"") { found = turn_model(line) } }, LOOK_AHEAD, CHUNK)?
+    found ?? ""
+}
+priv fn turn_model(line: [u8]) -> Option<str> {
+    let doc = std.json.Doc.parse_bytes(line) ?? return .None
+    if text(doc.root(), "type") != "turn_context" { return .None }
+    .Some(if doc.root().get("payload") is .Some(p) { model_in(p) } else { "" })
+}
+
+/// Every session log under a folder. Links and hidden folders are left alone.
+pub fn files_under(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let folders: Vec<str> = [dir.clone()]
+    while (try folders.pop()) is .Ok(folder) {
+        for e in std.sys.Fs.list(folder) ?? [] {
+            if e.name.starts_with(".") { continue }
+            let at = std.path.join(folder, e.name)
+            if e.kind is .Dir { folders.push(at) } else if e.kind is .File && e.name.ends_with(".jsonl") { out.push(at) }
+        }
+    }
+    out
+}

@@ -1,0 +1,302 @@
+namespace skills
+
+priv fn refuses(dir: str) needs { ag.All } fails { kit.Error } {
+    fixtures.prepare(dir)?
+    let good = fixtures.skill("x").files
+    let hi = fixtures.b64("hi")
+    let bad: Vec<Vec<protocol.SkillFile>> = [
+        [protocol.SkillFile { path: "other", data: hi.clone(), executable: .None }]
+        [protocol.SkillFile { path: "SKILL.md", data: "", executable: .None }]
+        [protocol.SkillFile { path: "SKILL.md", data: "not base64!", executable: .None }]
+    ]
+    for path in ["SKILL.md", "skill.MD", "scripts", ".agentgate-rev", ".git/config", "../x", "/etc/passwd", "a/../../x", "a//b", "./x", "a\\b"] {
+        let all = good.clone()
+        all.push(protocol.SkillFile { path: path.clone(), data: hi.clone(), executable: .None })
+        bad.push(all)
+    }
+    for files in bad { assert (try store.put(of_files("x", files))) is .Err(_) }
+    assert (try store.put(protocol.Skill { id: "../x", ..of_files("x", good) })) is .Err(_)
+    assert fixtures.refusal(try { let _ = install("owner/pack", [fixtures.skill("x"), fixtures.skill("x")], .None, [])? }).contains("duplicate")
+    assert store.seq()? == 0
+    // At the size limit it still fits one record.
+    good.push(protocol.SkillFile { path: "app.html", data: std.text.repeat("A", protocol.MAX_SKILL - 1024), executable: .None })
+    assert store.put(of_files("x", good))?.size is .Some(n) && n > 2_900_000
+}
+
+priv fn races(dir: str) needs { ag.All } fails { kit.Error } {
+    fixtures.prepare(dir)?
+    for action in ["delete", "recreate", "peer"] {
+        let id = "race-$action"
+        fixtures.install("owner/pack", [id.clone()])?
+        let u = begin_update(id)?
+        if action != "peer" { delete(id)? }
+        if action == "recreate" { write_md(id, fixtures.md(id, "new local edit"), .Any)? }
+        if action == "peer" {
+            let r = store.rec(.Skill, id)? ?? fail kit.Error.Unreadable
+            let k = store.get<protocol.Skill>(id)? ?? fail kit.Error.Unreadable
+            k.files = fixtures.skill(id, "peer edit").files
+            assert store.merge(store.Rec { rev: r.rev + 1, node: "peer", data: std.json.encode(k), ..r.clone() })?
+        }
+        assert (try finish_update(u, [fixtures.skill(id, "upstream")])) is .Err(.Conflict(_))
+        assert fixtures.text_of(id)?.contains(if action == "peer" { "peer edit" } else if action == "recreate" { "new local edit" } else { "" })
+    }
+    assert !store.has(.Skill, "race-delete")?
+}
+
+priv fn edits(dir: str) needs { ag.All } fails { kit.Error } {
+    fixtures.prepare(dir)?
+    write_md("x", fixtures.md("x"), .New)?
+    let opened = revision("x")? ?? ""
+    assert opened.starts_with("[1,\"a\",")
+    assert (try write_md("x", fixtures.md("x", "other"), .New)) is .Err(.Conflict(_))
+    write_md("x", fixtures.md("x", "new"), .On(opened.clone()))?
+    assert (try write_md("x", fixtures.md("x", "stale"), .On(opened))) is .Err(.Conflict(_))
+    assert fixtures.refusal(try write_md("x", fixtures.md("wrong"), .Any)).contains("name")
+    assert fixtures.refusal(try write_md("x", " \n", .Any)) == "SKILL.md is empty"
+    write_md("five", "hello", .Any)?
+    let five = summaries()?
+    assert five.len() == 2 && five[0].id == "five" && five[0].size == 5 && five[1].description == "x helps."
+    assert fixtures.refusal(try { let _ = update("five")? }).contains("by hand")
+    assert detail("x")? is .Some(d) && d.skill_md.contains("new") && d.files == [FileSize { path: "SKILL.md", size: d.skill_md.len() }]
+    assert fixtures.asked("GET", "/api/skills/none") == (404, "{\"error\":\"No such skill\"}")
+    assert fixtures.asked("GET", "/api/skills/five").1.contains("\"skillMd\":\"hello\"")
+    delete("x")?
+    assert summaries()?.len() == 1 && revision("x")? is .None
+}
+
+priv fn unchanged(dir: str) needs { ag.All } fails { kit.Error } {
+    fixtures.prepare(dir)?
+    let k = fixtures.skill("x")
+    k.hash = .Some("upstream-hash")
+    let turned = k.clone()
+    turned.files.reverse()
+    assert install("owner/pack", [k.clone()], .None, ["Owner/Repo"])? == ["x"]
+    let before = store.seq()?
+    let _ = install("owner/pack", [turned.clone()], .None, ["owner/repo"])?
+    assert !finish_update(begin_update("x")?, [turned])? && store.seq()? == before
+    assert [p.id.clone() for p in store.list<protocol.Project>()?] == ["Owner/Repo"]
+    for f in mut k.files { f.executable = .None }
+    assert finish_update(begin_update("x")?, [k])?
+    // A skill with a source follows it, so it can't be edited here.
+    assert (try write_md("x", fixtures.md("x", "edit"), .Any)) is .Err(.Conflict(_))
+    assert (try install("other/pack", [fixtures.skill("x")], .None, [])) is .Err(.Conflict(_))
+    assert fixtures.refusal(try { let _ = install("o/p", [fixtures.skill("y")], .Some(["z"]), [])? }) == "not in o/p: z"
+}
+
+priv fn pack(commit: str, ids: Vec<str>, text: str = "Do it.") -> skill_import.RepoFetch {
+    skill_import.RepoFetch { commit: commit.clone(), skills: [fixtures.skill(id, text) for id in ids], skipped: [] }
+}
+const PACK: str = "https://github.com/owner/pack"
+priv fn connect(used: Vec<str>, f: skill_import.RepoFetch, url: str = PACK) needs { ag.All } fails { kit.Error } { finish_connect(begin_sync(url)?, used, f)? }
+priv fn synced(f: Option<skill_import.RepoFetch>) -> bool needs { ag.All } fails { kit.Error } { finish_sync(begin_sync(PACK)?, .Ok(f.clone()))? }
+
+priv fn connected(dir: str) needs { ag.All } fails { kit.Error } {
+    fixtures.prepare(dir)?
+    write_md("gamma", fixtures.md("gamma"), .Any)?
+    connect(["*"], pack("c1", ["alpha", "beta", "gamma"]))?
+    assert fixtures.skills_in("*")? == ["alpha", "beta"]
+    let s = repo_summaries()?
+    assert s.len() == 1 && s[0].url == PACK && s[0].projects == ["*"] && s[0].skills == ["alpha", "beta"] && s[0].commit == .Some("c1")
+    assert s[0].skipped == ["gamma: a skill with this name already exists"] && s[0].conflicts == ["gamma"]
+    assert (try delete("alpha")) is .Err(.Conflict(_))
+
+    // Unchanged HEAD: asked for with the known commit, and nothing is written.
+    assert begin_sync(PACK)?.since()? == .Some("c1") && !synced(.None)?
+    // The user unlinks alpha; a new commit edits alpha, adds delta and drops beta.
+    fixtures.use_in("alpha", [])?
+    let next = pack("c2", ["alpha"], "Changed.")
+    next.skills.push(fixtures.skill("delta"))
+    assert synced(.Some(next.clone()))?
+    assert fixtures.skills_in("*")? == ["delta"] && fixtures.text_of("alpha")?.contains("Changed.") && !store.has(.Skill, "beta")?
+
+    // A skill that went missing here is fetched in full, even at the same commit.
+    set_repo_projects(PACK, ["owner/repo"])?
+    assert fixtures.skills_in("*")?.is_empty() && fixtures.skills_in("owner/repo")? == ["alpha", "delta"]
+    store.del(.Skill, "delta")?
+    assert begin_sync(PACK)?.since()? is .None
+    let _ = synced(.Some(next))?
+    assert store.has(.Skill, "delta")?
+
+    disconnect_repo("owner/pack")?
+    assert repo_summaries()?.is_empty() && [k.id.clone() for k in summaries()?] == ["gamma"] && fixtures.skills_in("owner/repo")?.is_empty()
+    assert fixtures.refusal(try { let _ = sync_repo(PACK)? }).contains("not connected") && store.locals("skillRepo:")?.is_empty()
+}
+
+priv fn keeps_unreadable(dir: str) needs { ag.All } fails { kit.Error } {
+    fixtures.prepare(dir)?
+    connect(["*"], pack("one", ["good", "broken", "gone"]))?
+    let was = revision("broken")?
+    let next = pack("two", ["good"], "changed")
+    next.unreadable = ["broken"]
+    next.skipped = ["broken: unreadable"]
+    let _ = synced(.Some(next))?
+    assert revision("broken")? == was && !store.has(.Skill, "gone")? && fixtures.text_of("good")?.contains("changed")
+    assert repo_summaries()?[0].skipped.len() == 1
+    // Adding another project keeps individual opt-outs in the ones already using the repository.
+    fixtures.use_in("broken", [])?
+    set_repo_projects(PACK, ["*", "owner/two"])?
+    assert fixtures.skills_in("*")? == ["good"] && fixtures.skills_in("owner/two")? == ["broken", "good"]
+}
+
+priv fn late(dir: str) needs { ag.All } fails { kit.Error } {
+    fixtures.prepare(dir)?
+    connect(["*"], pack("one", ["alpha"]))?
+    // A slow add cannot reconnect a repository removed while it was fetching.
+    let adding = begin_sync(PACK)?
+    disconnect_repo(PACK)?
+    assert (try finish_connect(adding, ["owner/web"], pack("one", ["alpha"]))) is .Err(.Conflict(_))
+    assert !store.has(.Skill, "alpha")? && repo_summaries()?.is_empty()
+
+    // A late fetch cannot undo a peer's update, and the next sync checks the new contents.
+    connect(["*"], pack("first", ["alpha"], "first"))?
+    let syncing = begin_sync(PACK)?
+    let r = store.rec(.Skill, "alpha")? ?? fail kit.Error.Unreadable
+    let k = store.get<protocol.Skill>("alpha")? ?? fail kit.Error.Unreadable
+    k.files = fixtures.skill("alpha", "latest").files
+    k.content_hash = .Some(content_hash(k.files))
+    assert store.merge(store.Rec { rev: r.rev + 1, node: "peer", data: std.json.encode(k), ..r.clone() })?
+    assert !finish_sync(syncing, .Ok(.Some(pack("older", ["alpha"], "older"))))?
+    assert fixtures.text_of("alpha")?.contains("latest") && begin_sync(PACK)?.since()? is .None
+}
+
+priv fn takes(dir: str) needs { ag.All } fails { kit.Error } {
+    fixtures.prepare(dir)?
+    let _ = install("other/pack", [fixtures.skill("retro"), fixtures.skill("notes")], .None, ["owner/app"])?
+    let all = pack("c1", ["alpha", "retro", "notes"])
+    connect(["*"], all)?
+    let s = repo_summaries()?[0].clone()
+    assert s.skills == ["alpha"] && s.conflicts == ["retro", "notes"] && s.skipped[0] == "retro: a skill with this name already exists from other/pack"
+    // Taking retro moves it to the repository's projects and leaves the other clash alone.
+    finish_take(begin_sync(PACK)?, "retro", revision("retro")?, all)?
+    assert fixtures.skills_in("*")? == ["alpha", "retro"] && fixtures.skills_in("owner/app")? == ["notes"]
+    assert repo_summaries()?[0].conflicts == ["notes"]
+    assert fixtures.refusal(try finish_take(begin_sync(PACK)?, "missing", .None, all)).contains("has no skill missing")
+    // While the name is taken, the same commit is not fetched again; once it is free, it is.
+    assert begin_sync(PACK)?.since()? == .Some("c1")
+    delete("notes")?
+    assert begin_sync(PACK)?.since()? is .None && synced(.Some(all))?
+    assert repo_summaries()?[0].conflicts.is_empty() && repo_summaries()?[0].skipped.is_empty()
+}
+
+priv fn backs_off(dir: str) needs { ag.All, std.sys.Clock.TestControl } fails { kit.Error } {
+    fixtures.prepare(dir)?
+    let minutes = { let m: i64 = 60_000; m }
+    assert is_due("a")
+    note("a", .Some("timed out"))
+    assert !is_due("a")
+    std.sys.Clock.Test.advance(std.time.millis(10 * minutes))
+    assert is_due("a")
+    // The second wait is 20 minutes, and the longest 6 hours.
+    note("a", .Some("timed out"))
+    std.sys.Clock.Test.advance(std.time.millis(10 * minutes))
+    assert !is_due("a")
+    std.sys.Clock.Test.advance(std.time.millis(10 * minutes))
+    assert is_due("a")
+    for _ in 0..40 { note("a", .Some("timed out")) }
+    std.sys.Clock.Test.advance(std.time.millis(359 * minutes))
+    assert !is_due("a")
+    std.sys.Clock.Test.advance(std.time.millis(minutes))
+    assert is_due("a")
+    note("a", .None)
+    assert is_due("a") && memory({ mut k => k.failures.is_empty() })
+}
+
+priv fn updates_all(dir: str) needs { ag.All } fails { kit.Error } {
+    fixtures.prepare(dir)?
+    fixtures.install("owner/pack", ["a", "gone"])?
+    write_md("mine", fixtures.md("mine"), .Any)?
+    disk.make("$dir/bin")?
+    disk.put("$dir/bin/npx", "#!/bin/sh\necho x >> \"$$HOME/calls\"\nmkdir -p s/a\nprintf -- '---\\nname: a\\n---\\nupstream' > s/a/SKILL.md\nprintf '[{\"status\":\"installed\",\"path\":\"s/a\"}]'\n", 0x1ed)?
+    assert [("${o.name}: ${o.outcome}") for o in update_all(false)?] == ["a: updated", "gone: failed: owner/pack no longer has gone"]
+    assert fixtures.text_of("a")?.contains("upstream")
+    // In the background a failing one waits, and the others go on.
+    assert update_all(true)?.len() == 2 && update_all(true)?.len() == 1
+    assert fixtures.read("$dir/calls").len() == 2 * 5
+}
+
+/// Two callers at once share one run.
+priv fn shares(dir: str) needs { ag.All } fails { kit.Error } {
+    fixtures.prepare(dir)?
+    fixtures.install("owner/pack", ["a"])?
+    disk.make("$dir/bin")?
+    // Ends once a second caller waits, or would have started a run of its own.
+    disk.put("$dir/bin/npx", "#!/bin/sh\necho x >> \"$$HOME/calls\"\nsleep 0.5\nmkdir -p s/a\nprintf -- '---\\nname: a\\n---\\nupstream' > s/a/SKILL.md\nprintf '[{\"status\":\"installed\",\"path\":\"s/a\"}]'\n", 0x1ed)?
+    let (one, other) = scope {
+        let first = fork { try update("a") }
+        let second = fork { try update("a") }
+        (std.tasks.Task.join_ok(move first), std.tasks.Task.join_ok(move second))
+    }
+    assert one == .Ok(true) && other == .Ok(true) && fixtures.read("$dir/calls") == "x\n"
+}
+
+/// Runs one of the above on a machine of its own.
+priv enum Case { Refuses, Races, Edits, Unchanged, Connected, KeepsUnreadable, Late, Takes, UpdatesAll, Shares }
+priv fn on_a_machine(c: Case) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Error } {
+    let dir = fixtures.temp()?
+    let d = db.open(":memory:")?
+    provide { http.DnsLookup, http.Client.Stub(.empty()) } {
+        provide { home.Home.Of(fixtures.home_in(dir)), db.Db.Live(move d), store.Changes.Live("b"), work.Queue.Live(true), ag.Fresh } {
+            fixtures.done(dir, try { match c {
+                .Refuses => refuses(dir)?
+                .Races => races(dir)?
+                .Edits => edits(dir)?
+                .Unchanged => unchanged(dir)?
+                .Connected => connected(dir)?
+                .KeepsUnreadable => keeps_unreadable(dir)?
+                .Late => late(dir)?
+                .Takes => takes(dir)?
+                .UpdatesAll => updates_all(dir)?
+                .Shares => shares(dir)?
+            } })?
+        }
+    }
+}
+test "malformed bundles are refused before anything is written" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_a_machine(.Refuses)? }
+}
+
+test "late updates cannot bring back a deletion, replace a recreated skill, or overwrite a peer's change" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_a_machine(.Races)? }
+}
+
+test "editor revisions protect a skill, and a new one cannot take a name in use" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_a_machine(.Edits)? }
+}
+
+test "installs and updates that change nothing write nothing, and a sourced skill cannot be edited" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_a_machine(.Unchanged)? }
+}
+
+test "a connected repository installs, links, updates and removes its skills, and disconnecting cleans up" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_a_machine(.Connected)? }
+}
+
+test "an unreadable skill keeps its last working copy, and opt-outs stay" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_a_machine(.KeepsUnreadable)? }
+}
+
+test "a late fetch cannot undo a disconnect or a peer's update" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_a_machine(.Late)? }
+}
+
+test "a repository's skill can take a name, and one skipped is picked up once the name is free" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_a_machine(.Takes)? }
+}
+
+test "a failing source waits longer each time, up to six hours" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
+        let dir = fixtures.temp()?
+        let d = db.open(":memory:")?
+        provide { std.sys.Clock.Test } {
+            provide { home.Home.Of(fixtures.home_in(dir)), db.Db.Live(move d), store.Changes.Live("b"), work.Queue.Live(true), ag.Fresh } { fixtures.done(dir, try backs_off(dir))? }
+        }
+    }
+}
+
+test "every skill follows its source, and one failure does not stop the rest" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_a_machine(.UpdatesAll)? }
+}
+
+test "a caller that arrives while a sync runs shares its result" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_a_machine(.Shares)? }
+}

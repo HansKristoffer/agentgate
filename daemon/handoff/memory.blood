@@ -1,0 +1,112 @@
+/// What only this run of the daemon knows about handoffs. A restart starts without it, and each step copes with that.
+namespace handoff
+
+/// What a handoff takes: both checkouts, T3 Code's socket and the machine on the other end.
+pub bundle All = {
+    store.Writes, kit.Machine, web.Sockets, work.Queue, http.Client, http.HostLookup, Memory,
+    std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks
+}
+
+/// How a setup script went.
+pub enum Setup { Running, Stopping, Ended { warnings: Vec<str>, timings: Vec<Timing> } }
+
+/// How often a handoff looks and how long it waits. Tests hurry.
+@derive(Copy)
+pub struct Pace {
+    pub poll_ms: u64 = 1_000
+    /// A setup script still running after this is stopped with what it started.
+    pub setup_ms: u64 = 900_000
+    /// T3 reports the failed first turn while its Claude process is still going down; a Claude process started within a
+    /// second of that finds no login and answers "Not logged in". The retry waits this long.
+    pub retry_ms: u64 = 10_000
+}
+
+/// A short-lived answer, for listings.
+priv struct Cached<T> { value: T, until_ns: u64 }
+priv fn fresh<T: std.Clone>(c: Option<Cached<T>>, now: u64) -> Option<T> { if c is .Some(x) && x.until_ns > now { .Some(x.value.clone()) } else { .None } }
+/// How long T3's provider instances and environment id are reused between listings.
+const T3_NS: u64 = 300_000_000_000
+/// How long a node's view is reused: the app, the board and the MCP tools each read every node's at once.
+const VIEW_NS: u64 = 2_000_000_000
+
+priv struct Kept {
+    starting: Set<str>
+    setups: Map<str, Setup>
+    received: Map<str, u64>
+    movable: Option<Cached<Vec<str>>>
+    environments: Map<str, Cached<str>>
+    views: Map<str, Cached<Told>>
+    pace: Pace
+}
+priv fn nothing_kept() -> Mutex<Kept> {
+    Mutex.new(Kept { starting: Set.new(), setups: Map.new(), received: Map.new(), movable: .None, environments: Map.new(), views: Map.new(), pace: Pace {} })
+}
+
+pub shareable service Memory {
+    /// Source jobs `source.start` is still resolving, which the tick leaves alone: the agent is interrupted only after
+    /// the caller has the job id.
+    fn starting(id: str, on: bool)
+    fn is_starting(id: str) -> bool
+    /// A setup script started on this node, by its job. True when it is new. The destination waits for it before
+    /// continuing the agent.
+    fn begin_setup(id: str) -> bool
+    fn setup(id: str) -> Option<Setup>
+    fn end_setup(id: str, warnings: Vec<str>, timings: Vec<Timing>)
+    /// Asks one that runs to stop; it is forgotten once it has.
+    fn stop_setup(id: str)
+    fn forget_setup(id: str)
+    /// Bytes a destination job holds on disk, kept up by its chunks (routes.blood). Counted from disk once per run, and
+    /// shared by the Tailscale and relay routes, which one handoff may switch between.
+    fn received(id: str) -> Option<u64>
+    fn set_received(id: str, bytes: Option<u64>)
+    /// T3's provider instances whose threads can move, and the environment id of the T3 Code at a URL.
+    fn movable() -> Option<Vec<str>>
+    fn set_movable(instances: Vec<str>)
+    fn environment(url: str) -> Option<str>
+    fn set_environment(url: str, id: str)
+    /// What another node told of its threads.
+    fn told(node: str) -> Option<Told>
+    fn set_told(node: str, view: Told)
+    fn forget_told(node: str)
+    fn pace() -> Pace
+    fn set_pace(p: Pace)
+}
+pub layer Memory.Live: Memory needs { std.sys.Clock } {
+    let kept: Mutex<Kept> = nothing_kept()
+
+    fn starting(id: str, on: bool) { kept.with { mut k => if on { let _ = k.starting.insert(id.clone()) } else { let _ = k.starting.remove(id) } } }
+    fn is_starting(id: str) -> bool { kept.with { mut k => k.starting.contains(id) } }
+    fn begin_setup(id: str) -> bool {
+        kept.with { mut k => if k.setups.contains(id) { false } else { k.setups.insert(id.clone(), .Running); true } }
+    }
+    fn setup(id: str) -> Option<Setup> { kept.with { mut k => k.setups.lookup(id) } }
+    fn end_setup(id: str, warnings: Vec<str>, timings: Vec<Timing>) {
+        kept.with { mut k => if k.setups.contains(id) { k.setups.insert(id.clone(), .Ended { warnings: warnings.clone(), timings: timings.clone() }) } }
+    }
+    fn stop_setup(id: str) {
+        kept.with { mut k => if k.setups.get_view(id) is .Some(.Running) { k.setups.insert(id.clone(), .Stopping) } else if !(k.setups.get_view(id) is .Some(.Stopping)) { let _ = k.setups.remove(id) } }
+    }
+    fn forget_setup(id: str) { kept.with { mut k => let _ = k.setups.remove(id) } }
+    fn received(id: str) -> Option<u64> { kept.with { mut k => k.received.lookup(id) } }
+    fn set_received(id: str, bytes: Option<u64>) {
+        kept.with { mut k => if bytes is .Some(n) { k.received.insert(id.clone(), n) } else { let _ = k.received.remove(id) } }
+    }
+    fn movable() -> Option<Vec<str>> { let now = std.sys.Clock.now(); kept.with { mut k => fresh(k.movable, now) } }
+    fn set_movable(instances: Vec<str>) {
+        let until_ns = std.sys.Clock.now() + T3_NS
+        kept.with { mut k => k.movable = .Some(Cached { value: instances.clone(), until_ns }) }
+    }
+    fn environment(url: str) -> Option<str> { let now = std.sys.Clock.now(); kept.with { mut k => fresh(k.environments.lookup(url), now) } }
+    fn set_environment(url: str, id: str) {
+        let until_ns = std.sys.Clock.now() + T3_NS
+        kept.with { mut k => k.environments.insert(url.clone(), Cached { value: id.clone(), until_ns }) }
+    }
+    fn told(node: str) -> Option<Told> { let now = std.sys.Clock.now(); kept.with { mut k => fresh(k.views.lookup(node), now) } }
+    fn set_told(node: str, view: Told) {
+        let until_ns = std.sys.Clock.now() + VIEW_NS
+        kept.with { mut k => k.views.insert(node.clone(), Cached { value: view.clone(), until_ns }) }
+    }
+    fn forget_told(node: str) { kept.with { mut k => let _ = k.views.remove(node) } }
+    fn pace() -> Pace { kept.with { mut k => k.pace } }
+    fn set_pace(p: Pace) { kept.with { mut k => k.pace = p } }
+}

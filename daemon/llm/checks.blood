@@ -1,0 +1,172 @@
+/// The account checks the app and `agentgate accounts` run: whether an account's login, usage and models can be read, and
+/// whether it can serve a model.
+namespace checks
+
+/// How long discovering an account's models may take, waiting for a token included.
+const DISCOVER_MS: i64 = 15_000
+const MOST_MODELS: u64 = 1000
+
+/// Why the last discovery of an account's models failed; `routing.models` keeps what the last good one found.
+pub fn model_error(id: str) -> store.Note { store.Note.at("modelError:$id") }
+
+/// An account's models, asked from its provider and kept for routing.
+pub fn discover(id: str) -> Vec<str> needs { credentials.Renewal } fails { kit.Error } {
+    let _ = flights.once(.FindModels(id.clone()), { => try { flights.Landing.Did(find_models(id)?) } })?
+    let known = routing.models(id).get()? ?? fail kit.Error.Internal("Account changed during discovery")
+    known.models
+}
+priv fn find_models(id: str) -> bool needs { credentials.Renewal } fails { kit.Error } {
+    let a = store.get<protocol.Account>(id)? ?? fail missing()
+    let started = store.revision(.Credential, id)?
+    let said = try { with_timeout(std.time.millis(DISCOVER_MS)) { ask(id, a.provider) } } catch {
+        std.tasks.Timeout { .. } => Answer { login: started, models: .Err(llm.timed_out()) }
+    }
+    let models = try {
+        let found = protocol.unique(said.models?)
+        if found.len() > MOST_MODELS || found.any({ m => !protocol.is_model_id(m) }) { fail llm.unreadable() }
+        found
+    } catch {
+        e => {
+            if !std.tasks.scope_cancelled() && quota.is_unchanged(id, said.login)? {
+                llm.tell(model_error(id).set(.Some("Model discovery failed; previous results retained"))?)
+            }
+            fail e
+        }
+    }
+    if !quota.is_unchanged(id, said.login)? { fail kit.Error.Internal("Account changed during discovery") }
+    llm.tell(routing.models(id).put(routing.Models { at: kit.now(), models })?)
+    llm.tell(model_error(id).set(.None)?)
+    true
+}
+/// What the provider said, and the revision of the login it was asked with: none when there was no login to ask with,
+/// which says nothing about the models.
+priv struct Answer { login: str, models: Result<Vec<str>, kit.Error> }
+priv fn ask(id: str, by: protocol.Provider) -> Answer needs { credentials.Renewal } {
+    let c = credentials.current(id) catch { e => return Answer { login: "", models: .Err(e) } }
+    Answer { login: store.revision(.Credential, id) ?? "", models: try provider.discover_models(by, c) }
+}
+priv fn missing() -> kit.Error { kit.Error.Internal("Account does not exist") }
+
+/// How each check of an account went.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Status { Ok, Failed, Unsupported, Obsolete }
+@derive(Eq, std.Json)
+pub struct Check { pub status: Status, pub message: str }
+@derive(Eq, std.Json)
+pub struct Checks { pub credential: Check, pub quota: Check, pub models: Check, @std.Json(omit_empty: true) pub probe: Option<Check> = .None }
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Verification { pub account_id: str, pub at: i64, pub node: str, pub checks: Checks }
+
+priv fn checked(r: Result<(), kit.Error>, message: str) -> Check {
+    match r {
+        .Ok(_) => Check { status: .Ok, message: message.clone() }
+        .Err(e) => Check {
+            status: .Failed, message: if std.tasks.scope_cancelled() { "Check cancelled or timed out" } else { "Check failed: ${llm.why(e)}" },
+        }
+    }
+}
+priv fn unsupported(message: str) -> Check { Check { status: .Unsupported, message: message.clone() } }
+
+/// How to check an account: without spending quota, or with a `probe` of `model` too, one small model request.
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Verify { pub probe: bool = false, @std.Json(omit_empty: true) pub model: Option<str> = .None }
+pub fn verify(id: str, how: Verify) -> Verification needs { credentials.Renewal, pool.Serving } fails { kit.Error } {
+    let a = store.get<protocol.Account>(id)? ?? fail missing()
+    let out = Checks {
+        credential: checked(try { let _ = credentials.current(id)? }, "Coordinated login is usable"),
+        quota: unsupported("Usage refresh unsupported"), models: unsupported("Model discovery unsupported"),
+    }
+    let revision = store.revision(.Credential, id)?
+    if out.credential.status == .Ok {
+        let (used, models) = scope {
+            let listing = fork { finds_models(id) }
+            let read = reads_usage(id)
+            (read, std.tasks.Task.join_ok(move listing))
+        }
+        out.quota = checked(used, "Read-only usage check passed")
+        out.models = checked(models, "Model discovery passed")
+        if how.probe {
+            out.probe = .Some(if how.model is .Some(m) { checked(try reach(a, m), "Inference probe reached the requested account") }
+                else { unsupported("Choose a model for the inference probe") })
+        }
+    }
+    if !quota.is_unchanged(id, revision)? {
+        let obsolete = Check { status: .Obsolete, message: "Account changed; verify again" }
+        out = Checks {
+            credential: obsolete.clone(), quota: obsolete.clone(), models: obsolete.clone(),
+            probe: if out.probe is .Some(_) { .Some(obsolete.clone()) } else { .None },
+        }
+    }
+    Verification { account_id: id.clone(), at: kit.now(), node: store.node_id()?, checks: out }
+}
+priv fn reads_usage(id: str) -> Result<(), kit.Error> needs { credentials.Renewal } { try { let _ = quota.refresh(id, true)? } }
+priv fn finds_models(id: str) -> Result<(), kit.Error> needs { credentials.Renewal } { try { let _ = discover(id)? } }
+
+/// Sends the smallest model request through the proxy itself, to this account only.
+priv fn reach(a: protocol.Account, model: str) needs { credentials.Renewal, pool.Serving } fails { kit.Error } {
+    let probe = provider.probe(a.provider, model)
+    let x = web.call("POST", probe.path, probe.body)
+    x.req.headers.append("anthropic-version", "2023-06-01") ?? ()
+    // The placeholder clients send, so the pool serves the probe from the account, not as the client's own login.
+    x.req.headers.append("Authorization", "Bearer ${setup.PLACEHOLDER_TOKEN}") ?? ()
+    let limits = pool.Limits { header_ms: 15_000, idle_ms: 15_000, body: 16_384, total_ms: 30_000, only: .Some(a.id.clone()) }
+    let went = pool.proxy(a.provider, mut x, probe.path, limits)
+    let _ = web.reply_of(move x)
+    if went != .Success { fail kit.Error.Internal("Inference probe rejected") }
+}
+
+/// What `POST /accounts/batch` runs on each account it names.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "kebab-case")
+pub enum Action { Quota, Verify, Refresh, Models, ResetCooldown }
+/// In the order `agentgate help` lists them.
+pub const ACTIONS: [Action; 5] = [Action.Quota, Action.Verify, Action.Refresh, Action.Models, Action.ResetCooldown]
+@derive(Eq, std.Json)
+pub struct ActionResult {
+    pub id: str
+    pub ok: bool
+    @std.Json(omit_empty: true) pub result: Option<std.json.Value> = .None
+    @std.Json(omit_empty: true) pub error: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Batch { pub ids: Vec<str>, pub action: Action }
+/// Runs one action on each account, four at a time.
+pub fn batch(b: Batch) -> Vec<ActionResult> needs { credentials.Renewal, pool.Serving } {
+    let each = protocol.unique(b.ids)
+    std.tasks.for_n_bounded(each.len(), 4, { i => act(each[i], b.action) })
+}
+priv fn act(id: str, action: Action) -> ActionResult needs { credentials.Renewal, pool.Serving } {
+    run(id, action) catch {
+        e => ActionResult {
+            id: id.clone(), ok: false,
+            error: .Some(if std.tasks.scope_cancelled() { "Operation cancelled or timed out" } else { "Operation failed: ${llm.why(e)}" }),
+        }
+    }
+}
+priv fn run(id: str, action: Action) -> ActionResult needs { credentials.Renewal, pool.Serving } fails { kit.Error } {
+    if std.tasks.scope_cancelled() { fail kit.Error.Cancelled }
+    if !store.has(.Account, id)? { fail missing() }
+    let ok = true
+    let result = match action {
+        .Quota => std.json.Value.Bool(quota.refresh(id, true)?)
+        .Models => js.of(discover(id)?)
+        .Refresh => { credentials.refresh_owned(.Credential, id, true)?; done("refreshed") }
+        .ResetCooldown => { cooldown.reset(id); done("reset") }
+        .Verify => {
+            let v = verify(id, Verify {})?
+            ok = ![v.checks.credential.status, v.checks.quota.status, v.checks.models.status].any({ s => s is .Failed | .Obsolete })
+            js.of(v)
+        }
+    }
+    ActionResult { id: id.clone(), ok, result: .Some(result) }
+}
+priv fn done(word: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push(word, .Bool(true))
+    o.finish()
+}

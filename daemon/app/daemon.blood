@@ -1,0 +1,288 @@
+/// `agentgate serve`: the web server and its checks, the background work, and the ordered stop.
+namespace daemon
+
+// Requests
+
+pub layer web.App.Daemon: web.App needs { ag.All, control.All } {
+    fn limit(path: str) -> u64 { areas.body_limit(path) }
+    fn handle(mut x: web.Exchange) {
+        match (try answer(mut x)) {
+            .Ok(known) => if !known { x.text(404, "404 Not Found") },
+            .Err(e) => refuse(mut x, e),
+        }
+    }
+    fn is_long(req: web.Request) -> bool { pool.is_proxied(req.path) || mcp.is_call(req) }
+    fn more(key: str) -> Option<str> { mcp.news(key) }
+    fn left(key: str) { mcp.stream_left(key) }
+}
+
+/// `path` is `root` or below it.
+fn is_under(path: str, root: str) -> bool { path == root || (path.starts_with(root) && path.matches_at(root.len(), "/")) }
+
+/// Browsers send these on every request a page makes; the CLI, the app's Rust client and MCP clients never do.
+fn is_from_browser(r: web.Request) -> bool { !(r.header("Origin") ?? "").is_empty() || !(r.header("Sec-Fetch-Site") ?? "").is_empty() }
+
+/// Whether a page or an extension in a browser sent this. Narrower than `is_from_browser`: a desktop app built on
+/// Chromium, which a coding tool may be, sends `Sec-Fetch-Site: none` or an origin with its own scheme, and no page can
+/// send either.
+fn is_from_web_page(r: web.Request) -> bool {
+    let origin = std.text.lower(r.header("Origin") ?? "")
+    if origin.is_empty() {
+        let site = r.header("Sec-Fetch-Site") ?? ""
+        return !site.is_empty() && site != "none"
+    }
+    let scheme = origin[0..origin.skip_bytes(0, { b => protocol.is_lower(b) || b == '-' })].clone()
+    origin == "null" || ((scheme == "http" || scheme == "https" || scheme.ends_with("-extension")) && scheme != "-extension" && origin.matches_at(scheme.len(), ":"))
+}
+
+/// Loopback needs no token, so a web page must not reach it under a name of its own (DNS rebinding).
+fn is_our_host(host: str) -> bool {
+    let end = host.rskip_bytes(host.len(), { b => protocol.is_digit(b) })
+    let name = if end < host.len() && end > 0 && host.byte(end - 1) == ':' { host[0..end - 1].clone() } else { host.clone() }
+    name == "127.0.0.1" || name == "localhost"
+}
+/// What another machine's app sends to manage this one.
+pub fn admin_token() -> store.Note { store.Note.at("adminToken") }
+fn has_admin_token(r: web.Request) -> bool needs { db.Db } fails { kit.Error } {
+    let token = admin_token().get()? ?? ""
+    !token.is_empty() && std.crypto.ct_eq(r.header("Authorization") ?? "", "Bearer $token")
+}
+fn takes_gzip(r: web.Request) -> bool {
+    for each in std.text.lower(r.header("Accept-Encoding") ?? "").split(",") { if each.split(";")[0].trim() == "gzip" { return true } }
+    false
+}
+
+/// Every check a request passes before an area sees it. False: no such path here.
+fn answer(mut x: web.Exchange) -> bool needs { ag.All, control.All } fails { kit.Error } {
+    let path = x.req.path.clone()
+    let local = x.req.listener == .Loopback
+    if local && !is_our_host(x.req.header("Host") ?? "") { x.text(403, "forbidden host"); return true }
+    if is_under(path, "/api") {
+        // No browser pages, and on the tailnet the admin token.
+        if is_from_browser(x.req) { x.error(403, "Use the Agentgate app or CLI"); return true }
+        if !local && !has_admin_token(x.req)? { x.error(401, "unauthorized"); return true }
+        x.gzip = x.req.method == "GET" && path != "/api/changes" && takes_gzip(x.req)
+        // How a session starts, and what programs from before 0.58 still ask for one that runs.
+        if !local && (path == "/api/session" || path == "/api/shim" || path == "/api/checkout") { return false }
+    }
+    // The provider's own CORS answers pass through the proxy, so without this a web page could use the accounts and read
+    // the replies. Each node serves its own clients: the proxy and the MCP endpoint never go out on the tailnet.
+    if is_under(path, "/anthropic") || is_under(path, "/codex") || is_under(path, "/cursor") {
+        if !local { return false }
+        if is_from_web_page(x.req) { x.error(403, "Use a coding tool, not a web page"); return true }
+    }
+    // MCP clients are programs, never web pages: a page could otherwise record projects or run tools here.
+    if path == "/mcp" {
+        if !local { return false }
+        if is_from_browser(x.req) { x.error(403, "Use an MCP client"); return true }
+    }
+    api.route(mut x)? || areas.route(mut x)?
+}
+
+/// Answers a failure: its text where a caller may see it. Otherwise the log has the path, never the query, and the
+/// client only learns that it failed.
+fn refuse(mut x: web.Exchange, e: kit.Error) needs { kit.Machine, web.Sockets, std.sys.Stdio } {
+    if e is .Cancelled { x.error(503, "agentgate is stopping"); return }
+    if e.shown() is .Some(m) { x.error(e.status(), if m.is_empty() { "Invalid operation" } else { m }); return }
+    kit.log("request failed: ${x.req.method} ${x.req.path}: ${e.logged()}${if e is .Db(_) { free_space() } else { "" }}")
+    x.error(500, "request failed")
+}
+/// SQLite says "database or disk is full" for a full disk, a short write and a full temporary folder alike, so the log
+/// has what is free in both.
+fn free_space() -> str needs { kit.Machine } { " (${free_in(home.dir())}, ${free_in(home.env("TMPDIR") ?? "/tmp")})" }
+fn free_in(dir: str) -> str needs { kit.Machine } {
+    let r = proc.run(["df", "-Pk", dir.clone()], proc.Options { timeout_ms: 2000 }) catch { _ => return "$dir unreadable" }
+    let lines = r.out.lines()
+    let columns: Vec<str> = if lines.len() > 1 { lines[1].split_whitespace() } else { [] }
+    let kib = std.num.parse_u64(columns.get_cloned(3) ?? "") ?? return "$dir unreadable"
+    "${std.text.fmt_f64_fixed(kib.to_f64() / 1048576.0, 1)} GiB free in $dir"
+}
+
+// Running
+
+/// Every line starts with the time: launchd's log file has none of its own.
+pub layer std.sys.Stdio.Stamped: std.sys.Stdio needs { std.sys.Clock, std.sys.Stdio } {
+    fn eprintln(s: str) { std.sys.Stdio.eprintln("${kit.iso(kit.now())} $s") }
+    ..
+}
+
+/// The daemon's own node record says which sync features it keeps and which release it runs, so the app can offer to
+/// update the nodes left behind.
+fn announce() needs { store.Writes } fails { kit.Error } {
+    store.edit_me({ mut me =>
+        me.protocol = .Some(std.num.max(me.protocol ?? 0, store.NODE_PROTOCOL))
+        me.version = .Some(update.VERSION)
+    })?
+}
+
+/// Serves the tailnet while there is one. Looks again every 30 s, after an address change or a restart of Tailscale.
+/// Never binds a public interface.
+fn serve_tailnet(stopping: Atomic<bool>, stop_ch: std.sync.Channel<()>) needs { kit.Machine, store.Writes, web.Sockets, web.App, std.sys.Stdio, std.tasks.Tasks } {
+    while !stopping.load(.Acquire) {
+        if tailnet.find() is .Some(a) {
+            if (try serve_address(a, stopping, stop_ch)) is .Err(e) { kit.log("tailnet: ${e.logged()}") }
+        }
+        wait(30_000, stopping, stop_ch)
+    }
+}
+/// Waits up to `ms`, ending immediately when `stop_ch` closes on daemon shutdown.
+fn wait(ms: u64, stopping: Atomic<bool>, stop_ch: std.sync.Channel<()>) {
+    if stopping.load(.Acquire) { return }
+    let _ = stop_ch.recv_timeout(ms * 1_000_000)
+}
+fn serve_address(a: tailnet.Address, stopping: Atomic<bool>, stop_ch: std.sync.Channel<()>)
+    needs { kit.Machine, store.Writes, web.Sockets, web.App, std.tasks.Tasks } fails { kit.Error }
+{
+    let ip = std.sys.Ipv4Addr.parse(a.ip) catch { _ => fail kit.Error.Internal("Tailscale's address is not one") }
+    let fd = web.listen(ip, home.port()) catch { e => fail kit.io(e) }
+    defer std.sys.Net.close_quiet(move fd)
+    store.edit_me({ mut me => me.url = .Some(a.url.clone()) })?
+    let moved: Atomic<bool> = Atomic.new(false)
+    scope {
+        let server = fork { web.serve(fd, .Tailnet, moved) ?? () }
+        while !stopping.load(.Acquire) {
+            wait(30_000, stopping, stop_ch)
+            if !(tailnet.find() is .Some(now) && now.ip == a.ip) { break }
+        }
+        moved.store(true, .Release)
+        std.tasks.Task.join_ok(move server)
+    }
+}
+
+/// Does the next piece of `given`, which is how a task gets work of its own.
+fn perform(n: u64, given: std.sync.Channel<work.Work>, ended: std.sync.Channel<u64>) needs { ag.All } {
+    let w = given.recv() catch { _ => return }
+    if (try w.run()) is .Err(e) && e != .Cancelled { kit.log("background work ${std.Name.name(w)}: ${e.logged()}") }
+    work.Queue.done(w)
+    let _ = ended.send(n)
+}
+
+/// Runs the work that a stop cuts off, in a scope of its own, until `due` closes.
+fn run_cut(due: std.sync.Channel<work.Work>) needs { ag.All } {
+    let given: std.sync.Channel<work.Work> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move given)
+    let ended: std.sync.Channel<u64> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move ended)
+    scope {
+        let crew = kit.Crew.new()
+        while (try due.recv()) is .Ok(w) {
+            crew.sweep(ended)
+            let _ = given.send(w.clone())
+            let n = crew.next()
+            crew.add(fork { perform(n, given, ended) })
+        }
+        std.tasks.scope_token().cancel()
+        kit.Crew.finish(move crew)
+    }
+}
+
+/// Dispatches queued work immediately when `work.soon` wakes it, instead of waiting for the main loop's next tick.
+fn dispatch_work(given: std.sync.Channel<work.Work>, cut: std.sync.Channel<work.Work>, ended: std.sync.Channel<u64>) needs { ag.All } {
+    scope {
+        let crew = kit.Crew.new()
+        while !work.Queue.is_stopping() {
+            crew.sweep(ended)
+            while work.Queue.next() is .Some(w) {
+                if w.ending() == .Cut { let _ = cut.send(move w); continue }
+                let _ = given.send(move w)
+                let n = crew.next()
+                crew.add(fork { perform(n, given, ended) })
+            }
+            work.Queue.wait_ready(1_000_000_000)
+        }
+        kit.Crew.finish(move crew)
+    }
+}
+
+/// How long a stop waits for handoff steps. Refreshes and requests are waited for in full.
+const HANDOFF_STOP_MS: i64 = 15_000
+/// How often the CLI's writes are looked for, which show only in the database. Our own show at once.
+const LOOK_NS: u64 = 250_000_000
+
+/// The daemon's loop: starts work that is due, notices what changed, and ends on a signal.
+fn run(signals: std.sys.SignalWatcher, loopback: std.os.Fd) needs { ag.All, web.App, std.sys.Signals } fails { kit.Error } {
+    let stopping: Atomic<bool> = Atomic.new(false)
+    let stop_ch: std.sync.Channel<()> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move stop_ch)
+    let given: std.sync.Channel<work.Work> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move given)
+    let cut: std.sync.Channel<work.Work> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move cut)
+    let ended: std.sync.Channel<u64> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move ended)
+    let timers = work.timers()
+    timers.retain({ t => !(t.real && home.is_dev()) && !(t.work == .PollDesktop && !(std.os.target() is .MacOs)) })
+    let next_at: Vec<u64> = [0 for _ in timers]
+    let _ = store.Changes.tick()
+    lag.Lag.note(0)
+    scope {
+        let server = fork { web.serve(loopback, .Loopback, stopping) ?? () }
+        let tail = fork { serve_tailnet(stopping, stop_ch) }
+        let others = fork { run_cut(cut) }
+        let dispatcher = fork { dispatch_work(given, cut, ended) }
+        let ver = store.Changes.version()
+        let looked: u64 = 0
+        let last = std.sys.Clock.now()
+        while !is_signalled(signals) {
+            let now = std.sys.Clock.now()
+            lag.Lag.note(std.num.max(now - last, TURN_NS) / 1_000_000 - lag.TURN_MS)
+            last = now
+            if store.Changes.version() != ver || now - looked >= LOOK_NS {
+                looked = now
+                let kinds = store.Changes.tick()
+                ver = store.Changes.version()
+                if !kinds.is_empty() && (try areas.changed(kinds)) is .Err(e) { kit.log("background task: ${e.logged()}") }
+            }
+            for i in 0..timers.len() {
+                if now < next_at[i] { continue }
+                next_at[i] = now + timers[i].every_ms * 1_000_000
+                if timers[i].work == .FollowPeers && !store.Changes.app_waiting() { continue }
+                work.soon(timers[i].work)
+            }
+        }
+
+        // Aborts streams and MCP sessions; finite work ends before the store closes.
+        stopping.store(true, .Release)
+        let _ = stop_ch.try_send(())
+        stop_ch.close()
+        work.Queue.stop()
+        store.Changes.close()
+        cut.close()
+        areas.stop()
+        // A request or a quota read may hold the only copy of a rotated token, so all but a handoff step is waited for. One
+        // that outlasts its time resumes on the next start. A second signal ends it all.
+        let until = kit.now() + HANDOFF_STOP_MS
+        while work.Queue.running().any({ w => w.ending() == .Finish || (w.ending() == .Resume && kit.now() < until) }) {
+            if is_signalled(signals) { std.sys.Process.exit(1) }
+        }
+        std.tasks.Task.join_ok(move server)
+        std.tasks.Task.join_ok(move tail)
+        std.tasks.Task.join_ok(move others)
+        telemetry.flush()
+        if work.Queue.running().any({ w => w.ending() == .Resume }) { std.sys.Process.exit(0) }
+        std.tasks.Task.join_ok(move dispatcher)
+    }
+}
+const TURN_NS: u64 = lag.TURN_MS * 1_000_000
+/// Waits one turn of the loop for a signal.
+fn is_signalled(signals: std.sys.SignalWatcher) -> bool needs { std.sys.Clock, std.sys.Signals } {
+    let before = std.sys.Clock.now()
+    if (try std.sys.Signals.wait(signals, .Some(TURN_NS))) is .Ok(.Some(_)) { return true }
+    // `Signals.Test` returns at once without waiting; pause briefly so tests do not spin-lock mutexes.
+    if std.sys.Clock.now() - before < 1_000_000 { std.sys.Clock.sleep(std.time.millis(5)) }
+    false
+}
+
+/// Serves until SIGTERM or SIGINT, which `signals` watches from before the first thread started.
+pub fn serve(signals: std.sys.SignalWatcher) needs { ag.All, control.All, std.sys.Signals } fails { kit.Error } {
+    cli.initialized()?
+    let port = home.port()
+    let fd = web.listen(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), port) catch { _ => fail kit.user("Failed to start server. Is port $port in use?") }
+    defer std.sys.Net.close_quiet(move fd)
+    areas.started()?
+    telemetry.enable_batching()
+    announce()?
+    if !home.is_dev() && update.is_app_owned()? { work.soon(.RefreshCopies(0)) }
+    std.sys.Stdio.write_out("${kit.iso(kit.now())} agentgate ${update.VERSION} ${store.node_id()?}: http://127.0.0.1:$port\n") ?? ()
+    provide { web.App.Daemon } { run(signals, fd)? }
+}

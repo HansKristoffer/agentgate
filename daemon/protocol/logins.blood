@@ -1,0 +1,110 @@
+/// The logins agentgate shares between machines: what each is called, what it can do, and the record every node keeps
+/// of it. This catalog is the one list of them; the daemon's adapters (logins/) and the app follow it.
+namespace protocol
+
+@derive(Copy, Eq, Show, Ord, std.Json)
+@std.Json(rename_all: "kebab-case")
+pub enum LoginId { Github, Infisical, InfisicalIdentity, Opencode, Antigravity, Vercel, Gcloud }
+/// In catalog order, the order `logins share` reads them in.
+pub const LOGIN_IDS: [LoginId; 7] = [
+    LoginId.Github, LoginId.Infisical, LoginId.InfisicalIdentity, LoginId.Opencode, LoginId.Antigravity, LoginId.Vercel, LoginId.Gcloud,
+]
+pub fn LoginId.id(l: LoginId) -> str {
+    match l {
+        .Github => "github", .Infisical => "infisical", .InfisicalIdentity => "infisical-identity", .Opencode => "opencode",
+        .Antigravity => "antigravity", .Vercel => "vercel", .Gcloud => "gcloud",
+    }
+}
+pub fn LoginId.from_id(s: str) -> Option<LoginId> {
+    for l in LOGIN_IDS { if l.id() == s { return .Some(l) } }
+    .None
+}
+pub fn LoginId.name(l: LoginId) -> str {
+    match l {
+        .Github => "GitHub", .Infisical => "Infisical", .InfisicalIdentity => "Infisical machine identity", .Opencode => "OpenCode",
+        .Antigravity => "Antigravity", .Vercel => "Vercel", .Gcloud => "Google Cloud (application default)",
+    }
+}
+/// Read from this machine's own tool by `logins share`; otherwise entered, as the Infisical machine identity is.
+pub fn LoginId.is_shared(l: LoginId) -> bool { l != .InfisicalIdentity }
+/// The node protocol every node must run before the record syncs, since older nodes reject it.
+pub fn LoginId.since(l: LoginId) -> u64 { match l { .Vercel => 16, .Gcloud => 15, _ => 0 } }
+/// Signing in again in a browser on the daemon's own machine fixes it once it stops working.
+pub fn LoginId.signs_in(l: LoginId) -> bool { l is .Infisical | .Gcloud }
+/// Its refresh token rotates, so one node, the record's `holder`, refreshes it for every machine.
+pub fn LoginId.is_held(l: LoginId) -> bool { l == .Vercel }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct OpencodeKey {
+    pub id: str
+    @std.Json(rename: "integrationID") pub integration_id: str
+    pub label: str
+    pub active: bool
+    pub key: str
+}
+
+/// Every field is a secret except `account`, which the app shows, and `from`, the node that shared it.
+@derive(Eq, std.Json)
+@std.Json(tag: "id", rename_all: "kebab-case", rename_all_fields: "camelCase")
+pub enum Login {
+    Github { from: str, account: str, token: str },
+    Infisical {
+        from: str,
+        /// The default profile's email, which names its keyring file in a config from before profiles.
+        account: str,
+        config: str,
+        /// The default profile's session, all an older node reads.
+        keyring: str,
+        /// Every shared profile's session by profile name, the name of its keyring file.
+        @std.Json(omit_empty: true) sessions: Option<Map<str, str>>,
+        /// The profile the sharing machine binds each repository to, which every machine binds its checkouts to.
+        @std.Json(omit_empty: true) repos: Option<Map<str, str>>,
+    },
+    /// Universal Auth; `account` is its client id.
+    InfisicalIdentity { from: str, account: str, client_secret: str, site_url: str },
+    /// OpenCode's API keys; `account` names their providers.
+    Opencode { from: str, account: str, credentials: Vec<OpencodeKey> },
+    /// The Antigravity CLI's Google refresh token. `saved` is the rest of its saved login, such as a Gemini Enterprise
+    /// sign-in's project and tier, without which agy treats that login as signed out.
+    Antigravity {
+        from: str,
+        account: str,
+        refresh_token: str,
+        auth_method: str,
+        @std.Json(omit_empty: true) saved: Option<Map<str, std.json.Value>>,
+    },
+    /// Vercel rotates the refresh token on every refresh and revokes the old one, so `holder` refreshes it for every
+    /// machine, and every machine's CLI gets the access token alone.
+    Vercel {
+        from: str,
+        account: str,
+        token: str,
+        /// In milliseconds. Absent for a token that does not expire.
+        @std.Json(omit_empty: true) expires_at: Option<i64>,
+        @std.Json(omit_empty: true) refresh_token: Option<str>,
+        @std.Json(omit_empty: true) holder: Option<str>,
+        /// Vercel refused the refresh token: someone has to run vercel login and share it again.
+        @std.Json(omit_empty: true) needs_login: Option<bool>,
+    },
+    /// gcloud's application-default credentials file, as JSON text.
+    Gcloud { from: str, account: str, credentials: str },
+}
+pub fn Login.id(l: Login) -> LoginId {
+    match l {
+        .Github { .. } => .Github, .Infisical { .. } => .Infisical, .InfisicalIdentity { .. } => .InfisicalIdentity,
+        .Opencode { .. } => .Opencode, .Antigravity { .. } => .Antigravity, .Vercel { .. } => .Vercel, .Gcloud { .. } => .Gcloud,
+    }
+}
+pub fn Login.from(l: Login) -> str {
+    match l {
+        .Github { from, .. } | .Infisical { from, .. } | .InfisicalIdentity { from, .. } | .Opencode { from, .. }
+            | .Antigravity { from, .. } | .Vercel { from, .. } | .Gcloud { from, .. } => from.clone()
+    }
+}
+pub fn Login.account(l: Login) -> str {
+    match l {
+        .Github { account, .. } | .Infisical { account, .. } | .InfisicalIdentity { account, .. } | .Opencode { account, .. }
+            | .Antigravity { account, .. } | .Vercel { account, .. } | .Gcloud { account, .. } => account.clone()
+    }
+}

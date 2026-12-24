@@ -1,0 +1,616 @@
+/// What happened to each proxied request, for the Activity view, and what it used. Bookkeeping on the proxy path is
+/// best-effort: a full disk or a busy store must not fail a request the upstream can serve, least of all one it already
+/// accepted.
+namespace telemetry
+
+/// One proxied request, and one try of it on an account, as the store and the app have them.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Request {
+    pub id: str
+    pub at: i64
+    pub provider: protocol.Provider
+    pub requested_model: str
+    pub routed_model: str
+    pub account: str
+    pub selection: str
+    pub status: u64
+    pub outcome: llm.Outcome
+    pub attempts: u64
+    @std.Json(omit_empty: true) pub headers_ms: Option<u64> = .None
+    @std.Json(omit_empty: true) pub first_byte_ms: Option<u64> = .None
+    @std.Json(omit_empty: true) pub failure: Option<llm.Failure> = .None
+    @std.Json(omit_empty: true) pub stream: Option<llm.StreamEnd> = .None
+    @std.Json(omit_empty: true) pub duration_ms: Option<u64> = .None
+}
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Attempt {
+    pub id: str
+    pub request_id: str
+    pub number: u64
+    pub account: str
+    pub selection: str
+    pub at: i64
+    pub status: u64
+    pub headers_ms: u64
+    @std.Json(omit_empty: true) pub failure: Option<llm.Failure> = .None
+}
+
+const HOUR: i64 = 3_600_000
+const BATCH_FLUSH_MS: u64 = 50
+const BATCH_SOON_FINISHES: u64 = 128
+const BATCH_MAX_QUEUED: u64 = 2048
+
+pub struct PendingReq { pub req: Request, pub is_new: bool }
+pub struct UsageDelta { pub by: protocol.Provider, pub hour: i64, pub model: str, pub counts: llm.Counts }
+pub struct PendingBatch {
+    pub req_idx: Map<str, u64>
+    pub reqs: Vec<PendingReq>
+    pub attempts: Vec<Attempt>
+    pub usage_idx: Map<str, u64>
+    pub usage: Vec<UsageDelta>
+    pub finishes: u64
+}
+priv fn empty_batch() -> PendingBatch {
+    PendingBatch { req_idx: Map.new(), reqs: [], attempts: [], usage_idx: Map.new(), usage: [], finishes: 0 }
+}
+priv fn PendingBatch.is_empty(b: PendingBatch) -> bool {
+    b.reqs.is_empty() && b.attempts.is_empty() && b.usage.is_empty() && b.finishes == 0
+}
+priv fn PendingBatch.put_req(mut b: PendingBatch, move r: Request, is_new: bool) {
+    if b.req_idx.get_cloned_str(r.id) is .Some(i) {
+        let keep_new = b.reqs[i].is_new || is_new
+        b.reqs[i] = PendingReq { req: move r, is_new: keep_new }
+    } else {
+        let idx = b.reqs.len()
+        b.req_idx.insert(r.id.clone(), idx)
+        b.reqs.push(PendingReq { req: move r, is_new })
+    }
+}
+priv fn PendingBatch.add_usage(mut b: PendingBatch, move u: UsageDelta) {
+    let key = "${u.by.id()}:${u.hour}:${u.model}"
+    if b.usage_idx.get_cloned_str(key) is .Some(i) {
+        b.usage[i].counts = b.usage[i].counts.plus(u.counts)
+    } else {
+        let idx = b.usage.len()
+        b.usage_idx.insert(key, idx)
+        b.usage.push(move u)
+    }
+}
+
+@derive(Copy, Eq)
+pub enum FlushPlan { None, Later, Soon, Sync }
+
+priv struct State {
+    failed: Set<str>
+    window: bool
+    again: bool
+    finishes: u64
+    trimmed_at: i64
+    approx_bytes: i64
+    row_count: i64
+    batched: bool
+    flush_scheduled: bool
+    flush_soon: bool
+    batch: PendingBatch
+}
+priv fn state_new() -> Mutex<State> {
+    Mutex.new(State {
+        failed: Set.new(), window: false, again: false, finishes: 0, trimmed_at: 0, approx_bytes: -1, row_count: -1,
+        batched: false, flush_scheduled: false, flush_soon: false, batch: empty_batch(),
+    })
+}
+priv fn flush_gate_new() -> std.sync.Channel<u8> {
+    let ch: std.sync.Channel<u8> = std.sync.Channel.new(1)
+    let _ = ch.try_send(0u8)
+    ch
+}
+priv fn flush_gate_close(move ch: std.sync.Channel<u8>) { std.sync.Channel.release(move ch) }
+priv fn plan_flush(mut s: State) -> FlushPlan {
+    if s.batch.reqs.len() >= BATCH_MAX_QUEUED || s.batch.attempts.len() >= BATCH_MAX_QUEUED {
+        return .Sync
+    }
+    if s.batch.finishes >= BATCH_SOON_FINISHES && !s.flush_soon {
+        s.flush_scheduled = true
+        s.flush_soon = true
+        return .Soon
+    }
+    if !s.flush_scheduled {
+        s.flush_scheduled = true
+        return .Later
+    }
+    .None
+}
+
+pub shareable service Meter {
+    /// Whether this kind of bookkeeping has not failed before.
+    fn is_first_failure(kind: str) -> bool
+    /// A busy proxy finishes many requests a second, and the app needs one refresh: true opens a window in which later
+    /// changes only ask for one more at its end.
+    fn open_window() -> bool
+    /// Whether something changed during the window that ends now.
+    fn close_window() -> bool
+    /// Trimming is due on every 100th finish or once an hour has passed.
+    fn is_trim_due(now: i64, count: u64) -> bool
+    /// Tracks an upper bound on stored telemetry bytes and request count (`-1` until initialized from the store).
+    fn note_bytes(delta: i64)
+    fn note_insert()
+    fn counts() -> (i64, i64)
+    fn set_counts(rows: i64, bytes: i64)
+    /// Turns on coalesced group-commit batching (used by the live daemon; tests stay synchronous unless opted in).
+    fn enable_batching()
+    fn is_batched() -> bool
+    fn enqueue_req(r: Request, is_new: bool) -> FlushPlan
+    fn enqueue_attempt(a: Attempt) -> FlushPlan
+    fn enqueue_finish(r: Request, is_new: bool, trial: Option<Attempt>, usage: Option<UsageDelta>) -> FlushPlan
+    /// Serializes flushes so readers calling `flush()` wait for any in-flight batch commit.
+    fn begin_flush()
+    fn end_flush()
+    fn take_batch() -> PendingBatch
+}
+pub layer Meter.Live: Meter {
+    let state: Mutex<State> = state_new()
+    let flushing: std.sync.Channel<u8> = flush_gate_new()
+    defer flush_gate_close(move flushing)
+
+    fn is_first_failure(kind: str) -> bool { state.with { mut s => s.failed.insert(kind.clone()) } }
+    fn open_window() -> bool {
+        state.with { mut s =>
+            let opened = !s.window
+            if opened { s.window = true; s.again = false } else { s.again = true }
+            opened
+        }
+    }
+    fn close_window() -> bool { state.with { mut s => s.window = false; s.again } }
+    fn is_trim_due(now: i64, count: u64) -> bool {
+        state.with { mut s =>
+            if s.trimmed_at == 0 { s.trimmed_at = now }
+            s.finishes += count
+            let due = s.finishes >= 100 || now - s.trimmed_at >= HOUR
+            if due { s.finishes = 0; s.trimmed_at = now }
+            due
+        }
+    }
+    fn note_bytes(delta: i64) { state.with { mut s => if s.approx_bytes >= 0 { s.approx_bytes += delta } } }
+    fn note_insert() { state.with { mut s => if s.row_count >= 0 { s.row_count += 1 } } }
+    fn counts() -> (i64, i64) { state.with { mut s => (s.row_count, s.approx_bytes) } }
+    fn set_counts(rows: i64, bytes: i64) { state.with { mut s => s.row_count = rows; s.approx_bytes = bytes } }
+    fn enable_batching() { state.with { mut s => s.batched = true } }
+    fn is_batched() -> bool { state.with { mut s => s.batched } }
+    fn enqueue_req(r: Request, is_new: bool) -> FlushPlan {
+        state.with { mut s =>
+            s.batch.put_req(move r.clone(), is_new)
+            plan_flush(mut s)
+        }
+    }
+    fn enqueue_attempt(a: Attempt) -> FlushPlan {
+        state.with { mut s =>
+            s.batch.attempts.push(a.clone())
+            plan_flush(mut s)
+        }
+    }
+    fn enqueue_finish(r: Request, is_new: bool, trial: Option<Attempt>, usage: Option<UsageDelta>) -> FlushPlan {
+        state.with { mut s =>
+            s.batch.put_req(move r.clone(), is_new)
+            if trial is .Some(a) { s.batch.attempts.push(a.clone()) }
+            if usage is .Some(u) { s.batch.add_usage(move u.clone()) }
+            s.batch.finishes += 1
+            plan_flush(mut s)
+        }
+    }
+    fn begin_flush() { let _ = flushing.recv() ?? 0u8 }
+    fn end_flush() { let _ = flushing.send(0u8) }
+    fn take_batch() -> PendingBatch {
+        state.with { mut s =>
+            let out = std.mem.replace(mut s.batch, empty_batch())
+            s.flush_scheduled = false
+            s.flush_soon = false
+            out
+        }
+    }
+}
+
+/// Turns on coalesced group-commit batching for proxy telemetry.
+pub fn enable_batching() needs { Meter } { Meter.enable_batching() }
+
+/// Logs a failed write once per kind, by its kind of error only.
+pub fn missed(kind: str, e: kit.Error) needs { Meter, std.sys.Stdio } {
+    if Meter.is_first_failure(kind) { kit.log("proxy: $kind not recorded: ${if e is .Db(_) { "database error" } else { "error" }}") }
+}
+
+/// One proxied request's row and its attempts' rows. No write of it fails its caller.
+pub struct Trace {
+    pub request: Request
+    priv started: std.time.Timer
+    priv inserted: bool
+    priv ended: bool
+    /// The client's own credentials, which nothing stored may contain.
+    priv secrets: Vec<str>
+}
+
+/// Creates a trace without writing yet; the first `attempt` or `finish` writes it.
+pub fn start(by: protocol.Provider, secrets: Vec<str>) -> Trace needs { std.sys.Clock, std.sys.Random } {
+    Trace {
+        started: std.time.Timer.start(), inserted: false, ended: false, secrets: secrets.clone(),
+        request: Request {
+            id: kit.uuid(), at: kit.now(), provider: by, requested_model: "", routed_model: "", account: "", selection: "", status: 0,
+            outcome: .Pending, attempts: 0,
+        },
+    }
+}
+pub fn begin(by: protocol.Provider, secrets: Vec<str>) -> Trace needs { db.Db, Meter, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let t = start(by, secrets)
+    t.save()
+    t
+}
+priv fn write_request(r: Request) -> i64 needs { db.Db } fails { kit.Error } {
+    let data = std.json.encode(r)
+    let failure: Option<str> = if r.failure is .Some(f) { .Some(llm.word(f)) } else { .None }
+    let bytes = data.len().to_i64()
+    let _ = db.Db.run("""
+        insert into proxy_requests (id,at,provider,account,model,outcome,failure,bytes,data) values (?,?,?,?,?,?,?,?,?)
+        on conflict(id) do update set account=excluded.account, model=excluded.model, outcome=excluded.outcome,
+          failure=excluded.failure, bytes=excluded.bytes, data=excluded.data
+        """, [
+        store.text(r.id), store.int(r.at), store.text(r.provider.id()), store.text(r.account), store.text(r.routed_model),
+        store.text(llm.word(r.outcome)), store.nullable(failure), store.int(bytes), store.text(data),
+    ])?
+    bytes
+}
+priv fn write_attempt(a: Attempt) -> i64 needs { db.Db } fails { kit.Error } {
+    let data = std.json.encode(a)
+    let bytes = data.len().to_i64()
+    let _ = db.Db.run("insert or replace into proxy_attempts values (?, ?, ?, ?, ?)", [
+        store.text(a.id), store.text(a.request_id), store.int(a.number.to_i64()), store.int(bytes), store.text(data),
+    ])?
+    bytes
+}
+priv fn Trace.save(mut t: Trace) needs { db.Db, Meter, std.sys.Stdio } {
+    let is_new = !t.inserted
+    t.inserted = true
+    match (try write_request(t.request.clone())) {
+        .Ok(bytes) => { if is_new { Meter.note_insert() }; Meter.note_bytes(bytes) }
+        .Err(e) => missed("telemetry", e)
+    }
+}
+
+priv fn apply_plan(plan: FlushPlan) needs { db.Db, work.Queue, Meter, std.sys.Clock, std.sys.Stdio } {
+    match plan {
+        .None => ()
+        .Later => work.Queue.later(.FlushTelemetry, BATCH_FLUSH_MS)
+        .Soon => work.soon(.FlushTelemetry)
+        .Sync => flush()
+    }
+}
+
+/// Commits all buffered telemetry rows and token deltas in one SQLite transaction, then trims if due.
+pub fn flush() needs { db.Db, Meter, std.sys.Clock, std.sys.Stdio } {
+    if !Meter.is_batched() { return }
+    let finishes: u64 = 0
+    Meter.begin_flush()
+    let held = true
+    defer { if held { Meter.end_flush() } }
+    let batch = Meter.take_batch()
+    if !batch.is_empty() {
+        let inserts: u64 = 0
+        let bytes: i64 = 0
+        let saved: Result<(), kit.Error> = try {
+            db.tx({ =>
+                for pr in batch.reqs {
+                    bytes += write_request(pr.req)?
+                    if pr.is_new { inserts += 1 }
+                }
+                for a in batch.attempts { bytes += write_attempt(a)? }
+                for u in batch.usage {
+                    token_history.add_usage(u.by, [token_history.HourRow { hour: u.hour, model: u.model.clone(), counts: u.counts }])?
+                }
+            })?
+        }
+        match saved {
+            .Ok(_) => {
+                for _ in 0..inserts { Meter.note_insert() }
+                if bytes > 0 { Meter.note_bytes(bytes) }
+                finishes = batch.finishes
+            }
+            .Err(e) => missed("telemetry", e)
+        }
+    }
+    held = false
+    Meter.end_flush()
+    if finishes > 0 { trim(finishes) catch { e => missed("telemetry", e) } }
+}
+
+/// Saved with the next write: every request makes an attempt or fails, and both save.
+pub fn Trace.models(mut t: Trace, requested: Option<str>, routed: Option<str>) needs { db.Db, Meter, std.sys.Stdio } {
+    if (requested ?? "").trim().is_empty() && (routed ?? "").trim().is_empty() {
+        t.request.requested_model = ""
+        t.request.routed_model = ""
+        return
+    }
+    let logins = store.list<protocol.Credential>() catch { e => { missed("telemetry", e); return } }
+    let secrets = t.secrets.clone()
+    for c in logins { secrets.push(c.access_token.clone()); secrets.push(c.refresh_token.clone()) }
+    t.request.requested_model = safe(requested, secrets)
+    t.request.routed_model = safe(routed, secrets)
+}
+/// A model name that looks like a key, or contains one, is never stored.
+priv fn safe(name: Option<str>, secrets: Vec<str>) -> str {
+    let raw = name ?? ""
+    let model = raw.trim()
+    if model.is_empty() { return "" }
+    let key = model.starts_with("sk-") || model.starts_with("sk_ant") || (model.starts_with("eyJ") && model.contains("."))
+    if key || !protocol.is_model_id(model) || secrets.any({ s => !s.is_empty() && raw.contains(s) }) { "[redacted]" } else { model }
+}
+
+pub fn Trace.attempt(mut t: Trace, account: str, selection: str) -> Attempt
+    needs { db.Db, work.Queue, Meter, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    t.request.attempts += 1
+    t.request.account = account[..account.floor_char_boundary(std.num.min(128, account.len()))].clone()
+    t.request.selection = selection.clone()
+    if Meter.is_batched() {
+        let is_new = !t.inserted
+        t.inserted = true
+        apply_plan(Meter.enqueue_req(t.request.clone(), is_new))
+    } else {
+        t.save()
+    }
+    Attempt {
+        id: kit.uuid(), request_id: t.request.id.clone(), number: t.request.attempts, account: t.request.account.clone(), selection: selection.clone(),
+        at: kit.now(), status: 0, headers_ms: 0,
+    }
+}
+pub fn save_attempt(a: Attempt) needs { db.Db, work.Queue, Meter, std.sys.Clock, std.sys.Stdio } {
+    if Meter.is_batched() {
+        apply_plan(Meter.enqueue_attempt(a))
+        return
+    }
+    match (try write_attempt(a)) {
+        .Ok(bytes) => Meter.note_bytes(bytes)
+        .Err(e) => missed("telemetry", e)
+    }
+}
+pub fn Trace.elapsed(t: Trace) -> u64 needs { std.sys.Clock } { t.started.elapsed_ms() }
+/// Records upstream status and header timing in memory; persisted with `finish` so TTFB never waits on SQLite.
+pub fn Trace.mark_headers(mut t: Trace, status: u16) needs { std.sys.Clock } {
+    t.request.status = status.to_u64()
+    t.request.headers_ms = .Some(t.elapsed())
+}
+pub fn Trace.headers(mut t: Trace, status: u16) needs { db.Db, Meter, std.sys.Clock, std.sys.Stdio } {
+    t.mark_headers(status)
+    t.save()
+}
+pub fn Trace.first_byte(mut t: Trace) needs { std.sys.Clock } {
+    if t.request.first_byte_ms is .None { t.request.first_byte_ms = .Some(t.elapsed()) }
+}
+pub fn Trace.finish(mut t: Trace, outcome: llm.Outcome, failure: Option<llm.Failure>, stream: llm.StreamEnd)
+    needs { store.Writes, work.Queue, Meter, std.sys.Stdio }
+{
+    t.finish_with(outcome, failure, stream, .None, .None)
+}
+/// Persists the final request row, optional attempt and token counts in a single transaction after the response is sent.
+pub fn Trace.finish_with(mut t: Trace, outcome: llm.Outcome, failure: Option<llm.Failure>, stream: llm.StreamEnd,
+    trial: Option<Attempt>, counts: Option<llm.Counts>) needs { store.Writes, work.Queue, Meter, std.sys.Stdio }
+{
+    if t.ended { return }
+    t.ended = true
+    t.request.outcome = outcome
+    t.request.failure = failure
+    t.request.stream = .Some(stream)
+    t.request.duration_ms = .Some(t.elapsed())
+    let has_tokens = counts is .Some(c) && c.total() > 0
+    if Meter.is_batched() {
+        let usage: Option<UsageDelta> = if counts is .Some(c) && c.total() > 0 {
+            let r = t.request.clone()
+            let model = if !r.routed_model.is_empty() { r.routed_model } else if !r.requested_model.is_empty() { r.requested_model } else { "unknown" }
+            let now = kit.now()
+            .Some(UsageDelta { by: r.provider, hour: now - now % HOUR, model, counts: c })
+        } else { .None }
+        let is_new = !t.inserted
+        t.inserted = true
+        apply_plan(Meter.enqueue_finish(t.request.clone(), is_new, trial, usage))
+        changed()
+        return
+    }
+    if trial.is_some() || has_tokens {
+        let saved = try db.tx({ =>
+            if trial is .Some(a) { save_attempt(a) }
+            if counts is .Some(c) && c.total() > 0 { t.tokens(c) }
+            t.save()
+        })
+        if saved is .Err(e) { missed("telemetry", e) }
+    } else {
+        t.save()
+    }
+    trim(1) catch { e => missed("telemetry", e) }
+    changed()
+}
+/// Adds a reply's token counts to this hour's total for its model.
+pub fn Trace.tokens(t: Trace, c: llm.Counts) needs { db.Db, Meter, std.sys.Clock, std.sys.Stdio } {
+    let r = t.request.clone()
+    let model = if !r.routed_model.is_empty() { r.routed_model } else if !r.requested_model.is_empty() { r.requested_model } else { "unknown" }
+    let hours = token_history.Hours.new()
+    hours.add(kit.now(), model, c)
+    token_history.add_usage(r.provider, hours.rows()) catch { e => missed("telemetry", e) }
+}
+
+/// Tells the app at once, then at most once a second: a finish inside the window gets one refresh at its end, so the
+/// last change is never lost.
+priv fn changed() needs { store.Watcher, work.Queue, Meter } {
+    if !Meter.open_window() { return }
+    store.Watcher.changed(.Activity)
+    work.Queue.later(.CloseMeter, 1000)
+}
+pub fn close_window() needs { store.Watcher, work.Queue, Meter } { if Meter.close_window() { changed() } }
+
+/// Requests a previous daemon left pending ended with it: marks them, so retention can trim them. The daemon calls this
+/// once its port is its own.
+pub fn interrupt_pending() needs { db.Db } fails { kit.Error } {
+    let _ = db.Db.run("""
+        update proxy_requests set outcome = 'interrupted', data = json_set(data, '$.outcome', 'interrupted') where outcome = 'pending'
+        """, [])?
+}
+priv fn exact_counts() -> (i64, i64) needs { db.Db } fails { kit.Error } {
+    let size = db.Db.query("""
+        select (select count(*) from proxy_requests),
+          (select coalesce(sum(bytes), 0) from proxy_requests) + (select coalesce(sum(bytes), 0) from proxy_attempts)
+        """, [])?
+    (store.int_at(size, 0, 0), store.int_at(size, 0, 1))
+}
+priv fn delete_attempts_batch(ids: Vec<str>) needs { db.Db } fails { kit.Error } {
+    for id in ids {
+        let _ = db.Db.run("delete from proxy_attempts where request_id = ?", [store.text(id)])?
+    }
+}
+/// Keeps the newest requests within the count and byte limits, counting each request's attempts with it; requests still
+/// pending are kept wherever they fall.
+priv fn trim(finishes: u64) needs { db.Db, Meter, std.sys.Clock } fails { kit.Error } {
+    if !Meter.is_trim_due(kit.now(), finishes) { return }
+    let s = store.settings()?
+    let most = s.log_retention.to_i64()
+    let bytes = s.log_retention_bytes.to_i64()
+    let (rows, approx) = Meter.counts()
+    if rows < 0 || approx < 0 || approx > bytes {
+        let (r, b) = exact_counts()?
+        Meter.set_counts(r, b)
+        rows = r
+        approx = b
+    }
+    if rows <= most && approx <= bytes { return }
+    if approx <= bytes {
+        // Fast bottom-up path: the `rows - most` oldest rows by `seq asc` are exactly those with `row_number() over (order by seq desc) > most`.
+        let excess = rows - most
+        if excess <= 0 { return }
+        let oldest = db.Db.query("select seq, id, outcome, bytes from proxy_requests order by seq asc limit ?", [store.int(excess)])?
+        if oldest.is_empty() { return }
+        let max_seq = store.int_at(oldest, oldest.len() - 1, 0)
+        let ids: Vec<str> = []
+        let freed: i64 = 0
+        for i in 0..oldest.len() {
+            if store.str_at(oldest, i, 2) == "pending" { continue }
+            ids.push(store.str_at(oldest, i, 1))
+            freed += store.int_at(oldest, i, 3)
+        }
+        if ids.is_empty() { return }
+        db.tx({ =>
+            delete_attempts_batch(ids)?
+            let _ = db.Db.run("delete from proxy_requests where seq <= ? and outcome != 'pending'", [store.int(max_seq)])?
+        })?
+        let (cur_rows, cur_bytes) = Meter.counts()
+        if cur_rows >= 0 { Meter.set_counts(std.num.max(0i64, cur_rows - ids.len().to_i64()), std.num.max(0i64, cur_bytes - freed)) }
+        return
+    }
+    db.tx({ =>
+        let _ = db.Db.run("""
+            delete from proxy_requests where seq in (
+              select seq from (
+                select r.seq, r.outcome, row_number() over w as n, sum(r.bytes + coalesce(a.bytes, 0)) over w as total
+                from proxy_requests r
+                left join (select request_id, sum(bytes) as bytes from proxy_attempts group by request_id) a on a.request_id = r.id
+                window w as (order by r.seq desc)
+              ) where outcome != 'pending' and (n > ?1 or total > ?2)
+            )
+            """, [store.int(most), store.int(bytes)])?
+        // An attempt is written after its request, so the only attempts without one are those just trimmed.
+        let _ = db.Db.run("delete from proxy_attempts where request_id not in (select id from proxy_requests)", [])?
+    })?
+    let (r, b) = exact_counts()?
+    Meter.set_counts(r, b)
+}
+
+// Reading it back
+
+/// The Activity view's filters and page.
+@derive(Eq)
+pub struct Filter {
+    pub provider: Option<protocol.Provider> = .None
+    pub outcome: Option<llm.Outcome> = .None
+    pub failure: Option<llm.Failure> = .None
+    /// Empty: any.
+    pub account: str = ""
+    pub model: str = ""
+    pub search: str = ""
+    pub since: Option<i64> = .None
+    pub until: Option<i64> = .None
+    pub cursor: Option<i64> = .None
+    pub limit: u64 = 50
+}
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Page { pub requests: Vec<Request>, @std.Json(omit_empty: true) pub next_cursor: Option<str> = .None, pub cursor_reset: bool }
+
+priv fn query_requests(f: Filter) -> (bsqlite.RowSet, u64, bool) needs { db.Db } fails { kit.Error } {
+    let conditions: Vec<str> = []
+    let args: Vec<bsqlite.OwnedVal> = []
+    let provider = if f.provider is .Some(p) { p.id() } else { "" }
+    let outcome = if f.outcome is .Some(o) { llm.word(o) } else { "" }
+    let failure = if f.failure is .Some(o) { llm.word(o) } else { "" }
+    for (column, value) in [("provider", provider), ("account", f.account.clone()), ("model", f.model.clone()), ("outcome", outcome), ("failure", failure)] {
+        if !value.is_empty() { conditions.push("$column = ?"); args.push(store.text(value)) }
+    }
+    if f.since is .Some(at) { conditions.push("at >= ?"); args.push(store.int(at)) }
+    if f.until is .Some(at) { conditions.push("at <= ?"); args.push(store.int(at)) }
+    if !f.search.is_empty() {
+        conditions.push("(id like ? escape '\\' or model like ? escape '\\' or account like ? escape '\\')")
+        // LIKE wildcards in the text are escaped, so the search matches them literally.
+        let plain: str = f.search.clone()
+        for c in ["\\", "%", "_"] { plain = std.text.replace(plain, c, "\\$c") }
+        for _ in 0..3 { args.push(store.text("%$plain%")) }
+    }
+    let reset = if f.cursor is .Some(at) {
+        if at < 1 { fail kit.user("Invalid request cursor") }
+        let first = db.Db.query("select min(seq) from proxy_requests", [])?
+        let oldest: Option<i64> = if first.cell(0, 0) is .Some(c) { c.as_i64() } else { .None }
+        conditions.push("seq < ?")
+        args.push(store.int(at))
+        at <= (oldest ?? at)
+    } else { false }
+    let limit = std.num.clamp(f.limit, 1, 100)
+    args.push(store.int(limit.to_i64() + 1))
+    let filter = if conditions.is_empty() { "" } else { "where ${std.text.join(conditions, " and ")}" }
+    let r = db.Db.query("select seq, data from proxy_requests $filter order by seq desc limit ?", args)?
+    (r, limit, reset)
+}
+
+pub fn requests(f: Filter) -> Page needs { db.Db } fails { kit.Error } {
+    let (r, limit, cursor_reset) = query_requests(f)?
+    Page {
+        requests: [std.json.decode<Request>(store.str_at(r, i, 1)) ?? continue for i in 0..std.num.min(r.len(), limit)],
+        next_cursor: if r.len() > limit { .Some("${store.int_at(r, limit - 1, 0)}") } else { .None },
+        cursor_reset,
+    }
+}
+
+/// Encodes a page of requests by splicing stored JSON rows directly without a decode/encode round-trip.
+pub fn requests_json(f: Filter) -> std.bytes.Bytes needs { db.Db } fails { kit.Error } {
+    let (r, limit, cursor_reset) = query_requests(f)?
+    let count = std.num.min(r.len(), limit)
+    let out = std.bytes.Bytes.with_capacity(count * 384 + 96)
+    out.push_str("{\"requests\":[")
+    let first = true
+    for i in 0..count {
+        let raw = store.str_at(r, i, 1)
+        let item: str = if raw.starts_with("{") && raw.ends_with("}") {
+            raw
+        } else {
+            let parsed = std.json.decode<Request>(raw) ?? continue
+            std.json.encode(parsed)
+        }
+        if !first { out.push_str(",") }
+        first = false
+        out.push_str(item)
+    }
+    out.push_str("]")
+    if r.len() > limit { out.push_str(",\"nextCursor\":\"${store.int_at(r, limit - 1, 0)}\"") }
+    out.push_str(",\"cursorReset\":${if cursor_reset { "true" } else { "false" }}}")
+    out
+}
+@derive(std.Json)
+pub struct Detail { pub request: Request, pub attempts: Vec<Attempt> }
+pub fn request_detail(id: str) -> Option<Detail> needs { db.Db } fails { kit.Error } {
+    let r = db.Db.query("select data from proxy_requests where id = ?", [store.text(id)])?
+    let request = std.json.decode<Request>(store.str_at(r, 0, 0)) ?? return .None
+    let rows = db.Db.query("select data from proxy_attempts where request_id = ? order by number", [store.text(id)])?
+    .Some(Detail { request, attempts: [std.json.decode<Attempt>(store.str_at(rows, i, 0)) ?? continue for i in 0..rows.len()] })
+}

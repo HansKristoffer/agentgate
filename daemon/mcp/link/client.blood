@@ -1,0 +1,132 @@
+/// MCP as we speak it over a connection. A request registers with `Links`, and its answer comes to it from whichever
+/// stream brings it: a hosted server's (`hosted.blood`) or a child's pipe (`stdio.blood`).
+namespace link
+
+/// The longest one tool call may run, and how long it may go without progress.
+pub const CALL_MS: u64 = 1_800_000
+pub const CALL_IDLE_MS: u64 = 300_000
+const LIST_MS: u64 = 60_000
+/// More than any real server has.
+const MAX_TOOLS: u64 = 10_000
+
+/// Before the handshake, whose request is the only one sent then.
+priv fn is_greeting(c: Client) -> bool { c.protocol.is_empty() }
+
+/// Sends the registered request `id`. Its answer, or why there is none, goes to who registered it.
+pub fn Client.dispatch(c: Client, id: u64, body: str) needs { All } {
+    if c.hosted is .Some(h) {
+        if (try c.post(h, id, body)) is .Err(f) { Links.deliver(c.n, id, .Failed(f)) }
+    } else if !Links.tell(c.n, .Send(body.clone())) { Links.deliver(c.n, id, .Failed(.Closed)) }
+}
+
+/// Asks and waits for the result, as JSON text.
+pub fn Client.request(c: Client, method: str, params: str, wait_ms: u64) -> str needs { All } fails { Failure } {
+    let events: std.sync.Channel<Event> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move events)
+    let .Some(id) = Links.expect(c.n, events.sink()) else { fail Failure.Closed }
+    let body = rpc.request("$id", method, params)
+    let until = std.sys.Clock.now() + wait_ms * 1_000_000
+    let got: Result<str, Failure> = scope {
+        // Only a hosted server's answer has to be waited for in a task of its own.
+        let asking = fork { if c.hosted is .Some(_) { c.dispatch(id, body) } }
+        if c.hosted is .None { c.dispatch(id, body) }
+        let out: Result<str, Failure> = loop {
+            let now = std.sys.Clock.now()
+            if now >= until { break .Err(.TimedOut) }
+            if std.tasks.scope_cancelled() { break .Err(.Cancelled) }
+            match events.recv_timeout(std.num.min(until - now, 500_000_000)) {
+                .Ok(.Answer(r)) => break .Ok(r)
+                .Ok(.Failed(f)) => break .Err(f)
+                .Ok(.Progress(_)) | .Err(.Timeout) => ()
+                .Err(.Closed) => break .Err(.Closed)
+            }
+        }
+        std.tasks.scope_token().cancel()
+        std.tasks.Task.join_ok(move asking)
+        out
+    }
+    Links.forget(c.n, id)
+    match got {
+        .Ok(r) => r
+        .Err(f) => {
+            if (f is .TimedOut | .Cancelled) && !is_greeting(c) { c.give_up(id, f.text()) }
+            fail f
+        }
+    }
+}
+
+/// Tells the server that nobody waits for the request `id` any more. Over HTTP a job does it, so the caller's own answer
+/// is not held up.
+pub fn Client.give_up(c: Client, id: u64, reason: str) needs { work.Queue, Links } {
+    if c.hosted is .None { let _ = Links.tell(c.n, .Send(rpc.cancelled("$id", reason))); return }
+    if work.Queue.is_daemon() { work.soon(.McpCancel { link: c.n, id, reason: reason.clone() }) }
+}
+pub fn cancel(n: u64, id: u64, reason: str) needs { credentials.Renewal, google.Tokens, Links, std.sys.Fs } {
+    if Links.look(n) is .Ready(c) { let _ = try c.notify(rpc.cancelled("$id", reason)) }
+}
+
+/// Deals with one message of the server's.
+pub fn Client.receive(c: Client, message: str) needs { All } {
+    let .Some(m) = rpc.read(message) else { return }
+    if m.method.is_empty() {
+        let id = std.num.parse_u64(m.id) ?? return
+        let (result, error) = (rpc.member(message, "result"), rpc.member(message, "error"))
+        // Either may be null beside the other, and is passed on as it is: an empty one would not be JSON.
+        if !result.is_empty() { Links.deliver(c.n, id, .Answer(result)) }
+        else if !error.is_empty() { Links.deliver(c.n, id, .Failed(.Rpc(error))) }
+        else if m.has_result || m.has_error { Links.deliver(c.n, id, .Failed(.Broken("The server's answer has neither a result nor an error"))) }
+    } else if m.id.is_empty() {
+        if m.method == "notifications/progress" {
+            let params = rpc.member(message, "params")
+            let id = std.num.parse_u64(rpc.member(params, "progressToken")) ?? return
+            Links.deliver(c.n, id, .Progress(params))
+        } else if m.method == rpc.LIST_CHANGED { mcp.upstream_changed(c.n) }
+    } else {
+        // It may ask whether we are there. We offer it nothing else.
+        let _ = try c.notify(rpc.response(m.id, if m.method == "ping" { .Result("{}") } else { rpc.no_such_method() }))
+    }
+}
+
+/// The tools on one page of a listing.
+priv fn page_tools(page: str) -> Vec<Listed> fails { std.json.Bad } {
+    let out: Vec<Listed> = []
+    let list = std.json.Cursor.new(page).field("tools")?
+    while list.next_elem()? is .Some(each) {
+        let tool = each
+        let one = Listed { name: "", description: .None, members: "", chars: 0 }
+        let members = std.bytes.Bytes.new()
+        let schema = ""
+        while tool.next_field()? is .Some(f) {
+            if f.key_eq("name") { one.name = f.value.as_str()?; continue }
+            // No output schema: results pass through unchecked, so a client must not check them against one either.
+            if f.key_eq("outputSchema") { continue }
+            if f.key_eq("description") { one.description = (try f.value.as_str()).ok() }
+            if f.key_eq("inputSchema") { schema = std.text.from_utf8_lossy(f.value.raw()?) }
+            rpc.push_member(mut members, f.key_str()?, f.value.raw()?)
+        }
+        if one.name.is_empty() { continue }
+        one.members = std.bytes.Bytes.into_str_lossy(move members)
+        let described = if one.description is .Some(d) { ",\"description\":${rpc.quote(d)}" } else { "" }
+        one.chars = protocol.units("{\"name\":${rpc.quote(one.name)}$described,\"inputSchema\":$schema}")
+        out.push(one)
+    }
+    out
+}
+/// Every tool of the server, from every page.
+pub fn Client.list_tools(c: Client) -> Vec<Listed> needs { All } fails { Failure } {
+    let out: Vec<Listed> = []
+    if !c.has_tools { return out }
+    let cursor = ""
+    let before = ""
+    for page in 0..64 {
+        let got = c.request("tools/list", if cursor.is_empty() { "" } else { "{\"cursor\":${rpc.quote(cursor)}}" }, LIST_MS)?
+        // A server that keeps answering the same page has no next one.
+        if page > 0 && got == before { return out }
+        out.append_move(page_tools(got) catch { _ => fail Failure.Broken("Invalid result for tools/list") })
+        if out.len() > MAX_TOOLS { fail Failure.Broken("MCP tool list exceeds $MAX_TOOLS tools") }
+        cursor = rpc.text_at(got, ["nextCursor"])
+        if cursor.is_empty() { return out }
+        before = got
+    }
+    fail Failure.Broken("tools/list: the server's pages do not end")
+}

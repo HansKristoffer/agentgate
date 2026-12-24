@@ -1,0 +1,171 @@
+/// Keeping this machine's tools in line with the shared logins, and a login whose refresh token rotates fresh.
+namespace logins
+
+/// What this node knows about one shared login, node-local.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct State {
+    /// The record it last signed in with or shared.
+    @std.Json(omit_empty: true) pub hash: Option<str> = .None
+    /// The record it could not sign in with, and why.
+    @std.Json(omit_empty: true) pub failed_hash: Option<str> = .None
+    @std.Json(omit_empty: true) pub error: Option<str> = .None
+    /// Why the login in place does not work, asked of the service itself.
+    @std.Json(omit_empty: true) pub problem: Option<str> = .None
+    /// Each Infisical profile that needs a new sign-in, and why.
+    @std.Json(omit_empty: true) pub expired: Option<Map<str, str>> = .None
+}
+fn state_slot(id: protocol.LoginId) -> store.Slot<State> { store.Slot.at("login:${id.id()}") }
+fn state(id: protocol.LoginId) -> State needs { db.Db } fails { kit.Error } { state_slot(id).get()? ?? State {} }
+fn set_state(id: protocol.LoginId, s: Option<State>) needs { db.Db, store.Watcher } fails { kit.Error } {
+    if state_slot(id).set(s)? { store.Watcher.changed(.Status) }
+}
+/// The record as every version hashes it, so a store another version wrote does not sign every tool in again.
+fn hash(l: protocol.Login) -> str { kit.sha256_hex(std.json.encode<protocol.Login>(l)) }
+/// What this node knows about exactly this version of a login.
+fn state_of(l: protocol.Login) -> State needs { db.Db } fails { kit.Error } {
+    let s = state(l.id())?
+    if (s.failed_hash ?? (s.hash ?? "")) == hash(l) { s } else { State {} }
+}
+/// Sets what is known, unless the login changed since `version`.
+fn note(id: protocol.LoginId, version: str, s: State) needs { db.Db, store.Watcher } fails { kit.Error } {
+    db.tx({ => if revision(id)? == version { set_state(id, .Some(s.clone()))? } })?
+}
+
+/// This node's login problems on its own node record, so every machine shows where a shared login does not work.
+fn publish() needs { store.Writes } fails { kit.Error } {
+    db.tx({ =>
+        let problems: Map<str, str> = Map.new()
+        let checked: Map<str, i64> = Map.new()
+        for l in store.list<protocol.Login>()? {
+            let s = state_of(l)?
+            let why = if s.error is .Some(_) { s.error } else { s.problem }
+            if why is .Some(p) && store.rec(.Login, l.id().id())? is .Some(r) {
+                problems.insert(l.id().id(), p.clone())
+                checked.insert(l.id().id(), r.rev)
+            }
+        }
+        let any = !problems.is_empty()
+        store.edit_me({ mut me =>
+            me.login_problems = if any { .Some(problems.clone()) } else { .None }
+            me.login_checked = if any { .Some(checked.clone()) } else { .None }
+        })?
+    })?
+}
+
+// Rounds
+
+/// A tool may take seconds to answer. Neither its local copy nor its health check may replace a newer login.
+fn sync_login(original: protocol.Login)
+    needs { kit.Machine, store.Writes, http.Client, flights.Flights, Machine, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { kit.Error }
+{
+    let id = original.id()
+    let login = original.clone()
+    let version = revision(id)?
+    let sharing = login.from() == store.node_id()? && id.is_shared()
+    if sharing {
+        let here = read_here(id)?
+        if here is .Err(why) {
+            let error = protocol.first_units("$why. Other machines keep the last shared login.", 1000)
+            note(id, version, State { failed_hash: .Some(hash(login)), error: .Some(error) })?
+        }
+        let .Ok(l) = here else { return }
+        if hash(l) != hash(login) {
+            let kept: Option<protocol.Login> = db.tx({ => if revision(id)? == version { .Some(store.put<protocol.Login>(l)?) } else { .None } })?
+            let .Some(k) = kept else { return }
+            login = k
+            version = revision(id)?
+        } else if revision(id)? != version { return }
+    }
+    let digest = hash(login)
+    let before = state(id)?
+    let new = before.hash != .Some(digest.clone()) || before.error.is_some()
+    let writes = (!sharing && new) || is_stale(login)?
+    if writes && (try apply(login)) is .Err(e) {
+        if e == .Cancelled { fail kit.Error.Cancelled }
+        // Remember the previous file we wrote so forgetting a failed replacement can still remove it.
+        note(id, version, State { hash: before.hash.clone(), failed_hash: .Some(digest), error: .Some(worded(e) ?? "Could not apply the shared login") })?
+        return
+    }
+    // The tool is signed in locally even while a remote health check is still pending. Whatever the login is by now, this
+    // is what the tool has, so `tidy` finds it when the login was forgotten meanwhile.
+    let done = State { hash: .Some(digest) }
+    if new { if writes { set_state(id, .Some(done.clone()))? } else { note(id, version, done)? } }
+    if revision(id)? != version { return }
+    if writes && !sharing { say(id, login.account(), "signed in with the login shared from ${login.from()}") }
+    let health = check(login)?
+    note(id, version, State { problem: health.problem.clone(), expired: health.expired.clone(), ..done })?
+}
+/// One login's round. Writes to each tool's files are in turn: a round under way may have read the login before the
+/// change this one is for, so this waits for one that starts from now on.
+fn round(id: protocol.LoginId) needs { All } {
+    try {
+        let f = Memory.begin(.Round(id))
+        if !f.mine {
+            let _ = wait(f.n)?
+            f = Memory.begin(.Round(id))
+            if !f.mine { let _ = wait(f.n)?; return }
+        }
+        defer Memory.end(f.n, .Done)
+        if get(id)? is .Some(l) { sync_login(l)? }
+        db.tx({ =>
+            let here = store.has(.Login, id.id())?
+            tidy(id, here)?
+            if !here { set_state(id, .None)? }
+        })?
+    } catch { e => say(id, "", "login sync failed: ${e.logged()}") }
+}
+/// A task takes nothing it would have to borrow.
+fn round_at(i: u64) needs { All } { round(protocol.LOGIN_IDS[i]) }
+/// Brings this machine's tools in line with the shared logins, or with those in `only`. Each has its own task, so a slow
+/// install or status check blocks no other login. A checkout's dev daemon must not change this machine's tools.
+pub fn sync_all(only: Vec<protocol.LoginId>) needs { All } fails { kit.Error } {
+    if home.is_dev() { return }
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for i in 0..protocol.LOGIN_IDS.len() {
+            if only.is_empty() || only.contains(protocol.LOGIN_IDS[i]) { tasks.push_linear(fork { round_at(i) }) }
+        }
+        Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok(move t) }
+    }
+    publish()?
+}
+
+/// The logins that changed since the last call, brought in line. The daemon calls this when `login` records were
+/// written, and once at its start, which only learns what is there. One token rotation needn't check every tool again.
+pub fn changed(started: bool) needs { All } fails { kit.Error } {
+    let news: Vec<protocol.LoginId> = []
+    for id in protocol.LOGIN_IDS { if Memory.is_news(id, revision(id)?) { news.push(id) } }
+    if started || news.is_empty() { return }
+    if news.contains(.Gcloud) { mcp.gcloud_login_changed() }
+    sync_all(news)?
+}
+
+// Held logins
+
+/// Refreshes a held login the way pool accounts and MCP logins are refreshed: only its holder does, a while before it
+/// expires or when another machine asked for it, an always-on node takes the holder role from one that sleeps, and a
+/// refresh token the provider refused marks it as needing a login (`credentials`).
+pub fn refresh(id: str) needs { credentials.Renewal } fails { kit.Error } {
+    let .Some(l) = store.get<protocol.Login>(id)? else { return }
+    let .Vercel { expires_at, holder: .Some(holder), refresh_token: .Some(_), needs_login, .. } = l else { return }
+    if needs_login == .Some(true) { return }
+    let asked = store.get<protocol.RefreshRequest>("login:$id")? is .Some(r)
+        && credentials.token_hash(.Login, std.json.encode<protocol.Login>(l)) == .Some(r.token_hash.clone())
+    let valid = expires_at is .None || (expires_at ?? 0) > kit.now()
+    if !credentials.may_refresh(.Shared(l.clone()))? && !(asked && holder == store.node_id()?) && valid { return }
+    let _ = credentials.refresh_with(.Login, id, credentials.Options { force: asked, background: true }, { h => try exchange(h) })?
+}
+fn exchange(h: credentials.Held) -> credentials.Held needs { http.Client, std.sys.Clock } fails { kit.Error } {
+    let .Shared(l) = h else { fail kit.Error.Internal("not a shared login") }
+    .Shared(logins.vercel.exchange(l)?)
+}
+/// Every minute: each held login.
+pub fn tick() needs { credentials.Renewal } {
+    for l in store.list<protocol.Login>() ?? [] {
+        if work.Queue.is_stopping() { return }
+        if holder_of(l) is .None || l is .Vercel { needs_login: .Some(true), .. } { continue }
+        credentials.reclaim_holder(.Login, l.id().id()) ?? ()
+        refresh(l.id().id()) ?? ()
+    }
+}

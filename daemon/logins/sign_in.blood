@@ -1,0 +1,83 @@
+/// Signing a shared login in again in the browser. The tool's browser login answers on this machine's loopback, so it has
+/// to run where the browser is: from the app on its own machine, or in a terminal on any machine.
+namespace logins
+
+/// Which profile an Infisical sign-in is for. Google Cloud has only one login, and takes no notice.
+@derive(Eq)
+pub enum Which {
+    /// The first shared one whose session no longer works here, else the shared default account's.
+    Default
+    Known(str)
+    /// Another account or organization, under this name.
+    New(str)
+}
+pub fn Which.of(profile: Option<str>, add: bool) -> Which {
+    if add { return .New(profile.clone() ?? "") }
+    if profile is .Some(name) { .Known(name.clone()) } else { .Default }
+}
+
+/// Signs a login here in again, then shares the fresh login with every machine. Returns what it signed in to: an Infisical
+/// profile, else the shared account.
+pub fn sign_in(id: protocol.LoginId, which: Which, screen: programs.Screen) -> str needs { All } fails { kit.Error } {
+    let before = revision(id)?
+    let profile: Option<str> = match id {
+        .Infisical => .Some(logins.infisical.sign_in(which, screen)?)
+        .Gcloud => { gcloud.sign_in(screen)?; .None }
+        .Github | .InfisicalIdentity | .Opencode | .Antigravity | .Vercel => fail no_sign_in(id)
+    }
+    if work.Queue.is_stopping() || std.tasks.scope_cancelled() { fail kit.Error.Cancelled }
+    if !store.has(.Login, id.id())? && revision(id)? != before {
+        fail kit.user("Sharing was stopped during sign-in. The login stays on this machine.")
+    }
+    let account = share_one(id)?
+    profile ?? account
+}
+fn no_sign_in(id: protocol.LoginId) -> kit.Error { kit.user("${id.id()} has no browser sign-in") }
+
+/// Starts `sign_in` in the daemon and returns the page to open once the tool prints it, or none when it ended without one.
+/// The login waits for the browser after the request ended. Asked for again meanwhile, it is the same one.
+pub fn start_sign_in(id: protocol.LoginId, which: Which) -> Option<str> needs { work.Queue, Memory, std.sys.Clock } fails { kit.Error } {
+    if !id.signs_in() { fail no_sign_in(id) }
+    let job: Job = .SignIn { id, which: which.clone() }
+    let f = Memory.begin(job)
+    if f.mine { work.soon(.SignIn(f.n)) }
+    else if f.job != job { fail kit.user("Finish signing in to ${subject(f.job)} in the browser first.") }
+    let f = wait_for_page(f.n)?
+    if f.url is .Some(_) { return f.url.clone() }
+    match f.end {
+        .Some(.Failed(.Some(why))) => fail kit.user(why)
+        .Some(.Failed(.None)) => fail kit.Error.Internal("the sign-in failed")
+        .Some(.Done) | .None => .None
+    }
+}
+fn subject(j: Job) -> str {
+    match j {
+        .SignIn { which: .Known(name), .. } | .SignIn { which: .New(name), .. } if !name.is_empty() => name.clone()
+        .SignIn { id, .. } | .Round(id) => id.name()
+        .ClaudeSignIn => "Claude Code"
+    }
+}
+/// The sign-in that flight `n` is.
+pub fn run_sign_in(n: u64) needs { All } {
+    let .Some(Flight { job: .SignIn { id, which }, .. }) = Memory.look(n) else { return }
+    match (try sign_in(id, which, .App(n))) {
+        .Ok(account) => {
+            say(id, account, "signed in to ${id.name()} again and shared it with every machine")
+            Memory.end(n, .Done)
+        }
+        .Err(e) => {
+            let why = worded(e)
+            say(id, "", "${id.name()} sign-in failed: ${why ?? "login failed"}")
+            Memory.end(n, .Failed(why))
+        }
+    }
+}
+
+/// Deletes an Infisical CLI profile here, which also revokes its session with Infisical, then shares the profiles left
+/// with every machine; they take the shared CLI config, so the profile leaves them too.
+pub fn remove_profile(profile: str) needs { All } fails { kit.Error } {
+    let before = revision(.Infisical)?
+    logins.infisical.delete_profile(profile)?
+    store.check_revision(.Login, protocol.LoginId.Infisical.id(), before)?
+    let _ = share_one(.Infisical)?
+}

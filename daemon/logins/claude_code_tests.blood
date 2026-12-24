@@ -1,0 +1,116 @@
+namespace claude_local
+
+const CREDENTIALS: str = ".claude/.credentials.json"
+priv fn oauth(fields: str) needs { ag.All } fails { kit.Error } { logins.put_file(CREDENTIALS, "{\"claudeAiOauth\":{\"accessToken\":\"native-secret\",$fields}}")? }
+priv fn health() needs { ag.All, std.sys.Clock.TestControl } fails { kit.Error } {
+    logins.boot(16)?
+    logins.put_file(".claude.json", "{\"oauthAccount\":{\"emailAddress\":\"me@example.com\",\"accountUuid\":\"u\"}}")?
+    std.sys.Clock.Test.advance(std.time.millis(1_000_000))
+    let now = kit.now()
+    oauth("\"refreshTokenExpiresAt\":${now - 1},\"loginEnded\":\"lineage_expired\"")?
+    assert login()? == .Some(Login { email: .Some("me@example.com"), state: .NeedsLogin, error: .None })
+    assert store.local("claudeCode:login")? == .Some("{\"email\":\"me@example.com\",\"state\":\"needs-login\"}")
+    // Expired access alone is refreshable, and older versions have no refresh expiry at all. Read again after 30 s only.
+    oauth("\"expiresAt\":0")?
+    assert login()? is .Some(_)
+    std.sys.Clock.Test.advance(std.time.millis(30_000))
+    assert login()? is .None
+    for (fields, ended) in [("\"loginEnded\":\"revoked\",\"refreshTokenExpiresAt\":${now + 3_600_000}", true), ("\"refreshTokenExpiresAt\":${now - 1}", true), ("\"refreshTokenExpiresAt\":0", false), ("\"loginEnded\":\"\"", false)] {
+        oauth(fields)?
+        std.sys.Clock.Test.advance(std.time.millis(30_000))
+        assert login()?.is_some() == ended
+    }
+    let dir = home.under(".claude")
+    assert json_in(dir) == home.under(".claude.json") && json_in("/x") == "/x/.claude.json"
+    assert keychain_names(dir) == ["Claude Code-credentials-${kit.sha256_hex(dir)[0..8]}", "Claude Code-credentials"] && keychain_names("/x").len() == 1
+    assert account(dir) is .Some(a) && store.str_in(a, "accountUuid") == .Some("u")
+}
+priv fn on_a_mac() needs { ag.All } fails { kit.Error } {
+    logins.boot(16)?
+    logins.fake("security", "[ \"$$3\" = 'Claude Code-credentials' ] && echo '{\"claudeAiOauth\":{\"loginEnded\":\"x\"}}' || exit 44")?
+    assert read(home.under(".claude")) is .Some(_) && read("/other") is .None
+    assert logins.log_of("security").starts_with("find-generic-password -s Claude Code-credentials-")
+}
+
+/// Prints the address in two pieces, then ends on `finish` or on the code it reads.
+const CLAUDE: str = r#"echo "${CLAUDE_CONFIG_DIR:-none} ${ANTHROPIC_API_KEY:-none}" >> "$HOME/env"
+echo $$ > "$HOME/pid"
+printf 'https://claude.ai/oauth/auth'; sleep 0.15; printf 'orize?state=test\nsecret text\n'
+read -r code
+[ "$code" = 'code#test' ] || exit 1
+echo '{"claudeAiOauth":{"expiresAt":1}}' > "$HOME/.claude/.credentials.json""#
+priv fn drain() needs { ag.All } { while !work.Queue.is_stopping() { logins.run_jobs() ?? (); std.sys.Clock.sleep(std.time.millis(5)) } }
+priv fn signs_in() needs { ag.All } fails { kit.Error } {
+    logins.boot(16)?
+    logins.fake("claude", CLAUDE, ".local/bin")?
+    oauth("\"loginEnded\":\"lineage_expired\"")?
+    let _ = login()?
+    assert logins.why(try finish("x")) == "Start Claude Code sign-in again"
+    scope {
+        let helper = fork { drain() }
+        let r = try {
+            // Shared by clicks.
+            let first = start()?
+            assert first.url == "https://claude.ai/oauth/authorize?state=test" && start()? == first
+            assert login()? is .Some(l) && l.state == .SigningIn
+            finish("code#test")?
+            assert login()? is .None && !logins.log_of("claude").contains("code#test")
+            assert logins.log_of("claude") == "auth login --claudeai\n" && logins.get_file("env") == "none none\n"
+            // The wrong code ends it, and its own words stay private.
+            oauth("\"loginEnded\":\"lineage_expired\"")?
+            let _ = start()?
+            assert logins.why(try finish("nope")) == UNFINISHED
+            assert store.local("claudeCode:login")? == .Some("{\"state\":\"needs-login\",\"error\":\"$UNFINISHED\"}")
+            // Cancelled, the program ends with what it started.
+            let _ = start()?
+            cancel()?
+            assert login()? == .Some(Login { email: .None, state: .NeedsLogin, error: .None })
+            assert !files.exists("/proc/${logins.get_file("pid").trim()}")
+        }
+        work.Queue.stop()
+        std.tasks.Task.join_ok(move helper)
+        if r is .Err(e) { fail e }
+    }
+    assert store.list<protocol.Credential>()?.is_empty()
+}
+priv fn in_a_checkout() needs { ag.All } fails { kit.Error } {
+    logins.boot(16)?
+    oauth("\"loginEnded\":\"x\"")?
+    assert login()? is .None && logins.why(try start()).contains("must not do")
+}
+
+test "a login only the user can repair shows for this machine's own Claude Code, and nothing else does" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
+        let t = std.r#test.TempDir.with_prefix("ag")?
+        let r = try {
+            let (a, b, c) = (logins.Box { dir: t.path(), name: "a" }, logins.Box { dir: t.path(), name: "b" }, logins.Box { dir: t.path(), name: "c" })
+            let d = a.store()?
+            provide { std.sys.Clock.Test } {
+                provide { home.Home.Of(a.config()), db.Db.Live(move d), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } { health()? }
+            }
+            let e = b.store()?
+            provide { home.Home.Of(b.config()), db.Db.Live(move e), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } {
+                provide { logins.Machine.Mac } { on_a_mac()? }
+            }
+            let f = c.store()?
+            provide { home.Home.Of(c.dev()), db.Db.Live(move f), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } { in_a_checkout()? }
+        }
+        std.r#test.TempDir.close(move t)?
+        if r is .Err(e) { fail e }
+    }
+}
+test "Claude Code's browser sign-in is shared by clicks, takes a code, can be cancelled and keeps its output private" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
+        let t = std.r#test.TempDir.with_prefix("ag")?
+        let r = try {
+            let a = logins.Box { dir: t.path(), name: "a" }
+            let c = a.config()
+            c.env.insert("CLAUDE_CONFIG_DIR", "/an/isolated/session")
+            c.env.insert("ANTHROPIC_API_KEY", "sk-x")
+            let d = a.store()?
+            provide { home.Home.Of(move c), db.Db.Live(move d), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } { signs_in()? }
+        }
+        std.r#test.TempDir.close(move t)?
+        if r is .Err(e) { fail e }
+    }
+}

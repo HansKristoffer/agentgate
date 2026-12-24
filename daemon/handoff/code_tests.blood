@@ -1,0 +1,232 @@
+namespace handoff.code
+
+fn sh(cwd: str, args: Vec<str>) -> str needs { ag.All } fails { kit.Error } { handoff.testing.sh(cwd, args)? }
+fn write(path: str, text: str) needs { ag.All } fails { kit.Error } { files.write(path, text)? }
+fn read(path: str) -> str needs { ag.All } { files.text(path) ?? "(missing)" }
+/// The whole step on the destination.
+fn arrive(cwd: str, branch: str, head: str, snap: Snapshot) -> Moved needs { ag.All } fails { kit.Error } {
+    let m = move_to_source(cwd, .Some(branch.clone()), head, snap)?
+    if m is .Took { restore: .Some(top), .. } { restore(top, snap.sha)? }
+    m
+}
+
+fn travels(root: str) needs { ag.All } fails { kit.Error } {
+    handoff.testing.repos(root, ["a", "b"])?
+    let (a, b, wt_a, wt_b) = ("$root/a", "$root/b", "$root/wt-a", "$root/wt-b")
+    let _ = sh(a, ["worktree", "add", wt_a.clone(), "-b", "feature", "main"])?
+    write("$wt_a/feature.txt", "committed\n")?
+    let _ = sh(wt_a, ["add", "-A"])?
+    let _ = sh(wt_a, ["commit", "-m", "unpushed"])?
+    write("$wt_a/README.md", "edited\n")?
+    write("$wt_a/new.txt", "untracked\n")?
+    std.sys.Fs.remove("$wt_a/old.txt") ?? ()
+    let before = sh(wt_a, ["status", "--porcelain"])?
+    let head = sh(wt_a, ["rev-parse", "HEAD"])?
+
+    let snap = snapshot(wt_a, "h1", head)?
+    assert snap.uncommitted
+    assert create_bundle(wt_a, "h1", snap.sha, "$root/out.bundle")?
+    assert sh(wt_a, ["status", "--porcelain"])? == before
+    assert sh(wt_a, ["for-each-ref", "refs/agentgate"])? == ""
+
+    // B builds its worktree from the base before the bundle arrives, then moves onto the source's code.
+    add_worktree(b, wt_b, .Some("feature"), sh(a, ["rev-parse", "main"])?)?
+    assert fetch_bundle(b, "$root/out.bundle", "h1")?
+    assert arrive(wt_b, "feature", head, snap)? == .Took { restore: .Some(wt_b.clone()) }
+    assert read("$wt_b/feature.txt") == "committed\n" && read("$wt_b/README.md") == "edited\n" && read("$wt_b/new.txt") == "untracked\n"
+    assert !files.exists("$wt_b/old.txt") && sh(wt_b, ["rev-parse", "HEAD"])? == head
+    assert worktrees(b)? == [Tree { path: b.clone(), branch: .Some("main") }, Tree { path: wt_b.clone(), branch: .Some("feature") }]
+
+    // A stashes only while its worktree is exactly what was sent.
+    write("$wt_a/late.txt", "written after sending\n")?
+    assert !stash_if_unchanged(wt_a, snap, "agentgate: handed to b")?
+    std.sys.Fs.remove("$wt_a/late.txt") ?? ()
+    assert stash_if_unchanged(wt_a, snap, "agentgate: handed to b")?
+    assert sh(wt_a, ["status", "--porcelain"])? == ""
+
+    // Round trip: B commits; A, clean and behind, takes B's code.
+    let _ = sh(wt_b, ["add", "-A"])?
+    let _ = sh(wt_b, ["commit", "-m", "on b"])?
+    write("$wt_b/b.txt", "dirty on b\n")?
+    let back = sh(wt_b, ["rev-parse", "HEAD"])?
+    let snap_b = snapshot(wt_b, "h2", back)?
+    assert create_bundle(wt_b, "h2", snap_b.sha, "$root/back.bundle")? && fetch_bundle(a, "$root/back.bundle", "h2")?
+    assert arrive(wt_a, "feature", back, snap_b)? is .Took { .. }
+    assert read("$wt_a/b.txt") == "dirty on b\n" && read("$wt_a/new.txt") == "untracked\n"
+    drop_stash(wt_a, "agentgate: handed to b")?
+    assert sh(wt_a, ["stash", "list"])? == ""
+}
+
+fn ignored(root: str) needs { ag.All } fails { kit.Error } {
+    handoff.testing.repos(root, ["a", "b"])?
+    let (a, b) = ("$root/a", "$root/b")
+    write("$a/.plans/plan.md", "v1\n")?
+    write("$a/.env", "from a\n")?
+    write("$a/node_modules/dep.js", "a's dependency\n")?
+    write("$a/.agentgate/state.db", "dev db\n")?
+    write("$a/.git/info/exclude", ".agentgate/\ncoverage/\n")?
+    write("$b/.env", "b's own\n")?
+    write("$b/node_modules/own.js", "b's dependency\n")?
+    let head = sh(a, ["rev-parse", "HEAD"])?
+
+    let snap = snapshot(a, "h1", head)?
+    assert snap.uncommitted && create_bundle(a, "h1", snap.sha, "$root/a.bundle")? && fetch_bundle(b, "$root/a.bundle", "h1")?
+    assert arrive(b, "main", head, snap)? is .Took { replaced, .. } && replaced == [".env"]
+    assert read("$b/.plans/plan.md") == "v1\n" && read("$b/.env") == "from a\n"
+    assert !files.exists("$b/node_modules/dep.js") && !files.exists("$b/.agentgate/state.db") && files.exists("$b/node_modules/own.js")
+    assert sh(b, ["show", "stash@{0}^3:.env"])? == "b's own" && sh(b, ["status", "--porcelain"])? == ""
+
+    // Ignored files are not stashed on the source, so writing one after sending does not keep the rest from it.
+    write("$a/.plans/later.md", "written after sending\n")?
+    assert stash_if_unchanged(a, snap, "agentgate: handed to b")? && read("$a/.plans/plan.md") == "v1\n"
+
+    // Round trip: B's edited plan replaces A's copy without a stash, since A sent that copy itself.
+    write("$b/.plans/plan.md", "v2\n")?
+    let snap_b = snapshot(b, "h2", head)?
+    assert create_bundle(b, "h2", snap_b.sha, "$root/b.bundle")? && fetch_bundle(a, "$root/b.bundle", "h2")?
+    assert arrive(a, "main", head, snap_b)? is .Took { replaced, .. } && replaced.is_empty() && read("$a/.plans/plan.md") == "v2\n"
+    assert sh(a, ["stash", "list"])? == ""
+}
+
+/// Git lists a name that starts with a space first, where trimming its answer would change the name.
+fn spaced(root: str) needs { ag.All } fails { kit.Error } {
+    handoff.testing.repos(root, ["a", "b"])?
+    let (a, b) = ("$root/a", "$root/b")
+    for at in [a.clone(), b.clone()] { write("$at/.git/info/exclude", " notes\n*.tmp\n")? }
+    // Not UTF-8, so Git cannot be asked for it by name. It stays, and nothing else stays because of it.
+    let odd = std.bytes.Bytes.new()
+    odd.push_str("$a/caf")
+    odd.push_byte(0xe9)
+    odd.push_str(".tmp")
+    std.sys.Fs.close_quiet(std.sys.Fs.open_mode_os(std.path.OsPath.from_bytes(odd.view_of()), .CreateNew, 0o600) catch { e => fail kit.io(e) })
+    write("$a/ notes", "from a\n")?
+    write("$a/.env", "from a\n")?
+    write("$b/ notes", "b's own\n")?
+    let head = sh(a, ["rev-parse", "HEAD"])?
+    let snap = snapshot(a, "h1", head)?
+    assert snap.uncommitted && create_bundle(a, "h1", snap.sha, "$root/a.bundle")? && fetch_bundle(b, "$root/a.bundle", "h1")?
+    assert arrive(b, "main", head, snap)? is .Took { replaced, .. } && replaced == [" notes"]
+    assert read("$b/ notes") == "from a\n" && read("$b/.env") == "from a\n"
+    assert sh(b, ["show", "stash@{0}^3: notes"])? == "b's own"
+}
+
+fn keeps(root: str) needs { ag.All } fails { kit.Error } {
+    handoff.testing.repos(root, ["a", "b", "c"])?
+    let (a, b, c) = ("$root/a", "$root/b", "$root/c")
+    write("$c/.env", "machine c\n")?
+    let clean = sh(c, ["rev-parse", "HEAD"])?
+    // What the file store carries stays out of the snapshot.
+    assert snapshot(c, "h", clean, [".env"])? == Snapshot { sha: clean.clone(), uncommitted: false, plain_tree: .None }
+
+    write("$a/a.txt", "a\n")?
+    let _ = sh(a, ["add", "-A"])?
+    let _ = sh(a, ["commit", "-m", "a"])?
+    let head = sh(a, ["rev-parse", "HEAD"])?
+    assert create_bundle(a, "x", head, "$root/a.bundle")? && fetch_bundle(b, "$root/a.bundle", "x")?
+    write("$b/README.md", "local edit\n")?
+    let plain = Snapshot { sha: head.clone(), uncommitted: false, plain_tree: .None }
+    assert move_to_source(b, .Some("main"), head, plain)? == .Kept("it has uncommitted changes")
+    let _ = sh(b, ["commit", "-am", "b's own work"])?
+    assert move_to_source(b, .Some("other"), head, plain)? == .Kept("it is on main, not other")
+    let own = sh(b, ["rev-parse", "HEAD"])?
+    assert move_to_source(b, .Some("main"), head, plain)? == .Kept("it has commits the source does not")
+    assert read("$b/README.md") == "local edit\n"
+    // Still at the commit it handed away before the other machine rebased or amended it, the branch moves cleanly.
+    assert move_to_source(b, .Some("main"), head, plain, false, .Some(own))? == .Took {}
+    assert sh(b, ["rev-parse", "HEAD"])? == head
+    assert !create_bundle(b, "y", sh(b, ["rev-parse", "origin/main"])?, "$root/none.bundle")?
+    assert (try git(b, ["rev-parse", "nowhere^{commit}"])) is .Err(.User(m)) && m.starts_with("git rev-parse failed: ")
+}
+
+fn folder(root: str) needs { ag.All } fails { kit.Error } {
+    handoff.testing.repos(root, ["a", "b"])?
+    let (a, b) = ("$root/a", "$root/b")
+    write("$a/packages/app/page.ts", "page\n")?
+    write("$a/packages/shared/util.ts", "util\n")?
+    write("$a/packages/app/.env", "from a\n")?
+    write("$b/packages/app/.env", "b's own\n")?
+    let head = sh(a, ["rev-parse", "HEAD"])?
+    let (app_a, app_b) = ("$a/packages/app", "$b/packages/app")
+    let snap = snapshot(app_a, "h1", head)?
+    assert create_bundle(app_a, "h1", snap.sha, "$root/a.bundle")? && fetch_bundle(app_b, "$root/a.bundle", "h1")?
+    assert arrive(app_b, "main", head, snap)? is .Took { replaced, .. } && replaced == ["packages/app/.env"]
+    assert read("$app_b/page.ts") == "page\n" && read("$b/packages/shared/util.ts") == "util\n" && read("$app_b/.env") == "from a\n"
+    assert sh(b, ["show", "stash@{0}^3:packages/app/.env"])? == "b's own"
+    assert stash_if_unchanged(app_a, snap, "sent")? && sh(a, ["status", "--porcelain"])? == ""
+}
+
+/// A stop ends a clone that waits on a dead remote, and leaves other Git alone.
+fn stops(root: str) needs { ag.All } fails { kit.Error } {
+    handoff.testing.repos(root, ["a"])?
+    let t = std.time.Timer.start()
+    work.Queue.stop()
+    assert (try git(root, ["-c", "alias.hang=!sleep 20", "hang"], Git { stops: true })) == .Err(kit.Error.Cancelled)
+    assert t.elapsed_ms() < 5000
+    assert git("$root/a", ["rev-parse", "--abbrev-ref", "HEAD"])? == "main"
+}
+
+test "a token in the origin URL stays on the source; an SSH user travels" {
+    assert without_credentials("https://user:tok@host/x.git") == "https://host/x.git"
+    assert without_credentials("https://tok@Host/x.git") == "https://host/x.git"
+    assert without_credentials("ssh://git@host/x.git") == "ssh://git@host/x.git" && without_credentials("git@host:x.git") == "git@host:x.git"
+}
+test "code travels as a bundle, and the source stays untouched until it stashes" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
+        let dir = handoff.testing.folder()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { home.Home.Of(handoff.testing.config(dir)), db.Db.Live(db.open(":memory:")?), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh } {
+            handoff.testing.begin("a")?
+            handoff.testing.check(try travels(dir))
+        }
+    }
+}
+test "ignored files travel except rebuilt folders; the destination's own versions go to a stash, a stale copy does not" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
+        let dir = handoff.testing.folder()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { home.Home.Of(handoff.testing.config(dir)), db.Db.Live(db.open(":memory:")?), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh } {
+            handoff.testing.begin("a")?
+            handoff.testing.check(try ignored(dir))
+        }
+    }
+}
+test "a file whose name starts with a space travels, and the destination's own goes to a stash" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
+        let dir = handoff.testing.folder()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { home.Home.Of(handoff.testing.config(dir)), db.Db.Live(db.open(":memory:")?), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh } {
+            handoff.testing.begin("a")?
+            handoff.testing.check(try spaced(dir))
+        }
+    }
+}
+test "a destination with its own changes or commits keeps its code" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
+        let dir = handoff.testing.folder()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { home.Home.Of(handoff.testing.config(dir)), db.Db.Live(db.open(":memory:")?), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh } {
+            handoff.testing.begin("a")?
+            handoff.testing.check(try keeps(dir))
+        }
+    }
+}
+test "a project in a folder of its repository moves the whole checkout" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
+        let dir = handoff.testing.folder()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { home.Home.Of(handoff.testing.config(dir)), db.Db.Live(db.open(":memory:")?), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh } {
+            handoff.testing.begin("a")?
+            handoff.testing.check(try folder(dir))
+        }
+    }
+}
+test "a stop ends a clone and nothing else" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
+        let dir = handoff.testing.folder()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { home.Home.Of(handoff.testing.config(dir)), db.Db.Live(db.open(":memory:")?), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh } {
+            handoff.testing.begin("a")?
+            handoff.testing.check(try stops(dir))
+        }
+    }
+}

@@ -1,0 +1,61 @@
+/// What records say together: which machines keep a field, and what a project has through its groups.
+namespace store
+
+/// The nodes whose daemon does not advertise `protocol` yet: the gate before writing a field or kind they would drop.
+pub fn nodes_below(protocol: u64) -> Vec<str> needs { db.Db } fails { kit.Error } {
+    [n.id.clone() for n in list<protocol.Node>()? if (n.protocol ?? 0) < protocol]
+}
+pub fn require_protocol(protocol: u64, what: str) needs { db.Db } fails { kit.Error } {
+    let old = nodes_below(protocol)?
+    if !old.is_empty() { fail kit.user("Update agentgate on ${std.text.join(old, ", ")} first: older versions $what") }
+}
+
+/// SQLite `collate nocase` compares ASCII letters case-insensitively.
+priv fn ascii_eq_nocase(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        let ca = if ba >= 65u8 && ba <= 90u8 { ba + 32u8 } else { ba }
+        let cb = if bb >= 65u8 && bb <= 90u8 { bb + 32u8 } else { bb }
+        if ca != cb { return false }
+    }
+    true
+}
+
+/// GitHub names are case-insensitive: a clone of `geysier/Gey-Mono` is the stored `Geysier/gey-mono`.
+pub fn canonical_project(project: str) -> str needs { db.Db } fails { kit.Error } {
+    if project == "*" || has(.Project, project)? { return project.clone() }
+    for row in db.Db.rec_list("project")? { if ascii_eq_nocase(row.id, project) { return row.id.clone() } }
+    project.clone()
+}
+pub fn is_project_deleted(project: str) -> bool needs { db.Db } fails { kit.Error } {
+    for row in db.Db.rec_all_kind("project")? { if row.deleted == 1 && ascii_eq_nocase(row.id, project) { return true } }
+    false
+}
+/// The groups a repository is a member of, by id.
+pub fn groups_of(project: str) -> Vec<protocol.Project> needs { db.Db } fails { kit.Error } {
+    let out: Vec<protocol.Project> = []
+    if !protocol.is_repository(project) { return out }
+    let key = std.text.lower(project)
+    for row in db.Db.rec_list("project")? {
+        if !row.id.starts_with("group:") { continue }
+        let .Some(g) = parse<protocol.Project>(row.id, row.data) else { continue }
+        if g.members is .Some(ms) { if ms.any({ m => std.text.lower(m) == key }) { out.push(g) } }
+    }
+    // A group can sync before a member's record. Only an explicit deletion takes its assignments away.
+    if !out.is_empty() && !has(.Project, project)? && is_project_deleted(project)? { return [] }
+    out
+}
+/// Tool prefixes to servers. Direct mappings win; among groups the first by id, whatever order they synced in.
+pub fn servers_of(project: Option<protocol.Project>, groups: Vec<protocol.Project>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for i in 0..groups.len() { groups[groups.len() - 1 - i].mcp.for_each { k, v => out.insert(k.clone(), v.clone()) } }
+    if project is .Some(p) { p.mcp.for_each { k, v => out.insert(k.clone(), v.clone()) } }
+    out
+}
+pub fn skills_of(project: Option<protocol.Project>, groups: Vec<protocol.Project>) -> Vec<str> {
+    let out: Vec<str> = if project is .Some(p) { p.skills.clone() } else { [] }
+    for g in groups { out.append_cloned(g.skills) }
+    protocol.unique(out)
+}

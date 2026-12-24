@@ -1,0 +1,136 @@
+/// A virtual project's public endpoint, under its row in Projects: what to paste into Grok, which machine answers, and its
+/// controls. The secret is only ever read over a local connection, and is dropped when the page is left.
+namespace view.endpoint
+
+@derive(std.Json)
+struct Secret { url: str, secret: str }
+pub struct State { secrets: Map<str, Secret> = Map.new() }
+/// How many secrets are held.
+pub fn State.count(s: State) -> u64 { s.secrets.len() }
+pub enum Msg { Serve(str), Refused(str) }
+
+const READ: str = "endpoint:"
+const SHOWN: str = "endpoint.shown:"
+const SERVED_BY: str = "endpoint.by:"
+
+fn send(move msg: Msg) -> app.Msg { .Projects(.Endpoint(msg)) }
+
+pub fn reads(m: app.Model) -> Vec<feed.Read> {
+    let d = m.status.clone() ?? return []
+    if !m.is_local() { return [] }
+    // A secret made anew elsewhere keeps the URL, but every project change moves the status.
+    [feed.Read { key: "$READ${p.id}", job: .Get("/projects/remote?id=${words.encoded(p.id)}"), topics: [.Status] } for p in d.projects if assign.is_virtual(p.id) && p.remote is .Some(r) && r.enabled]
+}
+pub fn arrived(mut m: app.Model, key: str, text: str) -> bool {
+    let id = key.strip_prefix(READ) ?? return true
+    m.projects.endpoint.secrets.insert(id, std.json.decode<Secret>(text) ?? return false)
+    true
+}
+/// Drops the secrets, wherever they are.
+pub fn forget(mut m: app.Model) {
+    m.projects.endpoint.secrets = Map.new()
+    m.feed.drop(READ)
+    m.form.retain({ k, _ => !k.starts_with(SHOWN) })
+}
+pub fn status(mut m: app.Model) {
+    let d = m.status.clone() ?? return
+    let gone: Vec<str> = m.projects.endpoint.secrets.keys()
+    for p in d.projects {
+        let r = p.remote.clone() ?? continue
+        if !m.is_pending(moves(p.id)) { m.set("$SERVED_BY${p.id}", r.served_by) }
+        if r.enabled { gone.retain({ id => id != p.id }) }
+    }
+    for id in gone { let _ = m.projects.endpoint.secrets.remove(id); m.feed.drop("$READ$id") }
+}
+pub fn typed(mut m: app.Model, key: str) { if (try key.strip_prefix(SERVED_BY)) is .Ok(id) { update(mut m, .Serve(id)) } }
+fn moves(id: str) -> str { "endpoint.by:$id" }
+
+pub fn update(mut m: app.Model, move msg: Msg) {
+    match msg {
+        .Serve(id) => {
+            let to = m.val("$SERVED_BY$id")
+            let same = m.status is .Some(d) && d.projects.any({ p => p.id == id && p.remote is .Some(r) && r.served_by == to })
+            if !same { m.act(app.Act { job: work.op("remote enable", [work.s("id", id), work.s("servedBy", to)]), key: moves(id), say: "Serving machine changed", then: again(id), or: [send(.Refused(id.clone()))] }) }
+        }
+        .Refused(id) => {
+            if m.status is .Some(d) { for p in d.projects { if p.id == id && p.remote is .Some(r) { let by = r.served_by.clone(); m.form.insert("$SERVED_BY$id", by) } } }
+            let why = m.reply.clone()
+            m.wrong(why)
+        }
+    }
+}
+fn again(id: str) -> Vec<app.Msg> { [.Reload("$READ$id")] }
+fn change(id: str, op: str, say: str) -> app.Msg { .Act(app.Act { job: work.op(op, [work.s("id", id)]), say: say.clone(), then: again(id) }) }
+
+/// How the endpoint is doing, in the words after its state.
+pub fn note(m: app.Model, d: data.Status, r: data.Remote) -> str {
+    let up = r.connected == .Some(true)
+    let offline = d.nodes.any({ n => n.id == r.served_by && !n.online })
+    words.dotted([
+        if up { "" } else if offline { "${r.served_by} is offline" } else if r.served_by != d.node { "Served by ${r.served_by}" } else { "Connecting to the relay…" }
+        if r.updating { "Updating the secret at the relay" } else { "" }, r.error.clone() ?? "", if (r.last_call ?? 0) > 0 { "Last request ${m.zone.short(r.last_call ?? 0)}" } else { "" }
+    ])
+}
+
+pub fn rows(m: app.Model, d: data.Status, p: data.Project, mut v: ui.View<app.Msg>) {
+    let id = p.id.clone()
+    let local = m.is_local()
+    let on = p.remote is .Some(x) && x.enabled
+    if !on {
+        part.item(m, mut v, "$id:off") { mut v =>
+            part.grow(mut v, "about") { mut v => part.small(m, mut v, "text", if local { "Give this project a URL on the relay. Grok calls it with a secret, and one of your machines answers with these MCP servers and skills." } else { "Run this on that machine: the secret is only shown over a local connection." }) }
+            part.button(m, mut v, "on", if p.remote is .Some(_) { "Turn endpoint on" } else { "Create endpoint" }, part.Button { off: !local || m.is_busy() }, change(id, "remote enable", "Endpoint created"))
+        }
+        return
+    }
+    let r = p.remote.clone() ?? return
+    part.item(m, mut v, "$id:url") { mut v =>
+        part.grow(mut v, "about") { mut v =>
+            part.strong(m, mut v, "title", "Server URL")
+            part.text(mut v, "url", r.url, part.style(m.look.muted, 12.0, ui.FACE_MONO))
+        }
+        icon_copy(m, mut v, "Copy URL", r.url, "URL copied")
+    }
+    part.item(m, mut v, "$id:secret") { mut v =>
+        let shown = "$SHOWN$id"
+        let failed = m.feed.error("$READ$id")
+        let secret = m.projects.endpoint.secrets.get_view_str(id)
+        let text = if secret is .Some(s) { "Bearer ${if m.is_on(shown) { s.secret.clone() } else { std.text.repeat("•", 24) }}" } else if !local { "Run this on that machine to see the secret" } else if failed.is_empty() { "Loading…" } else { failed }
+        part.grow(mut v, "about") { mut v =>
+            part.strong(m, mut v, "title", "Authorization header")
+            part.text(mut v, "secret", text, part.style(m.look.muted, 12.0, ui.FACE_MONO))
+        }
+        if secret is .Some(s) {
+            part.icon_button(m, mut v, "eye", if m.is_on(shown) { "Hide secret" } else { "Show secret" }, if m.is_on(shown) { .EyeOff } else { .Eye }, part.Button { kind: .Ghost }, .Flip(shown.clone()))
+            icon_copy(m, mut v, "Copy Authorization value", "Bearer ${s.secret}", "Authorization value copied")
+        }
+    }
+    part.item(m, mut v, "$id:status") { mut v =>
+        part.grow(mut v, "about") { mut v =>
+            part.line(mut v, "name") { mut v =>
+                part.word(mut v, "title", "Status", part.style(m.look.ink, 13.0, ui.FACE_MEDIUM))
+                if r.connected == .Some(true) { part.badge(m, mut v, "up", "Connected", .Good) }
+            }
+            part.small(m, mut v, "note", note(m, d, r))
+            if !r.failed_aliases.is_empty() { part.wrong(m, mut v, "failed", "Not reachable on ${r.served_by}: ${words.joined(r.failed_aliases)}") }
+        }
+    }
+    part.item(m, mut v, "$id:by") { mut v =>
+        part.label(m, mut v, "Served by", "This machine answers requests. Its MCP servers must work there.")
+        let options: Vec<(str, str)> = [(n.id.clone(), "${n.id}${if n.always_on { " (always on)" } else { "" }}${if n.online { "" } else { " (offline)" }}") for n in d.nodes]
+        // One that left the group still has the endpoint until another is chosen.
+        if !d.nodes.any({ n => n.id == r.served_by }) { options.insert(0, (r.served_by.clone(), "${r.served_by} (removed)")) ?? () }
+        if m.is_pending(moves(id)) { part.spinner(mut v, "moving", 14.0, m.look.muted) }
+        if local { part.select(m, mut v, "$SERVED_BY$id", "Served by", options, .Fixed(240.0)) } else { part.word(mut v, "by", r.served_by, part.style(m.look.ink, 13.0)) }
+    }
+    part.item_stack(m, mut v, "$id:change") { mut v =>
+        v.row("buttons", ui.Box { gap: 8.0, align: .Center, justify: .End }) { mut v =>
+            part.button(m, mut v, "secret", "New secret", part.Button { off: !local }, .Ask(app.Question { text: "Create a new secret for $id? Clients using the current secret will stop working until updated.", ok: "New secret", then: [change(id, "remote secret", "New secret created; update it in your client")] }))
+            part.button(m, mut v, "url", "New URL", part.Button { off: !local }, .Ask(app.Question { text: "Create a new URL and secret for $id? Clients using the current URL will stop working until updated.", ok: "New URL", then: [change(id, "remote regenerate", "New URL and secret created; update both in your client")] }))
+            part.button(m, mut v, "off", "Turn off", part.Button { kind: .Ghost }, .Act(app.Act { job: work.op("remote disable", [work.s("id", id)]), say: "Endpoint turned off" }))
+        }
+        part.small(m, mut v, "note", "Requests, including the secret, are encrypted in transit but readable by the relay. Your logins stay on your machines. Anyone with the URL and secret can use these tools.")
+    }
+}
+/// Copies `text`, which `name` says, behind an icon alone.
+pub fn icon_copy(m: app.Model, mut v: ui.View<app.Msg>, name: str, text: str, done: str) { part.icon_button(m, mut v, "copy", name, .Copy, part.Button { kind: .Ghost }, .Copy { text: text.clone(), done: done.clone() }) }

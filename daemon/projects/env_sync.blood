@@ -1,0 +1,165 @@
+/// Keeps every file store in step with its project record.
+namespace checkout
+
+// One repository
+
+fn time_of(f: protocol.CheckoutFile) -> Option<i64> {
+    let t = std.time.parse_rfc3339(f.updated_at) catch { _ => return .None }
+    .Some(t.ns / 1_000_000)
+}
+fn bytes_of(f: protocol.CheckoutFile) -> Vec<u8> { std.enc.base64_decode_vec(f.data ?? "", .Standard) ?? [] }
+fn is_deleted(f: protocol.CheckoutFile) -> bool { f.deleted ?? false }
+fn digest_of(f: protocol.CheckoutFile) -> str { if is_deleted(f) { "" } else { digest(bytes_of(f)) } }
+
+/// Per file, the newer one. A file missing on one side is unknown there, not deleted: deletions are entries.
+fn merged_files(a: Vec<protocol.CheckoutFile>, b: Vec<protocol.CheckoutFile>) -> Vec<protocol.CheckoutFile> {
+    let out = a.clone()
+    for f in b {
+        let at = out.find_index({ x => x.path == f.path })
+        let .Some(i) = at else { out.push(f.clone()); continue }
+        let mine = time_of(out[i]) ?? continue
+        let theirs = time_of(f) ?? continue
+        if theirs > mine || (theirs == mine && digest_of(f).cmp(digest_of(out[i])) is .Greater) { out[i] = f.clone() }
+    }
+    by_path(out)
+}
+fn by_path(xs: Vec<protocol.CheckoutFile>) -> Vec<protocol.CheckoutFile> { let out = xs.clone(); out.sort_by { a, b => a.path.cmp(b.path) }; out }
+
+/// The relays before 0.40 take entries up to this size.
+const LEGACY_BLOB_BYTES: u64 = 1024 * 1024
+/// Whether a project record, where the files make it largest, still fits one relay entry of the size older relays take,
+/// so the files reach every machine.
+fn fits_relay(p: protocol.Project) -> bool needs { db.Db } fails { kit.Error } {
+    let r = store.Rec {
+        kind: "project", id: p.id.clone(), rev: 9_007_199_254_740_991, node: store.node_id()?, updated_at: 9_007_199_254_740_991,
+        deleted: 0, data: std.json.encode(p), seq: .None,
+    }
+    let nonce_and_tag: u64 = 28
+    "{\"protocol\":999,\"record\":${std.json.encode(r)}}".len() + nonce_and_tag <= LEGACY_BLOB_BYTES
+}
+
+const ERRORS: store.Slot<Map<str, str>> = store.Slot.at("checkoutFiles:errors")
+/// Why each project's env files are not syncing.
+pub fn errors() -> Map<str, str> needs { db.Db } fails { kit.Error } { ERRORS.get()? ?? Map.new() }
+fn report(project: str, message: Option<str>) needs { db.Db, store.Watcher, std.sys.Stdio } fails { kit.Error } {
+    let all = errors()?
+    if all.lookup(project) == message { return }
+    if message is .Some(m) {
+        all.insert(project.clone(), m.clone())
+        kit.log("checkout files: $project: $m")
+    } else { all.retain({ k, _ => k != project }) }
+    skills.keep(ERRORS, if all.is_empty() { .None } else { .Some(all) })?
+}
+
+/// What this node last made the store and the record agree on, without data: a file in it that left the store was
+/// deleted here.
+fn last_agreed(project: str) -> store.Slot<Vec<protocol.CheckoutFile>> { store.Slot.at("checkoutFiles:base:${std.text.lower(project)}") }
+
+/// Brings one repository's store and record together, and says whether the store changed. Fails `busy` to try again.
+/// The caller has the `Files` turn.
+fn reconcile(k: str) -> bool needs { kit.Machine, store.Writes, std.sys.Random, std.sys.Stdio } fails { kit.Error } {
+    let .Some(project) = project_for_key(k)? else { return false }
+    let dir = store_dir(k)
+    let have = read_store(dir)?
+    if have.state == .Unsupported {
+        report(project, .Some("the file store in $dir has a newer format; it is left alone until agentgate is updated"))?
+        return false
+    }
+    if have.state == .Pending { fail busy("the file store in $dir is being written") }
+    let record = store.get<protocol.Project>(project)?
+    let remote: Vec<protocol.CheckoutFile> = if record is .Some(p) { p.files ?? [] } else { [] }
+
+    // This store as entries, plus a deletion for each file that left it since the last pass. A missing store (a
+    // cleaned-up ~/.buncargo, a restore, another HOME) says nothing about its files, so it is refilled from the record
+    // instead: only removing a file from a store deletes it everywhere.
+    let local: Vec<protocol.CheckoutFile> = []
+    for (path, f) in have.files.entries() {
+        if f.data is .Some(data) { local.push(protocol.CheckoutFile { path: path.clone(), data: .Some(std.enc.base64_str(data, .Standard)), updated_at: f.updated_at.clone(), deleted: .None }) }
+    }
+    if have.state != .Missing {
+        // An unreadable note counts as none: nothing is taken as deleted here.
+        for b in last_agreed(project).get()? ?? [] {
+            if have.files.contains(b.path) { continue }
+            local.push(if is_deleted(b) { b.clone() } else { protocol.CheckoutFile { path: b.path.clone(), data: .None, updated_at: kit.iso(kit.now()), deleted: .Some(true) } })
+        }
+    }
+    let merged = merged_files(local, remote)
+    // Never written out as an empty file.
+    if merged.any({ f => !is_deleted(f) && f.data is .None }) { fail kit.Error.Unreadable }
+
+    let put: Vec<Put> = []
+    let remove: Vec<str> = []
+    let took: Vec<str> = []
+    for f in merged {
+        let mine = have.files.lookup(f.path)
+        // Kept for this machine only.
+        if mine is .Some(m) && !m.is_shared() { continue }
+        if is_deleted(f) {
+            if mine is .Some(_) { remove.push(f.path.clone()) }
+        } else if !(mine is .Some(m) && m.sha256 == digest_of(f)) {
+            put.push(Put { path: f.path.clone(), data: bytes_of(f), updated_at: f.updated_at.clone() })
+            took.push(f.path.clone())
+        }
+    }
+    let changed = !put.is_empty() || !remove.is_empty()
+    if changed {
+        write_store(dir, put, remove)?
+        for path in remove { took.push("$path (removed)") }
+        kit.log("checkout files: $project: this machine's store took ${std.text.join(took, ", ")} from the synced record")
+    }
+    let _ = last_agreed(project).put([protocol.CheckoutFile { data: .None, ..f.clone() } for f in merged])?
+
+    let error: Option<str> = .None
+    if !merged.is_empty() && merged != by_path(remote) {
+        db.tx({ =>
+            let next = store.get<protocol.Project>(project)? ?? protocol.Project.new(project)
+            // A sync brought other files meanwhile, which asks for another pass.
+            if (next.files ?? []) != remote { fail busy("$project's record changed") }
+            next.files = .Some(merged.clone())
+            if fits_relay(next)? { let _ = store.put(next)? } else {
+                error = .Some("the files are larger than one synced record can carry (about 700 KiB in all); they stay on this machine")
+            }
+        })?
+    }
+    report(project, error)?
+    changed
+}
+
+// All of them
+
+/// Keys of every store under the root that can sync.
+fn store_keys() -> Vec<str> needs { home.Home, std.sys.Fs } {
+    let at = root()
+    let out: Vec<str> = []
+    for owner in std.sys.Fs.list("$at/github.com") ?? [] {
+        if !(owner.kind is .Dir) { continue }
+        for repo in std.sys.Fs.list("$at/github.com/${owner.name}") ?? [] {
+            let k = "github.com/${owner.name}/${repo.name}"
+            if repo.kind is .Dir && is_key(k) && disk.leads("$at/$k/manifest.json") { out.push(k) }
+        }
+    }
+    out
+}
+
+/// Syncs every store. No configuration: a store appearing is enough.
+pub fn sync() needs { skills.All, work.Queue } fails { kit.Error } {
+    let keys = store_keys()
+    for p in store.list<protocol.Project>()? {
+        if !(p.files ?? []).is_empty() && key_for_project(p.id) is .Some(k) { keys.push(k) }
+    }
+    skills.Memory.begin(.Files)
+    defer skills.Memory.end(.Files)
+    for k in protocol.unique(keys) {
+        match (try reconcile(k)) {
+            .Ok(changed) => if changed { fill_created(k)? },
+            .Err(.Cancelled) => return,
+            // A busy store is tried again by the event that ends the write, or the next pass.
+            .Err(e) => if !is_busy(e) { kit.log("checkout files: $k: ${skills.why(e)}") },
+        }
+    }
+    fill_trees()?
+}
+
+/// A store or a project changed: sync now, and again shortly in case the change is still being written.
+pub fn soon() needs { work.Queue } { for ms in [100u64, 1000, 5000] { work.Queue.later(.SyncCheckouts(ms), ms) } }
+

@@ -1,0 +1,258 @@
+/// A relay group from this machine's side: creating, joining, rotating and leaving it, and what the user is shown.
+namespace relay
+
+/// Deletes the groups this node left, those that are due.
+priv fn run_cleanups(force: bool) needs { store.Writes, home.Home, work.Queue, http.Client, Turns } fails { kit.Error } {
+    // A group rejoined after its wipe was queued is in use again: drop the job instead of deleting it.
+    let live = [m.invite.clone() for t in [Target.Active, Target.Replacement] if t.get()? is .Some(m)]
+    let wanted = cleanups()?
+    wanted.retain({ j => !live.contains(j.invite) })
+    set_cleanups(wanted)?
+    for job in wanted {
+        if !force && job.next_at > kit.now() { continue }
+        let g = group(job.invite) catch { _ => continue }
+        if job.service_key is .Some(k) { g.service_key = .Some(k.clone()) }
+        let gone = match (try call(g, .Delete, "", "")) {
+            .Ok(_) => true
+            .Err(e) => { if ended() { fail e }; e.refused() == 404 }
+        }
+        db.tx({ =>
+            let list = cleanups()?
+            if gone { list.retain({ j => j.invite != job.invite }) }
+            for j in mut list {
+                if j.invite == job.invite {
+                    j.attempts += 1
+                    j.next_at = kit.now() + backoff(j.attempts, 120_000, 21_600_000)
+                }
+            }
+            set_cleanups(list)?
+        })?
+    }
+}
+
+/// Fills the replacement group, then switches to it in one transaction. Resumable after a crash. True once switched.
+priv fn rotation_step(force: bool) -> bool needs { Round } fails { kit.Error } {
+    let .Some(r) = ROTATION.get()? else { return false }
+    if !(Target.Replacement.get()? is .Some(m) && m.invite == r.invite) { Target.Replacement.put(Membership { invite: r.invite.clone() })? }
+    sync_target(.Replacement, Want { push: false, pull: false, force })?
+    let filled = Target.Replacement.get()? ?? fail moved()
+    if filled.phase != .Done { fail kit.user(filled.problem() ?? "The new relay group is not ready yet") }
+    db.tx({ =>
+        let old = Target.Active.get()?
+        Target.Active.put(filled)?
+        Target.Replacement.clear()?
+        tell_if(ROTATION.set(.None)?)
+        if old is .Some(m) {
+            queue_cleanup(m.invite)?
+            drop_group(group(m.invite)?.keys.group)?
+        }
+        forget_members()?
+    })?
+    true
+}
+
+/// A rotation that failed before the switch is undone, so nothing changed and a retry starts over. The new group may
+/// exist on the relay already, so it is queued for deletion.
+priv fn abandon_rotation() needs { home.Home, db.Db, store.Watcher } fails { kit.Error } {
+    let .Some(r) = ROTATION.get()? else { return }
+    db.tx({ =>
+        Target.Replacement.clear()?
+        tell_if(ROTATION.set(.None)?)
+        drop_group(group(r.invite)?.keys.group)?
+        queue_cleanup(r.invite)?
+    })?
+}
+
+/// `pair --relay`: creates a group on first use, or returns the invite there is.
+pub fn create_invite(url: Option<str>) -> str needs { Round } fails { kit.Error } {
+    exclusively(60_000, { =>
+        if invite()? is .Some(i) {
+            tell_if(ROTATED_AT.set(.None)?) // the new join command is being shown
+            i
+        } else {
+            let made = make_invite(url ?? default_url())?
+            let g = group(made)?
+            Target.Active.put(Membership { invite: made.clone() })?
+            if (try create(g)) is .Err(e) {
+                Target.Active.clear()?
+                fail e
+            }
+            seed(made, g) ?? ()
+            made
+        }
+    })?
+}
+/// The first full read and upload of a group just adopted. A failure is kept for status, and the daemon keeps trying.
+priv fn seed(invite: str, g: Group)
+    needs { store.Writes, work.Queue, http.Client, Turns, sync.Memory, std.sys.Random, std.sys.Stdio } fails { kit.Error }
+{
+    let _ = Turns.start(invite)
+    let _ = reconcile(.Active, g) catch { e => {
+        if !ended() { Target.Active.edit({ mut m => m.push_error = .Some(message(e)) })? }
+        fail e
+    } }
+}
+
+@derive(std.Json)
+priv struct Member { node: str }
+@derive(std.Json)
+priv struct Members { nodes: Vec<Member> }
+
+/// `join agr1.…`: refuses a name already in the group, then reads and uploads everything.
+pub fn join(text: str, force: bool) needs { Round } fails { kit.Error } {
+    let given = parse_invite(text)?
+    exclusively(60_000, { =>
+        let here = invite()?
+        if here != .Some(given.text.clone()) {
+            if here is .Some(_) { fail kit.user("This machine already uses a relay. Run `agentgate relay leave` first.") }
+            let g = group(given.text)?
+            let me = store.node_id()?
+            match (try call(g, .Get, "/nodes", "")) {
+                .Ok(body) => {
+                    let there: Members = read(body)?
+                    if !force && there.nodes.any({ n => n.node == me }) {
+                        fail kit.user("A machine named $me already uses this relay. Rename this machine (`agentgate init --name <other>`), or pass --force if it is this same machine rejoining.")
+                    }
+                }
+                .Err(e) => if e.refused() != 404 { fail e }
+            }
+            Target.Active.put(Membership { invite: given.text.clone() })?
+            seed(given.text, g)?
+        }
+    })?
+}
+
+/// Full read and upload now; also retries entries that were skipped.
+pub fn reconcile_now() needs { Round } fails { kit.Error } {
+    exclusively(60_000, { =>
+        let i = invite()? ?? fail no_relay()
+        Target.Active.edit({ mut m => m.phase = .Read; m.read_cursor = 0 })?
+        let _ = Turns.start(i)
+        let g = group(i)?
+        while !reconcile(.Active, g)? {}
+    })?
+}
+priv fn no_relay() -> kit.Error { kit.user("This machine does not use a relay") }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Rotated { pub command: str, pub cleanup_pending: bool }
+
+/// Fills a new group, switches, then deletes the old group as cleanup. A failure before the switch is undone, so the
+/// call either returns the new join command or changes nothing. A rotation interrupted by a crash is resumed by the
+/// next call or the daemon (which then flags it in the status, since nobody saw its command).
+pub fn rotate() -> Rotated needs { Round } fails { kit.Error } {
+    exclusively(60_000, { =>
+        if ROTATION.get()? is .None {
+            let made = make_invite(parse_invite(invite()? ?? fail no_relay())?.url)?
+            db.tx({ =>
+                Target.Replacement.put(Membership { invite: made.clone() })?
+                tell_if(ROTATION.put(Rotation { invite: made.clone(), started_at: kit.now() })?)
+            })?
+        }
+        if (try rotation_step(true)) is .Err(e) {
+            if !ended() { abandon_rotation()? }
+            fail e
+        }
+        tell_if(ROTATED_AT.set(.None)?)
+        run_cleanups(true)?
+        Rotated { command: "agentgate join ${invite()? ?? ""}", cleanup_pending: !cleanups()?.is_empty() }
+    })?
+}
+
+/// Stops using the relay here. `wipe` queues deletion of the group; a failure never re-enables sync. True when a
+/// deletion is still to come.
+pub fn leave(wipe: bool) -> bool needs { store.Writes, home.Home, work.Queue, http.Client, Turns } fails { kit.Error } {
+    exclusively(60_000, { =>
+        db.tx({ =>
+            for t in [Target.Active, Target.Replacement] {
+                let m = t.get()? ?? continue
+                t.clear()?
+                if wipe { queue_cleanup(m.invite)? }
+                drop_group(group(m.invite)?.keys.group)?
+            }
+            tell_if(ROTATION.set(.None)?)
+            tell_if(ROTATED_AT.set(.None)?)
+            forget_members()?
+        })?
+        if wipe { run_cleanups(true)? }
+        !cleanups()?.is_empty()
+    })?
+}
+/// Deletes the groups that are still to go now, or gives up on them. True when some are left.
+pub fn cleanup(abandon: bool) -> bool needs { store.Writes, home.Home, work.Queue, http.Client, Turns } fails { kit.Error } {
+    exclusively(60_000, { =>
+        if abandon { set_cleanups([])? } else { run_cleanups(true)? }
+        !cleanups()?.is_empty()
+    })?
+}
+
+// What others ask
+
+pub fn invite() -> Option<str> needs { db.Db } fails { kit.Error } { INVITE.get()? }
+/// The relay this node uses: its group's, else the configured default.
+pub fn url() -> str
+    needs { home.Home, db.Db } fails { kit.Error } { if invite()? is .Some(i) { parse_invite(i)?.url } else { default_url() } }
+/// A service key is for a self-hosted relay: it never goes to the hosted one, which an older endpoint may point at,
+/// unless that is the relay this node uses.
+pub fn service_key_for(at: str) -> Option<str> needs { home.Home, db.Db } fails { kit.Error } {
+    if trimmed(at) != DEFAULT_URL || trimmed(url()?) == DEFAULT_URL { service_key()? } else { .None }
+}
+
+/// The ways one node reaches another.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub enum Path { Tailnet, Relay }
+/// Those to `node`. Observed, not proof of membership.
+pub fn via(node: str) -> Vec<Path> needs { db.Db } fails { kit.Error } {
+    let out: Vec<Path> = []
+    if sync.peer(node)? is .Some(_) { out.push(.Tailnet) }
+    if HEARD.of(node).get()? is .Some(_) { out.push(.Relay) }
+    out
+}
+pub struct Seen { pub node: str, pub last_seen: i64 }
+/// The machines seen through the relay.
+pub fn nodes() -> Vec<Seen>
+    needs { db.Db } fails { kit.Error } { [Seen { node: node.clone(), last_seen } for (node, last_seen) in HEARD.all()?] }
+
+/// Never the invite, the service key or a raw relay response.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Status {
+    pub url: str
+    pub hosted: bool
+    @std.Json(omit_empty: true) pub generation: Option<str>
+    pub cursor: i64
+    pub pushed: i64
+    pub reconciling: bool
+    pub rotating: bool
+    /// When the daemon finished a rotation nobody saw the join command for; `pair --relay` shows it and clears this.
+    @std.Json(omit_empty: true) pub rotated_at: Option<i64>
+    pub cleanup_pending: bool
+    @std.Json(omit_empty: true) pub push_error: Option<str>
+    @std.Json(omit_empty: true) pub pull_error: Option<str>
+    @std.Json(omit_empty: true) pub skipped: Option<u64>
+}
+/// Why the records too large for the relay reach no machine, named for the first three.
+priv fn oversize_error(m: Membership) -> Option<str> {
+    let count = m.oversize.len()
+    if count == 0 { return .None }
+    let more = if count > 3 { " and ${count - 3} more" } else { "" }
+    let first = std.text.join(m.oversize.slice(0, std.num.min(count, 3)), ", ")
+    .Some("$first$more: larger than the relay's ${m.blob_limit() / MIB} MiB record limit, so it reaches no machine through the relay")
+}
+/// None when this machine uses no relay and has nothing left to delete on one.
+pub fn status() -> Option<Status> needs { home.Home, db.Db } fails { kit.Error } {
+    let used = Target.Active.get()?
+    let left = !cleanups()?.is_empty()
+    if used is .None && !left { return .None }
+    let m = used.clone() ?? Membership { invite: "" }
+    // A stored invite that no longer parses shows no URL.
+    let url = if (try parse_invite(m.invite)) is .Ok(i) { i.url.clone() } else { "" }
+    .Some(Status {
+        hosted: url == DEFAULT_URL, url, generation: m.generation.clone(), cursor: m.cursor, pushed: m.pushed,
+        reconciling: used.is_some() && m.phase != .Done, rotating: ROTATION.get()? is .Some(_), rotated_at: ROTATED_AT.get()?, cleanup_pending: left,
+        push_error: if m.push_error.is_some() { m.push_error.clone() } else { oversize_error(m) }, pull_error: m.pull_error.clone(),
+        skipped: if m.skipped is .Some(s) { .Some(s.count) } else { .None },
+    })
+}

@@ -1,0 +1,37 @@
+namespace local
+
+test "requests stay in the control API of an origin" {
+    assert endpoint("http://127.0.0.1:7878", "/projects/tools?id=owner%2Frepo")? == "http://127.0.0.1:7878/api/projects/tools?id=owner%2Frepo"
+    for path in ["//evil.test", "/../peer", "/%2e%2e/peer", "/status#fragment", "/status\\oops", "status"] { assert (try endpoint("http://127.0.0.1:7878", path)) is .Err(_) }
+    for url in ["file:///etc/passwd", "http://user:secret@host", "http://localhost/api", "http://localhost?token=x", "nonsense"] { assert (try endpoint(url, "/status")) is .Err(_) }
+}
+test "only this machine's own daemon is managed" {
+    let own = "http://127.0.0.1:7878"
+    assert is_own(data.Connection { url: own.clone(), token: .None }, own) && is_own(data.Connection { url: "http://localhost:7878", token: .None }, own)
+    for url in ["http://127.0.0.1:7879", "http://server.tailnet.ts.net:7878", "https://127.0.0.1:7878"] { assert !is_own(data.Connection { url: url.clone(), token: .None }, own) }
+}
+test "a private file is replaced whole, and only its owner can read it" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("app")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let file = dir.join("backup.json")?
+        private_write(file, "first")?
+        private_write(file, "second")?
+        assert read(file)? == "second" && std.sys.Fs.stat(file)?.mode & 0x1ff == 0x180
+    }
+}
+test "the connection of a dev app is kept apart, and a missing one is this machine's own" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("app")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let f = Facts { home: "/h", dir: "/h/a", config: dir.join("config")?, port: 1234, dev: true, exe: "/x", env: [] }
+        assert load_connection(f)?.url == "http://127.0.0.1:1234"
+        provide { Machine.Of(f.clone()) } { save_connection(data.Connection { url: "http://server:7878", token: .Some("secret") })? }
+        assert load_connection(f)?.token == .Some("secret") && std.sys.Fs.exists("${f.config}/connection.dev.json")?
+        let own = Facts { dev: false, ..f.clone() }
+        assert load_connection(own)?.url == "http://127.0.0.1:1234"
+    }
+}
+test "JSON is indented without touching what is inside text" {
+    assert pretty("{\"a\":[1,2],\"b\":{},\"c\":\"x,{y\\\"}:\"}") == "{\n  \"a\": [\n    1,\n    2\n  ],\n  \"b\": {},\n  \"c\": \"x,{y\\\"}:\"\n}"
+}

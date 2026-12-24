@@ -1,0 +1,171 @@
+/// The programs the logins belong to, and the browser sign-ins some of them run.
+namespace programs
+
+/// A finished program: whether it exited with 0 in time, and its stdout trimmed.
+pub struct Ran { pub ok: bool, pub out: str }
+
+/// A program on the PATH, else in one of `folders`.
+fn find(name: str, folders: Vec<str>) -> Option<str> needs { home.Home, std.sys.Fs } {
+    if proc.which(name) is .Some(p) { return .Some(p) }
+    for f in folders { let at = std.path.join(f, name); if files.exists(at) { return .Some(at) } }
+    .None
+}
+/// Where Homebrew and the usual installers put a program, which a service's PATH can lack.
+fn usual() -> Vec<str> needs { home.Home } {
+    ["/opt/homebrew/bin", "/usr/local/bin", home.under(".local/bin"), home.under("google-cloud-sdk/bin")]
+}
+/// Runs a found program to its end; none when it was not found.
+fn run(program: Option<str>, args: Vec<str>, o: proc.Options) -> Option<Ran> needs { kit.Machine } fails { kit.Error } {
+    let argv: Vec<str> = [program.clone() ?? return .None]
+    argv.append_cloned(args)
+    let r = proc.run(argv, o)?
+    .Some(Ran { ok: r.ok, out: r.out.trim() })
+}
+
+/// gh, on the PATH only.
+pub fn gh(args: Vec<str>, input: str = "") -> Option<Ran> needs { kit.Machine } fails { kit.Error } {
+    run(find("gh", []), args, proc.Options { timeout_ms: 30_000, input: input.clone(), env: [("GH_PROMPT_DISABLED", "1")] })?
+}
+/// OpenCode with a private server (`--standalone`), so agentgate never starts or needs its background service; a running
+/// one reads the same database and sees the change. Its installer puts it in ~/.opencode/bin.
+pub fn opencode(args: Vec<str>, input: str = "") -> Option<Ran> needs { kit.Machine } fails { kit.Error } {
+    let all = args.clone()
+    all.push("--standalone")
+    run(find("opencode", [home.under(".opencode/bin")]), all, proc.Options { timeout_ms: 60_000, input: input.clone() })?
+}
+pub fn infisical(args: Vec<str>) -> Option<Ran>
+    needs { kit.Machine } fails { kit.Error } { run(find("infisical", usual()), args, proc.Options { timeout_ms: 15_000 })? }
+/// The Vercel CLI, which refreshes its own login when it runs, so a daemon that stops lets it finish: it may hold the only
+/// copy of the new token.
+pub fn vercel(args: Vec<str>) -> Option<Ran> needs { kit.Machine } fails { kit.Error } {
+    match move kit.to_the_end({ => try run(find("vercel", usual()), args, proc.Options { timeout_ms: 60_000 }) }) { .Ok(ran) => ran, .Err(e) => fail e }
+}
+
+pub fn has_agy() -> bool needs { home.Home, std.sys.Fs } { find("agy", [home.under(".local/bin")]).is_some() }
+/// Google's installer for agy, which only downloads it, checks its SHA-512 and copies it to ~/.local/bin; it leaves
+/// shell profiles alone. The download is a few hundred MB.
+pub fn install_agy() -> bool needs { kit.Machine, http.Client } fails { kit.Error } {
+    let req = http.ClientRequest.get("https://antigravity.google/cli/install.sh").with_timeout(web.within(30_000))
+    let r = web.fetch_following(req) catch { e => if e == .Cancelled { fail e } else { return false } }
+    if !r.is_ok() || r.body.is_empty() { return false }
+    let bash = find("bash", ["/bin"]) ?? return false
+    proc.run([bash, "-s"], proc.Options { timeout_ms: 600_000, cwd: home.under(""), input: std.text.from_utf8_lossy(r.body) })?.ok
+}
+
+/// A macOS Keychain password, or none when there is none or `security` gives no answer in time.
+pub fn keychain(service: str, account: str, timeout_ms: u64) -> Option<str> needs { kit.Machine } {
+    let argv: Vec<str> = [find("security", ["/usr/bin"])?, "find-generic-password", "-s", service.clone()]
+    if !account.is_empty() { argv.push("-a"); argv.push(account.clone()) }
+    argv.push("-w")
+    let r = (try proc.run(argv, proc.Options { timeout_ms })).ok()?
+    if r.ok { .Some(r.out.trim()) } else { .None }
+}
+/// Saves a Keychain password the way go-keyring does: `security -i` reads it from stdin, out of the process list. The
+/// caller reads it back to see whether it took.
+pub fn set_keychain(service: str, account: str, password: str) needs { kit.Machine } fails { kit.Error } {
+    let security = find("security", ["/usr/bin"]) ?? return
+    let _ = proc.run([security, "-i"], proc.Options { timeout_ms: 5_000, input: "add-generic-password -U -s $service -a $account -w $password\n" })?
+}
+
+// Browser sign-ins
+
+/// Where the user is: at this terminal, or at the app, which opens the page the flight is told.
+@derive(Copy)
+pub enum Screen { Terminal, App { flight: u64 } }
+
+/// How a sign-in program ended. What it printed can hold an authorization URL or a code, so it is never shown whole.
+pub enum Ended {
+    SignedIn
+    /// It was stopped, as it printed no page to open in time.
+    NoPage
+    Failed { printed: str }
+}
+
+/// What to watch a sign-in program for.
+pub struct Watching {
+    /// Finds the page to open in its output, as the first group.
+    pub page: str
+    /// How long it may take to print the page; 0 for as long as it runs.
+    pub page_ms: u64 = 0
+    /// It may ask for a code, so its stdin stays open for what the flight is sent.
+    pub asks: bool = false
+    pub ms: u64
+}
+
+fn unrunnable(c: std.sys.Command) -> kit.Error { kit.Error.Io { path: c.program.clone(), why: "could not be run" } }
+
+/// Runs a sign-in program to its end. Flight `n` is told the page it prints, and what the flight is sent goes to the
+/// program's stdin. Cancelling the flight, the daemon stopping or a deadline ends the program and what it started.
+pub fn watch(command: std.sys.Command, n: u64, w: Watching) -> Ended
+    needs { work.Queue, logins.Memory, std.sys.Process, std.sys.Clock } fails { kit.Error }
+{
+    try {
+        let child = std.sys.spawn_io(command, std.sys.SpawnOptions.piped())?
+        if !w.asks { child.close_stdin() }
+        let started = std.sys.Clock.now()
+        let out = std.bytes.Bytes.new()
+        let err = std.bytes.Bytes.new()
+        let told = false
+        let sent = false
+        loop {
+            let ended = (try child.wait_within(100_000_000)) is .Ok(.Some(_))
+            let _ = try child.read_stdout_within(mut out, 0)
+            let _ = try child.read_stderr_within(mut err, 0)
+            // It may write its page to either. A line it has not finished does not match yet.
+            for text in [std.text.from_utf8_lossy(out), std.text.from_utf8_lossy(err)] {
+                if !told && logins.first(w.page, text) is .Some(url) { logins.Memory.tell(n, url); told = true }
+            }
+            if ended { break }
+            let f = logins.Memory.look(n)
+            if w.asks && !sent && f is .Some(a) && a.code is .Some(code) {
+                child.write_all("$code\n") ?? ()
+                child.close_stdin()
+                sent = true
+            }
+            let spent = (std.sys.Clock.now() - started) / 1_000_000
+            let no_page = !told && w.page_ms > 0 && spent >= w.page_ms
+            if (f is .Some(a) && a.cancelled) || work.Queue.is_stopping() || std.tasks.scope_cancelled() || no_page || spent >= w.ms {
+                std.sys.IoChild.abort(move child)
+                return if no_page { .NoPage } else { .Failed(std.text.from_utf8_lossy(err)) }
+            }
+        }
+        let done = std.sys.IoChild.close(move child)?
+        err.push_str(done.stderr)
+        if done.status is .Code(0) { .SignedIn } else { .Failed(std.text.from_utf8_lossy(err)) }
+    } catch { std.sys.IoError { .. } => fail unrunnable(command) }
+}
+/// Runs a program on this process's own terminal, for a sign-in that needs it and the user's Ctrl-C.
+fn on_terminal(command: std.sys.Command, ms: u64) -> bool needs { std.sys.Process, std.sys.Clock } fails { kit.Error } {
+    let o = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    try {
+        let child = std.sys.spawn_io(command, o)?
+        let until = std.sys.Clock.now() + ms * 1_000_000
+        loop {
+            if (try child.wait_within(500_000_000)) is .Ok(.Some(_)) { break }
+            if std.sys.Clock.now() >= until || std.tasks.scope_cancelled() { std.sys.IoChild.abort(move child); return false }
+        }
+        std.sys.IoChild.close_exit(move child)? is .Code(0)
+    } catch { std.sys.IoError { .. } => fail unrunnable(command) }
+}
+
+/// The CLIs' own browser logins give the browser 10 minutes.
+const BROWSER_MS: u64 = 660_000
+
+/// gcloud's or Infisical's browser login, which answers on this machine's loopback; none when `name` is not installed.
+pub fn browser_login(name: str, args: Vec<str>, page: str, screen: Screen) -> Option<Ended>
+    needs { kit.Machine, work.Queue, logins.Memory } fails { kit.Error }
+{
+    let argv: Vec<str> = [find(name, usual()) ?? return .None]
+    argv.append_cloned(args)
+    let c = proc.command(argv, proc.Options { timeout_ms: BROWSER_MS })
+    .Some(match screen {
+        .Terminal => if on_terminal(c, BROWSER_MS)? { .SignedIn } else { .Failed("") }
+        .App(n) => watch(c, n, Watching { page: page.clone(), ms: BROWSER_MS })?
+    })
+}
+
+namespace logins
+
+/// Which system the tools on this machine are laid out for. Its own service so a test on Linux can stand on a Mac.
+pub shareable service Machine { fn is_mac() -> bool }
+pub layer Machine.Here: Machine { fn is_mac() -> bool { std.os.target() is .MacOs } }

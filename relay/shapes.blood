@@ -1,0 +1,214 @@
+/// What callers may send. The longest text allowed counts characters, as the daemons' checks do. Sizes and budgets
+/// (`units`) count UTF-16 units, as the relay always has: groups store them.
+namespace core
+
+pub const MIB: u64 = 1_048_576
+/// Serialized JSON per request or response, base64 expansion included.
+pub const MESSAGE_BYTES: u64 = 8 * MIB
+pub const PUSH_ENTRIES: u64 = 500
+/// Decoded sealed blob: nonce, ciphertext and tag. Room for a 4 MiB store record once its JSON is escaped again.
+pub const BLOB_BYTES: u64 = 5 * MIB
+/// The blob limit of older relays and daemons.
+pub const LEGACY_BLOB_BYTES: u64 = MIB
+const MAX_SAFE: f64 = 9_007_199_254_740_991.0
+
+pub fn b64_length(bytes: u64) -> u64 { (bytes * 4 + 2) / 3 }
+
+/// Of UTF-8 bytes: every character but the four-byte ones is one unit.
+pub fn units(s: [u8]) -> u64 {
+    let n: u64 = 0
+    for b in s { n += if b >= 0xf0 { 2 } else if b & 0xc0 != 0x80 { 1 } else { 0 } }
+    n
+}
+priv fn chars(s: [u8]) -> u64 {
+    let n: u64 = 0
+    for b in s { if b & 0xc0 != 0x80 { n += 1 } }
+    n
+}
+priv fn is_b64url(b: u8) -> bool { b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_' || b == '-' }
+priv fn is_hex(b: u8) -> bool { b >= '0' && b <= '9' || b >= 'a' && b <= 'f' }
+priv fn all(s: [u8], ok: u8 -> bool) -> bool {
+    for b in s { if !ok(b) { return false } }
+    true
+}
+pub fn is_hex_id(s: [u8], len: u64) -> bool { s.len() == len && all(s, { b => is_hex(b) }) }
+/// A token, an entry's name or an endpoint's key: `len` characters of base64url.
+pub fn is_token(s: [u8], len: u64) -> bool { s.len() == len && all(s, { b => is_b64url(b) }) }
+/// A sealed blob, at least one nonce and one tag long.
+pub fn is_blob(s: [u8]) -> bool { s.len() >= b64_length(28) && s.len() <= b64_length(BLOB_BYTES) && all(s, { b => is_b64url(b) }) }
+/// No control characters, so that names are safe to print.
+pub fn is_node(s: [u8]) -> bool { !s.is_empty() && chars(s) <= 512 && all(s, { b => b >= 0x20 && b != 0x7f }) }
+pub fn is_uuid(s: [u8]) -> bool {
+    if s.len() != 36 { return false }
+    for i in 0..36 {
+        let b = s[i]
+        let ok = if i == 8 || i == 13 || i == 18 || i == 23 { b == '-' } else { is_hex(b) || b >= 'A' && b <= 'F' }
+        if !ok { return false }
+    }
+    true
+}
+
+/// What is before and after the first `at`: all of it and nothing when there is none.
+pub fn cut(s: str, at: str) -> (str, str) {
+    let i = s.find(at) ?? return (s.clone(), "")
+    (s[0..i].clone(), s[i + at.len()..].clone())
+}
+
+/// The secret in `Bearer <43 base64url characters>`.
+pub fn bearer(h: Option<str>) -> Option<str> {
+    let .Some(v) = h else { return .None }
+    if !v.starts_with("Bearer ") { return .None }
+    let token: view str = v[7..]
+    if is_token(token, 43) { .Some(token.to_owned()) } else { .None }
+}
+pub fn sha256_hex(s: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(s)) }
+/// Compares without telling by its time where they differ.
+pub fn is_same(a: str, b: str) -> bool { std.crypto.ct_eq(a, b) }
+
+/// Bytes as JavaScript's `TextDecoder` reads them: no byte order mark, and U+FFFD for what is not UTF-8. None when they
+/// already are text as they stand, which spares a copy of a large body.
+pub fn repaired(body: [u8]) -> Option<str> {
+    let marked = body.len() >= 3 && body[0] == 0xef && body[1] == 0xbb && body[2] == 0xbf
+    if !marked && body.is_valid_utf8() { return .None }
+    .Some(std.text.from_utf8_lossy(if marked { body[3..] } else { body }))
+}
+
+/// The repaired text, or the body when it needed none.
+pub fn either(fixed: Option<str>, body: [u8]) -> [u8] from { fixed, body } { if fixed is .Some(s) { s } else { body } }
+
+/// Valid JSON, but not what belongs there.
+@derive(Copy)
+pub struct Shape {}
+
+pub fn is_json(text: [u8]) -> bool {
+    let p = std.json.Pull.new(text)
+    (try p.skip_value()) is .Ok(_) && p.at_end()
+}
+priv fn whole(mut p: std.json.Pull) -> u64 fails { std.json.Bad, Shape } {
+    let n = p.read_f64()?
+    if n < 0.0 || n > MAX_SAFE || n.floor() != n { fail Shape {} }
+    n.to_u64()
+}
+/// The rest of a `z.literal(1)`.
+priv fn protocol(mut p: std.json.Pull) fails { std.json.Bad, Shape } { if p.read_f64()? != 1.0 { fail Shape {} } }
+priv fn ended(p: std.json.Pull) fails { Shape } { if !p.at_end() { fail Shape {} } }
+
+pub fn check_create(text: [u8]) fails { std.json.Bad, Shape } {
+    let p = std.json.Pull.new(text)
+    let given = false
+    p.enter_object()?
+    while p.next_field_key()? is .Some(k) {
+        if !std.json.key_eq(k, "protocol") { fail Shape {} }
+        protocol(mut p)?
+        given = true
+    }
+    if !given { fail Shape {} }
+    ended(p)?
+}
+
+/// One entry of a push. The blob stays where it is in the body.
+pub struct Entry { pub key: str, pub seq: i64, pub from: u64, pub to: u64 }
+pub struct Push { pub generation: str, pub node: str, pub entries: Vec<Entry> }
+
+pub fn parse_push(text: [u8]) -> Push fails { std.json.Bad, Shape } {
+    let p = std.json.Pull.new(text)
+    let (versioned, listed) = (false, false)
+    let out = Push { generation: "", node: "", entries: [] }
+    p.enter_object()?
+    while p.next_field_key()? is .Some(k) {
+        if std.json.key_eq(k, "protocol") { protocol(mut p)?; versioned = true }
+        else if std.json.key_eq(k, "generation") { out.generation = p.read_str()? }
+        else if std.json.key_eq(k, "node") { out.node = p.read_str()? }
+        else if std.json.key_eq(k, "entries") {
+            out.entries.clear()
+            listed = true
+            p.enter_array()?
+            while p.next_elem_kind()? is .Some(_) {
+                if out.entries.len() == PUSH_ENTRIES { fail Shape {} }
+                out.entries.push(parse_entry(text, mut p)?)
+            }
+        } else { fail Shape {} }
+    }
+    ended(p)?
+    if !versioned || !listed || out.entries.is_empty() || !is_hex_id(out.generation, 32) || !is_node(out.node) { fail Shape {} }
+    out
+}
+priv fn parse_entry(text: [u8], mut p: std.json.Pull) -> Entry fails { std.json.Bad, Shape } {
+    let out = Entry { key: "", seq: 0, from: 0, to: 0 }
+    p.enter_object()?
+    while p.next_field_key()? is .Some(k) {
+        if std.json.key_eq(k, "key") { out.key = p.read_str()? }
+        else if std.json.key_eq(k, "pusherSeq") { out.seq = whole(mut p)?.to_i64() }
+        else if std.json.key_eq(k, "blob") {
+            // Base64url needs no escapes, and nothing that writes JSON makes any in it.
+            let n = p.read_str_raw()?.len()
+            out.to = p.offset() - 1
+            out.from = out.to - n
+        } else { fail Shape {} }
+    }
+    if !is_token(out.key, 43) || out.seq < 1 || !is_blob(text[out.from..out.to]) { fail Shape {} }
+    out
+}
+
+/// `PUT /e/:key`: the serving node sets the hashes the relay checks.
+pub struct Update { pub secret_hash: str, pub enabled: bool }
+pub fn parse_update(text: [u8]) -> Update fails { std.json.Bad, Shape } {
+    let p = std.json.Pull.new(text)
+    let enabled: Option<bool> = .None
+    let hash = ""
+    p.enter_object()?
+    while p.next_field_key()? is .Some(k) {
+        if std.json.key_eq(k, "secretHash") { hash = p.read_str()? }
+        else if std.json.key_eq(k, "enabled") { enabled = .Some(p.read_bool()?) }
+        else { fail Shape {} }
+    }
+    ended(p)?
+    let .Some(on) = enabled else { fail Shape {} }
+    if !is_hex_id(hash, 64) { fail Shape {} }
+    Update { secret_hash: hash, enabled: on }
+}
+
+/// A node's answer to a forwarded call, `{t: "res", id, body}`; an endpoint's has more fields. The body went to `out`.
+pub struct Answer { pub id: str, pub status: u16 = 200, pub kind: Option<str>, pub retry: bool = false }
+/// `max` is the longest body, in characters.
+pub fn parse_answer(text: [u8], max: u64, endpoint: bool, mut out: std.bytes.Bytes) -> Answer fails { std.json.Bad, Shape } {
+    let p = std.json.Pull.new(text)
+    let a = Answer { id: "", kind: .None }
+    let (typed, bodied, stated, headed) = (false, false, false, false)
+    p.enter_object()?
+    while p.next_field_key()? is .Some(k) {
+        if std.json.key_eq(k, "t") { if p.read_str()? != "res" { fail Shape {} }; typed = true }
+        else if std.json.key_eq(k, "id") { a.id = p.read_str()? }
+        else if std.json.key_eq(k, "body") {
+            let scratch = std.bytes.Bytes.new()
+            out.clear()
+            out.push_bytes(p.read_str_bytes(mut scratch)?)
+            bodied = true
+        } else if !endpoint { fail Shape {} }
+        else if std.json.key_eq(k, "status") {
+            let n = whole(mut p)?
+            // 1xx is not an answer, and no response can be made of it.
+            if n < 200 || n > 599 { fail Shape {} }
+            a.status = n.to_u16()
+            stated = true
+        } else if std.json.key_eq(k, "headers") { a.kind = content_type(mut p)?; headed = true }
+        else if std.json.key_eq(k, "retry") { a.retry = p.read_bool()? }
+        else { fail Shape {} }
+    }
+    ended(p)?
+    if !typed || !bodied || endpoint && !(stated && headed) || chars(out) > max { fail Shape {} }
+    if !(if endpoint { !a.id.is_empty() && chars(a.id) <= 64 } else { is_uuid(a.id) }) { fail Shape {} }
+    a
+}
+/// The one header an answer's caller gets, when it can be sent.
+priv fn content_type(mut p: std.json.Pull) -> Option<str> fails { std.json.Bad, Shape } {
+    let out: Option<str> = .None
+    p.enter_object()?
+    while p.next_field_key()? is .Some(k) {
+        let name = std.json.key_str(k)?
+        let value = p.read_str()?
+        if chars(name) > 64 || chars(value) > 1024 { fail Shape {} }
+        if name == "content-type" { out = if !value.is_empty() && all(value, { b => b >= 0x20 && b < 0x7f }) { .Some(value) } else { .None } }
+    }
+    out
+}

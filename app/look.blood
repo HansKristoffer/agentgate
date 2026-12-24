@@ -1,0 +1,81 @@
+/// The app's colours and text styles, in light and dark: the macOS palette the React app took from taurio's theme.css.
+namespace look
+
+@derive(Copy)
+pub struct Look {
+    pub dark: bool
+    /// The window behind the card. On macOS the sidebar shows the desktop through it.
+    pub window: ui.Color
+    pub surface: ui.Color
+    /// Menus, dialogs and the shown side of a segmented control.
+    pub raised: ui.Color
+    /// Quiet fills: a second-rank button, a code word, a skeleton.
+    pub fill: ui.Color
+    pub fill_ink: ui.Color
+    pub segment: ui.Color
+    pub ink: ui.Color
+    pub muted: ui.Color
+    pub faint: ui.Color
+    pub border: ui.Color
+    pub field_border: ui.Color
+    pub accent: ui.Color
+    pub on_accent: ui.Color
+    pub success: ui.Color
+    pub warning: ui.Color
+    pub danger: ui.Color
+    pub scrim: ui.Color
+    pub side_ink: ui.Color
+    pub side_muted: ui.Color
+    pub side_row: ui.Color
+    pub side_hover: ui.Color
+    pub side_chip: ui.Color
+    pub side_line: ui.Color
+    /// Chart series in rank order; the seventh is everything past the sixth.
+    pub series: [ui.Color; 7]
+    /// The token calendar's levels, none to most.
+    pub levels: [ui.Color; 5]
+}
+
+fn hex(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+
+pub fn light() -> Look {
+    Look {
+        dark: false, window: hex(0xf2f2f7), surface: hex(0xffffff), raised: hex(0xffffff), fill: hex(0xf1f1f3), fill_ink: hex(0x3a3a3f),
+        segment: hex(0xffffff), ink: hex(0x1d1d1f), muted: hex(0x6e6e73), faint: hex(0xa1a1a6), border: hex(0xececef), field_border: hex(0xe3e3e7),
+        accent: hex(0x2f6fed), on_accent: hex(0xffffff), success: hex(0x30a46c), warning: hex(0xf5a524), danger: hex(0xe5484d),
+        // `ui` blends in linear light, so these alphas are not the CSS ones: they look the same.
+        scrim: ui.Color.from_rgb(0, 0.36),
+        side_ink: hex(0x1d1d1f), side_muted: hex(0x5f5f66), side_row: ui.Color.from_rgb(0xffffff, 0.75), side_hover: ui.Color.from_rgb(0xffffff, 0.4),
+        side_chip: ui.Color.from_rgb(0, 0.12), side_line: ui.Color.from_rgb(0, 0.14),
+        series: [hex(0x2a78d6), hex(0xeb6834), hex(0x1baf7a), hex(0xeda100), hex(0xe87ba4), hex(0x008300), hex(0xa3a29c)],
+        levels: [hex(0xf1f1f3), hex(0x9be9a8), hex(0x40c463), hex(0x30a14e), hex(0x216e39)],
+    }
+}
+
+pub fn dark() -> Look {
+    Look {
+        dark: true, window: hex(0x000000), surface: hex(0x1c1c1e), raised: hex(0x2c2c2e), fill: hex(0x2c2c2e), fill_ink: hex(0xe5e5ea),
+        segment: hex(0x58585c), ink: hex(0xf5f5f7), muted: hex(0x98989d), faint: hex(0x636366), border: hex(0x38383a), field_border: hex(0x3a3a3c),
+        accent: hex(0x0a84ff), on_accent: hex(0xffffff), success: hex(0x30d158), warning: hex(0xffb340), danger: hex(0xff453a),
+        scrim: ui.Color.from_rgb(0, 0.55),
+        side_ink: hex(0xf5f5f7), side_muted: hex(0x98989f), side_row: ui.Color.from_rgb(0xffffff, 0.035), side_hover: ui.Color.from_rgb(0xffffff, 0.015),
+        side_chip: ui.Color.from_rgb(0xffffff, 0.022), side_line: ui.Color.from_rgb(0xffffff, 0.018),
+        series: [hex(0x3987e5), hex(0xd95926), hex(0x199e70), hex(0xc98500), hex(0xd55181), hex(0x008300), hex(0x6f6e69)],
+        levels: [hex(0x2c2c2e), hex(0x0e4429), hex(0x006d32), hex(0x26a641), hex(0x39d353)],
+    }
+}
+
+/// `tone` as a quiet background on `on`, such as a badge's or a callout's.
+pub fn soft(on: ui.Color, tone: ui.Color, share: f32) -> ui.Color { ui.Color.mix_srgb(on, tone, share) }
+
+/// What hovering and pressing do to a fill: a step toward the ink.
+pub fn stepped(fill: ui.Color, ink: ui.Color, step: f32) -> ui.Color { ui.Color.over_srgb(fill, ink, step) }
+
+/// Text in one of the app's sizes. Weight is a `ui.FACE_*`.
+pub fn font(size: f32, face: u8 = 0) -> ui.Font { ui.Font.sized(size, face) }
+
+@derive(Copy, Eq, Show)
+pub enum Tone { Plain, Good, Warn, Bad, Accent }
+pub fn Look.tone(t: Look, tone: Tone) -> ui.Color {
+    match tone { .Plain => t.muted, .Good => t.success, .Warn => t.warning, .Bad => t.danger, .Accent => t.accent }
+}

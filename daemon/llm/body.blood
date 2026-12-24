@@ -1,0 +1,86 @@
+/// What a model request says about itself. Long contexts are megabytes, so the few fields the proxy reads are found in
+/// one pass over the text, and a changed one is replaced where it stands: every other byte goes on as the client sent it.
+namespace body
+
+/// A string in the body, and where its JSON text is.
+@derive(Eq)
+pub struct Found { pub text: str, pub at: u64, pub len: u64 }
+
+@derive(Eq)
+pub struct Peek {
+    pub model: Option<Found>
+    /// Claude: `metadata.user_id`.
+    pub user_id: Option<Found>
+    /// Codex: `previous_response_id`.
+    pub previous: Option<Found>
+    /// Cursor: `conversationId`, `modelName`, `modelDetails.modelId` and `requestedModel.modelId`.
+    pub conversation: Option<Found>
+    pub model_name: Option<Found>
+    pub details_model: Option<Found>
+    pub requested_model: Option<Found>
+    /// `stream` is true.
+    pub streams: bool
+}
+
+/// None when the body is not a JSON object.
+pub fn peek(body: [u8]) -> Option<Peek> { (try read(body)).ok() }
+
+priv fn read(body: [u8]) -> Peek fails { std.json.Bad, std.NotFound } {
+    let out = Peek {
+        model: .None, user_id: .None, previous: .None, conversation: .None, model_name: .None, details_model: .None,
+        requested_model: .None, streams: false,
+    }
+    let p = std.json.Pull.new(body)
+    p.enter_object()?
+    while p.next_field_key()? is .Some(raw) {
+        let key = std.json.key_str(raw)?
+        match key {
+            "model" | "previous_response_id" | "conversationId" | "modelName" | "stream" | "metadata" | "modelDetails" | "requestedModel" => {
+                let len = p.read_raw()?.len
+                let at = p.offset() - len
+                let value = body[at..at + len]
+                match key {
+                    "model" => { out.model = found(value, at) },
+                    "previous_response_id" => { out.previous = found(value, at) },
+                    "conversationId" => { out.conversation = found(value, at) },
+                    "modelName" => { out.model_name = found(value, at) },
+                    "stream" => { out.streams = value.eq(b"true") },
+                    "metadata" => { out.user_id = inside(value, at, "user_id")? },
+                    "modelDetails" => { out.details_model = inside(value, at, "modelId")? },
+                    _ => { out.requested_model = inside(value, at, "modelId")? },
+                }
+            }
+            _ => p.skip_value()?,
+        }
+    }
+    if p.next_doc()? is .Some(_) { fail std.NotFound {} }
+    out
+}
+priv fn found(value: [u8], at: u64) -> Option<Found> {
+    if value.len == 0 || value[0] != '"' { return .None }
+    let p = std.json.Pull.new(value)
+    let text = p.read_str() ?? return .None
+    if text.is_empty() { .None } else { .Some(Found { text, at, len: value.len }) }
+}
+priv fn inside(value: [u8], base: u64, want: str) -> Option<Found> fails { std.json.Bad } {
+    if value.len == 0 || value[0] != '{' { return .None }
+    let out: Option<Found> = .None
+    let p = std.json.Pull.new(value)
+    p.enter_object()?
+    while p.next_field_key()? is .Some(raw) {
+        let hit = std.json.key_eq(raw, want)
+        let len = p.read_raw()?.len
+        let at = p.offset() - len
+        if hit { out = found(value[at..at + len], base + at) }
+    }
+    out
+}
+
+/// The body with one string replaced.
+pub fn replace(body: [u8], f: Found, text: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(body.len + text.len() + 16)
+    out.push_bytes(body[..f.at])
+    out.push_str(std.json.encode<str>(text))
+    out.push_bytes(body[f.at + f.len..])
+    std.bytes.Bytes.into_vec(move out)
+}

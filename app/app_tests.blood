@@ -1,0 +1,240 @@
+/// The app without a window: its own `draw` and `update` over a stand-in for the screen, with the daemon's answers put in
+/// by hand.
+namespace app_tests
+
+struct Desk { m: app.Model, w: ui.Scene<app.Msg>, sh: ui.FakeShell }
+
+fn facts() -> local.Facts { local.Facts { home: "/home/me", dir: "/home/me/.config/agentgate", config: "/home/me/.config/app", port: 7878, dev: true, exe: "/opt/agentgate", env: [] } }
+const NOW: i64 = 1_798_080_000_000
+fn desk() -> Desk {
+    let m = app.Model.new(facts(), local.Memory { notified: [], onboarding: "skipped" }, words.utc(), NOW)
+    m.window = ui.WindowInfo { w: 1120.0, h: 760.0, focused: true }
+    let w = ui.Scene.open<app.Msg>(1024, 1120.0, 760.0)
+    w.prefer(.Instant)
+    let d = Desk { m, w, sh: ui.FakeShell {} }
+    show(mut d)
+    d
+}
+fn show(mut d: Desk) { d.w.invalidate(); let _ = d.w.step_with(d.m, mut d.sh, ui.OutlineText {}, shell.draw) }
+fn on(mut m: app.Model, move msg: app.Msg, move cmds: ui.Cmds<app.Msg>) -> ui.Cmds<app.Msg> { app.turn(mut m, move msg, mut cmds); move cmds }
+fn send(mut d: Desk, move msg: app.Msg) { ui.dispatch_with(mut d.w, mut d.m, move msg, shell.draw, on); d.m.focus = .None; show(mut d) }
+fn input(mut d: Desk, i: ui.Input) { d.w.input_with(mut d.m, i, shell.draw, on); d.m.focus = .None; show(mut d) }
+/// Where the text `words` was drawn last, which is on top.
+fn place(d: Desk, words: str) -> Option<ui.Rect> {
+    let found: Option<ui.Rect> = .None
+    let v = d.w.slab.v.decl
+    for i in 0..v.len() {
+        let from = v.text_at[i].to_u64()
+        let to = from + v.text_len[i].to_u64()
+        if to > from && std.text.from_utf8_lossy(v.bytes.view_of()[from..to]) == words && d.w.rect_of(v.id[i]) is .Some(at) { found = .Some(at) }
+    }
+    found
+}
+fn says(d: Desk, words: str) -> bool { place(d, words) is .Some(_) }
+fn press(mut d: Desk, words: str) -> bool {
+    let at = place(d, words) ?? return false
+    let (x, y) = (at.x + std.num.min(at.w, 30.0) / 2.0, at.y + at.h / 2.0)
+    input(mut d, .Move { x, y })
+    input(mut d, .Down { x, y })
+    input(mut d, .Up { x, y })
+    true
+}
+fn typed(mut d: Desk, text: str) { for c in text.chars() { input(mut d, .Key { key: .Char { ch: c } }) } }
+fn key(mut d: Desk, k: ui.KeyIn, mods: ui.Mods = ui.Mods {}) { input(mut d, .Key { key: k, mods }) }
+
+fn write(mut d: Desk, text: str) { input(mut d, .Commit { text: text.clone() }) }
+
+test "a field that hides its text is typed in, and a dialog opens with the keyboard in it" {
+    let d = desk()
+    send(mut d, .Dialog(.Connect))
+    assert says(d, "Connect to Agentgate") && press(mut d, "Required for remote machines")
+    assert d.m.focused == "connect.token"
+    write(mut d, "abc")
+    assert d.m.val("connect.token") == "abc" && says(d, "•••") && !says(d, "abc")
+    key(mut d, .Escape)
+    assert d.m.dialog is .None && !says(d, "Connect to Agentgate")
+}
+
+fn account(id: str, provider: str, more: str) -> str {
+    "{\"account\":{\"id\":\"$id\",\"provider\":\"$provider\",\"label\":\"$id\",\"email\":\"$id@x.dk\",\"enabled\":true,\"priority\":0},\"windows\":[{\"name\":\"5h\",\"usedPct\":42.4,\"resetsAt\":${NOW + 3_600_000}}],\"revision\":\"r1\",\"active\":true,\"exhausted\":false,\"needsLogin\":false,\"expired\":false$more}"
+}
+fn status(accounts: str, more: str) -> str {
+    let can = "{\"quota\":true,\"models\":true,\"session\":true,\"probe\":true}"
+    "{\"apiVersion\":6,\"node\":\"laptop\",\"accounts\":[$accounts],\"detected\":[],\"servers\":[],\"projects\":[],\"skills\":[],\"skillConflicts\":[],\"skillKept\":[],\"skillRepos\":[],\"skillHealth\":{\"errors\":[]},\"fileErrors\":{},\"checkouts\":[],\"nodes\":[{\"id\":\"laptop\",\"online\":true,\"lastSeen\":0,\"version\":\"0.57.2\"},{\"id\":\"server\",\"online\":true,\"lastSeen\":0,\"version\":\"0.57.2\",\"via\":[\"tailnet\"]}],\"unknownQuota\":{},\"settings\":{},\"settingsRevision\":\"s1\",\"logins\":[],\"daemon\":{\"version\":\"0.57.2\",\"build\":\"x\",\"providers\":{\"claude\":$can,\"codex\":$can,\"cursor\":$can}}$more}"
+}
+/// The reads that are due start, and those under `key` are answered.
+fn answer(mut d: Desk, key: str, text: str) -> u64 {
+    app.read_due(mut d.m)
+    let n: u64 = 0
+    let tasks = std.mem.replace(mut d.m.tasks, [])
+    for t in tasks {
+        if t.kind == work.Kind.Read(key.clone()) { n += 1; send(mut d, .Heard(.Done { kind: t.kind.clone(), generation: t.generation, result: .Ok(text.clone()) })) } else { d.m.tasks.push(t.clone()) }
+    }
+    n
+}
+/// The action the app started last comes back.
+fn finish(mut d: Desk, result: Result<str, str>) -> work.Job {
+    let tasks = std.mem.replace(mut d.m.tasks, [])
+    let job = work.Job.Get("nothing was asked")
+    for t in tasks { if t.kind is .Act(_) { job = t.job.clone(); send(mut d, .Heard(.Done { kind: t.kind.clone(), generation: t.generation, result: result.clone() })) } else { d.m.tasks.push(t.clone()) } }
+    job
+}
+fn loaded(accounts: str, more: str) -> Desk {
+    let d = desk()
+    assert answer(mut d, "status", status(accounts, more)) == 1
+    d
+}
+fn two() -> str { "${account("work", "claude", "")},${account("home", "claude", "")}" }
+
+test "the window shows it is connecting, then the daemon's status, then why it lost it" {
+    let d = desk()
+    assert !says(d, "Subscription pool") && says(d, "Offline")
+    assert answer(mut d, "status", status(two(), "")) == 1
+    assert says(d, "Subscription pool") && says(d, "work") && says(d, "laptop · 2 accounts · 2/2 machines online") && !says(d, "Needs attention")
+    // One failed read leaves the window as it is; the second says so and offers a way out.
+    for n in 1..3u64 {
+        d.m.now += 60_000
+        app.read_due(mut d.m)
+        let tasks = std.mem.replace(mut d.m.tasks, [])
+        for t in tasks { if t.kind == work.Kind.Read("status") { send(mut d, .Heard(.Done { kind: t.kind.clone(), generation: 0, result: .Err("Cannot reach the daemon.") })) } }
+        assert says(d, "Cannot reach the daemon.") == (n == 2)
+    }
+    assert says(d, "Start service") && says(d, "Subscription pool")
+}
+test "a daemon this app can't talk to is named, not guessed at" {
+    let d = desk()
+    let _ = answer(mut d, "status", "{\"apiVersion\":5}")
+    assert says(d, "This daemon uses a different API version. Update Agentgate on both machines.")
+}
+test "a pin shows at once, is saved, and says so once the status is new" {
+    let d = loaded(two(), "")
+    send(mut d, .Go(.Accounts))
+    send(mut d, .Accounts(.Pin { id: "work", on: true }))
+    assert d.m.is_pending("pin:claude")
+    // Pressing again meanwhile does nothing.
+    send(mut d, .Accounts(.Pin { id: "work", on: true }))
+    let job = finish(mut d, .Ok("{}"))
+    assert job is .Op(o) && o.name == "accounts pin" && o.input == "{\"id\":\"work\"}"
+    assert d.m.is_pending("pin:claude") && !says(d, "work pinned")
+    assert answer(mut d, "status", status("${account("work", "claude", "")}", "")) == 1
+    assert !d.m.is_pending("pin:claude") && says(d, "work pinned")
+    // A confirmation goes by itself; an error stays.
+    d.m.now += 6_000
+    send(mut d, .Tick)
+    assert !says(d, "work pinned")
+}
+test "a failed action says why, until it is dismissed" {
+    let d = loaded(two(), "")
+    send(mut d, .Accounts(.Pin { id: "work", on: true }))
+    let _ = finish(mut d, .Err("Configuration changed."))
+    d.m.now += 600_000
+    send(mut d, .Tick)
+    assert says(d, "Configuration changed.") && d.m.pending.is_empty()
+    let id = d.m.toasts[0].id
+    send(mut d, .CloseToast { id, act: false })
+    assert !says(d, "Configuration changed.")
+}
+test "an account's menu opens beside it, and deleting asks first" {
+    let d = loaded(two(), "")
+    send(mut d, .Go(.Accounts))
+    let menu = ui.key("window").child("main")
+    let _ = menu
+    send(mut d, views.confirm_delete("work", app.Act { job: work.op("accounts rm", [work.s("id", "work")]), say: "Account deleted" }))
+    assert says(d, "Delete work? This removes it from every paired machine.")
+    // Enter does not answer a question that destroys something.
+    key(mut d, .Enter)
+    assert d.m.question is .Some(_) && press(mut d, "Cancel") && d.m.question is .None
+    assert d.m.tasks.all({ t => t.kind is .Read(_) })
+}
+test "editing an account sends one operation per field, the first with the revision the dialog opened with" {
+    let d = loaded(two(), "")
+    send(mut d, .Go(.Accounts))
+    send(mut d, .Accounts(.Edit("work")))
+    assert says(d, "Edit work")
+    send(mut d, .Input { key: "edit.label", value: "Job" })
+    send(mut d, .Input { key: "edit.priority", value: "nonsense" })
+    assert press(mut d, "Save") && says(d, "Check the label, priority, retry count, and model identifiers.")
+    send(mut d, .Input { key: "edit.priority", value: "5" })
+    send(mut d, .Input { key: "edit.allow", value: "claude-opus-5-6, claude-haiku-5-5" })
+    assert press(mut d, "Save")
+    let job = finish(mut d, .Ok("{}"))
+    assert job is .Chain { ops, carry } && carry == "revision" && [o.name.clone() for o in ops] == ["accounts rename", "accounts priority", "accounts policy"]
+        && ops[0].input == "{\"revision\":\"r1\",\"id\":\"work\",\"label\":\"Job\"}" && ops[2].input.contains("[\"claude-opus-5-6\",\"claude-haiku-5-5\"]")
+    assert d.m.dialog is .None
+}
+test "a form says which field is missing" {
+    let d = loaded(two(), "")
+    send(mut d, .Go(.Machines))
+    assert press(mut d, "Join another machine") && press(mut d, "Join machine")
+    assert says(d, "Please fill out this field.") && d.m.tasks.all({ t => t.kind is .Read(_) })
+    send(mut d, .Edit { key: "join.command", change: .Insert("agentgate join x") })
+    assert !says(d, "Please fill out this field.") && press(mut d, "Join machine")
+    assert finish(mut d, .Ok("{}")) is .Op(o) && o.input == "{\"command\":\"agentgate join x\"}"
+}
+test "a machine that joins closes the dialog with its command" {
+    let d = loaded(two(), "")
+    send(mut d, .Go(.Machines))
+    send(mut d, .Machines(.Pair("tailnet")))
+    let _ = finish(mut d, .Ok("{\"command\":\"agentgate join code\",\"notes\":[]}"))
+    assert says(d, "agentgate join code")
+    let more = std.text.replace(status(two(), ""), "\"nodes\":[", "\"nodes\":[{\"id\":\"mini\",\"online\":true,\"lastSeen\":0},")
+    assert answer(mut d, "status", more) == 1
+    assert !says(d, "agentgate join code") && says(d, "mini joined")
+}
+test "a settings draft survives a change made elsewhere, and is saved with its own revision" {
+    let d = loaded(two(), "")
+    send(mut d, .Go(.Settings))
+    send(mut d, .Input { key: "pool.threshold", value: "90" })
+    assert says(d, "1 unsaved change")
+    d.m.feed.reload("status")
+    assert answer(mut d, "status", std.text.replace(status(two(), ""), "\"s1\"", "\"s2\"")) == 1
+    assert says(d, "Settings changed elsewhere") && d.m.val("pool.threshold") == "90"
+    send(mut d, .Settings(.Save))
+    assert finish(mut d, .Err("Configuration changed. Reload or reapply your draft.")) is .Op(o) && o.input == "{\"revision\":\"s1\",\"patch\":{\"threshold\":90.0}}"
+    assert says(d, "Configuration changed. Reload or reapply your draft.") && d.m.val("pool.threshold") == "90"
+    send(mut d, .Settings(.Reload))
+    assert d.m.val("pool.threshold") == "98" && !says(d, "Settings changed elsewhere")
+    send(mut d, .Input { key: "pool.threshold", value: "0" })
+    send(mut d, .Settings(.Save))
+    assert says(d, "Switch threshold must be 1 to 100")
+}
+test "filters apply once the typing stops, and older requests hold the list" {
+    let d = loaded(two(), "")
+    send(mut d, .Go(.Activity))
+    let row = "{\"id\":\"q1\",\"at\":$NOW,\"provider\":\"claude\",\"routedModel\":\"opus\",\"account\":\"work\",\"outcome\":\"success\",\"attempts\":1}"
+    assert answer(mut d, "activity?", "{\"requests\":[$row],\"nextCursor\":\"9\",\"cursorReset\":false}") == 1
+    assert says(d, "opus · work")
+    send(mut d, .Input { key: "act.search", value: "o" })
+    send(mut d, .Input { key: "act.search", value: "op" })
+    let _ = finish(mut d, .Ok(""))
+    app.read_due(mut d.m)
+    assert d.m.tasks.count({ t => t.job is .Get(p) && p == "/requests?search=op" }) == 1 && d.m.tasks.count({ t => t.job is .Get(p) && p == "/requests?search=o" }) == 0
+    send(mut d, .Activity(.Clear))
+    send(mut d, .Activity(.Older))
+    assert says(d, "Paused · showing captured page")
+    let _ = finish(mut d, .Ok("{\"requests\":[${std.text.replace(row, "q1", "q0")}],\"cursorReset\":false}"))
+    assert d.m.activity.held is .Some(p) && [r.id.clone() for r in p.requests] == ["q1", "q0"]
+}
+test "another daemon shows nothing of the one before, and is not managed from here" {
+    let d = loaded(two(), "")
+    send(mut d, .Connected(data.Connection { url: "http://server:7878", token: .Some("t") }))
+    assert !says(d, "work") && d.m.status is .None && !d.m.is_local()
+    assert answer(mut d, "status", status(two(), "")) == 1
+    send(mut d, .Go(.Settings))
+    assert says(d, "Remote") && says(d, "Pool behavior") && !says(d, "Background service") && !says(d, "Coding tools")
+}
+test "what must be fixed is listed with where to fix it" {
+    let needs = "${account("gone", "claude", ",\"state\":{\"kind\":\"needs-login\"}")},${account("off", "codex", ",\"state\":{\"kind\":\"waiting-for-holder\",\"holder\":\"server\"}")}"
+    let logins = "\"logins\":[{\"id\":\"gcloud\",\"account\":\"me\",\"from\":\"laptop\",\"signedIn\":true,\"problems\":[{\"node\":\"laptop\",\"problem\":\"expired\"}]}]"
+    let text = std.text.replace(status(needs, ""), "\"logins\":[]", logins)
+    let d = desk()
+    assert answer(mut d, "status", text) == 1
+    let found = fixes.problems(work.check_status(text)?)
+    assert [p.title.clone() for p in found] == ["Sign in to gone again", "The Google Cloud (application default) login doesn't work on laptop"]
+    assert says(d, "Sign in") && says(d, "me: expired")
+    // The login that broke is told outside the window, once.
+    assert d.m.asks.count({ a => a is .Notify { .. } }) == 1
+    d.m.feed.reload("status")
+    let _ = answer(mut d, "status", "${text[0..text.len() - 1]},\"x\":1}")
+    assert d.m.asks.count({ a => a is .Notify { .. } }) == 1
+}

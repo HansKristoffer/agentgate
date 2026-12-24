@@ -1,0 +1,114 @@
+/// Fields for several lines and for text that must not be seen, which `ui` has none for. Both draw their own letters in
+/// a fixed width and take every key themselves; `edit` does the editing.
+namespace part
+
+const LINE: f32 = 17.0
+const PAD: f32 = 11.0
+/// The width of a letter, as a share of the font's size: measured once per draw.
+fn letter(mut v: ui.View<app.Msg>) -> f32 { std.num.max(1.0, v.measure_text("0000000000", look.font(12.0, ui.FACE_MONO)) / 10.0) }
+
+fn way(key: ui.KeyIn, mods: ui.Mods) -> Option<edit.Way> {
+    let far = mods.cmd
+    let word = mods.opt || mods.ctrl
+    match key {
+        .Left => .Some(if far { .LineStart } else if word { .WordLeft } else { .Left })
+        .Right => .Some(if far { .LineEnd } else if word { .WordRight } else { .Right })
+        .Up => .Some(if far { .Start } else { .Up })
+        .Down => .Some(if far { .End } else { .Down })
+        .Home => .Some(.LineStart)
+        .End => .Some(.LineEnd)
+        _ => .None
+    }
+}
+/// What a key does in a field; none for one the window should have, such as Tab and Escape.
+fn typed(key: ui.KeyIn, mods: ui.Mods, cols: u64, single: bool) -> Option<edit.Change> {
+    if way(key, mods) is .Some(w) { return .Some(.Move { way: w, keep: mods.shift, cols }) }
+    match key {
+        .Backspace => .Some(.Back { word: mods.opt || mods.ctrl })
+        .Delete => .Some(.Delete)
+        .Space => .Some(.Insert(" "))
+        .Enter => if single || mods.cmd { .None } else { .Some(.Insert("\n")) }
+        .Char { ch } if mods.cmd => match ch {
+            'a' => .Some(.All), 'c' => .Some(.Copy), 'x' => .Some(.Cut), 'v' => .Some(.Paste), 'z' => .Some(if mods.shift { .Redo } else { .Undo }), 'y' => .Some(.Redo), _ => .None
+        }
+        _ => .None
+    }
+}
+
+/// `rows` lines of text, `width` points wide.
+pub fn area(m: app.Model, mut v: ui.View<app.Msg>, name: str, title: str, about: str, hint: str, rows: u64, width: f32) {
+    labelled(m, mut v, name, title, about) { mut v => sheet(m, mut v, name, title, hint, rows, width, false, false) }
+}
+/// One line whose letters show as dots.
+pub fn secret(m: app.Model, mut v: ui.View<app.Msg>, name: str, title: str, about: str, hint: str, width: f32) {
+    labelled(m, mut v, name, title, about) { mut v => sheet(m, mut v, name, title, hint, 1, width, true, true) }
+}
+/// One line in a fixed width without a label, such as a variable's name, or `hidden`, its value.
+pub fn mono(m: app.Model, mut v: ui.View<app.Msg>, name: str, title: str, hint: str, width: f32, hidden: bool) {
+    v.col(name, ui.Box { w: .Fixed(width) }) { mut v => sheet(m, mut v, name, title, hint, 1, width, true, hidden) }
+}
+
+fn sheet(m: app.Model, mut v: ui.View<app.Msg>, name: str, title: str, hint: str, rows: u64, width: f32, single: bool, hidden: bool) {
+    let w = letter(mut v)
+    let fits = ((width - 2.0 * PAD) / w).to_u64()
+    let cols: u64 = if single { 0 } else { std.num.max(8u64, fits) }
+    let value = m.val(name)
+    let c = m.edits.lookup(name) ?? edit.Cursor {}
+    let caret = std.num.min(c.caret, value.len())
+    let all = edit.lines(value, cols)
+    let at = edit.line_of(all, caret)
+    let top = std.num.min(edit.top(c, at, rows), all.len() - 1)
+    // A field of one line scrolls sideways instead, by whole letters.
+    let column = if single { edit.letters(value, 0, caret) } else { 0 }
+    let skip = if column >= fits { column + 1 - fits } else { 0 }
+    let focused = m.focused == name
+    let edge = field_look(m, name)
+    let s = ui.Style { border: .Some(if m.missing == name { m.look.danger } else if focused { m.look.accent } else { m.look.field_border }), pad: ui.Insets.zero(), clip_children: true, ..edge }
+    let pad_y: f32 = if single { 9.5 } else { 9.0 }
+    let height = rows.to_f32() * LINE + 2.0 * pad_y
+    v.stack("sheet", ui.Box { w: .Fixed(width), h: .Fixed(height), style: v.style(s) }) { mut v =>
+        v.describe(0, if hidden { title } else if value.is_empty() { hint } else { value })
+        if value.is_empty() && !hint.is_empty() { put(mut v, "hint", PAD, pad_y, width - 2.0 * PAD) { mut v => text(mut v, "text", hint, style(m.look.faint, 13.0)) } }
+        for i in top..std.num.min(all.len(), top + rows) {
+            let (from, to) = all[i]
+            let y = pad_y + (i - top).to_f32() * LINE
+            // The selection's part of this line, in letters.
+            let a = std.num.max(from, std.num.min(c.from(), value.len()))
+            let b = std.num.min(to, std.num.min(c.to(), value.len()))
+            if a < b {
+                let x = edit.letters(value, from, a)
+                let n = edit.letters(value, a, b)
+                let left = if x > skip { x - skip } else { 0 }
+                put(mut v, "sel$i", PAD + left.to_f32() * w, y, n.to_f32() * w) { mut v => v.rect("fill", ui.Box { h: .Fixed(LINE), style: v.style(ui.Style { bg: .Some(m.look.accent.with_alpha(0.25)) }) }) }
+            }
+            let shown = if hidden { std.text.repeat("•", std.num.min(edit.letters(value, from, to), skip + fits) - skip) } else if single { value[edit.at_column(value, all[i], skip)..edit.at_column(value, all[i], skip + fits)].clone() } else { value[from..to].clone() }
+            put(mut v, "line$i", PAD, y, width) { mut v => v.text_box("text", shown, .Fill, .Fixed(LINE), v.style(style(m.look.ink, 12.0, ui.FACE_MONO))) }
+            if focused && i == at {
+                let x = edit.letters(value, from, caret) - skip
+                put(mut v, "caret", PAD + x.to_f32() * w - 0.75, y, 1.5) { mut v => v.rect("bar", ui.Box { h: .Fixed(LINE), style: v.style(ui.Style { bg: .Some(m.look.accent) }) }) }
+            }
+        }
+    }
+    v.on_input { move e =>
+        let x = std.num.max(0.0, e.x - PAD + w / 2.0) / w
+        let row = std.num.min(all.len() - 1, top + (std.num.max(0.0, e.y - pad_y) / LINE).to_u64())
+        let under = edit.at_column(value, all[row], x.to_u64() + skip)
+        match e.kind {
+            .Down { button, clicks } if button is .Left => if clicks >= 3 { change(name, .All) } else { change(name, .Place { at: under, keep: e.mods.shift }) }
+            .Text { text } => change(name, .Insert(text.clone()))
+            .Key { key, .. } => if typed(key, e.mods, cols, single) is .Some(c) { change(name, c) } else { .Pass }
+            .Wheel { dy, .. } => if all.len() > rows { change(name, .Scroll { lines: if dy > 0.0 { std.num.max(1i64, (dy / LINE).to_i64()) } else { std.num.min(-1i64, (dy / LINE).to_i64()) }, cols, rows }) } else { .Pass }
+            .Focus => .Send(.Focus { key: name.clone(), on: true })
+            .Blur => .Send(.Focus { key: name.clone(), on: false })
+            _ => .Pass
+        }
+    }
+}
+fn change(name: str, move c: edit.Change) -> ui.Reply<app.Msg> { .Send(.Edit { key: name.clone(), change: move c }) }
+
+/// A piece at a place of its own in a stack.
+@inline
+pub fn put(mut v: ui.View<app.Msg>, key: str, x: f32, y: f32, w: f32, body: (mut ui.View<app.Msg>) -> ()) {
+    let s = v.style(ui.Style { pad: ui.Insets { left: std.num.max(0.0, x), top: std.num.max(0.0, y), right: 0.0, bottom: 0.0 } })
+    v.col(key, ui.Box { w: .Fixed(std.num.max(0.0, x) + w), h: .Hug, style: s }) { mut v => body(mut v) }
+}

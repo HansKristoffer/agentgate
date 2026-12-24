@@ -1,0 +1,149 @@
+/// What `@derive(ops.Family)` writes: see `Family`.
+namespace ops
+
+priv fn text(mut b: std.meta.Builder, s: str) -> std.meta.Expr { std.meta.str_lit(mut b, s) }
+priv fn call(mut b: std.meta.Builder, f: std.meta.Def, move types: Vec<std.meta.Ty>, move args: Vec<std.meta.CallArg>) -> std.meta.Expr {
+    std.meta.push_expr(mut b, .Call { callee: f, type_args: types, has_member: false, member: "", args })
+}
+priv fn up(mut b: std.meta.Builder, value: std.meta.Expr) -> std.meta.Expr { std.meta.push_expr(mut b, .Propagate { value }) }
+priv fn block(mut b: std.meta.Builder, move stmts: Vec<std.meta.Expr>, tail: std.meta.Expr) -> std.meta.Expr {
+    std.meta.push_expr(mut b, .Block { stmts, has_tail: true, tail })
+}
+priv fn bind(mut b: std.meta.Builder, name: str, ty: std.meta.Ty, value: std.meta.Expr, body: std.meta.Expr) -> std.meta.Expr {
+    std.meta.push_expr(mut b, .Let { ty, value, name: name.clone(), body })
+}
+priv fn param(name: str, ty: std.meta.Ty) -> std.meta.ParamSig { std.meta.ParamSig { name: name.clone(), ty, convention: .Read, attrs: [], refined: .None } }
+priv fn passed(p: std.meta.ParamSig, value: std.meta.Expr) -> std.meta.CallArg { std.meta.CallArg { convention: p.convention, value } }
+
+/// One operation as its marker and signature say it.
+priv struct Line { name: str, usage: str, summary: str, daemon: bool, local: bool, sig: std.meta.FnSig }
+priv fn Line.is_whole(l: Line) -> bool { l.sig.params.len() == 1 && l.sig.params[0].name == "input" }
+
+/// Whether it answers nothing, which travels as null.
+priv fn Line.is_silent(l: Line, s: std.meta.Schema) -> bool { std.meta.ty_node(s, l.sig.return_type) is .Unit }
+
+/// The words of `usage` before its first argument or option.
+priv fn name_of(usage: str) -> str {
+    let words: Vec<str> = []
+    for w in usage.split(" ") {
+        let c = if w.is_empty() { 0 } else { w.byte(0) }
+        if c < 'a' || c > 'z' || w.contains("|") { break }
+        words.push(w.clone())
+    }
+    std.text.join(words, " ")
+}
+
+priv fn line(o: std.meta.OpSig, marker: std.meta.Def) -> Line fails { std.meta.Refused } {
+    for a in o.attrs {
+        if a.by.id != marker.id { continue }
+        if o.sig.fails.is_empty() { fail std.meta.Refused { field: o.sig.name.clone(), reason: "must say what it `fails`: a call through the daemon can" } }
+        let usage = std.meta.attr_str(a.args, "usage", "")?
+        let app = std.meta.attr_bool(a.args, "app")?
+        let name = if app { usage.clone() } else { name_of(usage) }
+        if name.is_empty() { fail std.meta.Refused { field: o.sig.name.clone(), reason: "needs @ops.op(usage: \"family verb ...\")" } }
+        return Line {
+            name, usage: if app { "" } else { usage }, summary: std.text.replace(o.doc.trim(), "\n", " "),
+            daemon: std.meta.attr_bool(a.args, "daemon")?, local: std.meta.attr_bool(a.args, "local")?, sig: o.sig.clone(),
+        }
+    }
+    fail std.meta.Refused { field: o.sig.name.clone(), reason: "has no @ops.op marker" }
+}
+
+priv fn plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let .Service { ops: declared, .. } = info.shape else { fail std.meta.Refused { field: "", reason: "@derive(ops.Family) is for a service" } }
+    let marker = std.meta.declared_use(s, "ops.op")?
+    let lines = [line(o, marker)? for o in declared]
+    let b = std.meta.builder(s)
+
+    let str_ty = std.meta.push_ty(mut b, .Str)
+    let target_ty = std.meta.push_ty(mut b, .Named { def: s.target, args: [] })
+    let value_ty = std.meta.push_ty(mut b, .Named { def: std.meta.declared_use(s, "std.json.Value")?, args: [] })
+    let wire_ty = std.meta.push_ty(mut b, .Named { def: std.meta.declared_use(s, "ops.Wire")?, args: [] })
+    let operation_ty = std.meta.push_ty(mut b, .Named { def: std.meta.declared_use(s, "ops.Operation")?, args: [] })
+    let (vec, option) = (std.meta.declared_use(s, "std.Vec")?, std.meta.declared_use(s, "std.Option")?)
+    let operations_ty = std.meta.push_ty(mut b, .Named { def: vec, args: [operation_ty] })
+    let answer_ty = std.meta.push_ty(mut b, .Named { def: option, args: [value_ty] })
+    let object_ty = std.meta.push_ty(mut b, .Named { def: std.meta.declared_use(s, "std.json.ObjectBuilder")?, args: [] })
+
+    // fn {T}.operations() -> Vec<Operation>
+    let (none, add) = (std.meta.declared_use(s, "ops.internal.none")?, std.meta.declared_use(s, "ops.internal.add")?)
+    let adds: Vec<std.meta.Expr> = []
+    for l in lines {
+        let all = std.meta.local(mut b, "all")
+        let (name, usage, summary) = (text(mut b, l.name), text(mut b, l.usage), text(mut b, l.summary))
+        let (daemon, local) = (std.meta.bool_lit(mut b, l.daemon), std.meta.bool_lit(mut b, l.local))
+        adds.push(call(mut b, add, [], [
+            std.meta.inout_arg(all), std.meta.read_arg(name), std.meta.read_arg(usage), std.meta.read_arg(summary), std.meta.read_arg(daemon), std.meta.read_arg(local),
+        ]))
+    }
+    let all = std.meta.local(mut b, "all")
+    let filled = block(mut b, move adds, all)
+    let empty = call(mut b, none, [], [])
+    let operations = std.meta.Item.Fn {
+        name: "${info.name}.operations", params: [], return_type: operations_ty, needs: [], overflow: .Default, body: bind(mut b, "all", operations_ty, empty, filled),
+    }
+
+    // fn {T}.answer(name: str, input: Value) -> Option<Value> needs { T }
+    let (only, field, whole) = (std.meta.declared_use(s, "ops.internal.only")?, std.meta.declared_use(s, "ops.internal.field")?, std.meta.declared_use(s, "ops.internal.whole")?)
+    let (answered, unasked) = (std.meta.declared_use(s, "ops.internal.answered")?, std.meta.declared_use(s, "ops.internal.unasked")?)
+    let nothing = std.meta.declared_use(s, "ops.internal.nothing")?
+    let arms: Vec<std.meta.MatchArm> = []
+    for l in lines {
+        let stmts: Vec<std.meta.Expr> = []
+        let args: Vec<std.meta.CallArg> = []
+        if l.is_whole() {
+            let input = std.meta.param(mut b, 1)
+            let read = call(mut b, whole, [l.sig.params[0].ty], [std.meta.read_arg(input)])
+            args.push(passed(l.sig.params[0], up(mut b, read)))
+        } else {
+            let input = std.meta.param(mut b, 1)
+            let names = text(mut b, std.text.join([p.name.clone() for p in l.sig.params], " "))
+            let checked = call(mut b, only, [], [std.meta.read_arg(input), std.meta.read_arg(names)])
+            stmts.push(up(mut b, checked))
+            for p in l.sig.params {
+                let input = std.meta.param(mut b, 1)
+                let name = text(mut b, p.name)
+                let read = call(mut b, field, [p.ty], [std.meta.read_arg(input), std.meta.read_arg(name)])
+                args.push(passed(p, up(mut b, read)))
+            }
+        }
+        let run = std.meta.push_expr(mut b, .Call { callee: s.target, type_args: [], has_member: true, member: l.sig.name.clone(), args })
+        let ran = up(mut b, run)
+        let done = if l.is_silent(s) { stmts.push(ran); call(mut b, nothing, [], []) } else { call(mut b, answered, [l.sig.return_type], [std.meta.read_arg(ran)]) }
+        let pat = std.meta.str_pat(mut b, l.name)
+        arms.push(std.meta.arm(mut b, pat, block(mut b, move stmts, done)))
+    }
+    let (wild, not_ours) = (std.meta.wild_pat(mut b), call(mut b, unasked, [], []))
+    arms.push(std.meta.arm(mut b, wild, not_ours))
+    let asked = std.meta.param(mut b, 0)
+    let answer = std.meta.Item.Fn {
+        name: "${info.name}.answer", params: [param("name", str_ty), param("input", value_ty)], return_type: answer_ty, needs: [target_ty],
+        overflow: .Default, body: std.meta.match_expr(mut b, asked, arms),
+    }
+
+    // layer {T}.Remote: T needs { Wire }
+    let (object, put, put_whole) = (std.meta.declared_use(s, "std.json.object")?, std.meta.declared_use(s, "ops.internal.put")?, std.meta.declared_use(s, "ops.internal.put_whole")?)
+    let (called, sent_off) = (std.meta.declared_use(s, "ops.internal.called")?, std.meta.declared_use(s, "ops.internal.sent")?)
+    let remote: Vec<std.meta.ImplFn> = []
+    for l in lines {
+        let stmts: Vec<std.meta.Expr> = []
+        for p in l.sig.params {
+            let (fields, name, value) = (std.meta.local(mut b, "fields"), text(mut b, p.name), std.meta.local(mut b, p.name))
+            let args: Vec<std.meta.CallArg> = if l.is_whole() { [std.meta.inout_arg(fields), std.meta.read_arg(value)] } else { [std.meta.inout_arg(fields), std.meta.read_arg(name), std.meta.read_arg(value)] }
+            stmts.push(call(mut b, if l.is_whole() { put_whole } else { put }, [p.ty], move args))
+        }
+        let (name, fields, start) = (text(mut b, l.name), std.meta.local(mut b, "fields"), call(mut b, object, [], []))
+        let silent = l.is_silent(s)
+        let sent = call(mut b, if silent { sent_off } else { called }, if silent { [] } else { [l.sig.return_type] }, [std.meta.read_arg(name), std.meta.CallArg { convention: .Move, value: fields }])
+        let body = block(mut b, move stmts, up(mut b, sent))
+        remote.push(std.meta.ImplFn { name: l.sig.name.clone(), overflow: .Default, body: bind(mut b, "fields", object_ty, start, body) })
+    }
+    let layer = std.meta.Item.Layer { name: "${info.name}.Remote", params: [], needs: [wire_ty], ops: remote }
+    std.meta.items(b, [operations, answer, layer])
+}
+
+@budget(max_steps: 12000000)
+pub fn derive_family(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { plan(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}

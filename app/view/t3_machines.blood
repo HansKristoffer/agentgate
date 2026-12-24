@@ -1,0 +1,134 @@
+/// Each machine's connection to the T3 Code beside it, and making one, from here or for another machine. Every T3 Code
+/// makes its own pairing links: agentgate redeems one to connect, or shows one to connect a T3 Code client.
+namespace view.t3_machines
+
+pub struct State {
+    /// The machine whose paste form is open: the way to connect when its T3 Code can't make a link itself.
+    pasting: str = ""
+    link: Option<(str, data.PairingLink)> = .None
+}
+pub fn State.is_empty(s: State) -> bool { s.pasting.is_empty() && s.link is .None }
+pub enum Msg { Connect(str), Connected, Failed(str), Paste(str), Pair { node: str, tailscale: bool }, Paired(str) }
+
+const URL: str = "t3.link"
+fn send(move msg: Msg) -> app.Msg { .T3(.Machines(msg)) }
+
+/// Drops the pairing links, which let whoever has one into that T3 Code.
+pub fn forget(mut m: app.Model) { m.t3.machines = State {}; let _ = m.form.remove(URL) }
+
+pub fn update(mut m: app.Model, move msg: Msg) {
+    match msg {
+        .Connect(node) => {
+            let job = work.op("t3 connect", [work.s("node", node), work.v("connect", work.object([work.b("create", true)]))])
+            m.act(app.Act { job, say: "T3 Code connected on $node", then: [send(.Connected)], or: [send(.Failed(node.clone()))] })
+        }
+        .Connected => { m.t3.machines.pasting = ""; m.feed.reload("threads") }
+        .Failed(node) => {
+            let why = m.reply.clone()
+            m.wrong(why)
+            if m.shows("machines") { update(mut m, .Paste(node)) }
+        }
+        .Paste(node) => { m.t3.machines.pasting = node; m.set(URL, "") }
+        .Pair { node, tailscale } => {
+            let fields: Vec<(str, std.json.Value)> = [work.s("node", node)]
+            if tailscale { fields.push(work.b("tailscale", true)) }
+            m.act(app.Act { job: work.op("t3 pair", fields), then: [send(.Paired(node.clone()))] })
+        }
+        .Paired(node) => {
+            if !m.shows("machines") { return }
+            if (try std.json.decode<data.PairingLink>(m.reply)) is .Ok(l) { m.t3.machines.link = .Some((node.clone(), l.clone())) } else { m.wrong("The daemon answered with something this version of the app can't read.") }
+        }
+    }
+}
+
+pub fn needs(x: data.NodeThreads) -> bool { !(x.t3 is .Some(t) && t.connected && !t.repair) }
+/// Why a machine's T3 Code can't be connected or paired from here; empty when it can. Both move a pairing token, so only
+/// the app on this machine does it (the API refuses remote callers too), and only for a machine whose daemon answers.
+pub fn cannot(x: data.NodeThreads, local: bool) -> str {
+    if !local { return "Connect T3 Code from the app on this machine; a remote connection can't move pairing links" }
+    if x.error is .Some(why) { "$why. Pair it with this machine first (Machines page)." } else { "" }
+}
+pub fn connection(x: data.NodeThreads, now: i64) -> str {
+    if x.error is .Some(why) { return why.clone() }
+    let .Some(t) = x.t3 else { return "Not connected" }
+    if t.url is .None { return "Not connected" }
+    if !t.connected { return "Re-pair needed" }
+    if t.error is .Some(why) { return why.clone() }
+    let days = std.num.max(0i64, ((t.expires_at ?? 0) - now) / words.DAY)
+    if t.repair { "Token expires in ${words.count(days.to_u64(), "day", "days")}, pair again" } else { "Connected" }
+}
+
+const WIDTH: f32 = 560.0
+const INNER: f32 = 518.0
+pub fn dialog(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
+    let s = m.t3.machines
+    shell.modal(m, mut v, "Machines", WIDTH) { mut v =>
+        part.para(m, mut v, "about", "Each machine's agentgate talks to the T3 Code running next to it. Set up any of them from here.")
+        let all = m.t3.nodes.clone() ?? []
+        part.card(m, mut v, "machines") { mut v =>
+            for x in all { machine(m, d, x, mut v) }
+            if all.is_empty() { let why = m.feed.error("threads"); part.empty(m, mut v, "none", "", if why.is_empty() { "Loading machines…" } else { why }) }
+        }
+        if s.link is .Some((node, link)) { pairing(m, node, link, mut v) }
+        if !s.pasting.is_empty() { paste(m, d, s.pasting, mut v) }
+    }
+}
+fn machine(m: app.Model, d: data.Status, x: data.NodeThreads, mut v: ui.View<app.Msg>) {
+    let node = x.node.clone()
+    let why = cannot(x, m.is_local())
+    let has = x.t3 is .Some(t) && t.url is .Some(_)
+    part.item(m, mut v, node) { mut v =>
+        part.machine_tile(m, mut v, .Monitor)
+        part.grow(mut v, "about") { mut v =>
+            part.strong(m, mut v, "name", node)
+            // Under the name, which a long one would leave no room beside.
+            if node == d.node || x.server {
+                part.line(mut v, "badges") { mut v =>
+                    if node == d.node { part.badge(m, mut v, "own", "This machine") }
+                    if x.server { part.badge(m, mut v, "server", "Server") }
+                }
+            }
+            part.small(m, mut v, "state", words.dotted([connection(x, m.now), if x.t3 is .Some(t) { t.label.clone() ?? "" } else { "" }]))
+        }
+        if needs(x) {
+            part.button(m, mut v, "connect", "Connect T3 Code", part.Button { off: !why.is_empty() }, send(.Connect(node.clone())))
+            part.tip(m, mut v, why)
+        } else if x.error is .Some(_) { part.badge(m, mut v, "up", "Unavailable") } else { part.badge(m, mut v, "up", "Connected", .Good) }
+        if why.is_empty() || (has && x.error is .None) {
+            part.menu(m, mut v, "More for $node") { =>
+                let items: Vec<app.Item> = []
+                if why.is_empty() {
+                    items.push(app.Item { label: "Create pairing link", send: [send(.Pair { node: node.clone(), tailscale: false })] })
+                    items.push(app.Item { label: "Create pairing link over Tailscale", send: [send(.Pair { node: node.clone(), tailscale: true })] })
+                    items.push(app.Item { label: "Connect with a pasted link", send: [send(.Paste(node.clone()))] })
+                }
+                if has && x.error is .None { items.push(app.Item { label: "Disconnect T3 Code", danger: true, send: [.Act(app.Act { job: work.op("t3 disconnect", [work.s("node", node)]), say: "T3 Code disconnected on $node", then: [.Reload("threads")] })] }) }
+                items
+            }
+        }
+    }
+}
+fn pairing(m: app.Model, node: str, link: data.PairingLink, mut v: ui.View<app.Msg>) {
+    part.panel(m, mut v, "link", "Pairing link for $node", "") { mut v =>
+        part.item(m, mut v, "link") { mut v =>
+            part.grow(mut v, "about") { mut v =>
+                part.text(mut v, "url", link.url, part.style(m.look.ink, 12.0, ui.FACE_MONO))
+                let until = if link.expires_at is .Some(e) && words.instant(e) is .Some(at) { ", until ${m.zone.clock(at)}" } else { "" }
+                part.small(m, mut v, "how", "Open it in T3 Code on the machine you connect from, under Settings → Connections. It works once$until.")
+                for i in 0..link.notes.len() { part.small(m, mut v, "note$i", link.notes[i]) }
+            }
+            view.endpoint.icon_copy(m, mut v, "Copy pairing link", link.url, "Pairing link copied")
+        }
+    }
+}
+fn paste(m: app.Model, d: data.Status, node: str, mut v: ui.View<app.Msg>) {
+    let elsewhere = node != d.node
+    shell.list(m, mut v, "steps", [
+        ("Turn on Network access in T3 Code${if elsewhere { " on $node" } else { "" }}", "Settings → Connections. T3 Code only offers pairing links while it is on. agentgate itself connects on that machine only.")
+        ("Create a pairing link there", "Authorized clients → Create link. Name it Agentgate and choose Standard: agentgate needs to view and operate threads, not to manage access or the relay.")
+        ("Paste it below within five minutes", "Any of the links works${if elsewhere { "; agentgate sends it to $node over your paired connection" } else { "" }}. Then you can turn Network access off again; agentgate keeps working for 30 days and tells you when to pair again.")
+    ])
+    part.field(m, mut v, URL, "Pairing link from $node", "", "http://192.168.1.10:3773/pair#token=…")
+    let job = work.op("t3 connect", [work.s("node", node), work.v("connect", work.object([work.s("pairingUrl", m.val(URL).trim())]))])
+    shell.submit(m, mut v, "Connect", [URL], [.Act(app.Act { job, say: "T3 Code connected on $node", then: [send(.Connected), .CloseDialog] })])
+}

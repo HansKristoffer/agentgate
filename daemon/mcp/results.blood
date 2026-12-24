@@ -1,0 +1,40 @@
+/// Tool results, cut to what an agent can use.
+namespace results
+
+/// Results past this many characters are cut unless the server or tool sets its own limit. Railway logs, PostHog SQL and
+/// Cloudflare docs returned 20-50K characters per call, which agents paid for in tokens and rarely read.
+pub const MAX_CHARS: u64 = 20_000
+
+/// The limit for a tool of `m`; 0 is none.
+pub fn limit_for(m: protocol.Mcp, tool: str) -> u64 {
+    if (m.tool_options ?? Map.new()).get_view(tool) is .Some(o) && o.max_result_chars is .Some(n) { return n }
+    m.max_result_chars ?? MAX_CHARS
+}
+
+fn text_in(part: str) -> Option<str> { if rpc.text_at(part, ["type"]) == "text" { .Some(rpc.text_at(part, ["text"])) } else { .None } }
+/// A result as the agent gets it.
+pub struct Capped {
+    pub result: str
+    /// The characters of text it came with, and what they were cut to.
+    pub chars: u64
+    pub cut_to: Option<u64> = .None
+}
+/// The result with its text cut to `max` characters (0: all of it), and a note telling the agent how to ask for less.
+/// Structured content goes too then: it repeats the text, and agentgate offers no output schema that would require it.
+pub fn cap(move result: str, max: u64) -> Capped {
+    let parts = rpc.elements(rpc.member(result, "content"))
+    let chars: u64 = 0
+    for part in parts { if text_in(part) is .Some(t) { chars += protocol.units(t) } }
+    if max == 0 || chars <= max { return Capped { result, chars } }
+    let left = max
+    let content: Vec<str> = []
+    for part in parts {
+        let .Some(t) = text_in(part) else { content.push(part.clone()); continue }
+        if left == 0 { continue }
+        content.push(rpc.with_members(part, [], [("text", rpc.quote(protocol.first_units(t, left)))]))
+        left = std.u64.saturating_sub(left, protocol.units(t))
+    }
+    let note = "\n\n[agentgate cut this result at $max of $chars characters. Ask for less: a smaller limit, a filter, a shorter time range, or an offset.]"
+    content.push("{\"type\":\"text\",\"text\":${rpc.quote(note)}}")
+    Capped { result: rpc.with_members(result, ["structuredContent"], [("content", "[${std.text.join(content, ",")}]")]), chars, cut_to: .Some(max) }
+}

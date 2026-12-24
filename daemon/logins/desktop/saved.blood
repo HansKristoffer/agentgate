@@ -1,0 +1,103 @@
+/// Claude Desktop's logins: the one it has now, and those agentgate saved from it.
+namespace desktop
+
+/// A saved login, node-local.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Saved {
+    pub account_uuid: str
+    pub captured_at: i64
+    @std.Json(omit_empty: true) pub desktop_version: Option<str>
+    pub cookie_schema: str
+    @std.Json(omit_empty: true) pub session_expires_at: Option<i64>
+    pub cookies: Vec<std.json.Value>
+    /// The keys of config.json that belong to it.
+    pub config: std.json.Value
+}
+fn saved_slots() -> store.Slots<Saved> { store.Slots.at("desktop:login:") }
+fn saved(uuid: str) -> store.Slot<Saved> { saved_slots().of(uuid) }
+fn saved_logins() -> Vec<Saved> needs { db.Db } fails { kit.Error } { [login.clone() for (_, login) in saved_slots().all()?] }
+/// The account agentgate last put in Desktop.
+fn current() -> store.Note { store.Note.at("desktop:current") }
+
+/// Chromium stores times as microseconds since 1601.
+fn chrome_time(t: Option<f64>) -> Option<i64> {
+    let at = t?
+    if at > 0.0 { .Some(at.to_i64() / 1000 - 11_644_473_600_000) } else { .None }
+}
+/// The account Desktop is signed in to, and its session cookie; none when it is signed out, or the cookie is not there
+/// yet: Chromium flushes cookies to disk up to ~30 s after a sign-in.
+priv struct SignedIn { uuid: str, session: std.json.Value }
+fn signed_in(config: std.json.Value, jar: Jar) -> Option<SignedIn> {
+    .Some(SignedIn { uuid: foreign.text(config, ACCOUNT_KEY)?, session: session_of(jar.cookies)? })
+}
+fn Saved.is_expired(l: Saved) -> bool needs { std.sys.Clock } { l.session_expires_at is .Some(at) && at != 0 && at <= kit.now() }
+/// The login Desktop has now. Safe while Desktop runs.
+pub fn read_login() -> Option<Saved> needs { home.Home, App, std.sys.Fs, std.sys.Clock } fails { kit.Error } { read_as(App.version())? }
+/// With Desktop's version read before, since that can run a program.
+fn read_as(version: Option<str>) -> Option<Saved> needs { home.Home, std.sys.Fs, std.sys.Clock } fails { kit.Error } {
+    let config = read_json(config_file())?
+    if foreign.text(config, ACCOUNT_KEY) is .None { return .None }
+    let jar = read_jar()?
+    let .Some(now) = signed_in(config, jar) else { return .None }
+    let keys = std.json.object()
+    for k in TOKEN_KEYS { if foreign.field(config, k) is .Some(v) { keys.push(k, v) } }
+    keys.push(ACCOUNT_KEY, .Str(now.uuid.clone()))
+    .Some(Saved {
+        account_uuid: now.uuid.clone(), captured_at: kit.now(), desktop_version: version.clone(), cookie_schema: jar.schema.clone(),
+        session_expires_at: chrome_time(foreign.number(now.session, "expires_utc")), cookies: jar.cookies.clone(), config: keys.finish(),
+    })
+}
+/// Desktop holds login data `read_login` cannot use, e.g. a sign-in still being written to disk. Replacing it would lose
+/// it.
+fn is_unreadable() -> bool needs { home.Home, std.sys.Fs } fails { kit.Error } {
+    let config = read_json(config_file())?
+    for k in TOKEN_KEYS { if !is_blank(foreign.field(config, k)) { return true } }
+    session_of(read_jar()?.cookies) is .Some(_)
+}
+/// What JavaScript takes for false.
+fn is_blank(v: Option<std.json.Value>) -> bool {
+    let .Some(x) = v else { return true }
+    x.is_null() || x is .Bool(false) || x is .Str("") || (x.is_number() && x.as_f64() == .Some(0.0))
+}
+
+fn major(v: str) -> str { v.split(".")[0].clone() }
+/// Why a saved login cannot go back into this Desktop, or none when it can.
+/// ponytail: same major version, not the exact build. Desktop updates often, and the cookie schema check catches storage
+/// changes.
+fn incompatible(l: Saved, schema: str, version: Option<str>) -> Option<str> {
+    if l.cookie_schema != schema { return .Some("Saved with a Claude Desktop that stores logins differently; connect this account again") }
+    if l.desktop_version is .Some(then) && version is .Some(now) && !then.is_empty() && !now.is_empty() && major(then) != major(now) {
+        return .Some("Saved with Claude Desktop $then; connect this account again")
+    }
+    .None
+}
+
+fn save(l: Saved) -> str needs { db.Db } fails { kit.Error } {
+    let _ = saved(l.account_uuid).put(l)?
+    current().put(l.account_uuid)?
+    l.account_uuid.clone()
+}
+fn say(uuid: str, note: str) needs { db.Db, std.sys.Stdio } {
+    let id = if (try known(uuid)) is .Ok(k) && k.id is .Some(id) { " $id" } else { "" }
+    kit.log("claude-desktop$id: $note")
+}
+fn name_of(uuid: str) -> str needs { db.Db } { (known(uuid) ?? Known {}).name(uuid) }
+
+/// Saves the login Desktop has now.
+pub fn capture() -> str needs { home.Home, db.Db, App, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { kit.Error } {
+    let version = App.version()
+    let uuid = db.tx({ =>
+        if is_changing()? { fail kit.user("A Claude Desktop change is in progress; try again in a moment") }
+        if switching().get()? is .Some(_) {
+            fail kit.user("An earlier Claude Desktop switch was interrupted. Switch accounts once in Agentgate to finish it.")
+        }
+        let .Some(l) = read_as(version)? else { fail kit.user("Claude Desktop is not signed in (or has not saved its sign-in yet; wait a few seconds)") }
+        save(l)?
+    })?
+    say(uuid, "saved Claude Desktop login for ${name_of(uuid)}")
+    uuid
+}
+pub fn forget(uuid: str) needs { db.Db } fails { kit.Error } {
+    if !saved(uuid).set(.None)? { fail kit.user("No saved Claude Desktop login for that account") }
+}

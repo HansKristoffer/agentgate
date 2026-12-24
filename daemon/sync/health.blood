@@ -1,0 +1,230 @@
+/// This machine's health, which the app's Machines view and `agentgate health` show. It is sampled only while someone
+/// has asked for it in the last minute. It reads /proc, /sys and pressure stall files as the daemon's own user, so it
+/// runs on Linux only.
+namespace health
+
+const SAMPLE_MS: u64 = 5000
+const DOCKER_MS: u64 = 300_000
+/// Sampling stops this long after the last request; the open page asks every 5 s.
+const WATCHED_MS: i64 = 60_000
+/// One hour.
+const HISTORY: u64 = 720
+
+@derive(Eq, std.Json)
+pub struct Load { @std.Json(rename: "1m") pub one: f64, @std.Json(rename: "5m") pub five: f64, @std.Json(rename: "15m") pub fifteen: f64, pub per_cpu_1m: f64 }
+@derive(Eq, std.Json)
+pub struct Memory { pub total_gb: f64, pub used_gb: f64, pub available_gb: f64, pub used_percent: f64 }
+@derive(Eq, std.Json)
+pub struct Disk {
+    pub total_gb: f64
+    pub used_gb: f64
+    pub free_gb: f64
+    pub used_percent: f64
+    @std.Json(omit_empty: true) pub inodes_total: Option<f64>
+    @std.Json(omit_empty: true) pub inodes_used: Option<f64>
+    @std.Json(omit_empty: true) pub inodes_used_percent: Option<f64>
+}
+/// Share of the last 10 seconds that some task waited for the resource (Linux PSI).
+@derive(Eq, std.Json)
+pub struct Pressure { pub cpu: f64, pub memory: f64, pub io: f64 }
+@derive(Eq, std.Json)
+pub struct DiskIo { pub busy_percent: f64, pub read_mb_s: f64, pub write_mb_s: f64 }
+@derive(Eq, std.Json)
+pub struct Network { @std.Json(rename: "interface") pub name: str, pub in_mbit_s: f64, pub out_mbit_s: f64 }
+@derive(Copy, Eq, std.Json)
+pub struct Agents { pub claude: u64, pub codex: u64 }
+@derive(Copy, Eq, std.Json)
+pub struct Runners { pub total: u64, pub busy: u64 }
+/// Docker's own words for its disk use ("783.1MB").
+@derive(Eq, std.Json)
+pub struct DockerDisk {
+    pub images: Option<str>
+    pub images_reclaimable: Option<str>
+    pub volumes: Option<str>
+    pub volumes_count: Option<f64>
+    pub volumes_active: Option<f64>
+    pub volumes_reclaimable: Option<str>
+    pub build_cache: Option<str>
+    pub build_cache_reclaimable: Option<str>
+}
+@derive(Eq, std.Json)
+pub struct Containers { pub running: u64, pub disk: Option<DockerDisk> }
+@derive(Eq, std.Json)
+pub struct Worktrees { pub count: u64, pub path: str }
+@derive(Copy, Eq, std.Json)
+pub struct OomKills { pub since_boot: u64, pub last_hour: u64 }
+@derive(Eq, std.Json)
+pub struct Workload {
+    pub agents: Agents
+    pub runners: Runners
+    pub containers: Containers
+    @std.Json(omit_empty: true) pub worktrees: Option<Worktrees>
+    pub oom_kills: OomKills
+}
+/// Docker only when it is installed, T3 Code only while agentgate is connected to it.
+@derive(Copy, Eq, std.Json)
+pub struct Services { pub tailscale: bool, @std.Json(omit_empty: true) pub docker: Option<bool>, @std.Json(omit_empty: true) pub t3_code: Option<bool> }
+/// How late a TypeScript machine's event loop ran in the last minute. This version has none, and says null.
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Lag { pub worst_ms: f64, pub p99_ms: f64 }
+@derive(Eq, std.Json)
+pub struct Program { pub program: str, pub processes: u64, pub cpu_cores: f64, pub memory_gb: f64 }
+/// One point of the last hour, as the charts plot it.
+@derive(Copy, Eq, std.Json)
+pub struct Point {
+    pub t: i64
+    pub cpu: f64
+    pub load_per_cpu: f64
+    pub memory: f64
+    pub pressure_cpu: f64
+    pub pressure_memory: f64
+    pub pressure_io: f64
+    pub agents: u64
+    pub runners_busy: u64
+    pub oom_kills: u64
+}
+@derive(Eq, std.Json)
+pub struct Machine {
+    pub host: str
+    pub checked_at: str
+    pub uptime_hours: f64
+    pub cpus: u64
+    pub cpu_used_percent: f64
+    /// Per core, 1.0 means every core is busy.
+    pub load: Load
+    pub memory: Memory
+    pub disk: Disk
+    pub pressure: Pressure
+    pub disk_io: DiskIo
+    pub network: Network
+    pub workload: Workload
+    pub services: Services
+    pub daemon_lag: Option<Lag>
+    pub top_processes: Vec<Program>
+    pub sample_seconds: f64
+    pub history: Vec<Point>
+}
+
+/// What is asked every 30 s rather than on every sample.
+priv struct Slow { at: i64, tailscale: bool, t3: Option<bool>, worktrees: Option<Worktrees> }
+
+priv struct Sampling {
+    /// Someone watches, and which start of the sampling this is.
+    on: bool
+    serial: u64
+    asked_at: i64
+    before: Option<Counters>
+    docker: Option<DockerDisk>
+    slow: Option<Slow>
+    latest: Option<Machine>
+    history: Vec<Point>
+}
+
+/// The last hour of samples, while someone watches. Stopping drops it, so the charts never draw a line across a time
+/// nobody watched.
+pub shareable service Sampler {
+    /// Notes a request. True when it is the first, which starts the sampling.
+    fn watch(now: i64) -> bool
+    /// The serial of the sampling to take part in, or none: a minute without a request ends it.
+    fn current(now: i64) -> Option<u64>
+    fn before() -> Option<Counters>
+    fn count(serial: u64, c: Counters)
+    fn land(serial: u64, sample: Machine, p: Point, c: Counters)
+    fn latest() -> Option<Machine>
+    fn docker() -> Option<DockerDisk>
+    fn set_docker(d: Option<DockerDisk>)
+    fn slow() -> Option<Slow>
+    fn set_slow(s: Slow)
+    /// Out-of-memory kills when the kept hour began.
+    fn first_oom() -> Option<u64>
+}
+priv fn nothing(serial: u64) -> Sampling { Sampling { on: false, serial, asked_at: 0, before: .None, docker: .None, slow: .None, latest: .None, history: [] } }
+priv fn sampling() -> Mutex<Sampling> { Mutex.new(nothing(0)) }
+
+pub layer Sampler.Live: Sampler {
+    let m: Mutex<Sampling> = sampling()
+
+    fn watch(now: i64) -> bool {
+        m.with { mut s =>
+            s.asked_at = now
+            let first = !s.on
+            if first { s = Sampling { on: true, asked_at: now, ..nothing(s.serial + 1) } }
+            first
+        }
+    }
+    fn current(now: i64) -> Option<u64> {
+        m.with { mut s =>
+            if s.on && now - s.asked_at >= WATCHED_MS { s = nothing(s.serial) }
+            if s.on { .Some(s.serial) } else { .None }
+        }
+    }
+    fn before() -> Option<Counters> { m.with { mut s => s.before.clone() } }
+    fn count(serial: u64, c: Counters) { m.with { mut s => if s.on && s.serial == serial { s.before = .Some(c.clone()) } } }
+    fn land(serial: u64, sample: Machine, p: Point, c: Counters) {
+        m.with { mut s =>
+            if s.on && s.serial == serial {
+                s.before = .Some(c.clone())
+                s.history.push(p)
+                if s.history.len() > HISTORY { let _ = s.history.remove(0) ?? p }
+                s.latest = .Some(Machine { history: s.history.clone(), ..sample.clone() })
+            }
+        }
+    }
+    fn latest() -> Option<Machine> { m.with { mut s => s.latest.clone() } }
+    fn docker() -> Option<DockerDisk> { m.with { mut s => s.docker.clone() } }
+    fn set_docker(d: Option<DockerDisk>) { m.with { mut s => if s.on { s.docker = d.clone() } } }
+    fn slow() -> Option<Slow> { m.with { mut s => s.slow.clone() } }
+    fn set_slow(slow: Slow) { m.with { mut s => if s.on { s.slow = .Some(slow.clone()) } } }
+    fn first_oom() -> Option<u64> { m.with { mut s => if s.history.is_empty() { .None } else { .Some(s.history[0].oom_kills) } } }
+}
+
+// Sampling
+
+/// One tick: the baseline after a start, then a sample against the one before it.
+priv fn sample() needs { kit.Machine, db.Db, http.Client, Sampler } fails { kit.Error } {
+    let .Some(serial) = Sampler.current(kit.now()) else { return }
+    let now = counters()
+    if Sampler.before() is .Some(before) {
+        let m = measure(before, now)?
+        Sampler.land(serial, m, point(m), now)
+    } else { Sampler.count(serial, now) }
+}
+/// This and `measure_docker` go on asking for themselves while someone watches.
+pub fn take_sample() needs { kit.Machine, db.Db, work.Queue, http.Client, Sampler, std.sys.Stdio } {
+    if (try sample()) is .Err(e) { kit.log("health sample failed: ${e.logged()}") }
+    if Sampler.current(kit.now()) is .Some(_) { work.Queue.later(.HealthSample, SAMPLE_MS) }
+}
+pub fn measure_docker() needs { kit.Machine, work.Queue, Sampler } {
+    Sampler.set_docker(docker_disk(output(["docker", "system", "df", "--format", "{{json .}}"], 120_000)))
+    if Sampler.current(kit.now()) is .Some(_) { work.Queue.later(.HealthDocker, DOCKER_MS) }
+}
+
+/// The latest sample and the hour before it. The first read starts sampling and waits for its first sample, which lands
+/// one interval later; a read meanwhile keeps sampling going.
+pub fn read() -> Machine needs { kit.Machine, db.Db, work.Queue, http.Client, Sampler, std.sys.Stdio } fails { kit.Error } {
+    let me = store.node_id()?
+    if !(std.os.target() is .Linux) { fail kit.user("$me is not a Linux machine: its health is read from Linux's /proc.") }
+    if Sampler.watch(kit.now()) {
+        work.soon(.HealthDocker)
+        take_sample()
+    }
+    let until = std.sys.Clock.now() + 3 * SAMPLE_MS * 1_000_000
+    loop {
+        if Sampler.latest() is .Some(m) { return m }
+        if std.sys.Clock.now() >= until || relay.ended() { fail kit.user("$me has not measured its health yet; try again in a few seconds.") }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+}
+
+/// `GET /peer/health`, over Tailscale and through the relay: what the health operation asks of another machine.
+pub fn route(mut x: web.Exchange) -> bool
+    needs { kit.Machine, web.Sockets, db.Db, work.Queue, http.Client, Sampler, std.sys.Stdio } fails { kit.Error }
+{
+    if x.req.method != "GET" || x.req.path != "/peer/health" { return false }
+    match (try read()) {
+        .Ok(m) => x.json(200, std.json.encode(m))
+        .Err(e) => x.error(503, if e is .User(why) { why.clone() } else { "could not read health" })
+    }
+    true
+}

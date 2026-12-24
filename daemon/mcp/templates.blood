@@ -1,0 +1,188 @@
+/// The servers one can add by name, and how a server's record is made, read and filled in.
+namespace templates
+
+/// A one-click server (`GET /api/presets`): a hosted MCP URL, or a local command.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Preset {
+    pub id: str
+    pub label: str
+    /// A heading the app lists the preset under, such as a vendor with several servers.
+    @std.Json(omit_empty: true) pub group: Option<str>
+    @std.Json(omit_empty: true) pub url: Option<str>
+    @std.Json(omit_empty: true) pub command: Option<str>
+    @std.Json(omit_empty: true) pub args: Option<Vec<str>>
+    @std.Json(omit_empty: true) pub mode: Option<protocol.Mode>
+    @std.Json(omit_empty: true) pub note: Option<str>
+}
+
+fn some(s: str) -> Option<str> { if s.is_empty() { .None } else { .Some(s.clone()) } }
+fn hosted(id: str, label: str, url: str, note: str = "", group: str = "") -> Preset {
+    Preset { id: id.clone(), label: label.clone(), group: some(group), url: some(url), command: .None, args: .None, mode: .None, note: some(note) }
+}
+fn local(id: str, label: str, args: Vec<str>, per_session: bool, note: str, group: str = "") -> Preset {
+    Preset {
+        id: id.clone(), label: label.clone(), group: some(group), url: .None, command: .Some("npx"), args: .Some(args.clone()),
+        mode: if per_session { .Some(.PerSession) } else { .None }, note: some(note),
+    }
+}
+
+const GCLOUD: str = "uses the gcloud login from Shared logins; its quota project pays for the calls"
+
+/// Each hosted URL was checked to offer MCP OAuth with dynamic client registration (2026-09-30).
+pub fn presets() -> Vec<Preset> {
+    [
+        hosted("posthog", "PostHog", "https://mcp.posthog.com/mcp"),
+        hosted("linear", "Linear", "https://mcp.linear.app/mcp"),
+        hosted("sentry", "Sentry", "https://mcp.sentry.dev/mcp"),
+        hosted("notion", "Notion", "https://mcp.notion.com/mcp"),
+        hosted("supabase", "Supabase", "https://mcp.supabase.com/mcp"),
+        hosted("stripe", "Stripe", "https://mcp.stripe.com"),
+        hosted("vercel", "Vercel", "https://mcp.vercel.com"),
+        hosted("cloudflare", "Cloudflare", "https://mcp.cloudflare.com/mcp"),
+        hosted("neon", "Neon", "https://mcp.neon.tech/mcp"),
+        hosted("railway", "Railway", "https://mcp.railway.com"),
+        hosted("context7", "Context7", "https://mcp.context7.com/mcp"),
+        // A workspace answers only on its own region's server (checked 2026-12-03); AU workspaces have none yet.
+        hosted("intercom", "Intercom (US)", "https://mcp.intercom.com/mcp", "workspaces on app.intercom.com"),
+        hosted("intercom-eu", "Intercom (EU)", "https://mcp.eu.intercom.com/mcp", "workspaces on app.eu.intercom.com"),
+        // Figma's hosted server (mcp.figma.com) registers only clients on its allowlist, and refuses agentgate (checked
+        // 2026-11-30). The desktop app's server needs no login: each node reaches the Figma app on itself.
+        hosted("figma", "Figma", "http://127.0.0.1:3845/mcp",
+            "the Figma desktop app on this machine: open a file, switch to Dev Mode and enable the desktop MCP server"),
+        // Shopify's documented server is local: its docs and Admin/Storefront API schemas, no login.
+        local("shopify", "Shopify", ["-y", "@shopify/dev-mcp@latest"], false, "Shopify docs and API schemas"),
+        // Signs in with the Infisical machine identity set under Shared logins (`logins.infisical_mcp_env`).
+        local("infisical", "Infisical", ["-y", "@infisical/mcp"], false, "uses the Infisical machine identity from Shared logins"),
+        local("filesystem", "Filesystem", ["-y", "@modelcontextprotocol/server-filesystem", "."], true, "runs in each session's worktree"),
+        // Firebase's server is local and uses the machine's `firebase login`; in the worktree it finds the repo's
+        // firebase.json.
+        local("firebase", "Firebase", ["-y", "firebase-tools@latest", "mcp"], true,
+            "runs in each session's worktree and signs in with firebase login on each machine", "Google"),
+        // Google's hosted servers sign in with the shared gcloud login (`google`), not MCP OAuth.
+        hosted("firestore", "Firestore", "https://firestore.googleapis.com/mcp", GCLOUD, "Google"),
+        hosted("cloud-logging", "Cloud Logging", "https://logging.googleapis.com/mcp", GCLOUD, "Google"),
+        hosted("developer-knowledge", "Developer Knowledge", "https://developerknowledge.googleapis.com/mcp", GCLOUD, "Google"),
+        hosted("cloud-cli", "Cloud CLI", "https://cloudcli.googleapis.com/mcp", GCLOUD, "Google"),
+    ]
+}
+pub fn preset(id: str) -> Option<Preset> {
+    for p in presets() { if p.id == id { return .Some(p.clone()) } }
+    .None
+}
+
+pub fn is_valid_id(id: str) -> bool {
+    protocol.all(id, 0xffff, { b => protocol.is_alnum(b) || b == '_' || b == '-' }) && protocol.is_alnum(id.byte(0))
+}
+
+fn bad_header() -> kit.Error { kit.user("bad header (use Name: value)") }
+/// `Name: value` lines (or `name=value`) as headers. The message never quotes a line: it may hold a token.
+pub fn parse_headers(text: str) -> Map<str, str> fails { kit.Error } {
+    let out: Map<str, str> = Map.new()
+    for each in text.split("\n") {
+        let line = each.trim()
+        if line.is_empty() { continue }
+        let at: u64 = 0
+        while at < line.len() && line.byte(at) != ':' && line.byte(at) != '=' && !std.text.is_ascii_space(line.byte(at)) { at += 1 }
+        let name = line[0..at].clone()
+        let rest = std.text.trim_start(line[at..].clone())
+        if name.is_empty() || !(rest.starts_with(":") || rest.starts_with("=")) { fail bad_header() }
+        let value = rest[1..].trim()
+        // Appending refuses a name or value HTTP does not allow, which is the check here.
+        let h = http.ClientHeaders.new()
+        h.append(name, value) catch { _ => fail bad_header() }
+        out.insert(name, value.clone())
+    }
+    out
+}
+
+fn blank(id: str, template: str, transport: protocol.Transport, mode: protocol.Mode) -> protocol.Mcp {
+    protocol.Mcp {
+        id: id.clone(), label: .None, template: template.clone(), transport, url: .None, headers: .None, command: .None, args: .None,
+        env: .None, secrets: Map.new(), fields: Map.new(), mode, tools: .None, instructions: .None, max_result_chars: .None,
+        tool_options: .None, oauth: .None,
+    }
+}
+fn check_name(id: str) fails { kit.Error } {
+    if !is_valid_id(id) { fail kit.user("name: letters, digits, - and _ (it becomes the tool prefix)") }
+}
+/// A server at a URL.
+pub fn hosted_server(id: str, url: str, template: str = "custom") -> protocol.Mcp fails { kit.Error } {
+    check_name(id)?
+    // Not the parser's own words, which could quote a URL with its credentials.
+    let u = std.url.parse(url.trim()) catch { _ => fail kit.user("Check the server's URL and headers") }
+    if u.scheme != "https" && !(u.scheme == "http" && (u.host == "localhost" || u.host == "127.0.0.1")) { fail kit.user("use an https:// URL") }
+    let m = blank(id, template, .Http, .Shared)
+    m.url = .Some(u.href())
+    m.headers = .Some(Map.new())
+    m
+}
+/// A server that is a program on each machine.
+pub fn command_server(id: str, command: str, args: Vec<str>, mode: protocol.Mode, template: str = "custom") -> protocol.Mcp fails { kit.Error } {
+    check_name(id)?
+    let m = blank(id, template, .Stdio, mode)
+    m.command = .Some(command.clone())
+    m.args = .Some(args.clone())
+    m
+}
+/// The server it stands for, under `id`.
+pub fn Preset.server(p: Preset, id: str) -> protocol.Mcp fails { kit.Error } {
+    if p.url is .Some(url) { return hosted_server(id, url, p.id)? }
+    command_server(id, p.command.clone() ?? "", p.args.clone() ?? [], p.mode ?? .Shared, p.id)?
+}
+
+/// A server's address without what may carry a credential: the query, the user and password.
+pub fn readable_endpoint(url: Option<str>) -> str {
+    let .Some(text) = url else { return "Local command" }
+    if text.is_empty() { return "Local command" }
+    let u = std.url.parse(text) ?? return "HTTP server"
+    "${u.origin()}${u.path}"
+}
+
+/// Older records may use `{{x}}` and `{{secret.x}}`, filled from their fields and secrets.
+fn fill(text: str, m: protocol.Mcp) -> str {
+    if !text.contains("{{") { return text.clone() }
+    let out: str = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let open = text.find_from("{{", at) ?? break
+        let end: u64 = open + 2
+        while end < text.len() && (protocol.is_alnum(text.byte(end)) || text.byte(end) == '_' || text.byte(end) == '.') { end += 1 }
+        let name = text[open + 2..end].clone()
+        let key = std.text.strip_prefix(name, "secret.") ?? name.clone()
+        if key.is_empty() || key.contains(".") || !text.matches_at(end, "}}") {
+            out.push(text[at..open + 1])
+            at = open + 1
+            continue
+        }
+        out.push(text[at..open])
+        out.push((if name == key { m.fields.lookup(key) } else { m.secrets.lookup(key) }) ?? "")
+        at = end + 2
+    }
+    out.push(text[at..])
+    out
+}
+fn fill_all(from: Option<Map<str, str>>, m: protocol.Mcp) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for (k, v) in (from ?? Map.new()).entries() {
+        let f = fill(v, m)
+        // A header whose optional value was left empty is dropped.
+        if !f.is_empty() && f.trim() != "Bearer" { out.insert(k.clone(), f) }
+    }
+    out
+}
+
+/// A server with every placeholder filled in, ready to connect.
+pub struct Resolved {
+    pub url: str
+    pub headers: Map<str, str>
+    pub command: str
+    pub args: Vec<str>
+    pub env: Map<str, str>
+}
+pub fn resolve(m: protocol.Mcp) -> Resolved {
+    Resolved {
+        url: fill(m.url ?? "", m), headers: fill_all(m.headers, m), command: m.command.clone() ?? "",
+        args: [fill(a, m) for a in m.args ?? []], env: fill_all(m.env, m),
+    }
+}

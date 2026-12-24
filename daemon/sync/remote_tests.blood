@@ -1,0 +1,151 @@
+namespace remote
+
+priv fn on_machine(case: str) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Error } {
+    provide { http.DnsLookup, http.Client.Stub(.empty()) } {
+        let c = kit.test_home("/tmp/none")
+        c.env.insert("AGENTGATE_RELAY_URL", "https://relay.test")
+        let d = db.open(":memory:")?
+        provide { std.sys.Clock.Test } {
+            provide { home.Home.Of(move c), db.Db.Live(move d), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh } {
+                std.sys.Clock.Test.advance(std.time.millis(1_798_000_000_000))
+                store.prepare()?
+                store.this_node().put("mac")?
+                for id in ["mac", "nas"] {
+                    let _ = store.put(protocol.Node { id: id.clone(), url: .None, always_on: id == "nas", protocol: .None, version: .None, routing: .None, login_problems: .None, login_checked: .None, t3: .None })?
+                }
+                let _ = store.put(protocol.Project { inherit_defaults: false, ..protocol.Project.new("@grok") })?
+                match case { "records" => records()?, "deletions" => deletions_wait()?, "socket" => sockets()?, "answers" => answers()?, _ => { assert false } }
+            }
+        }
+    }
+}
+priv fn project() -> protocol.Project needs { ag.All } fails { kit.Error } { store.get<protocol.Project>("@grok")? ?? fail kit.Error.Unreadable }
+priv fn mine() -> protocol.Remote needs { ag.All } fails { kit.Error } { project()?.remote ?? fail kit.Error.Unreadable }
+priv fn queued() -> Vec<work.Work> needs { ag.All } {
+    let out: Vec<work.Work> = []
+    while work.Queue.next() is .Some(j) { work.Queue.done(j); out.push(move j) }
+    out
+}
+
+priv fn records() needs { ag.All } fails { kit.Error } {
+    let made = enable("@grok", .None)?
+    let r = mine()?
+    // An always-on machine serves by default.
+    assert r.served_by == "nas" && made.url == "https://relay.test/mcp/${r.key}" && protocol.is_b64url(r.key, 22) && protocol.is_b64url(r.secret, 43)
+    assert (try enable("o/r", .None)) is .Err(.User(_)) && (try enable("@grok", .Some("nobody"))) is .Err(.User(_)) && (try show("@none")) is .Err(.User(_))
+    let shown = std.json.encode(projects.shown(project()?)?)
+    assert shown.contains(made.url) && !shown.contains(made.secret) && !shown.contains(r.token) && !shown.contains("connected")
+    disable("@grok")?
+    assert !show("@grok")?.enabled && enable("@grok", .None)? == made
+    let rotated = rotate_secret("@grok")?
+    assert rotated.url == made.url && rotated.secret != made.secret
+    // Unpairing the serving machine gives a new URL served here, and the old one is to be deleted.
+    let moved = regenerate_after_unpair("nas")?
+    assert moved.len() == 1 && moved[0].project == "@grok" && moved[0].url != made.url && mine()?.served_by == "mac"
+    assert deletions()?.len() == 1 && deletions()?[0].key == r.key
+    delete_project("@grok")?
+    assert deletions()?.len() == 2 && store.get<protocol.Project>("@grok")? is .None
+
+    let p = protocol.Project { files: .Some([protocol.CheckoutFile { path: ".env", data: .Some("QT0x"), updated_at: "2026-01-01T00:00:00Z", deleted: .None }, protocol.CheckoutFile { path: "old", data: .None, updated_at: "2026-01-01T00:00:00Z", deleted: .Some(true) }]), ..protocol.Project.new("o/r") }
+    assert std.json.encode(projects.shown(p)?).contains("\"files\":[{\"path\":\".env\",\"updatedAt\":\"2026-01-01T00:00:00Z\"}]")
+}
+test "an endpoint's keys stay on its record, and it moves when its machine leaves" { provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_machine("records")? } }
+
+priv fn deletions_wait() needs { ag.All, http.ClientStubCtrl, std.sys.Clock.TestControl } fails { kit.Error } {
+    http.ClientStubCtrl.on(.Delete, .Any, 503, "down")
+    queue_delete(fresh("https://relay.test", "mac", true))?
+    // A relay that keeps failing is asked less and less often.
+    for (after, sent) in [(0i64, 1u64), (30_000i64, 2u64), (30_000i64, 2u64), (30_000i64, 3u64), (60_000i64, 3u64), (60_000i64, 4u64)] {
+        std.sys.Clock.Test.advance(std.time.millis(after))
+        delete_queued()?
+        assert http.ClientStubCtrl.request_count() == sent
+    }
+    // Doubling would pass an hour by the ninth failure; every hourly pass still sends.
+    for n in 5u64..13 {
+        std.sys.Clock.Test.advance(std.time.millis(3_600_000))
+        delete_queued()?
+        assert http.ClientStubCtrl.request_count() == n
+    }
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.on(.Delete, .Any, 404, "")
+    std.sys.Clock.Test.advance(std.time.millis(3_600_000))
+    delete_queued()?
+    assert deletions()?.is_empty()
+}
+test "a deletion the relay keeps failing is retried at most hourly" { provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_machine("deletions")? } }
+
+priv fn state() -> Summary needs { ag.All } fails { kit.Error } { summary(project()?)? ?? fail kit.Error.Unreadable }
+priv fn sockets() needs { ag.All, http.ClientStubCtrl } fails { kit.Error } {
+    let _ = enable("@grok", .Some("mac"))?
+    http.ClientStubCtrl.on(.Put, .Any, 200, "{}")
+    reconcile()?
+    assert queued() == [.EndpointSocket("@grok")]
+    let first = Endpoints.get("@grok") ?? fail kit.Error.Unreadable
+    let to = dial("@grok", first.serial)?
+    assert to.url == "wss://relay.test/e/${first.remote.key}/connect" && to.headers.contains(("x-agentgate-node", "mac"))
+    let sent = http.ClientStubCtrl.requests()
+    assert sent.len() == 1 && sent[0].body is .Json(body) && body == "{\"secretHash\":\"${kit.sha256_hex(first.remote.secret)}\",\"enabled\":true}"
+    let before = store.Changes.snapshot(false).token
+    up("@grok", first.serial)
+    assert store.Changes.snapshot(false).token != before && state()?.connected == .Some(true) && state()?.updating == .Some(false)
+
+    // Dropped: status says so, and the next attempt pushes nothing it already pushed.
+    assert down("@grok", first.serial, .Closed { code: 1006, up_ms: 5 }) == 0
+    assert state()?.connected == .Some(false) && state()?.error is .None
+    let _ = dial("@grok", first.serial)?
+    assert http.ClientStubCtrl.request_count() == 1
+    // A refused upgrade: the relay may have lost the endpoint, so it is pushed again.
+    assert down("@grok", first.serial, .Refused) == 0
+    let _ = dial("@grok", first.serial)?
+    assert http.ClientStubCtrl.request_count() == 2 && state()?.error == .Some("could not connect to the relay")
+    // Another connection took it: wait, or the two would take it from each other forever.
+    assert down("@grok", first.serial, .Closed { code: 4000, up_ms: 5 }) == 30_000
+
+    // The relay deleted it: not pushed again until its record changes.
+    assert down("@grok", first.serial, .Closed { code: 4001, up_ms: 5 }) == 0
+    assert (try dial("@grok", first.serial)) is .Err(e) && down("@grok", first.serial, .Untried(e.clone())) == 0
+    assert state()?.error == .Some(WAS_DELETED) && http.ClientStubCtrl.request_count() == 2
+    reconcile()?
+    assert Endpoints.is_current("@grok", first.serial)
+    let _ = rotate_secret("@grok")?
+    reconcile()?
+    assert !Endpoints.is_current("@grok", first.serial)
+    let second = Endpoints.get("@grok") ?? fail kit.Error.Unreadable
+    let _ = dial("@grok", second.serial)?
+    // What an older socket still says changes nothing.
+    up("@grok", second.serial)
+    let _ = down("@grok", first.serial, .Closed { code: 0, up_ms: 1 })
+    assert state()?.connected == .Some(true)
+
+    // A refused push of a new secret shows, stays connected, and is tried again on the next pass.
+    let _ = queued()
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.on(.Put, .Any, 503, "Bearer x")
+    let _ = rotate_secret("@grok")?
+    reconcile()?
+    assert queued() == [.EndpointPut("@grok")]
+    push("@grok")?
+    assert state()?.error == .Some("the relay answered 503") && state()?.connected == .Some(true) && state()?.updating == .Some(true)
+
+    // A record that names another endpoint: this one stops, and is deleted since no record names it.
+    let gone = mine()?.key
+    let _ = regenerate("@grok", .Some("nas"))?
+    DELETIONS.clear()?
+    reconcile()?
+    assert Endpoints.get("@grok") is .None && deletions()?.len() == 1 && deletions()?[0].key == gone
+}
+test "an endpoint follows its record and what the relay does with it" { provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_machine("socket")? } }
+
+priv fn answers() needs { ag.All } fails { kit.Error } {
+    let _ = enable("@grok", .Some("mac"))?
+    reconcile()?
+    let s = Endpoints.get("@grok") ?? fail kit.Error.Unreadable
+    let pong = answer("@grok", s.serial, socket.Frame { t: "req", id: "6", body: "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}", headers: Map.new() })
+    assert pong.contains("\"status\":200") && state()?.error is .None && state()?.last_call is .Some(_)
+    // A failure is told in fixed words.
+    let said = failed_request("@grok", s.serial, "7", "a request failed")
+    assert said == "{\"t\":\"res\",\"id\":\"7\",\"status\":500,\"headers\":{\"content-type\":\"application/json\"},\"body\":\"{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"error\\\":{\\\"code\\\":-32603,\\\"message\\\":\\\"agentgate failed to handle the request\\\"},\\\"id\\\":null}\"}"
+    assert state()?.error == .Some("a request failed") 
+    assert busy("8") == "{\"t\":\"res\",\"id\":\"8\",\"status\":503,\"headers\":{},\"body\":\"\",\"retry\":true}"
+}
+test "a failed request says nothing of why" { provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_machine("answers")? } }

@@ -1,0 +1,116 @@
+namespace channel
+
+priv fn on_machine(case: str) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Error } {
+    provide { http.DnsLookup, http.Client.Stub(.empty()) } {
+        let c = kit.test_home("/tmp/none")
+        let d = db.open(":memory:")?
+        provide { std.sys.Clock.Test } {
+            provide { home.Home.Of(move c), db.Db.Live(move d), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh } {
+                std.sys.Clock.Test.advance(std.time.millis(1_798_000_000_000))
+                store.prepare()?
+                store.this_node().put("me")?
+                relay.Target.Active.put(relay.Membership { invite: relay.make_invite("https://relay.test")? })?
+                match case { "answers" => answers()?, "calls" => calls()?, "link" => link()?, _ => { assert false } }
+            }
+        }
+    }
+}
+
+/// A call to this machine as `from` seals it.
+priv fn sealed_call(from: str, method: str, path: str, body: [u8], ts: i64) -> (str, str) needs { ag.All } fails { kit.Error } {
+    let g = group()? ?? fail kit.Error.Unreadable
+    let c = Call { group: g.keys.group.clone(), from: from.clone(), to: "me", id: kit.uuid(), ts }
+    let sealed = seal(g.keys, c.aad(.Request), Meta { method: .Some(method.clone()), path: .Some(path.clone()) }, body)?
+    (c.id.clone(), std.json.encode(Envelope { v: 1, from: from.clone(), id: c.id, ts, sealed }))
+}
+/// The answer's box, opened as the caller would.
+priv fn reply(from: str, id: str, ts: i64, text: str) -> Message needs { ag.All } fails { kit.Error } {
+    let g = group()? ?? fail kit.Error.Unreadable
+    open(g.keys, (Call { group: g.keys.group.clone(), from: from.clone(), to: "me", id: id.clone(), ts }).aad(.Reply), box(text)?)?
+}
+priv fn box(text: str) -> str fails { kit.Error } { (std.json.decode<Answer>(text) catch { _ => fail kit.Error.Unreadable }).body }
+priv fn frame(body: str) -> socket.Frame { socket.Frame { t: "req", id: "f", body: body.clone(), headers: Map.new() } }
+
+priv fn answers() needs { ag.All, std.sys.Clock.TestControl } fails { kit.Error } {
+    let now = kit.now()
+    let (id, call) = sealed_call("mac", "GET", "/nothing", [], now)?
+    let got = answer(frame(call))
+    assert got.starts_with("{\"t\":\"res\",\"id\":\"f\",\"body\":\"")
+    assert reply("mac", id, now, got)?.meta.status == .Some(404)
+    // Sent again, from another machine, from this one, too old or not ours: an answer nobody can open.
+    assert box(answer(frame(call)))?.is_empty()
+    let (_, mine) = sealed_call("me", "GET", "/nothing", [], now)?
+    let (_, old) = sealed_call("mac", "GET", "/nothing", [], now - SKEW - 1)?
+    let (_, forged) = sealed_call("mac", "GET", "/nothing", [], now)?
+    for bad in [mine, old, forged.replace("\"mac\"", "\"srv\""), forged.replace("\"v\":1", "\"v\":2"), "{}", ""] { assert box(answer(frame(bad)))?.is_empty() }
+    // A refused one was not recorded, so it cannot fill the store.
+    assert ANSWERED.all()?.len() == 1
+
+    // Only handoffs and health are reached this way: not the change feed.
+    let (feed, changes) = sealed_call("mac", "GET", "/changes?since=0", [], now)?
+    assert reply("mac", feed, now, answer(frame(changes)))?.meta.status == .Some(404)
+
+    let (poke, poked) = sealed_call("mac", "POST", POKE, [], now)?
+    assert reply("mac", poke, now, answer(frame(poked)))?.meta.status == .Some(204)
+    assert work.Queue.next() == .Some(.RelayPull)
+
+    // Seen ids outlive the window in which they could be sent again, and no longer.
+    std.sys.Clock.Test.advance(std.time.millis(600_001))
+    let (_, late) = sealed_call("mac", "GET", "/nothing", [], kit.now())?
+    let _ = answer(frame(late))
+    assert ANSWERED.all()?.len() == 1
+}
+test "a call is answered once, and anything else gets an empty answer" { provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_machine("answers")? } }
+
+priv fn calls() needs { ag.All, http.ClientStubCtrl } fails { kit.Error } {
+    let refusals: [(u16, str, str); 5] = [
+        (503, "{\"code\":\"offline\"}", "srv is not reachable through the relay (offline, or T3 Code is not connected there)"),
+        (504, "{\"code\":\"timeout\"}", "srv did not answer through the relay in time"), (429, "", "the relay is rate limiting handoffs; try again in a minute"),
+        (404, "", "the relay does not support handoffs yet; update it"), (500, "Bearer x", "the relay answered 500"),
+    ]
+    for r in refusals {
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on(.Post, .Any, r.0, r.1)
+        assert (try call("srv", "GET", "/x", [], 1000)) is .Err(e) && e.shown() == .Some(r.2.clone())
+    }
+    // What this machine cannot open is no answer.
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.on(.Post, .Any, 200, "")
+    assert (try call("srv", "GET", "/x", [], 1000)) is .Err(e) && e.shown() == .Some("srv refused the call; are both machines in the same relay group?")
+    // Too large never leaves.
+    let sent = http.ClientStubCtrl.request_count()
+    let big: Vec<u8> = std.bytes.of_str(std.text.repeat("x", MAX_PLAIN))
+    assert (try call("srv", "PUT", "/x", big, 1000)) == .Err(too_large()) && http.ClientStubCtrl.request_count() == sent
+    relay.Target.Active.clear()?
+    assert (try call("srv", "GET", "/x", [], 1000)) is .Err(.User(_))
+}
+test "a call that fails says why, in words of ours" { provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_machine("calls")? } }
+
+priv fn link() needs { ag.All } fails { kit.Error } {
+    reconcile()?
+    let first = Link.wanted()
+    assert first is .Some(to) && to.url.starts_with("wss://relay.test/g/") && to.url.ends_with("/n/me/connect") && work.Queue.next() == .Some(.ChannelSocket)
+    reconcile()?
+    assert work.Queue.next() is .None
+    // Another service key means another socket.
+    relay.set_service_key(.Some("k"))?
+    work.Queue.done(.ChannelSocket)
+    reconcile()?
+    assert Link.wanted() != first && work.Queue.next() is .Some(_)
+    // The group moved before anyone looked again: the old address is not dialed any more, and the new one is next.
+    relay.Target.Active.put(relay.Membership { invite: relay.make_invite("https://moved.test")? })?
+    work.Queue.done(.ChannelSocket)
+    keep_socket()
+    assert Link.wanted() is .Some(to) && to.url.starts_with("wss://moved.test/g/") && work.Queue.next() == .Some(.ChannelSocket)
+    relay.Target.Active.clear()?
+    reconcile()?
+    assert Link.wanted() is .None
+    // Members the relay has not seen lately are not worth a call.
+    let _ = (relay.HEARD.of("here").put(kit.now() - 1000)?, relay.HEARD.of("gone").put(kit.now() - POKE_SEEN_WITHIN)?)
+    work.Queue.done(.ChannelSocket)
+    poke_members()?
+    let poked: Vec<str> = []
+    while work.Queue.next() is .Some(j) { if j is .ChannelPoke(node) { poked.push(node.clone()) } }
+    assert poked == ["here"]
+}
+test "the socket follows the relay group and its service key" { provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_machine("link")? } }

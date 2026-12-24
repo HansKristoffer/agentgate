@@ -1,0 +1,63 @@
+/// OpenCode's API keys, which every machine with OpenCode imports. OAuth logins stay behind: they refresh, and two
+/// machines refreshing one rotating token log each other out.
+namespace logins.opencode
+
+@derive(std.Json)
+priv struct KeyValue { r#type: str = "key", key: str }
+/// A credential as `opencode auth` exports and imports it.
+@derive(std.Json)
+priv struct Exported { id: str, @std.Json(rename: "integrationID") integration_id: str, label: str, active: bool, value: KeyValue }
+
+/// The API keys OpenCode keeps here, sorted so an unchanged set hashes the same, or none without OpenCode.
+fn keys() -> Option<Vec<protocol.OpencodeKey>> needs { kit.Machine } fails { kit.Error } {
+    let .Some(r) = programs.opencode(["auth", "export"])? else { return .None }
+    if !r.ok { fail kit.user("opencode auth export failed; sharing API keys needs OpenCode 2 or later") }
+    // Anything the CLI prints before the list is skipped.
+    let at = r.out.find("[") ?? r.out.len()
+    let printed = std.json.Value.parse(r.out[at..].clone()) catch { _ => fail kit.user("opencode auth export printed something other than JSON") }
+    let .List(all) = printed else { fail kit.user("opencode auth export printed something other than a list") }
+    let out: Vec<protocol.OpencodeKey> = []
+    for i in 0..all.len() {
+        let c = all.get(i)
+        let value = foreign.field(c, "value") ?? .Null
+        if store.str_in(value, "type") != .Some("key") { continue }
+        let .Some(key) = foreign.text(value, "key") else { continue }
+        let (id, integration) = (store.str_in(c, "id") ?? "", store.str_in(c, "integrationID") ?? "")
+        if !protocol.is_opencode_id(id) || !protocol.is_opencode_id(integration) { continue }
+        out.push(protocol.OpencodeKey {
+            id, integration_id: integration, label: protocol.first_units(store.str_in(c, "label") ?? "", 256),
+            active: c.get_view("active") is .Some(.Bool(true)), key,
+        })
+    }
+    out.sort_by { a, b => logins.by_locale(a.id, b.id) }
+    .Some(out)
+}
+
+pub fn read() -> protocol.Login needs { kit.Machine, db.Db } fails { kit.Error } {
+    let .Some(found) = keys()? else { fail kit.user("OpenCode is not installed") }
+    if found.is_empty() { fail kit.user("OpenCode has no API keys (opencode auth login)") }
+    let providers = protocol.unique(found.map({ c => c.integration_id.clone() }))
+    .Opencode { from: store.node_id()?, account: protocol.first_units(std.text.join(providers, ", "), 320), credentials: found }
+}
+
+fn must(args: Vec<str>, input: str = "") needs { kit.Machine } fails { kit.Error } {
+    let r = programs.opencode(args, input)?
+    if !(r is .Some(x) && x.ok) { fail kit.user("opencode ${args[0]} ${args[1]} failed") }
+}
+pub fn apply(shared: Vec<protocol.OpencodeKey>) needs { kit.Machine } fails { kit.Error } {
+    let .Some(here) = keys()? else { fail kit.user("install OpenCode to use its shared API keys") }
+    // Import skips an id it already has, so a key changed under the same id is logged out first.
+    for c in shared {
+        if here.any({ h => h.id == c.id && h.key != c.key }) { must(["auth", "logout", c.integration_id.clone(), c.id.clone()])? }
+    }
+    let all = [Exported {
+        id: c.id.clone(), integration_id: c.integration_id.clone(), label: c.label.clone(), active: c.active, value: KeyValue { key: c.key.clone() },
+    } for c in shared]
+    must(["auth", "import"], std.json.encode<Vec<Exported>>(all))?
+    // An imported key does not take over from one this machine already uses for the same provider; the shared one wins.
+    for c in shared {
+        if c.active && here.any({ h => h.integration_id == c.integration_id && h.id != c.id && h.active }) {
+            must(["auth", "switch", c.integration_id.clone(), c.id.clone()])?
+        }
+    }
+}

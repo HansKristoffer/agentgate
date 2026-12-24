@@ -1,0 +1,90 @@
+/// What this machine remembers for itself, which never syncs, and the leases its processes share.
+namespace store
+
+/// One thing this machine remembers: where it is kept, and the type of what is there. The area it belongs to declares it
+/// once: `const PENDING: store.Slot<Pending> = store.Slot.at("desktop:pending")`. What it holds is JSON, so a number or
+/// `true` is as readable as ever; plain text is a `Note`.
+pub struct Slot<T> { priv key: str }
+pub fn Slot.at<T>(key: str) -> Slot<T> { Slot<T> { key: key.clone() } }
+/// None when it is missing or unreadable, so one bad row never breaks the code that reads it.
+pub fn Slot.get<T: std.Json>(s: Slot<T>) -> Option<T> needs { db.Db } fails { kit.Error } {
+    let text = local(s.key)? ?? return .None
+    (try std.json.decode<T>(text)).ok()
+}
+/// Writes only what changed, and says whether it did.
+pub fn Slot.put<T: std.Json>(s: Slot<T>, value: T) -> bool
+    needs { db.Db } fails { kit.Error } { keep(s.key, .Some(std.json.encode<T>(value)))? }
+pub fn Slot.clear<T>(s: Slot<T>) needs { db.Db } fails { kit.Error } { drop_local(s.key)? }
+/// `value`, or nothing at all. Says whether that changed anything.
+pub fn Slot.set<T: std.Json>(s: Slot<T>, value: Option<T>) -> bool needs { db.Db } fails { kit.Error } {
+    keep(s.key, if value is .Some(v) { .Some(std.json.encode<T>(v)) } else { .None })?
+}
+
+/// Like `Slot`, for plain text.
+pub struct Note { priv key: str }
+pub fn Note.at(key: str) -> Note { Note { key: key.clone() } }
+pub fn Note.get(n: Note) -> Option<str> needs { db.Db } fails { kit.Error } { local(n.key)? }
+pub fn Note.put(n: Note, text: str) needs { db.Db } fails { kit.Error } { set_local(n.key, text)? }
+pub fn Note.clear(n: Note) needs { db.Db } fails { kit.Error } { drop_local(n.key)? }
+/// `text`, or nothing at all. Says whether that changed anything.
+pub fn Note.set(n: Note, text: Option<str>) -> bool needs { db.Db } fails { kit.Error } { keep(n.key, text)? }
+
+/// A `Slot` for each of many ids: `const SEEN: store.Slots<i64> = store.Slots.at("seen:")`, then `SEEN.of(node).put(now)`.
+pub struct Slots<T> { priv prefix: str }
+pub fn Slots.at<T>(prefix: str) -> Slots<T> { Slots<T> { prefix: prefix.clone() } }
+pub fn Slots.of<T>(s: Slots<T>, id: str) -> Slot<T> { Slot<T> { key: "${s.prefix}$id" } }
+/// Everything there is, with its id and in the order of those. What is unreadable is left out.
+pub fn Slots.all<T: std.Json>(s: Slots<T>) -> Vec<(str, T)> needs { db.Db } fails { kit.Error } {
+    let out: Vec<(str, T)> = []
+    for (key, text) in locals(s.prefix)? { if (try std.json.decode<T>(text)) is .Ok(v) { out.push((key[s.prefix.len()..].clone(), v)) } }
+    out
+}
+/// A `Note` for each of many ids.
+pub struct Notes { priv prefix: str }
+pub fn Notes.at(prefix: str) -> Notes { Notes { prefix: prefix.clone() } }
+pub fn Notes.of(n: Notes, id: str) -> Note { Note { key: "${n.prefix}$id" } }
+pub fn Notes.ids(n: Notes) -> Vec<str>
+    needs { db.Db } fails { kit.Error } { [key[n.prefix.len()..].clone() for (key, _) in locals(n.prefix)?] }
+
+/// What `agentgate init` named this machine.
+pub fn this_node() -> Note { Note.at("node") }
+pub fn node_id() -> str needs { db.Db } fails { kit.Error } { this_node().get()? ?? "unnamed" }
+pub fn is_initialized() -> bool needs { db.Db } fails { kit.Error } { this_node().get()? is .Some(_) }
+
+// The table underneath. A `Slot` or a `Note` says it better.
+
+pub fn local(key: str) -> Option<str> needs { db.Db } fails { kit.Error } { db.Db.local_get(key)? }
+pub fn set_local(key: str, value: str) needs { db.Db } fails { kit.Error } {
+    let _ = db.Db.run("insert or replace into local values (?, ?)", [text(key), text(value)])?
+}
+pub fn drop_local(key: str) needs { db.Db } fails { kit.Error } {
+    let _ = db.Db.run("delete from local where key = ?", [text(key)])?
+}
+/// Every key that starts with `prefix`, sorted.
+pub fn locals(prefix: str) -> Vec<(str, str)> needs { db.Db } fails { kit.Error } { db.Db.local_prefix(prefix)? }
+priv fn keep(key: str, value: Option<str>) -> bool needs { db.Db } fails { kit.Error } {
+    if local(key)? == value { return false }
+    if value is .Some(v) { set_local(key, v)? } else { drop_local(key)? }
+    true
+}
+pub fn local_json<T: std.Json>(key: str) -> Option<T> needs { db.Db } fails { kit.Error } { Slot.at<T>(key).get()? }
+pub fn set_local_json<T: std.Json>(key: str, value: T) -> bool needs { db.Db } fails { kit.Error } { Slot.at<T>(key).put(value)? }
+
+// Leases
+
+@derive(std.Json)
+priv struct Lease { owner: str, expires: i64 }
+
+/// A lease every process using this database honours. False while another holds it.
+pub fn acquire_lease(key: str, owner: str, ttl_ms: i64 = 60_000) -> bool needs { db.Db, std.sys.Clock } fails { kit.Error } {
+    let lease: Slot<Lease> = Slot.at(key)
+    db.tx({ =>
+        let held = if lease.get()? is .Some(l) { l.owner != owner && l.expires > kit.now() } else { false }
+        if !held { let _ = lease.put(Lease { owner: owner.clone(), expires: kit.now() + ttl_ms })? }
+        !held
+    })?
+}
+pub fn release_lease(key: str, owner: str) needs { db.Db } fails { kit.Error } {
+    let lease: Slot<Lease> = Slot.at(key)
+    db.tx({ => if lease.get()? is .Some(l) { if l.owner == owner { lease.clear()? } } })?
+}

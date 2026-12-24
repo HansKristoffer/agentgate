@@ -1,0 +1,113 @@
+/// Claude Desktop's cookies: Chromium's SQLite file, of which only Claude's own rows are read and replaced.
+namespace desktop
+
+/// `host_key` is exactly one of the hosts or a subdomain of it ("notclaude.ai" does not match).
+const HOSTS: [str; 3] = ["claude.ai", "claude.com", "anthropic.com"]
+const OURS: str = "(host_key = ? or host_key like ? or host_key = ? or host_key like ? or host_key = ? or host_key like ?)"
+fn our_hosts() -> Vec<bsqlite.OwnedVal> {
+    let out: Vec<bsqlite.OwnedVal> = []
+    for h in HOSTS { out.push(store.text(h)); out.push(store.text("%.$h")) }
+    out
+}
+priv fn sql(e: bsqlite.Error) -> kit.Error { kit.Error.Db("Claude Desktop's cookies: $e") }
+
+fn open_cookies(write: bool) -> bsqlite.Database needs { home.Home, std.sys.Fs } fails { kit.Error } {
+    let at = cookies_file()
+    if !files.exists(at) { fail kit.user("Claude Desktop has no cookie store yet; open it and sign in once") }
+    let d = try { if write { bsqlite.Database.open_rw(at)? } else { bsqlite.Database.open(at)? } } catch { e => fail sql(e) }
+    d.set_busy_timeout(std.time.millis(5000))
+    d
+}
+
+/// A cookie as a saved login keeps it: its columns by name, blobs as `{"b64": ...}`.
+fn cell_json(v: bsqlite.OwnedVal) -> std.json.Value {
+    match v {
+        .Null => .Null
+        .Int(n) => std.json.Value.from_i64(n)
+        .Real(n) => std.json.Value.from_f64(n)
+        .Text(t) => .Str(std.text.from_utf8_lossy(t))
+        .Blob(b) => {
+            let o = std.json.object()
+            o.push("b64", .Str(std.enc.base64_str(b, .Standard)))
+            o.finish()
+        }
+    }
+}
+fn json_cell(v: std.json.Value) -> bsqlite.OwnedVal fails { kit.Error } {
+    if v is .Str(s) { return store.text(s) }
+    if v.is_number() {
+        // A whole number is an integer column's, however it is written.
+        if v.as_i64() is .Some(n) { return .Int(n) }
+        return .Real(v.as_f64() ?? 0.0)
+    }
+    if foreign.field(v, "b64") is .Some(.Str(b)) { return .Blob(std.enc.base64_decode_vec(b, .Standard) catch { _ => fail kit.Error.Unreadable }) }
+    if !v.is_null() { fail kit.Error.Unreadable }
+    .Null
+}
+
+/// Desktop's cookies for Claude, and the schema they are kept in.
+pub struct Jar { pub schema: str, pub cookies: Vec<std.json.Value> }
+/// Safe while Desktop runs.
+fn read_jar() -> Jar needs { home.Home, std.sys.Fs } fails { kit.Error } {
+    let d = open_cookies(false)?
+    defer bsqlite.Database.close(move d)
+    read_from(mut d)?
+}
+fn read_from(mut d: bsqlite.Database) -> Jar needs { std.sys.Fs } fails { kit.Error } {
+    try {
+        let schema = store.str_at(d.query("select cast(value as text) from meta where key = 'version'")?, 0, 0)
+        let r = d.query_params("select * from cookies where $OURS", our_hosts())?
+        let cookies: Vec<std.json.Value> = []
+        for i in 0..r.len() {
+            let row = std.json.object()
+            for c in 0..r.columns.len() { if r.cell(i, c) is .Some(v) { row.push(r.columns[c].name, cell_json(v)) } }
+            cookies.push(row.finish())
+        }
+        Jar { schema, cookies }
+    } catch { e => fail sql(e) }
+}
+/// The session cookie: named `sessionKey`, or starting so.
+fn session_of(cookies: Vec<std.json.Value>) -> Option<std.json.Value> {
+    let close: Option<std.json.Value> = .None
+    for c in cookies {
+        let name = store.str_in(c, "name") ?? ""
+        if name == "sessionKey" { return .Some(c.clone()) }
+        if close is .None && name.starts_with("sessionKey") { close = .Some(c.clone()) }
+    }
+    close
+}
+
+/// Replaces all of Claude's cookies in one transaction. Accounts carry different sets, so this is no upsert by name.
+fn replace(mut d: bsqlite.Database, cookies: Vec<std.json.Value>) needs { std.sys.Fs } fails { kit.Error } {
+    let _ = d.exec("begin immediate") catch { e => fail sql(e) }
+    let done = try {
+        let _ = d.exec_params("delete from cookies where $OURS", our_hosts()) catch { e => fail sql(e) }
+        for row in cookies {
+            let names: Vec<str> = []
+            let marks: Vec<str> = []
+            let values: Vec<bsqlite.OwnedVal> = []
+            for (k, v) in foreign.members(row) {
+                names.push("\"${k.replace("\"", "")}\"")
+                marks.push("?")
+                values.push(json_cell(v)?)
+            }
+            let _ = d.exec_params("insert into cookies (${std.text.join(names, ",")}) values (${std.text.join(marks, ",")})", values) catch { e => fail sql(e) }
+        }
+    }
+    let end = try d.exec(if done is .Ok(_) { "commit" } else { "rollback" })
+    if done is .Err(e) { fail e }
+    if end is .Err(e) { fail sql(e) }
+}
+
+/// One copy of the cookies in `dir`, with the changes still in Desktop's write-ahead log (e.g. after a crash) folded in.
+/// Desktop must not be running.
+fn copy_cookies(dir: str) needs { home.Home, std.sys.Fs } fails { kit.Error } {
+    if !files.exists(cookies_file()) { return }
+    let at = "$dir/Cookies"
+    for end in ["", "-wal", "-journal"] {
+        if files.exists("${cookies_file()}$end") { let _ = std.sys.Fs.copy_file("${cookies_file()}$end", "$at$end") catch { e => fail kit.io(e) } }
+    }
+    let d = bsqlite.Database.open_rw(at) catch { e => fail sql(e) }
+    defer bsqlite.Database.close(move d)
+    let _ = d.query("pragma journal_mode = delete") catch { e => fail sql(e) }
+}

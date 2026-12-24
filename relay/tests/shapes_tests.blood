@@ -1,0 +1,54 @@
+namespace relayt
+
+test "a window counts what it admits, and says when it resets" {
+    let w = core.Window.default()
+    assert w.hit(2.0, 100_000, 1) is .None && w.hit(2.0, 100_000, 1) is .None
+    assert w.hit(2.0, 130_000, 1) == .Some(30)
+    assert w.hit(2.0, 159_999, 1) == .Some(1)
+    assert w.hit(2.0, 160_000, 2) is .None
+    // A refused amount is not counted.
+    let bytes = core.Window.default()
+    assert bytes.hit(10.0, 100_000, 11) == .Some(60) && bytes.hit(10.0, 100_000, 10) is .None
+}
+
+test "names, tokens and blobs" {
+    assert core.is_node("mac") && core.is_node("é \u{2028} 𝒳") && core.is_node(std.text.repeat("𝒳", 512)) && !core.is_node(std.text.repeat("n", 513))
+    for bad in ["", "a\u{7}", "a\u{7f}", "\n"] { assert !core.is_node(bad) }
+    let token = std.text.repeat("A", 43)
+    assert core.bearer(.Some("Bearer $token")) == .Some(token.clone())
+    for bad in ["bearer $token", "Bearer  $token", "Bearer ${token}A", "Bearer é${token[2..]}", "Bearer", ""] { assert core.bearer(.Some(bad.clone())) is .None }
+    assert core.is_blob(std.text.repeat("b", 38)) && !core.is_blob(std.text.repeat("b", 37)) && !core.is_blob(std.text.repeat("=", 38))
+    assert core.units("aé界𝒳") == 5
+    assert core.is_uuid("11111111-1111-4111-8111-11111111111F") && !core.is_uuid("11111111-1111-4111-8111-11111111111g") && !core.is_uuid("x")
+}
+
+test "numbers as JavaScript reads them" {
+    assert core.number("") == .Some(0.0) && core.number(" 12 ") == .Some(12.0) && core.number("1e3") == .Some(1000.0) && core.number("-0.5") == .Some(-0.5)
+    for bad in ["x", "1x", "inf", "nan", "0x10", "--1", "1 2", "e"] { assert core.number(bad) is .None }
+}
+
+fn pushed(entry: str) -> bool {
+    let text = "{\"protocol\":1,\"generation\":\"${std.text.repeat("a", 32)}\",\"node\":\"n\",\"entries\":[$entry]}"
+    let p: Option<core.Push> = try core.parse_push(text)
+    p is .Some(_)
+}
+test "a push is exactly its fields" {
+    let key = std.text.repeat("k", 43)
+    let blob = std.text.repeat("b", 40)
+    assert pushed("{\"key\":\"$key\",\"pusherSeq\":1,\"blob\":\"$blob\"}")
+    assert pushed("{\"blob\":\"$blob\",\"pusherSeq\":9007199254740991,\"key\":\"$key\",\"key\":\"$key\"}")
+    for bad in [
+        "", "{}", "1", "null", "[]", "{\"key\":\"$key\",\"pusherSeq\":1}", "{\"key\":\"$key\",\"pusherSeq\":0,\"blob\":\"$blob\"}",
+        "{\"key\":\"$key\",\"pusherSeq\":1.5,\"blob\":\"$blob\"}", "{\"key\":\"$key\",\"pusherSeq\":9007199254740992,\"blob\":\"$blob\"}",
+        "{\"key\":\"$key\",\"pusherSeq\":1e400,\"blob\":\"$blob\"}", "{\"key\":\"$key\",\"pusherSeq\":1,\"blob\":\"$blob\",\"x\":1}",
+        "{\"key\":\"$key\",\"pusherSeq\":1,\"blob\":\"$blob\\n\"}", "{\"key\":\"$key\",\"pusherSeq\":1,\"blob\":\"$blob\"", "{\"key\":\"$key\"}}",
+    ] { assert !pushed(bad) }
+}
+
+test "text as TextDecoder reads it" {
+    assert core.repaired("plain é") is .None && core.repaired("") is .None
+    let marked: Vec<u8> = [0xef, 0xbb, 0xbf, 0x61]
+    assert core.repaired(marked) == .Some("a")
+    let broken: Vec<u8> = [0x61, 0xff]
+    assert core.repaired(broken) == .Some("a\u{fffd}")
+}

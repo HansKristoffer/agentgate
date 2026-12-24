@@ -1,0 +1,63 @@
+/// What this area's tests share: a store in memory with accounts in it, and providers that answer by account.
+namespace llm.fake
+
+/// Puts each request's token in front of its path, so a stub answers per account: `/tok-a/v1/messages`.
+pub layer ByToken: http.Client needs { http.Client } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } { http.Client.open(by_token(req))? }
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        let out: Vec<http.ClientRequest> = []
+        for r in reqs { out.push(by_token(r)) }
+        http.Client.execute_all(out, max_in_flight)
+    }
+    ..
+}
+priv fn by_token(r: http.ClientRequest) -> http.ClientRequest {
+    let token = std.text.strip_prefix(r.headers.get("authorization") ?? "", "Bearer ") ?? return r.clone()
+    let u = http.parse_url(r.url) ?? return r.clone()
+    let out = r.clone()
+    out.url = "https://${u.host}/$token${u.target}"
+    out
+}
+
+pub fn on(token: str, path: str, status: u16, headers: Vec<(str, str)>, body: str) needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.add_route(http.StubRoute { matcher: .Exact { path: "/$token$path" }, reply: .Ok { status, headers: web.headers(headers), body: std.bytes.of_str(body) } })
+}
+/// The tokens the providers have seen, in order.
+pub fn seen() -> Vec<str> needs { http.ClientStubCtrl } {
+    let out: Vec<str> = []
+    for r in http.ClientStubCtrl.requests() { if r.headers.contains("authorization") { out.push(std.text.strip_prefix(r.headers.get("authorization") ?? "", "Bearer ") ?? "") } }
+    out
+}
+pub fn last_body() -> str needs { http.ClientStubCtrl } {
+    let all = http.ClientStubCtrl.requests()
+    if all.is_empty() { return "" }
+    match all[all.len() - 1].body { .Bytes(b) => std.text.from_utf8_lossy(b), .Text(t) | .Json(t) => t.clone(), .Empty => "" }
+}
+
+pub fn account(id: str, by: protocol.Provider, priority: f64) -> protocol.Account {
+    protocol.Account { id: id.clone(), provider: by, label: id.clone(), priority }
+}
+pub fn login(id: str, holder: str) -> protocol.Credential needs { std.sys.Clock } {
+    protocol.Credential {
+        account_id: id.clone(), access_token: "tok-$id", refresh_token: "rt-$id", expires_at: kit.now() + 8 * 3_600_000, account_uuid: .Some("uuid-$id"),
+        chatgpt_account_id: .Some("chatgpt-$id"), holder: holder.clone(),
+    }
+}
+pub fn add(id: str, by: protocol.Provider, priority: f64 = 0.0) needs { store.Writes } fails { kit.Error } {
+    let _ = store.put(account(id, by, priority))?
+    let _ = store.put(login(id, store.node_id()?))?
+}
+pub fn pass(ms: i64) needs { std.sys.Clock.TestControl } { std.sys.Clock.Test.advance(std.time.millis(ms)) }
+
+pub fn windows(all: Vec<(str, f64, i64)>) -> llm.Observation {
+    llm.Observation { status: .Ok, windows: [protocol.QuotaWindow { name: w.0.clone(), used_pct: w.1, resets_at: if w.2 > 0 { .Some(w.2) } else { .None } } for w in all] }
+}
+
+/// Everything a test here may use.
+pub bundle Lab = { ag.All, http.ClientStubCtrl, std.sys.Clock.TestControl }
+/// A new store for the node `n1`, at noon on 1 October 2026.
+pub fn begin() needs { Lab } fails { kit.Error } {
+    store.prepare()?
+    store.set_local("node", "n1")?
+    pass(1_790_856_000_000)
+}

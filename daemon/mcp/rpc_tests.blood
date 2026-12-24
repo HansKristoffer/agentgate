@@ -1,0 +1,14 @@
+namespace rpc
+
+test "a message is told by its id and method" {
+    let .Some(call) = read("{\"jsonrpc\":\"2.0\",\"id\":\"a\\u0041\",\"method\":\"tools/call\"}") else { assert false; return }
+    assert call.method == "tools/call" && call.id == "\"a\\u0041\"" && !call.has_result
+    let .Some(answer) = read("{\"result\":{\"id\":3,\"method\":\"x\"},\"id\":7}") else { assert false; return }
+    assert answer.method == "" && answer.id == "7" && answer.has_result
+    for bad in ["[]", "{\"id\":1", "{\"id\":1} {}", "nonsense"] { assert read(bad) is .None }
+}
+test "an object changes only where it is told to" {
+    assert with_members("{\"a\":1.0,\"b\":{\"c\":[]},\"d\":\"x\"}", ["b"], [("a", "2"), ("e", ""), ("f", "null")]) == "{\"d\":\"x\",\"a\":2,\"f\":null}"
+    assert with_members("", [], [("a", "1")]) == "{\"a\":1}"
+    assert raw_at("{\"a\":{\"b\":[1, 2]}}", ["a", "b"]) == "[1, 2]" && text_at("{\"a\":null}", ["a"]) == ""
+}

@@ -1,0 +1,213 @@
+namespace relayt
+
+test "admission: caps per address and in total, apart for endpoints, and released slots" { provide { std.sys.Host, core.Sql.Memory } { admissions() } }
+fn admissions() needs { core.Sql } {
+    let o = Object { settings: "{\"RELAY_MAX_GROUPS\":\"3\",\"RELAY_GROUPS_PER_IP_PER_DAY\":\"2\"}", ..object("admission") }
+    let reserve = "\"kind\":\"reserve\""
+    let ok = "{\"kind\":\"value\",\"value\":null} []"
+    assert o.go("$reserve,\"id\":\"a\",\"ip\":\"x\"", "") == ok
+    assert o.go("$reserve,\"id\":\"a\",\"ip\":\"x\"", "") == ok // an existing slot costs nothing
+    assert o.go("$reserve,\"id\":\"b\",\"ip\":\"x\"", "") == ok
+    assert has(o.go("$reserve,\"id\":\"c\",\"ip\":\"x\"", ""), ["\"status\":429", "groups from this address today", "\"retryAfter\":3600"])
+    let caps = "\"limits\":{\"max\":1,\"perIpPerDay\":5}"
+    assert o.go("$reserve,\"id\":\"e:1\",\"ip\":\"x\",$caps", "") == ok
+    assert has(o.go("$reserve,\"id\":\"e:2\",\"ip\":\"y\",$caps", ""), ["\"status\":507"])
+    o.now += 86_400_000
+    assert o.go("$reserve,\"id\":\"c\",\"ip\":\"x\"", "") == ok
+    assert has(o.go("$reserve,\"id\":\"d\",\"ip\":\"x\"", ""), ["\"status\":507", "\"code\":\"full\""])
+    assert o.go("\"kind\":\"release\",\"id\":\"a\"", "") == ok
+    assert o.go("\"kind\":\"count\"", "").contains("\"value\":2}")
+    o.settings = "{\"RELAY_DISABLE_NEW_GROUPS\":\"1\"}"
+    assert has(o.go("$reserve,\"id\":\"d\",\"ip\":\"z\"", ""), ["\"status\":503", "\"code\":\"disabled\""])
+    assert o.go("$reserve,\"id\":\"b\",\"ip\":\"z\"", "") == ok
+}
+
+fn request(op: str, auth: str, query: str) -> str {
+    "\"kind\":\"request\",\"request\":{\"op\":\"$op\",\"groupId\":\"$GROUP\",\"authHash\":\"$auth\",\"ipHash\":\"x\",\"query\":\"$query\"}"
+}
+const CREATE: str = "{\"protocol\":1}"
+/// What the shell does for a `wipe`.
+fn wipe() needs { core.Sql } { for t in ["meta", "entries", "parts", "nodes"] { core.run("drop table $t", core.args()) } }
+fn created() -> Object needs { core.Sql } {
+    let o = object("group")
+    let _ = o.go(request("create", "h", ""), CREATE)
+    let _ = o.go("${request("create", "h", "")},\"then\":\"reserved\",\"answer\":null", CREATE)
+    o
+}
+
+test "a create records, reserves and only then exists" { provide { std.sys.Host, core.Sql.Memory } { creates() } }
+fn creates() needs { core.Sql } {
+    let o = object("group")
+    assert has(o.go(request("nodes", "h", ""), ""), ["\"status\":404"])
+    assert core.query("select name from sqlite_master", core.args()).is_empty()
+    let first = o.go(request("create", "h", ""), CREATE)
+    assert has(first, ["\"kind\":\"ask\"", "\"op\":\"reserve\"", "\"hold\":true", "{\"kind\":\"alarm\",\"at\":${o.now + 600_000}}"])
+    // Stopped here, it is not a group, and nobody else can take it over.
+    assert has(o.go(request("nodes", "h", ""), ""), ["\"status\":404"])
+    assert has(o.go(request("create", "other", ""), CREATE), ["\"status\":401"])
+    let done = o.go("${request("create", "h", "")},\"then\":\"reserved\",\"answer\":null", CREATE)
+    assert has(done, ["\"status\":200", "headSeq\\\":0", "{\"kind\":\"alarm\",\"at\":${o.now + 180 * 86_400_000}}"])
+    assert o.go(request("create", "h", ""), CREATE).ends_with(" []") // the alarm stays where it is
+    // Deleting: data first, then the slot, then the rest.
+    assert has(o.go(request("delete", "h", ""), ""), ["\"op\":\"release\"", "\"then\":\"deleted\"", "{\"kind\":\"alarm\",\"at\":${o.now + 60_000}}"])
+    // The slot could not be released: the next request finishes that first.
+    assert has(o.go(request("create", "h", ""), CREATE), ["\"op\":\"release\"", "\"then\":\"cleared\""])
+    assert o.go("${request("create", "h", "")},\"then\":\"cleared\",\"answer\":null", CREATE) == "{\"kind\":\"again\",\"then\":\"wiped\"} [{\"kind\":\"wipe\"}]"
+    wipe()
+    let _ = o.go(request("create", "h", ""), CREATE)
+    let refused = "{\"status\":507,\"body\":{\"error\":\"this relay is full\",\"code\":\"full\"}}"
+    assert has(o.go("${request("create", "h", "")},\"then\":\"reserved\",\"answer\":$refused", CREATE), ["\"status\":507", "this relay is full", "{\"kind\":\"wipe\"}"])
+}
+
+fn entry(key: str, seq: u64, blob: str) -> str { "{\"key\":\"$key${std.text.repeat("k", 43 - key.len())}\",\"pusherSeq\":$seq,\"blob\":\"$blob\"}" }
+fn blob(c: str, n: u64) -> str { std.text.repeat(c, n) }
+fn push(mut o: Object, entries: str) -> str needs { core.Sql } {
+    let m = core.query("select v from meta where k = 'generation'", core.args())
+    o.go(request("push", "h", ""), "{\"protocol\":1,\"generation\":\"${m.text()}\",\"node\":\"a\",\"entries\":[$entries]}")
+}
+fn stored(what: str) -> i64 needs { core.Sql } {
+    let r = core.query("select $what", core.args())
+    r.num()
+}
+
+test "a refused push writes nothing" { provide { std.sys.Host, core.Sql.Memory } { pushes() } }
+fn pushes() needs { core.Sql } {
+    let o = created()
+    assert has(push(mut o, entry("1", 5, blob("a", 40))), ["headSeq\\\":1}"])
+    assert has(push(mut o, entry("1", 5, blob("a", 40))), ["headSeq\\\":1}"]) // the same again
+    let before = stored("v from meta where k = 'bytes'")
+    assert before == (1 + 32) + (1 + 43 + 40 + 64)
+    assert has(push(mut o, "${entry("2", 1, blob("b", 40))},${entry("1", 5, blob("b", 40))}"), ["\"status\":409", "counter"])
+    assert has(push(mut o, "${entry("2", 1, blob("b", 40))},${entry("2", 2, blob("b", 40))}"), ["\"status\":400", "duplicate"])
+    o.settings = "{\"RELAY_GROUP_MAX_BYTES\":\"300\"}"
+    assert has(push(mut o, "${entry("2", 1, blob("b", 40))},${entry("3", 1, blob("b", 40))}"), ["\"status\":507", "quota"])
+    assert stored("count(*) from entries") == 1 && stored("v from meta where k = 'bytes'") == before && stored("v from meta where k = 'head'") == 1
+    // Over several rows, and back to one.
+    o.settings = "{}"
+    let part: u64 = 1_398_102
+    assert has(push(mut o, entry("1", 6, blob("c", 2 * part + 1))), ["headSeq\\\":2}"])
+    assert stored("count(*) from parts") == 2
+    assert has(push(mut o, entry("1", 6, blob("c", 2 * part + 1))), ["headSeq\\\":2}"])
+    assert has(push(mut o, entry("1", 6, blob("c", 2 * part))), ["counter"])
+    assert has(push(mut o, entry("1", 7, blob("a", 40))), ["headSeq\\\":3}"])
+    assert stored("count(*) from parts") == 0 && stored("v from meta where k = 'bytes'") == before
+}
+
+test "pages hold what fits, and go on from their last entry" { provide { std.sys.Host, core.Sql.Memory } { pages() } }
+fn pages() needs { core.Sql } {
+    let o = created()
+    for i in 0u64..3 { assert has(push(mut o, entry("$i", 1, blob("abc"[i..i + 1], 3_500_000))), ["\"status\":200"]) }
+    let since = "0"
+    let seen: Vec<str> = []
+    for _ in 0..5 {
+        let (out, raw) = o.raw(request("changes", "h", "since=$since&node=b&blobBytes=5242880&generation=${generation()}"), "")
+        assert has(out, ["\"status\":200", "\"raw\":true"]) && raw.len() <= 8 * core.MIB
+        let page = std.json.Value.parse_bytes(raw) ?? .Null
+        let entries = page.get_view("entries") ?? return
+        for i in 0..entries.len() { if entries.at_view(i) is .Some(e) && e.get_view("blob") is .Some(.Str(b)) { assert b.len() == 3_500_000; seen.push(b[0..1].clone()) } }
+        since = if page.get_view("nextCursor") is .Some(n) { n.encode() } else { "" }
+        if page.get_view("more") is .Some(.Bool(false)) { break }
+    }
+    assert seen == ["a", "b", "c"] && since == "3"
+    for (query, status) in [("since=4&node=b", 409u64), ("since=0", 400), ("since=1&node=b", 409), ("since=0&node=b&blobBytes=1", 400)] {
+        assert has(o.go(request("changes", "h", query), ""), ["\"status\":$status"])
+    }
+}
+fn generation() -> str needs { core.Sql } {
+    let m = core.query("select v from meta where k = 'generation'", core.args())
+    m.text()
+}
+
+test "retention: the alarm follows the last request, then deletes" { provide { std.sys.Host, core.Sql.Memory } { retention() } }
+fn retention() needs { core.Sql } {
+    let o = created()
+    let start = o.now
+    o.now += 3_600_000
+    assert o.go(request("nodes", "h", ""), "").ends_with(" []") // the alarm moves once a day
+    o.now = start + 180 * 86_400_000
+    assert o.go("\"kind\":\"alarm\"", "") == "{\"kind\":\"done\"} [{\"kind\":\"alarm\",\"at\":${o.now + 3_600_000}}]"
+    o.now += 3_600_000
+    assert has(o.go("\"kind\":\"alarm\"", ""), ["\"op\":\"release\"", "\"then\":\"expired\""])
+    assert o.go("\"kind\":\"alarm\",\"then\":\"expired\",\"answer\":null", "") == "{\"kind\":\"done\"} [{\"kind\":\"wipe\"}]"
+    wipe()
+    let wrong = request("nodes", "x", "")
+    let p = created()
+    p.settings = "{\"RELAY_FAILED_AUTH_PER_MINUTE\":\"1\"}"
+    assert has(p.go(wrong, ""), ["\"status\":401"]) && has(p.go(wrong, ""), ["\"status\":429", "[\"retry-after\",\"60\"]"])
+}
+
+const SOCKET: str = "\"sockets\":[{\"id\":7,\"node\":\"srv\",\"since\":5}]"
+fn endpoint(op: str, secret: str) -> str {
+    "\"kind\":\"request\",\"headers\":{\"x-agentgate-op\":\"$op\",\"x-agentgate-key\":\"key\",\"x-agentgate-ip\":\"x\",\"authorization\":\"Bearer ${std.text.repeat(secret, 43)}\",\"x-agentgate-node\":\"srv\",\"upgrade\":\"websocket\"}"
+}
+fn serving() -> Object needs { core.Sql } {
+    let o = object("endpoint")
+    let body = "{\"secretHash\":\"${core.sha256_hex(std.text.repeat("S", 43))}\",\"enabled\":true}"
+    assert has(o.go(endpoint("update", "T"), ""), ["{\"kind\":\"read\",\"max\":4096,\"then\":\"body\"}"])
+    assert has(o.go("${endpoint("update", "T")},\"then\":\"body\"", body), ["\"op\":\"reserve\"", "\"e:key\"", "{\"max\":5000.0,\"perIpPerDay\":20.0}"])
+    assert has(o.go("${endpoint("update", "T")},\"then\":\"reserved\",\"answer\":null", body), ["\"status\":200"])
+    o
+}
+fn forwarded(mut o: Object) -> str needs { core.Sql } {
+    let out = o.go("${endpoint("mcp", "S")},\"then\":\"body\",$SOCKET", "{\"a\":1}")
+    let v = std.json.Value.parse(out[0..(out.find(" [") ?? 0)]) ?? .Null
+    if v.get_view("call") is .Some(.Str(id)) { id.clone() } else { "" }
+}
+fn answer(id: str, more: str) -> str { "{\"t\":\"res\",\"id\":\"$id\",\"status\":200,\"headers\":{},\"body\":\"ok\"$more}" }
+
+test "endpoint: authenticates before reading, forwards, and answers each call once" { provide { std.sys.Host, core.Sql.Memory } { endpoints() } }
+fn endpoints() needs { core.Sql } {
+    let o = serving()
+    assert has(o.go(endpoint("mcp", "X"), ""), ["\"status\":401"])
+    assert has(o.go(endpoint("mcp", "S"), ""), ["\"status\":503", "[\"retry-after\",\"30\"]"])
+    assert has(o.go("${endpoint("mcp", "S")},$SOCKET", ""), ["{\"kind\":\"read\",\"max\":262144,\"then\":\"body\"}"])
+    assert has(o.go("${endpoint("mcp", "S")},\"then\":\"body\",\"over\":true,$SOCKET", ""), ["\"status\":413"])
+    let (a, b, c, d) = (forwarded(mut o), forwarded(mut o), forwarded(mut o), forwarded(mut o))
+    assert core.is_uuid(a) && a != b
+    assert has(o.go("${endpoint("mcp", "S")},$SOCKET", ""), ["\"status\":503", "in flight"])
+    let from = "\"kind\":\"message\",\"text\":true,\"units\":100,\"socket\""
+    assert o.go("$from:8", answer(a, "")) == "{\"kind\":\"done\"} []" // another socket's answer goes nowhere
+    assert has(o.go("$from:7", answer(a, ",\"retry\":true")), ["\"kind\":\"settle\"", a.clone(), "[\"retry-after\",\"1\"]"])
+    assert o.go("$from:7", answer(a, "")) == "{\"kind\":\"done\"} []"
+    assert has(o.go("\"kind\":\"timeout\",\"call\":\"$b\"", ""), ["\"status\":504"])
+    assert has(o.go("\"kind\":\"cancelled\",\"call\":\"$c\"", ""), ["\\\"t\\\":\\\"cancel\\\"", "\"status\":499"])
+    assert has(o.go("${endpoint("delete", "T")},$SOCKET", ""), ["\"code\":4001", "\"status\":404", d.clone(), "\"op\":\"release\""])
+    assert o.go("\"kind\":\"closed\",\"socket\":7", "") == "{\"kind\":\"done\"} []"
+}
+
+test "endpoint: frames are limited per socket, and a connected node keeps it alive" { provide { std.sys.Host, core.Sql.Memory } { frames() } }
+fn frames() needs { core.Sql } {
+    let o = serving()
+    let from = "\"kind\":\"message\",\"text\":true,\"units\":100,\"socket\":7"
+    let none = answer("none", "")
+    for _ in 0..1200 { assert o.go(from, none) == "{\"kind\":\"done\"} []" }
+    assert has(o.go(from, none), ["\"code\":1008", "too many messages"])
+    assert o.go("\"kind\":\"message\",\"text\":true,\"units\":100,\"socket\":8", none) == "{\"kind\":\"done\"} []"
+    assert has(o.go("\"kind\":\"message\",\"text\":true,\"units\":9437185,\"socket\":8", ""), ["\"code\":1009"])
+    assert has(o.go("\"kind\":\"message\",\"text\":false,\"units\":0,\"socket\":8", ""), ["\"code\":1009"])
+    assert has(o.go("\"kind\":\"message\",\"text\":true,\"units\":1,\"socket\":8", "{"), ["\"code\":1008", "invalid frame"])
+    let year = 365 * 86_400_000
+    o.now += year
+    assert has(o.go("\"kind\":\"alarm\",$SOCKET", ""), ["\"kind\":\"done\"", "\"kind\":\"alarm\""])
+    o.now += year
+    assert has(o.go("\"kind\":\"alarm\"", ""), ["\"op\":\"release\"", "\"then\":\"released\""])
+}
+
+fn member(op: str, node: str) -> str {
+    "\"kind\":\"request\",\"headers\":{\"x-agentgate-op\":\"$op\",\"x-agentgate-group\":\"$GROUP\",\"x-agentgate-auth\":\"h\",\"x-agentgate-ip\":\"x\",\"x-agentgate-node\":\"$node\",\"upgrade\":\"websocket\"}"
+}
+test "channel: the group vouches once, and a node's newest socket gets its calls" { provide { std.sys.Host, core.Sql.Memory } { channels() } }
+fn channels() needs { core.Sql } {
+    let o = object("channel")
+    let sockets = "\"sockets\":[{\"id\":1,\"node\":\"b\",\"since\":5},{\"id\":2,\"node\":\"b\",\"since\":9},{\"id\":3,\"node\":\"c\",\"since\":99}]"
+    assert has(o.go(member("call", "b"), ""), ["\"object\":\"GROUPS\"", "\"op\":\"handle\"", "\"op\":\"nodes\"", "\"hold\":false"])
+    assert has(o.go("${member("call", "b")},\"then\":\"asked\",\"answer\":{\"status\":401}", ""), ["\"status\":401"])
+    assert has(o.go("${member("call", "b")},\"then\":\"asked\",\"answer\":{\"status\":200},$sockets", ""), ["\"kind\":\"read\""])
+    assert has(o.go("${member("call", "d")},$sockets", ""), ["\"status\":503", "offline"])
+    for _ in 0..8 { assert has(o.go("${member("call", "b")},\"then\":\"body\",$sockets", "q\"é"), ["\"kind\":\"send\",\"socket\":2", "\"body\":\"q\\\"é\"}", "\"ms\":120000"]) }
+    assert has(o.go("${member("call", "b")},$sockets", ""), ["\"status\":503", "busy"])
+    assert has(o.go("${member("connect", "b")},$sockets", ""), ["\"kind\":\"accept\"", "\"socket\":1", "\"socket\":2", "\"code\":4000"])
+    let lost = o.go("\"kind\":\"closed\",\"socket\":2", "")
+    assert lost.split("\"kind\":\"settle\"").len() == 9 && lost.contains("offline")
+    assert core.query("select name from sqlite_master", core.args()).is_empty() // it stores nothing
+}

@@ -1,0 +1,123 @@
+/// Calls to a group on its relay: one at a time, and what a refusal means.
+namespace relay
+
+const PROTOCOL: u64 = 1
+const MIB: u64 = 1_048_576
+/// Serialized JSON per request or response, base64 expansion included.
+const MESSAGE_BYTES: u64 = 8 * MIB
+/// The most machines in a group.
+const NODES: u64 = 64
+
+/// The daemon is stopping, or whoever asked is gone: what failed says nothing about the relay.
+pub fn ended() -> bool needs { work.Queue } { std.tasks.scope_cancelled() || work.Queue.is_stopping() }
+
+priv fn busy() -> kit.Error { kit.user("Another agentgate process is syncing with the relay; try again shortly") }
+const LEASE: str = "relay-lease"
+
+/// Every relay mutation, from the daemon, API or CLI, runs in here: one at a time in this process, and under a lease
+/// shared with other processes using the same database. `call` renews the lease, which outlasts any single call.
+@inline
+priv fn exclusively<T>(wait_ms: u64, body: () -> T from { body } fails E) -> T
+    needs { db.Db, work.Queue, Turns, std.sys.Clock } fails { kit.Error, E }
+{
+    if !Turns.enter() { fail kit.Error.Cancelled }
+    defer Turns.leave()
+    take_lease(wait_ms)?
+    defer { store.release_lease(LEASE, Turns.owner()) ?? () }
+    body()?
+}
+priv fn take_lease(wait_ms: u64) needs { db.Db, work.Queue, Turns, std.sys.Clock } fails { kit.Error } {
+    let until = std.sys.Clock.now() + wait_ms * 1_000_000
+    while !store.acquire_lease(LEASE, Turns.owner())? {
+        if std.sys.Clock.now() >= until || ended() { fail busy() }
+        std.sys.Clock.sleep(std.time.millis(200))
+    }
+}
+
+/// A group's relay URL, keys and the service key its requests carry.
+pub struct Group { pub url: str, pub keys: Keys, pub service_key: Option<str> }
+pub fn group(invite: str) -> Group needs { home.Home, db.Db } fails { kit.Error } {
+    let i = parse_invite(invite)?
+    Group { url: i.url, keys: Keys.of(i.secret)?, service_key: service_key()? }
+}
+
+/// What every request to the relay carries: the bearer token and, for a self-hosted relay, its service key.
+pub fn headers(token: str, service_key: Option<str>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [("authorization", "Bearer $token")]
+    if service_key is .Some(k) { out.push(("x-relay-key", k.clone())) }
+    out
+}
+/// `req` with them.
+pub fn signed(req: http.ClientRequest, token: str, service_key: Option<str>) -> http.ClientRequest fails { kit.Error } {
+    let out = req.clone()
+    for (name, value) in headers(token, service_key) { out = out.with_header(name, value) catch { _ => fail unreachable() } }
+    out
+}
+priv fn unreachable() -> kit.Error { kit.Error.Call { reason: "Could not reach the relay", status: 0 } }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Refusal { @std.Json(omit_empty: true) code: Option<str>, @std.Json(omit_empty: true) reset_required: Option<bool> }
+
+priv fn counter_conflict() -> kit.Error { kit.Error.Call { reason: "Relay counter conflict", status: 409 } }
+priv fn group_reset() -> kit.Error { kit.Error.Call { reason: "The relay group was reset", status: 409 } }
+/// The group was wiped, expired or replaced.
+priv fn is_reset(e: kit.Error) -> bool { e.refused() == 404 || e == group_reset() }
+priv fn invalid(what: str) -> kit.Error { kit.Error.Call { reason: "The relay returned an invalid $what", status: 0 } }
+
+/// Status and a known code only, never the relay's own text.
+priv fn described(status: u16, code: str) -> kit.Error {
+    kit.Error.Call { status, reason: match status {
+        401 => if code == "relayKey" { "The relay requires a service key (AGENTGATE_RELAY_KEY)" } else { "The relay rejected this invite" },
+        404 => "The relay group no longer exists",
+        409 => match code {
+            "counter" => return counter_conflict(),
+            "tooManyNodes" => "A relay group holds at most $NODES machines",
+            _ => return group_reset(),
+        },
+        413 => "A request was too large for the relay",
+        429 => "The relay is rate limiting this machine",
+        503 if code == "disabled" => "This relay is not accepting new groups",
+        507 => if code == "full" { "This relay is full" } else { "The relay group is out of storage" },
+        _ => "The relay returned $status"
+    } }
+}
+
+/// Calls the group on its relay and returns the JSON it answers.
+priv fn call(g: Group, method: http.Method, path: str, body: str) -> Vec<u8>
+    needs { db.Db, work.Queue, http.Client, Turns, std.sys.Clock } fails { kit.Error }
+{
+    let _ = store.acquire_lease(LEASE, Turns.owner())?
+    // What an earlier refusal asked for is over: only this call's own counts.
+    Turns.asked_to_wait(0)
+    let req = http.ClientRequest.new(method, "${g.url}/g/${g.keys.group}$path").with_max_response_bytes(MESSAGE_BYTES + 65_536)
+        .with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 15_000, total_ms: 30_000, idle_ms: 30_000 })
+    if !body.is_empty() { req = req.with_json_body(body) }
+    let ready = signed(req, g.keys.auth, g.service_key)?
+    let r = http.Client.execute(ready) catch {
+        http.ClientError.Response { status, .. } => fail kit.Error.Call { reason: "The relay returned an unreadable response ($status)", status }
+        http.ClientError.Request { .. } => fail if ended() { kit.Error.Cancelled } else { unreachable() }
+    }
+    if r.status >= 300 && r.status < 400 { fail kit.Error.Call { reason: "The relay answered with a redirect; refusing to follow it", status: r.status } }
+    if r.status >= 400 {
+        let why = (try std.json.decode_bytes<Refusal>(r.body)).ok() ?? Refusal { code: .None, reset_required: .None }
+        Turns.asked_to_wait(std.text.parse_u64(r.header("retry-after") ?? "") ?? 0)
+        fail if why.reset_required == .Some(true) { group_reset() } else { described(r.status, why.code ?? "") }
+    }
+    r.body
+}
+/// An answer as `T`.
+priv fn read<T: std.Json>(body: [u8]) -> T fails { kit.Error } {
+    std.json.decode_bytes<T>(body) catch { std.json.Bad { .. } => fail invalid("answer") }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct State { protocol: u64, generation: str, @std.Json(omit_empty: true) blob_bytes: Option<u64> }
+priv fn is_generation(s: str) -> bool { s.len() == 32 && std.enc.is_lower_hex(s) }
+/// Creates the group, or finds it as it is.
+priv fn create(g: Group) -> State needs { db.Db, work.Queue, http.Client, Turns, std.sys.Clock } fails { kit.Error } {
+    let s: State = read(call(g, .Post, "", "{\"protocol\":$PROTOCOL}")?)?
+    if s.protocol != PROTOCOL || !is_generation(s.generation) { fail invalid("answer") }
+    s
+}

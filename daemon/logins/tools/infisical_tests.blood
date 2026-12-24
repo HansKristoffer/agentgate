@@ -1,0 +1,239 @@
+namespace logins
+
+/// A CLI that knows `login status`, signs a profile in once `finish` appears, and deletes one.
+const INFISICAL: str = r#"case "$1 $2" in
+"--version ") echo "infisical version $(cat "$HOME/version" 2>/dev/null || echo 0.43.145)" ;;
+"login --help") cat "$HOME/help" ;;
+"login status")
+  email=me@example.com; name="$5"; state=$(cat "$HOME/state.$name" 2>/dev/null || echo authenticated)
+  echo "checking"; echo "{\"sessions\":[{\"principalType\":\"user\",\"email\":\"$email\",\"status\":\"$state\",\"token\":{\"exp\":1793109462}}]}" ;;
+"login --profile")
+  if [ -f "$HOME/wrong" ]; then printf '\033[31mProfile belongs to x, but you signed in as %s.\033[0m\nNothing was stored.\n' other@example.com >&2; exit 1; fi
+  printf 'open this address: https://eu.infisical.com/login?callback_port=42' >&2; sleep 0.2; printf '42 \n' >&2
+  while [ ! -f "$HOME/finish" ]; do sleep 0.02; done
+  echo session-new > "$HOME/infisical-keyring/$3"; rm -f "$HOME/state.$3" ;;
+"login --save-as") cp "$HOME/config.next" "$HOME/.infisical/infisical-config.json"; printf session-client > "$HOME/infisical-keyring/$3" ;;
+"profile delete") cp "$HOME/config.next" "$HOME/.infisical/infisical-config.json"; rm "$HOME/infisical-keyring/$3" ;;
+esac"#
+const HELP: str = "Usage: infisical login\n  --profile string\n  --save-as string"
+const CONFIG: str = ".infisical/infisical-config.json"
+
+/// Two accounts, one of them in two organizations, a profile that is signed out, and a directory binding.
+priv fn config_with(profiles: str, bindings: str) -> str {
+    "{\"loggedInUserEmail\":\"\",\"loggedInUsers\":[{\"email\":\"me@example.com\"},{\"email\":\"work@example.com\"},{\"email\":\"gone@example.com\"}],\"vaultBackendType\":\"file\",\"activeProfile\":\"me--acme\",\"profiles\":[$profiles],\"directoryProfiles\":$bindings}"
+}
+const ACME: str = "{\"name\":\"me--acme\",\"email\":\"me@example.com\",\"organizationName\":\"Acme\",\"domain\":\"https://eu.infisical.com/api\"},{\"name\":\"me--globex\",\"email\":\"me@example.com\"}"
+const WORK: str = ",{\"name\":\"work\",\"email\":\"work@example.com\"}"
+const GONE: str = ",{\"name\":\"gone\",\"email\":\"gone@example.com\"}"
+
+priv fn profiles_here(bindings: str) needs { ag.All } fails { kit.Error } {
+    fake("infisical", INFISICAL)?
+    put_file("help", HELP)?
+    put_file(CONFIG, config_with("$ACME$WORK$GONE", bindings))?
+    for n in ["me--acme", "me--globex", "work"] { put_file("infisical-keyring/$n", "session-$n")? }
+}
+priv fn names_in(config: std.json.Value) -> Vec<str> { [store.str_in(p, "name") ?? "" for p in foreign.items(config, "profiles")] }
+
+priv fn every_profile() -> Vec<store.Rec> needs { ag.All } fails { kit.Error } {
+    boot(16)?
+    profiles_here("{\"/Users/me/code\":\"me--globex\"}")?
+    // A node from before profiles gets the default one only.
+    node("b", 12)?
+    let _ = share(.Some(.Infisical))?
+    let old = shared(.Infisical)?
+    assert old.get_view("sessions") is .None && store.str_in(old, "keyring") == .Some("session-me--acme")
+    assert names_in(json(store.str_in(old, "config") ?? "")) == ["me--acme"]
+    // Once it runs a current agentgate, the next round shares every profile.
+    node("b", 16)?
+    put_file("state.work", "expired")?
+    sync_all([.Infisical])?
+    let row = list()?[0].clone()
+    assert row.account == "me@example.com, work@example.com" && row.signed_in
+    assert row.problems == [Problem { node: "a", problem: "work: the Infisical session expired on 2026-10-27" }]
+    assert (row.profiles ?? []).map({ p => "${p.name} ${p.organization ?? "-"} ${p.problem ?? "-"}" })
+        == ["me--acme Acme -", "me--globex - -", "work - the Infisical session expired on 2026-10-27"]
+    assert log_of("infisical").contains("login status --json --profile me--globex\n")
+    let config = store.str_in(shared(.Infisical)?, "config") ?? ""
+    assert !config.contains("gone") && !config.contains("directoryProfiles") && !std.json.encode(list()?).contains("session-")
+    records()?
+}
+priv fn profiles_arrive(rs: Vec<store.Rec>) needs { ag.All } fails { kit.Error } {
+    boot(16)?
+    // One checkout bound to a profile A shares and another to one of its own, which the shared login replaces.
+    let mine = "{\"directoryProfiles\":{\"/home/me/work\":\"work\",\"/home/me/mine\":\"mine\"}}"
+    put_file(CONFIG, mine)?
+    take(rs)?
+    sync_all([.Infisical])?
+    for n in ["me--acme", "me--globex", "work"] { assert get_file("infisical-keyring/$n") == "session-$n" }
+    let c = value_at(CONFIG)
+    assert names_in(c) == ["me--acme", "me--globex", "work"]
+    assert foreign.field(c, "directoryProfiles") == .Some(json("{\"/home/me/work\":\"work\"}"))
+    assert get_file("$CONFIG.before-agentgate") == mine
+    // Unchanged: a session Infisical refreshed here is kept.
+    put_file("infisical-keyring/work", "refreshed")?
+    sync_all([.Infisical])?
+    assert get_file("infisical-keyring/work") == "refreshed"
+    // A profile name from another machine becomes a file name here.
+    assert why(try logins.infisical.apply("{}", names_map([("../x", "s")]))).contains("is not a file name")
+    // One session in a login from before profiles is named as its config says.
+    apply(.Infisical { from: "a", account: "me@example.com", config: "{\"activeProfile\":\"p\"}", keyring: "one", sessions: .None, repos: .None })?
+    assert get_file("infisical-keyring/p") == "one"
+}
+priv fn names_map(rows: Vec<(str, str)>) -> Map<str, str> {
+    let m: Map<str, str> = Map.new()
+    for (k, v) in rows { m.insert(k.clone(), v.clone()) }
+    m
+}
+
+priv fn signs_in() needs { ag.All } fails { kit.Error } {
+    boot(16)?
+    profiles_here("{}")?
+    assert why(try sign_in(.Infisical, .Default, .App(0))).contains("Infisical is not shared; run infisical login")
+    assert why(try sign_in(.Github, .Default, .App(0))) == "github has no browser sign-in"
+    put_file("state.work", "expired")?
+    let _ = share(.Some(.Infisical))?
+    sync_all([.Infisical])?
+    // The daemon answers with the address while the login waits for the browser, and the expired profile is picked. The
+    // address comes in two pieces.
+    scope {
+        let helper = fork { drain() }
+        let r = try {
+            let url = start_sign_in(.Infisical, .Default)?
+            let again = start_sign_in(.Infisical, .Default)?
+            assert url == .Some("https://eu.infisical.com/login?callback_port=4242") && again == url
+            assert why(try start_sign_in(.Gcloud, .Default)) == "Finish signing in to Infisical in the browser first."
+            let f = Memory.running(.SignIn { id: .Infisical, which: .Default })
+            put_file("finish", "")?
+            if f is .Some(x) { assert wait(x.n)?.end == .Some(.Done) }
+        }
+        work.Queue.stop()
+        std.tasks.Task.join_ok(move helper)
+        if r is .Err(e) { fail e }
+    }
+    assert log_of("infisical").contains("login --profile work\n") && !log_of("infisical").contains("login --profile me")
+    assert shared(.Infisical)?.encode().contains("\"work\":\"session-new\\n\"")
+}
+/// The daemon's loop.
+priv fn drain() needs { ag.All } {
+    while !work.Queue.is_stopping() { run_jobs() ?? (); std.sys.Clock.sleep(std.time.millis(5)) }
+}
+priv fn other_sign_ins() needs { ag.All } fails { kit.Error } {
+    boot(16)?
+    profiles_here("{}")?
+    let _ = share(.Some(.Infisical))?
+    assert why(try sign_in(.Infisical, .Known("nobody"), .App(0))).contains("has no profile nobody")
+    // A browser already signed in as another account finishes at once, and the CLI refuses to store it.
+    put_file("wrong", "")?
+    assert why(try sign_in(.Infisical, .Known("work"), .App(0))).starts_with("the browser is signed in to Infisical as other@example.com, not the account of profile work;")
+    // Another account becomes a new profile, on the default profile's instance.
+    put_file("config.next", config_with("$ACME$WORK,{\"name\":\"client\",\"email\":\"client@example.com\"}", "{}"))?
+    assert sign_in(.Infisical, .New("client"), .App(0))? == "client"
+    assert log_of("infisical").contains("login --save-as client --domain https://eu.infisical.com/api\n")
+    assert (list()?[0].profiles ?? []).len() == 4 && list()?[0].account == "me@example.com, work@example.com, client@example.com"
+    assert why(try sign_in(.Infisical, .New("work"), .App(0))).contains("already has a profile work")
+    assert why(try sign_in(.Infisical, .New("-x"), .App(0))).contains("name the new Infisical profile")
+    // Removing a profile deletes it here and shares the ones left.
+    put_file("config.next", config_with(ACME, "{}"))?
+    remove_profile("work")?
+    assert log_of("infisical").contains("profile delete work\n") && (list()?[0].profiles ?? []).len() == 2
+    assert !shared(.Infisical)?.encode().contains("work@example.com")
+    assert why(try remove_profile("work")).contains("has no profile work")
+    assert logins.infisical.site() == "https://eu.infisical.com"
+    // An older CLI would take what it does not know for something else, so it is not asked.
+    put_file("help", "Usage: infisical login\n  --domain string")?
+    assert why(try sign_in(.Infisical, .Default, .App(0))).starts_with("update the Infisical CLI")
+    put_file("version", "0.43.85")?
+    std.sys.Fs.remove(home.under("infisical.log")) ?? ()
+    sync_all([.Infisical])?
+    assert log_of("infisical") == "--version\n"
+}
+
+/// `skills` finds the checkouts; here they are given.
+priv fn tree(project: str, trees: Vec<str>) -> skills.Tree { skills.Tree { project: project.clone(), trees: trees.clone() } }
+priv fn bindings() -> str needs { ag.All } { (foreign.field(value_at(CONFIG), "directoryProfiles") ?? .Null).encode() }
+priv fn repos_bound() needs { ag.All } fails { kit.Error } {
+    boot(16)?
+    profiles_here("{\"/code/globex\":\"me--globex\",\"/code\":\"work\"}")?
+    let sessions = names_map([("me--acme", ""), ("me--globex", ""), ("work", "")])
+    let trees: Vec<skills.Tree> = [tree("acme/globex", ["/code/globex", "/wt/globex"]), tree("acme/plain", ["/elsewhere/plain"]), tree("acme/deep", ["/code/a/b"])]
+    // The nearest binding at or above a checkout covers its repository.
+    assert logins.infisical.shared_repos(trees, logins.infisical.own_bindings(value_at(CONFIG))?, sessions)?.entries() == [("acme/deep", "work"), ("acme/globex", "me--globex")]
+    let _ = share(.Some(.Infisical))?
+    assert why(try logins.infisical.bind_repo("acme/globex", .Some("nobody"))).contains("the shared ones are me--acme, me--globex, work")
+    logins.infisical.bind_repo("Acme/Globex", .Some("me--globex"))?
+    logins.infisical.bind(trees)?
+    // The user's own bindings stay as they were; the worktree gets the repository's.
+    assert bindings() == "{\"/code\":\"work\",\"/code/globex\":\"me--globex\",\"/wt/globex\":\"me--globex\"}"
+    let before = get_file(CONFIG)
+    logins.infisical.bind(trees)?
+    assert get_file(CONFIG) == before
+    // What agentgate wrote is not the user's own, so it is not shared back.
+    assert logins.infisical.own_bindings(value_at(CONFIG))?.len() == 2
+    // The default again unbinds what agentgate wrote, and a removed worktree loses its binding.
+    logins.infisical.bind(trees.slice(1, 3))?
+    assert bindings() == "{\"/code\":\"work\",\"/code/globex\":\"me--globex\"}"
+    logins.infisical.bind(trees)?
+    logins.infisical.bind_repo("acme/globex", .None)?
+    assert shared(.Infisical)?.get_view("repos") is .None
+    logins.infisical.bind(trees)?
+    assert bindings() == "{\"/code\":\"work\",\"/code/globex\":\"me--globex\"}"
+    // A repository its own `infisical profile bind` covers follows that instead.
+    let _ = logins.infisical.own_repos().put(names_map([("acme/globex", "me--globex")]))?
+    assert why(try logins.infisical.bind_repo("acme/globex", .Some("work"))).contains("run infisical profile unbind in it first")
+    // A binding the user took away drops out, one made elsewhere stays.
+    logins.infisical.bind_repo("acme/other", .Some("work"))?
+    logins.infisical.bind_repo("acme/globex", .Some("me--globex"))?
+    assert logins.infisical.shared_repos([], Map.new(), sessions)?.entries() == [("acme/other", "work")]
+}
+
+test "every signed-in Infisical profile reaches every machine, which keeps its own directory bindings" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
+        let t = std.r#test.TempDir.with_prefix("ag")?
+        let r = try {
+            let (a, b) = (Box { dir: t.path(), name: "a" }, Box { dir: t.path(), name: "b" })
+            let rs: Vec<store.Rec> = []
+            let d = a.store()?
+            provide { home.Home.Of(a.config()), db.Db.Live(move d), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } { rs = every_profile()? }
+            let e = b.store()?
+            provide { home.Home.Of(b.config()), db.Db.Live(move e), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } { profiles_arrive(rs)? }
+        }
+        std.r#test.TempDir.close(move t)?
+        if r is .Err(e) { fail e }
+    }
+}
+test "signing in to Infisical again in the daemon picks the expired profile, answers with the address, and shares it" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
+        let t = std.r#test.TempDir.with_prefix("ag")?
+        let r = try {
+            let a = Box { dir: t.path(), name: "a" }
+            let d = a.store()?
+            provide { home.Home.Of(a.config()), db.Db.Live(move d), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } { signs_in()? }
+        }
+        std.r#test.TempDir.close(move t)?
+        if r is .Err(e) { fail e }
+    }
+}
+test "Infisical profiles are added, removed and refused in words that say what to do" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
+        let t = std.r#test.TempDir.with_prefix("ag")?
+        let r = try {
+            let a = Box { dir: t.path(), name: "a" }
+            let d = a.store()?
+            provide { home.Home.Of(a.config()), db.Db.Live(move d), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } { other_sign_ins()? }
+        }
+        std.r#test.TempDir.close(move t)?
+        if r is .Err(e) { fail e }
+    }
+}
+test "a repository's Infisical profile is bound in every checkout, never over the user's own binding" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
+        let t = std.r#test.TempDir.with_prefix("ag")?
+        let r = try {
+            let a = Box { dir: t.path(), name: "a" }
+            let d = a.store()?
+            provide { home.Home.Of(a.config()), db.Db.Live(move d), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } { repos_bound()? }
+        }
+        std.r#test.TempDir.close(move t)?
+        if r is .Err(e) { fail e }
+    }
+}

@@ -1,0 +1,156 @@
+/// Everything that differs between the providers. Each has an adapter namespace (`claude`, `codex`, `cursor`) with the
+/// same functions; this picks the one. `sign_in` has what their sign-ins share.
+namespace provider
+
+/// A call to a provider as it goes out. `body` is set only when it differs from what the client sent.
+pub struct Prepared { pub url: str, pub headers: http.ClientHeaders, pub body: Option<Vec<u8>> }
+
+/// The request with an account's login on it.
+pub fn prepare(by: protocol.Provider, path: str, headers: http.ClientHeaders, body: [u8], c: protocol.Credential, said: Option<body.Peek>)
+    -> Prepared fails { kit.Error }
+{
+    let out = Prepared { url: "", headers: headers.clone(), body: .None }
+    set(mut out.headers, "authorization", "Bearer ${c.access_token}")?
+    match by {
+        .Claude => claude.prepare(mut out, path, body, c, said)?,
+        .Codex => codex.prepare(mut out, path, c)?,
+        .Cursor => cursor.prepare(mut out, path)?,
+    }
+    out
+}
+pub fn set(mut h: http.ClientHeaders, name: str, value: str) fails { kit.Error } {
+    h.set(name, value) catch { _ => fail kit.Error.Call { reason: "invalid header", status: 0 } }
+}
+
+/// What a reply's headers say about the account's quota.
+pub fn usage(by: protocol.Provider, h: http.ClientHeaders, now: i64) -> Option<llm.Observation> {
+    match by { .Claude => claude.usage(h), .Codex => codex.usage(h, now), .Cursor => .None }
+}
+/// Paths whose successful replies carry quota headers.
+pub fn has_quota_headers(by: protocol.Provider, path: str) -> bool {
+    match by { .Claude => path.starts_with("/v1/messages"), .Codex => path.starts_with("/backend-api/codex/responses"), .Cursor => false }
+}
+/// Paths the pool serves from any account. On the others a client keeps its own login.
+pub fn is_pooled(by: protocol.Provider, path: str) -> bool {
+    match by { .Claude => path.starts_with("/v1/messages"), .Codex => true, .Cursor => cursor.is_pooled(path) }
+}
+
+/// Why a reply was refused.
+pub fn classify(by: protocol.Provider, status: u16, h: http.ClientHeaders, text: str, now: i64) -> llm.Failure {
+    if status == 429 {
+        let quota = match by { .Claude => claude.is_quota(h), .Codex => codex.is_quota(h, text, now), .Cursor => false }
+        return if quota { .Quota } else { .Rate }
+    }
+    if status == 401 { return .Login }
+    let about_model = match by {
+        .Claude => status == 404 && std.text.lower(text).contains("model"),
+        .Codex => (status == 404 || status == 400) && (text.contains("model_not_found") || text.contains("model_not_supported")),
+        .Cursor => false,
+    }
+    if about_model { .Model } else if status >= 500 { .Transient } else { .Request }
+}
+
+/// New tokens for a refresh token. Fails `credentials.invalid_grant()` when the provider ended the login.
+pub fn refresh(by: protocol.Provider, token: str) -> llm.Tokens needs { http.Client, std.sys.Clock } fails { kit.Error } {
+    match by { .Claude => claude.refresh(token)?, .Codex => codex.refresh(token)?, .Cursor => cursor.refresh(token)? }
+}
+/// Reads an account's quota without spending any. None when the answer has no window we know.
+pub fn fetch_quota(by: protocol.Provider, c: protocol.Credential) -> Option<llm.Observation>
+    needs { http.Client, std.sys.Clock } fails { kit.Error }
+{
+    match by { .Claude => claude.fetch_quota(c)?, .Codex => codex.fetch_quota(c)?, .Cursor => cursor.fetch_quota(c)? }
+}
+pub fn discover_models(by: protocol.Provider, c: protocol.Credential) -> Vec<str> needs { http.Client } fails { kit.Error } {
+    match by { .Claude => claude.discover_models(c)?, .Codex => codex.discover_models(c)?, .Cursor => cursor.discover_models(c)? }
+}
+
+/// Where a model list has its models, and which field of one names it.
+pub struct Listing { pub field: str, pub id: str }
+/// None for a path that lists no models.
+pub fn listing(by: protocol.Provider, path: str) -> Option<Listing> {
+    let bare = path.split("?")[0].clone()
+    match by {
+        .Claude => if bare == "/v1/models" { .Some(Listing { field: "data", id: "id" }) } else { .None }
+        .Codex => if bare == "/backend-api/codex/models" { .Some(Listing { field: "models", id: "slug" }) } else { .None }
+        .Cursor => .None
+    }
+}
+/// The model a body asks for, where it stands.
+pub fn requested_model(by: protocol.Provider, p: body.Peek) -> Option<body.Found> {
+    if by == .Cursor {
+        for f in [p.model_name.clone(), p.details_model.clone(), p.requested_model.clone()] { if f is .Some(_) { return f.clone() } }
+    }
+    p.model.clone()
+}
+/// The client's own session id. The pool keys account affinity on its hash.
+pub fn session(by: protocol.Provider, h: http.ClientHeaders, p: Option<body.Peek>) -> Option<str> {
+    match by {
+        .Claude => if h.get("x-claude-code-session-id") is .Some(id) { .Some(id) } else { claude.session_in(p) },
+        .Codex => short(h.get("session_id") ?? (h.get("x-codex-session-id") ?? return .None)),
+        .Cursor => if p is .Some(b) { if b.conversation is .Some(c) { short(c.text) } else { .None } } else { .None },
+    }
+}
+priv fn short(id: str) -> Option<str> { if id.len() <= 128 { .Some(id.clone()) } else { .None } }
+
+pub struct Probe { pub path: str, pub body: str }
+/// The smallest request that proves an account can serve `model`.
+pub fn probe(by: protocol.Provider, model: str) -> Probe {
+    let m = std.json.encode<str>(model)
+    match by {
+        .Claude => Probe { path: "/v1/messages", body: "{\"model\":$m,\"max_tokens\":1,\"messages\":[{\"role\":\"user\",\"content\":\"Reply OK\"}],\"stream\":true}" }
+        .Codex => Probe { path: "/backend-api/codex/responses", body: "{\"model\":$m,\"instructions\":\"Reply OK\",\"input\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Reply OK\"}]}],\"stream\":true,\"store\":false}" }
+        .Cursor => Probe { path: "/aiserver.v1.AiService/TestModelStatus", body: "{\"modelName\":$m}" }
+    }
+}
+
+/// `/status`'s `daemon.providers`: every provider adapter implements every check.
+@derive(Copy, Eq, std.Json)
+pub struct Capabilities { pub quota: bool = true, pub models: bool = true, pub session: bool = true, pub probe: bool = true }
+pub fn capabilities() -> Map<str, Capabilities> {
+    let out: Map<str, Capabilities> = Map.new()
+    for p in protocol.PROVIDERS { out.insert(p.id(), Capabilities {}) }
+    out
+}
+
+// Signing in
+
+/// Who a tool of the user's is signed in as on this machine. Identity only, nothing that grants access.
+@derive(Eq, std.Json)
+pub struct Detected { pub email: str, @std.Json(omit_empty: true) pub plan: Option<str> }
+/// For `/status`'s `detected`: the login in the tool's own folder.
+pub fn detect(by: protocol.Provider) -> Option<Detected> needs { home.Home, std.sys.Fs } {
+    match by {
+        .Claude => claude.detect(home.under(".claude")), .Codex => codex.detect(home.env("CODEX_HOME") ?? home.under(".codex")),
+        .Cursor => cursor.detect(home.under(".cursor/cli-config.json")),
+    }
+}
+/// Takes over a login from a tool's config folder and returns the account's id.
+pub fn import_from(by: protocol.Provider, dir: str, label: Option<str>) -> str
+    needs { kit.Machine, store.Writes, http.Client, cooldown.Timers, routing.Sessions, std.sys.Random } fails { kit.Error }
+{
+    match by {
+        .Claude => claude.import_from(dir, label, false)?, .Codex => codex.import_from(dir, label)?, .Cursor => cursor.import_from(dir, label)?,
+    }
+}
+/// `agentgate login`: the provider's own sign-in, in this terminal.
+pub fn login(by: protocol.Provider, label: Option<str>) -> str
+    needs { kit.Machine, store.Writes, http.Client, cooldown.Timers, routing.Sessions, std.sys.Random, std.sys.Stdio } fails { kit.Error }
+{
+    match by { .Claude => claude.login(label)?, .Codex => codex.login(label)?, .Cursor => cursor.login(label)? }
+}
+/// Where a browser sign-in starts. `email` pre-selects that account where the provider can.
+pub fn authorize_url(by: protocol.Provider, challenge: str, state: str, email: Option<str>) -> str {
+    match by {
+        .Claude => claude.authorize_url(challenge, state, email), .Codex => codex.authorize_url(challenge, state, email),
+        .Cursor => cursor.authorize_url(challenge, state),
+    }
+}
+/// Finishes a browser sign-in with what the person pasted. Cursor gives nothing to paste: see `cursor.finish`.
+pub fn exchange(by: protocol.Provider, pasted: str, verifier: str, label: Option<str>, state: str) -> str
+    needs { store.Writes, http.Client, cooldown.Timers, routing.Sessions, std.sys.Random } fails { kit.Error }
+{
+    match by {
+        .Claude => claude.exchange(pasted, verifier, label, state)?, .Codex => codex.exchange(pasted, verifier, label, state)?,
+        .Cursor => fail kit.Error.Internal("Cursor has no code to exchange"),
+    }
+}

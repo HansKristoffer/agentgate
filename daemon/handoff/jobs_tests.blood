@@ -1,0 +1,294 @@
+namespace handoff
+
+fn insert(id: str, role: str, step: str, state: str, at: i64) needs { ag.All } fails { kit.Error } {
+    let _ = db.Db.run("insert into handoffs values (?, ?, 't', 'b', ?, ?, null, ?, ?)", [store.text(id), store.text(role), store.text(step), store.text(state), store.int(at), store.int(at)])?
+}
+fn step_of(id: str) -> str needs { ag.All } fails { kit.Error } {
+    store.str_at(db.Db.query("select step || ' ' || coalesce(error, '') from handoffs where id = ?", [store.text(id)])?, 0, 0).trim()
+}
+fn changes() -> u64 needs { ag.All } { store.Changes.snapshot(true).versions.lookup("threads") ?? 0 }
+const ID: str = "3b241101-e2bb-4255-8caf-4136c566a962"
+fn wanted() -> Prepare { Prepare { remote_url: "https://github.com/test/x.git", project_title: "x", branch: .None, base_sha: .None, worktree: false } }
+
+/// Each step marks threads changed; activity and writes after a failure do not, and nothing undoes a failure.
+fn undoes_nothing(dir: str) needs { ag.All } fails { kit.Error } {
+    let row = Row { side: .Source, id: "j", thread: "t", target: "srv", step: "resolve", state: std.json.encode(handoff.source.Known {}) }
+    row.add()?
+    let j = handoff.source.Job.load("j")? ?? fail kit.user("no job")
+    let start = changes()
+    assert is_handing_off("t")? && !is_handing_off("other")?
+    j.step = .Stop
+    assert j.save()?
+    touch(.Source, "j")?
+    assert changes() == start + 1
+    assert j.fail_with("aborted")? && !j.fail_with("again")?
+    j.step = .Stop
+    assert !j.save()?
+    assert changes() == start + 2 && step_of("j")? == "failed aborted" && !is_handing_off("t")?
+    // Made once: the second asker gets the first's.
+    Row { thread: "u", ..row.clone() }.add()?
+    assert handoff.source.Job.load("j")? is .Some(k) && k.row.thread == "t"
+
+    // A row at a step or with a state this version does not know fails with the reason instead of waiting.
+    insert("newer", "source", "export", "{\"warnings\":[],\"timings\":[]}", 0)?
+    insert("partial", "source", "package", "{\"title\":\"Fix the bug\",\"warnings\":[],\"timings\":[]}", 0)?
+    insert("broken", "destination", "apply", "{not json", 0)?
+    // A finished one is listed whatever its state is. The newest, also when all of this takes less than a millisecond.
+    insert("odd", "source", "done", "{not json", kit.now() + 1)?
+    tick()
+    assert step_of("newer")? == "failed export on a: another version of agentgate wrote this handoff, and this one cannot continue it (unknown step)"
+    assert step_of("partial")?.contains("(sessionId: missing)") && step_of("broken")?.starts_with("failed apply on a: another version")
+    assert work.Queue.next() is .None
+    let shown = views()?
+    assert shown.len() == 5 && shown[0].id == "odd" && shown[0].status == .Done && shown[0].warnings.is_empty()
+
+    // Null means "none" to the TypeScript version, which would refuse a row that leaves these out.
+    let text = std.json.encode(found())
+    assert text.ends_with("\"worktreePath\":null,\"branch\":null,\"baseSha\":null}") && text.contains("\"claudeHome\":\"/h\"")
+}
+
+test "steps keep the names they have in rows and on other machines, in the order they run" {
+    let names = ["resolve", "stop", "package", "send", "await", "finish", "done", "failed"]
+    assert [(handoff.source.Step.from_name(n) ?? .Failed).name() for n in names] == names && handoff.source.Step.from_name("apply") is .None
+    let theirs = ["prepare", "prepared", "apply", "place", "import", "continue", "done", "failed"]
+    assert [(handoff.destination.Step.from_name(n) ?? .Failed).name() for n in theirs] == theirs
+    assert handoff.source.Step.Send < .Await && handoff.destination.Step.Continue < .Done
+}
+
+fn abandons(dir: str) needs { ag.All, std.sys.Clock.TestControl } fails { kit.Error } {
+    insert("old", "source", "done", "{not json", kit.now())?
+    handoff.destination.prepare(ID, "a", wanted())?
+    assert work.Queue.next() == .Some(.Handoff { side: .Destination, id: ID })
+    work.Queue.done(.Handoff { side: .Destination, id: ID })
+    assert (try handoff.destination.prepare(ID, "c", wanted())) is .Err(.User(m)) && m == "that handoff belongs to another node"
+    tick()
+    assert step_of(ID)? == "prepare"
+    // A received chunk keeps a slow upload alive.
+    std.sys.Clock.Test.advance(std.time.millis(9 * 60_000))
+    touch(.Destination, ID)?
+    std.sys.Clock.Test.advance(std.time.millis(2 * 60_000))
+    assert driven(kit.now() - 60_000)?.is_empty()
+    tick()
+    assert step_of(ID)? == "prepare"
+    std.sys.Clock.Test.advance(std.time.millis(9 * 60_000))
+    tick()
+    assert step_of(ID)? == "failed abandoned: the source never sent the thread"
+    std.sys.Clock.Test.advance(std.time.millis(KEEP_FINISHED - 60_000))
+    trim()
+    assert views()?.len() == 1 && views()?[0].id == ID
+}
+
+/// An abort that comes once T3 Code may have the thread is refused; before that it notes what is left in the checkout.
+fn aborts(dir: str) needs { ag.All } fails { kit.Error } {
+    let state = "{\"source\":\"a\",\"prepare\":${std.json.encode(wanted())},\"main\":\"/m\",\"cwd\":\"/w\",\"created\":true,\"instanceId\":\"i\",\"claudeHome\":\"/h\",\"imported\":true,\"warnings\":[],\"timings\":[]"
+    let sha = std.text.repeat("a", 40)
+    let manifest = "{\"remoteUrl\":\"u\",\"projectTitle\":\"x\",\"branch\":null,\"baseSha\":null,\"worktree\":false,\"source\":\"a\",\"sourceThreadId\":\"t-9\",\"sessionId\":\"s\",\"driver\":\"claudeAgent\",\"title\":\"T\",\"modelSelection\":{},\"runtimeMode\":\"r\",\"interactionMode\":\"i\",\"headSha\":\"$sha\",\"snapshot\":{\"sha\":\"$sha\",\"uncommitted\":true,\"plainTree\":\"p\"},\"bundle\":false,\"wasWorking\":false,\"oldPaths\":[],\"files\":[]}"
+    insert("importing", "destination", "import", "$state,\"manifest\":$manifest}", 0)?
+    assert (try handoff.destination.abort("importing")) is .Err(.User(m)) && m == "the thread was already imported here" && step_of("importing")? == "import"
+    insert("applied", "destination", "place", "$state,\"codeTaken\":true,\"manifest\":$manifest}", 0)?
+    assert Memory.begin_setup("applied")
+    Memory.end_setup("applied", [], [])
+    handoff.destination.abort("applied")?
+    assert step_of("applied")? == "failed aborted by the source" && Memory.setup("applied") is .None
+    assert store.local("handoff:left:/w")? is .Some(left) && left.starts_with("{\"created\":true,\"needsSetup\":true,\"code\":{\"sessionId\":\"s\",")
+    handoff.destination.abort("applied")?
+    let v = views()?
+    assert v.any({ x => x.id == "importing" && x.thread == "t-9" && x.title == .Some("T") && x.status == .Running && x.from == "a" && x.to == "a" })
+}
+
+fn cap(dir: str) needs { ag.All } fails { kit.Error } {
+    handoff.destination.prepare(ID, "a", wanted())?
+    assert send(ID, "session/s.jsonl", 0, 6) == 200 && send(ID, "bundle", 0, 4) == 200
+    // A retry restarts the file: its earlier bytes no longer count.
+    assert send(ID, "session/s.jsonl", 0, 6) == 200 && send(ID, "bundle", 4, 1) == 413
+    // After a restart the files already there count.
+    Memory.set_received(ID, .None)
+    assert send(ID, "bundle", 4, 1) == 413 && send(ID, "bundle", 0, 4) == 200
+    assert send(ID, "bundle", 9, 1) == 409 && send(ID, "../x", 0, 1) == 400
+    assert (std.sys.Fs.read("${dir_of(ID)}/files/bundle") ?? []).len() == 4
+    // A full disk cut a write short: the file holds more than was counted, and a retry starts it over.
+    files.write("${dir_of(ID)}/files/bundle", std.text.repeat("y", 5000))?
+    assert send(ID, "bundle", 0, 4) == 200 && (std.sys.Fs.read("${dir_of(ID)}/files/bundle") ?? []).len() == 4
+    for path in ["checkout-files/../x", "checkout-files//x", "checkout-files/.git/config", "checkout-files/", "bundle/x", "other"] { assert part_of(path) is .None }
+    assert part_of("checkout-files/apps/expo-app/.env") == .Some(.Checkout("apps/expo-app/.env")) && part_of("session/s.jsonl") == .Some(.Session("s.jsonl"))
+}
+/// The status one chunk of `n` bytes gets where a handoff may hold ten.
+fn send(id: str, path: str, offset: u64, n: u64) -> u16 needs { ag.All } {
+    let bytes = std.bytes.of_str(std.text.repeat("x", n))
+    let r = web.Request { method: "PUT", path: "", query: form([("path", path.clone()), ("offset", "$offset")]), body: std.compress.gzip.compress(bytes) }
+    match try take_chunk(r, id, 10) { .Ok(_) => 200, .Err(e) => e.status() }
+}
+
+/// The daemon stopped after the restore wrote the source's files and before apply finished.
+fn resumes(dir: str) needs { ag.All } fails { kit.Error } {
+    handoff.testing.repos(dir, ["a", "b"])?
+    files.write("$dir/a/notes.txt", "uncommitted\n")?
+    let head = handoff.testing.sh("$dir/a", ["rev-parse", "HEAD"])?
+    let snap = handoff.code.snapshot("$dir/a", "h1", head)?
+    files.make_dirs("${dir_of("h1")}/files")?
+    assert handoff.code.create_bundle("$dir/a", "h1", snap.sha, "${dir_of("h1")}/files/bundle")?
+    files.write("$dir/b/notes.txt", "uncommitted\n")?
+    let p = Prepare { branch: .Some("main"), base_sha: .Some(head.clone()), ..wanted() }
+    let m = Manifest {
+        remote_url: p.remote_url.clone(), project_title: "x", branch: .Some("main"), base_sha: .Some(head.clone()), worktree: false, source: "a", source_thread_id: "t",
+        session_id: "s", driver: .ClaudeAgent, title: "Fix the bug", model_selection: std.json.object().finish(), runtime_mode: "r", interaction_mode: "i", head_sha: head,
+        snapshot: snap, bundle: true, was_working: false, background: [], queued: [], old_paths: [], files: [],
+    }
+    let known = handoff.destination.Known { cwd: .Some("$dir/b"), restoring: true }
+    let repo = handoff.destination.Repo { project_id: .None, main: "$dir/b", setup_command: .None }
+    insert("h1", "destination", "apply", joined([std.json.encode(known), std.json.encode(repo), "{\"source\":\"a\",\"prepare\":${std.json.encode(p)},\"manifest\":${std.json.encode(m)}}"]), 0)?
+    // Apply finishes; the next step fails here for want of T3 Code.
+    run(.Destination, "h1")
+    let j = handoff.destination.Job.load("h1")? ?? fail kit.user("no job")
+    assert j.known.code_taken == .Some(true) && j.known.warnings.is_empty() && j.row.error is .Some(e) && e.starts_with("place on a: T3 Code is not connected on a")
+    assert files.text("$dir/b/notes.txt") == .Some("uncommitted\n")
+}
+
+fn seen(node: str, server: bool, t3: t3.NodeState, error: Option<str>) -> NodeThreads { NodeThreads { node: node.clone(), server, online: true, t3: .Some(t3.clone()), threads: [], jobs: [], error: error.clone() } }
+fn chooses(dir: str) needs { ag.All } fails { kit.Error } {
+    let on = t3.NodeState { connected: true }
+    let views: Vec<NodeThreads> = [
+        seen("a", false, on, .None), seen("srv-a", true, on, .Some("offline")), seen("srv-b", true, t3.NodeState { connected: false, url: .Some("http://127.0.0.1:3773") }, .None),
+        seen("srv-c", true, on, .None), seen("srv-d", true, on, .None), seen("desk", false, t3.NodeState { connected: false }, .None),
+    ]
+    assert ["${t.node} ${t.server} ${t.available} ${t.reason.clone() ?? ""}" for t in targets(views.slice(0, 6), "a")] == [
+        "desk false false T3 Code not connected", "srv-a true false offline", "srv-b true false T3 Code token expired; pair T3 Code again there", "srv-c true true ", "srv-d true true ",
+    ]
+    let all: Option<Vec<NodeThreads>> = .Some(views.slice(0, 6))
+    assert resolve_target("a", "server", all)? == "srv-c"
+    // A server's own thread goes to another server.
+    assert resolve_target("srv-c", "server", all)? == "srv-d" && resolve_target("srv-c", "here", all)? == "a"
+    assert (try resolve_target("a", "here", all)) == .Err(kit.user("the thread already runs on a"))
+    assert (try resolve_target("a", "desk", all)) == .Err(kit.user("desk: T3 Code not connected")) && (try resolve_target("a", "x", all)) == .Err(kit.user("no node x"))
+    assert (try resolve_target("a", "server", .Some(views.slice(0, 3)))) is .Err(.User(m)) && m.starts_with("no server available: srv-a (offline), srv-b (T3 Code token expired")
+    assert (try resolve_target("a", "server", .Some(views.slice(0, 1)))) is .Err(.User(m)) && m.starts_with("no server: mark an always-on node")
+}
+
+fn scripts(dir: str) needs { ag.All } fails { kit.Error } {
+    let node = protocol.Node { id: "old", url: .None, protocol: .Some(14), version: .None, routing: .None, login_problems: .None, login_checked: .None, t3: .None }
+    let _ = store.put(node)?
+    assert (try t3_scripts.set_setup_script("acme/app", .Some("pnpm install"))) is .Err(e) && e.logged().contains("Update agentgate on old first")
+    let _ = store.put(protocol.Node { protocol: .Some(15), ..node.clone() })?
+    t3_scripts.set_setup_script("acme/app", .Some("pnpm install"))?
+    assert store.get<protocol.Project>("acme/app")? is .Some(p) && p.setup_script == .Some("pnpm install")
+    t3_scripts.set_setup_script("acme/app", .None)?
+    assert store.get<protocol.Project>("acme/app")? is .Some(p) && p.setup_script is .None
+}
+
+fn found() -> handoff.source.Found {
+    handoff.source.Found {
+        title: "T", session_id: "s", driver: .ClaudeAgent, home: "/h", project_title: "x", model_selection: std.json.object().finish(), runtime_mode: "r", interaction_mode: "i",
+        workspace_root: "/w", cwd: "/w", remote_url: "u", worktree_path: .None, branch: .None, base_sha: .None,
+    }
+}
+/// Whoever asked to cancel is gone before the destination was asked: that says nothing about the destination.
+fn unasked(dir: str) needs { ag.All } fails { kit.Error } {
+    let _ = db.Db.run("insert into peers values ('b', 'http://b', 'tok', 0, null)", [])?
+    let packed = handoff.source.Packed { head_sha: "h", snapshot: handoff.code.Snapshot { sha: "h", uncommitted: false, plain_tree: .None }, bundle: false, files: [] }
+    insert("w", "source", "await", joined([std.json.encode(handoff.source.Known { started: true }), std.json.encode(found()), std.json.encode(packed)]), 0)?
+    let r = scope {
+        std.tasks.scope_token().cancel()
+        try handoff.source.cancel("w")
+    }
+    assert r == .Err(kit.Error.Cancelled) && step_of("w")? == "await"
+    // Asked, and not answered: it is given up.
+    assert handoff.source.cancel("w")?.message.starts_with("Gave up without reaching b") && step_of("w")?.starts_with("failed given up on a")
+}
+test "a handoff is not given up when only the one who cancels it goes away" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
+        let dir = handoff.testing.folder()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { home.Home.Of(handoff.testing.config(dir)), db.Db.Live(db.open(":memory:")?), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh } {
+            handoff.testing.begin("a")?
+            handoff.testing.check(try unasked(dir))
+        }
+    }
+}
+
+test "a paused setup script runs again, also when T3 Code left its switch out" {
+    let v = std.json.Value.parse("{\"id\":\"x\",\"command\":\"c\"}")?
+    assert t3_scripts.running(v, true).encode() == "{\"id\":\"x\",\"command\":\"c\",\"runOnWorktreeCreate\":true}"
+}
+
+fn thread(id: str, day: u64, more: str) -> t3.Thread {
+    std.json.decode<t3.Thread>("{\"id\":\"$id\",\"projectId\":\"p\",\"title\":\"\",\"providerInstanceId\":\"i\",\"status\":\"idle\",\"updatedAt\":\"\",\"createdAt\":\"2026-10-0${day}T00:00:00Z\"$more}") ?? { assert false }
+}
+test "threads keep T3's sidebar order: pinned by pin key, then the unarranged newest first, then dragged ones" {
+    let order = sidebar_order([
+        thread("old", 1, ""), thread("new", 3, ""), thread("dragged-b", 2, ",\"activeOrderKey\":\"b\""), thread("dragged-a", 1, ",\"activeOrderKey\":\"a\""),
+        thread("pin-late", 3, ",\"pinnedAt\":\"x\",\"pinOrderKey\":\"z\""), thread("pin-first", 1, ",\"pinnedAt\":\"x\",\"pinOrderKey\":\"a\""), thread("revived", 1, ",\"unsettledAt\":\"2026-10-04T00:00:00Z\""),
+    ])
+    assert [t.id.clone() for t in order] == ["pin-first", "pin-late", "revived", "new", "old", "dragged-a", "dragged-b"]
+}
+test "a job another version wrote fails with the reason, and nothing undoes a failure" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
+        let dir = handoff.testing.folder()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { home.Home.Of(handoff.testing.config(dir)), db.Db.Live(db.open(":memory:")?), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh } {
+            handoff.testing.begin("a")?
+            handoff.testing.check(try undoes_nothing(dir))
+        }
+    }
+}
+test "the tick gives up a handoff that never came, and finished ones are trimmed after 30 days" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
+        let dir = handoff.testing.folder()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { std.sys.Clock.Test } {
+            provide { home.Home.Of(handoff.testing.config(dir)), db.Db.Live(db.open(":memory:")?), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh } {
+                handoff.testing.begin("a")?
+                handoff.testing.check(try abandons(dir))
+            }
+        }
+    }
+}
+test "an abort is refused once T3 Code may have the thread, and notes what it leaves before that" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
+        let dir = handoff.testing.folder()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { home.Home.Of(handoff.testing.config(dir)), db.Db.Live(db.open(":memory:")?), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh } {
+            handoff.testing.begin("a")?
+            handoff.testing.check(try aborts(dir))
+        }
+    }
+}
+test "a handoff past its size cap is refused, counting retried chunks once and the files already there after a restart" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
+        let dir = handoff.testing.folder()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { home.Home.Of(handoff.testing.config(dir)), db.Db.Live(db.open(":memory:")?), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh } {
+            handoff.testing.begin("a")?
+            handoff.testing.check(try cap(dir))
+        }
+    }
+}
+test "apply run again after a restart in the middle of a restore moves the code here" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
+        let dir = handoff.testing.folder()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { home.Home.Of(handoff.testing.config(dir)), db.Db.Live(db.open(":memory:")?), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh } {
+            handoff.testing.begin("a")?
+            handoff.testing.check(try resumes(dir))
+        }
+    }
+}
+test "the target is the first available server by node id, here, or a node, with the reason when unavailable" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
+        let dir = handoff.testing.folder()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { home.Home.Of(handoff.testing.config(dir)), db.Db.Live(db.open(":memory:")?), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh } {
+            handoff.testing.begin("a")?
+            handoff.testing.check(try chooses(dir))
+        }
+    }
+}
+test "a setup command waits until every machine keeps it" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
+        let dir = handoff.testing.folder()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { home.Home.Of(handoff.testing.config(dir)), db.Db.Live(db.open(":memory:")?), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh } {
+            handoff.testing.begin("a")?
+            handoff.testing.check(try scripts(dir))
+        }
+    }
+}

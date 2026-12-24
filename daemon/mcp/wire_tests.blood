@@ -1,0 +1,44 @@
+namespace wire
+
+test "events are found however they are cut up, and leave what a resumed stream needs" {
+    let whole = ": hi\n\nevent: message\ndata: {\"a\":1}\n\nid: 4\r\nretry: 50\r\ndata:{\r\ndata: }\r\n\r\nid: 5\ndata:\n\nid: 6\n\ndata: half"
+    let bytes: [u8] = whole
+    for size in 1..=60 {
+        let e = Events {}
+        let got: Vec<Sent> = []
+        let at: u64 = 0
+        while at < bytes.len() {
+            let to = std.num.min(at + size, bytes.len())
+            e.feed(bytes[at..to])
+            at = to
+            while e.pop() is .Some(one) { got.push(one) }
+        }
+        assert got == [Sent { event: "message", data: "{\"a\":1}" }, Sent { data: "{\n}" }, Sent {}]
+        assert e.last_id == "6" && e.retry_ms == .Some(50)
+    }
+}
+
+priv fn redirected(status: u16, location: str, post: bool) -> str needs { http.Client, http.ClientStubCtrl } fails { kit.Error } {
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.clear_requests()
+    let h = web.headers([("location", location.clone())])
+    http.ClientStubCtrl.add_route(http.StubRoute.any(.Exact { path: "/a" }, .Ok { status, headers: h, body: [] }))
+    http.ClientStubCtrl.add_route(http.StubRoute.any(.Any, .Ok { status: 200, headers: http.ClientHeaders.new(), body: [] }))
+    let req = if post { http.ClientRequest.post("https://x.dev/a") } else { http.ClientRequest.get("https://x.dev/a") }
+    http.OpenedResponse.close_quiet(open(req)?)
+    let sent = http.ClientStubCtrl.requests()
+    if sent.len() == 1 { "" } else { sent[1].url.clone() }
+}
+test "a redirect is followed only within the origin, and never turns a POST into a GET" {
+    provide { http.Client.Stub(.empty()) } {
+        assert redirected(302, "/b", false)? == "https://x.dev/b"
+        assert redirected(307, "/b", true)? == "https://x.dev/b"
+        assert redirected(302, "/b", true)? == ""
+        assert redirected(302, "https://y.dev/b", false)? == ""
+        assert redirected(302, "http://x.dev/b", false)? == ""
+    }
+}
+test "a URL's credentials go out as a header" {
+    let r = without_userinfo(http.ClientRequest.get("https://us%40er:p%3Ass@x.dev/a?b=1"))
+    assert r.url == "https://x.dev/a?b=1" && r.headers.get("Authorization") == .Some("Basic dXNAZXI6cDpzcw==")
+}

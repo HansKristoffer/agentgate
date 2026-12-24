@@ -1,0 +1,20 @@
+namespace templates
+
+test "headers parse from lines or pairs, and URLs, names and placeholders are checked" {
+    let h = parse_headers("x-posthog-project-id: 12345\nAuthorization: Bearer a:b\n\nx=1")?
+    assert h.lookup("Authorization") == .Some("Bearer a:b") && h.lookup("x") == .Some("1") && h.len() == 3
+    for bad in ["Authorization private-value", "private-value?: token", ": x"] { assert (try parse_headers(bad)) == .Err(kit.user("bad header (use Name: value)")) }
+    assert (try hosted_server("bad name", "https://x.dev")) is .Err(_) && (try hosted_server("ok", "http://example.com/mcp")) is .Err(_)
+    assert hosted_server("a", " https://mcp.stripe.com ")?.url == .Some("https://mcp.stripe.com/")
+    assert readable_endpoint(.Some("https://u:p@x.dev/mcp?key=1")) == "https://x.dev/mcp" && readable_endpoint(.None) == "Local command"
+    let m = hosted_server("a", "https://x.dev/{{region}}/mcp")?
+    m.url = .Some("https://x.dev/{{region}}/{{nope}}/{{a b}}")
+    m.fields.insert("region", "eu")
+    m.secrets.insert("key", "k")
+    let headers: Map<str, str> = Map.new()
+    headers.insert("Authorization", "Bearer {{secret.none}}")
+    headers.insert("X-Key", "{{secret.key}}")
+    m.headers = .Some(headers)
+    let r = resolve(m)
+    assert r.url == "https://x.dev/eu//{{a b}}" && r.headers.len() == 1 && r.headers.lookup("X-Key") == .Some("k")
+}

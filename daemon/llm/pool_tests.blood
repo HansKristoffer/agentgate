@@ -1,0 +1,402 @@
+namespace pool
+
+const STREAM: str = "event: message_start\ndata: {\"usage\":{\"input_tokens\":1}}\n\nevent: message_stop\ndata: {}\n\n"
+const BODY: str = "{\"model\":\"claude-sonnet-4-5\",\"metadata\":{\"user_id\":\"user_abc_account_00000000-0000_session_xyz\"},\"stream\":true}"
+
+/// The headers a Claude reply has: how full the five-hour and weekly windows are.
+priv fn quota_headers(used: str, status: str) -> Vec<(str, str)> needs { std.sys.Clock } {
+    let soon = kit.now() / 1000 + 3600
+    [
+        ("anthropic-ratelimit-unified-5h-utilization", used.clone()), ("anthropic-ratelimit-unified-5h-reset", "$soon"),
+        ("anthropic-ratelimit-unified-5h-status", status.clone()), ("anthropic-ratelimit-unified-7d-utilization", "0.10"),
+        ("anthropic-ratelimit-unified-7d-reset", "${soon + 86_400}"), ("anthropic-ratelimit-unified-status", status.clone()),
+        ("content-type", "text/event-stream"),
+    ]
+}
+priv fn serves(token: str) needs { llm.fake.Lab } { llm.fake.on(token, "/v1/messages", 200, quota_headers("0.42", "allowed"), STREAM) }
+priv fn is_out(token: str) needs { llm.fake.Lab } {
+    llm.fake.on(token, "/v1/messages", 429, quota_headers("1.0", "rejected"), "{\"type\":\"error\"}")
+}
+
+/// Two Claude accounts, `a` before `b`.
+priv fn two() needs { llm.fake.Lab } fails { kit.Error } {
+    llm.fake.add("a", .Claude, 2.0)?
+    llm.fake.add("b", .Claude, 1.0)?
+}
+priv struct Reply { status: u16, headers: http.ClientHeaders, text: str }
+/// Refused with `status`, in words that hold `word`.
+priv fn is_refused(r: Reply, status: u16, word: str) -> bool { r.status == status && r.text.contains(word) }
+priv fn send_to(path: str, body: str, headers: Vec<(str, str)>) -> Reply needs { llm.fake.Lab } {
+    let x = web.call("POST", path, body)
+    for (k, v) in headers { x.req.headers.set(k, v) ?? () }
+    assert route(mut x)
+    let (status, headers, raw) = web.into_reply(move x)
+    Reply { status, headers, text: std.text.from_utf8_lossy(raw) }
+}
+priv fn ask() -> Reply needs { llm.fake.Lab } {
+    send_to("/anthropic/v1/messages?beta=true", BODY, [("authorization", "Bearer agentgate"), ("anthropic-beta", "claude-code-20250219")])
+}
+priv fn latest() -> telemetry.Request needs { db.Db } fails { kit.Error } {
+    telemetry.requests(telemetry.Filter { limit: 1 })?.requests[0].clone()
+}
+
+/// A request goes out with the account's token and identity, and its quota and tokens are recorded.
+priv fn forwards() needs { llm.fake.Lab } fails { kit.Error } {
+    two()?
+    serves("tok-a")
+    let r = ask()
+    assert r.status == 200 && r.text == STREAM && r.headers.get("content-type") == .Some("text/event-stream")
+    let sent = http.ClientStubCtrl.requests()[0].clone()
+    assert sent.headers.get("anthropic-beta") == .Some("claude-code-20250219,oauth-2025-04-20")
+    assert !sent.headers.contains("host") && !sent.headers.contains("x-api-key")
+    assert llm.fake.last_body() == std.text.replace(BODY, "00000000-0000", "uuid-a")
+    assert http.ClientStubCtrl.open_body_count() == 0
+    assert store.get<protocol.Usage>("a")? is .Some(u) && u.windows[0].name == "5h" && u.windows[0].used_pct == 42.0
+    assert routing.active(.Claude).get()? == .Some("a")
+    let q = latest()?
+    assert q.outcome == .Success && q.stream == .Some(.Completed) && q.account == "a" && q.routed_model == "claude-sonnet-4-5" && q.attempts == 1 && q.failure is .None
+    assert token_history.per_model(0)? == "[{\"provider\":\"claude\",\"model\":\"claude-sonnet-4-5\",\"input\":1,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0}]"
+    assert telemetry.request_detail(q.id)? is .Some(d) && d.attempts.len() == 1 && d.attempts[0].status == 200
+    // A body whose user already is the account goes on byte for byte.
+    let same = "{ \"model\": \"claude-sonnet-4-5\",\n  \"metadata\": { \"user_id\": \"user_abc_account_uuid-a_session_xyz\" } }"
+    let _ = send_to("/anthropic/v1/messages", same, [])
+    assert llm.fake.last_body() == same
+}
+
+/// A quota rejection moves to the next account and the client never sees it.
+priv fn quota_moves() needs { llm.fake.Lab } fails { kit.Error } {
+    two()?
+    is_out("tok-a")
+    serves("tok-b")
+    assert ask().status == 200
+    assert llm.fake.seen() == ["tok-a", "tok-b"]
+    assert store.get<protocol.Usage>("a")? is .Some(u) && u.status == .Exhausted
+    assert routing.active(.Claude).get()? == .Some("b")
+    // Sticky: the next turn stays on b even though a has higher priority.
+    assert ask().status == 200 && llm.fake.seen() == ["tok-a", "tok-b", "tok-b"]
+    assert latest()?.attempts == 1
+}
+
+/// With every account out, the client hears when the first is back.
+priv fn all_out() needs { llm.fake.Lab } fails { kit.Error } {
+    two()?
+    is_out("tok-a")
+    is_out("tok-b")
+    let r = ask()
+    let wait = std.num.parse_i64(r.headers.get("retry-after") ?? "") ?? 0
+    assert is_refused(r, 429, "rate_limit_error") && wait > 3500 && wait <= 3600 && r.text.contains("resets in 60 min")
+    assert latest()?.failure == .Some(.Quota)
+    // A client with a login of its own falls back to it.
+    serves("tok-own")
+    assert send_to("/anthropic/v1/messages", BODY, [("authorization", "Bearer tok-own")]).status == 200
+    assert llm.fake.seen()[2] == "tok-own"
+    // The codex words differ.
+    llm.fake.add("c", .Codex)?
+    llm.fake.on("tok-c", "/backend-api/codex/responses", 429, [("retry-after", "60")], "{\"error\":{\"type\":\"usage_limit_reached\"}}")
+    assert send_to("/codex/backend-api/codex/responses", "{\"model\":\"gpt-5\"}", []).text.contains("\"resets_in_seconds\":60")
+}
+
+/// A client's own login serves the paths the pool does not manage.
+priv fn own_login() needs { llm.fake.Lab } fails { kit.Error } {
+    two()?
+    serves("tok-a")
+    llm.fake.on("tok-own", "/api/oauth/profile", 200, [], "{\"mine\":1}")
+    assert send_to("/anthropic/api/oauth/profile", "{}", [("authorization", "Bearer tok-own")]).text == "{\"mine\":1}"
+    assert send_to("/anthropic/v1/messages", BODY, [("authorization", "Bearer tok-own")]).status == 200
+    assert llm.fake.seen() == ["tok-own", "tok-a"]
+}
+
+/// A request that failed before its reply is never sent to another account.
+priv fn uncertain() needs { llm.fake.Lab } fails { kit.Error } {
+    two()?
+    serves("tok-b")
+    http.ClientStubCtrl.on_error(.Post, .Exact { path: "/tok-a/v1/messages" }, .Transport { detail: "cut" })
+    let r = ask()
+    assert is_refused(r, 502, "outcome uncertain") && llm.fake.seen() == ["tok-a"]
+    assert latest()?.outcome == .Failed && latest()?.failure == .Some(.Transient)
+    // One failure rests nobody; two in a row rest the account while another can stand in.
+    assert cooldown.list("a").is_empty()
+    assert ask().status == 502
+    assert cooldown.list("a")[0].reason == .Transient
+    assert ask().status == 200 && llm.fake.seen() == ["tok-a", "tok-a", "tok-b"]
+}
+
+/// A reply that breaks off is cut for the client and never started again.
+priv fn cut_short() needs { llm.fake.Lab } fails { kit.Error } {
+    two()?
+    serves("tok-b")
+    http.ClientStubCtrl.add_route(http.StubRoute { matcher: .Exact { path: "/tok-a/v1/messages" }, reply: .BodyErr {
+        status: 200, headers: web.headers([("content-type", "text/event-stream")]), prefix: std.bytes.of_str("event: message_start\ndata: {}\n\n"), kind: .BodyRead { detail: "cut" } } })
+    let x = web.call("POST", "/v1/messages", BODY)
+    assert proxy(.Claude, mut x, "/v1/messages", Limits {}) == .Interrupted
+    let (status, text) = web.reply_of(move x)
+    assert status == 200 && text.contains("message_start") && llm.fake.seen() == ["tok-a"]
+    assert latest()?.outcome == .Interrupted && latest()?.stream == .Some(.UpstreamError) && http.ClientStubCtrl.open_body_count() == 0
+}
+
+/// The only account is never rested.
+priv fn alone() needs { llm.fake.Lab } fails { kit.Error } {
+    llm.fake.add("a", .Claude)?
+    llm.fake.on("tok-a", "/v1/messages", 500, [], "down")
+    for _ in 0..3 { assert ask().status == 500 }
+    assert cooldown.list("a").is_empty()
+}
+
+/// An account the provider refuses hands the request on and is skipped for that model.
+priv fn refusals() needs { llm.fake.Lab } fails { kit.Error } {
+    two()?
+    llm.fake.on("tok-a", "/v1/messages", 403, [], "a is suspended")
+    serves("tok-b")
+    assert ask().status == 200 && ask().status == 200
+    assert llm.fake.seen() == ["tok-a", "tok-b", "tok-b"]
+    assert cooldown.list("a")[0].reason == .Model && cooldown.list("a")[0].model == .Some("claude-sonnet-4-5")
+    // When every account refuses, the client sees the provider's own words, and none is benched for it.
+    cooldown.reset("a")
+    http.ClientStubCtrl.clear_routes()
+    llm.fake.on("tok-a", "/v1/messages", 403, [], "a is suspended")
+    llm.fake.on("tok-b", "/v1/messages", 403, [], "b is suspended")
+    let r = ask()
+    assert r.status == 403 && r.text == "a is suspended" && cooldown.list("a").is_empty() && cooldown.list("b").is_empty()
+    // When the other one is only out of quota, the client hears when that resets.
+    quota.record("b", llm.fake.windows([("7d", 100.0, kit.now() + 3_600_000)]), .None, .Poll)?
+    assert ask().status == 429
+    // A path about one account is not asked of another.
+    http.ClientStubCtrl.clear_requests()
+    llm.fake.on("tok-a", "/api/oauth/profile", 403, [], "no")
+    assert send_to("/anthropic/api/oauth/profile", "{}", []).status == 403 && llm.fake.seen() == ["tok-a"]
+}
+
+/// A short rate limit is waited out, a second one moves on.
+priv fn rate_limits() needs { llm.fake.Lab } fails { kit.Error } {
+    two()?
+    let settings = store.settings()?
+    settings.retry_limit = 1
+    let _ = store.put(settings)?
+    llm.fake.on("tok-a", "/v1/messages", 429, [("retry-after", "1")], "slow down")
+    serves("tok-b")
+    let started = kit.now()
+    assert ask().status == 200
+    // Once more on the same account after a second, then on to the next.
+    assert llm.fake.seen() == ["tok-a", "tok-a", "tok-b"] && kit.now() - started >= 1000
+    // Alone, its own rejection is what the client sees.
+    store.del(.Account, "b")?
+    cooldown.reset("a")
+    let r = ask()
+    assert r.status == 429 && r.text == "slow down" && r.headers.get("retry-after") == .Some("1")
+    // While it rests, nothing is sent.
+    http.ClientStubCtrl.clear_requests()
+    let resting = ask()
+    assert resting.status == 429 && resting.headers.get("retry-after") == .Some("1") && llm.fake.seen().is_empty()
+}
+
+/// A refused token is refreshed once and the request goes on.
+priv fn renewed_token() needs { llm.fake.Lab } fails { kit.Error } {
+    two()?
+    llm.fake.on("tok-a", "/v1/messages", 401, [], "")
+    serves("tok-new")
+    http.ClientStubCtrl.on_post("/v1/oauth/token", 200, "{\"access_token\":\"tok-new\",\"refresh_token\":\"rt-new\",\"expires_in\":28800}")
+    assert ask().status == 200 && llm.fake.seen() == ["tok-a", "tok-new"]
+    assert store.get<protocol.Credential>("a")? is .Some(c) && c.refresh_token == "rt-new" && c.account_uuid == .Some("uuid-a")
+}
+
+/// An account whose login failed falls through, and does not hide another's quota.
+priv fn bad_logins() needs { llm.fake.Lab } fails { kit.Error } {
+    two()?
+    // No token endpoint answers, so a's refused token cannot be renewed.
+    llm.fake.on("tok-a", "/v1/messages", 401, [], "")
+    serves("tok-b")
+    assert ask().status == 200 && llm.fake.seen() == ["tok-a", "tok-b"]
+    // Only when logins are why nothing could serve does the client hear about logins.
+    let b = llm.fake.login("b", "n1")
+    b.needs_login = .Some(true)
+    let _ = store.put(b)?
+    assert is_refused(ask(), 503, "no valid account login")
+    is_out("tok-c")
+    llm.fake.add("c", .Claude)?
+    assert ask().status == 429
+    for id in ["a", "b", "c"] { store.del(.Account, id)? }
+    assert is_refused(ask(), 503, "no enabled accounts configured")
+}
+
+/// Aliases are resolved in requests and shown in model lists.
+priv fn aliases() needs { llm.fake.Lab } fails { kit.Error } {
+    two()?
+    let settings = store.settings()?
+    settings.aliases = [protocol.Alias { provider: .Claude, alias: "fast", target: "claude-haiku-5-5" }]
+    let _ = store.put(settings)?
+    serves("tok-a")
+    assert send_to("/anthropic/v1/messages", "{\"model\":\"fast\",\"x\":[1, 2]}", []).status == 200
+    assert llm.fake.last_body() == "{\"model\":\"claude-haiku-5-5\",\"x\":[1, 2]}"
+    assert latest()?.requested_model == "fast" && latest()?.routed_model == "claude-haiku-5-5"
+    // A model that looks like a key is not stored.
+    assert send_to("/anthropic/v1/messages", "{\"model\":\"sk-ant-123\"}", []).status == 200 && latest()?.requested_model == "[redacted]"
+    // The model list shows the alias beside what the pool can serve.
+    let a = llm.fake.account("a", .Claude, 2.0)
+    a.policy = .Some(protocol.ModelPolicy { allow_models: .Some(["claude-haiku-5-5"]) })
+    let _ = store.put(a)?
+    store.del(.Account, "b")?
+    llm.fake.on("tok-a", "/v1/models", 200, [], "{\"data\":[{\"id\":\"claude-haiku-5-5\",\"display_name\":\"Haiku\"},{\"id\":\"claude-opus-5-6\"}],\"has_more\":false}")
+    let x = web.call("GET", "/anthropic/v1/models", "")
+    assert route(mut x)
+    assert web.reply_of(move x) == (200, "{\"data\":[{\"id\":\"claude-haiku-5-5\",\"display_name\":\"Haiku\"},{\"id\":\"fast\",\"display_name\":\"fast\"}],\"has_more\":false}")
+    assert is_refused(send_to("/anthropic/v1/messages", "{\"model\":\"claude-opus-5-6\"}", []), 400, "no eligible account for this model")
+    // One that is no JSON, or too large to read, is an error, never an empty list.
+    for list in ["busy", "{\"data\":[\"${std.text.repeat("x", LISTING_BYTES)}\"]}"] {
+        http.ClientStubCtrl.clear_routes()
+        llm.fake.on("tok-a", "/v1/models", 200, [], list)
+        let y = web.call("GET", "/anthropic/v1/models", "")
+        assert route(mut y)
+        assert web.reply_of(move y).0 == 502
+    }
+}
+
+/// A Codex response continues only on its own account.
+priv fn continuations() needs { llm.fake.Lab } fails { kit.Error } {
+    llm.fake.add("a", .Codex, 1.0)?
+    llm.fake.add("b", .Codex, 2.0)?
+    let path = "/backend-api/codex/responses"
+    llm.fake.on("tok-b", path, 200, [("content-type", "text/event-stream")], "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\"}}\n\ndata: {\"type\":\"response.completed\"}\n\n")
+    llm.fake.on("tok-a", path, 200, [], "{}")
+    assert send_to("/codex$path", "{\"model\":\"gpt-5\",\"stream\":true}", []).status == 200
+    assert http.ClientStubCtrl.requests()[0].headers.get("chatgpt-account-id") == .Some("chatgpt-b")
+    // b is no longer first, yet its response continues there.
+    let _ = store.put(llm.fake.account("b", .Codex, 0.0))?
+    let _ = routing.active(.Codex).set(.None)?
+    assert send_to("/codex$path", "{\"model\":\"gpt-5\",\"previous_response_id\":\"resp_1\"}", []).status == 200
+    assert llm.fake.seen() == ["tok-b", "tok-b"]
+    assert is_refused(send_to("/codex$path", "{\"model\":\"gpt-5\",\"previous_response_id\":\"resp_9\"}", []), 409, "continuation owner is unknown")
+    let b = llm.fake.account("b", .Codex, 0.0)
+    b.enabled = false
+    let _ = store.put(b)?
+    assert send_to("/codex$path", "{\"model\":\"gpt-5\",\"previous_response_id\":\"resp_1\"}", []).status == 409
+}
+
+/// A session stays on its account.
+priv fn sessions() needs { llm.fake.Lab } fails { kit.Error } {
+    two()?
+    let settings = store.settings()?
+    settings.strategy = .RoundRobin
+    let _ = store.put(settings)?
+    serves("tok-a")
+    serves("tok-b")
+    for id in ["one", "one", "two", "one"] { assert send_to("/anthropic/v1/messages", BODY, [("x-claude-code-session-id", id.clone())]).status == 200 }
+    assert llm.fake.seen() == ["tok-a", "tok-a", "tok-b", "tok-a"]
+}
+
+/// With waiting on, a request waits for the soonest reset.
+priv fn waits() needs { llm.fake.Lab } fails { kit.Error } {
+    two()?
+    store.del(.Account, "b")?
+    let settings = store.settings()?
+    settings.when_exhausted = .Wait
+    let _ = store.put(settings)?
+    quota.record("a", llm.fake.windows([("5h", 100.0, kit.now() + 300_000)]), .None, .Poll)?
+    serves("tok-a")
+    let started = kit.now()
+    assert ask().status == 200 && kit.now() - started >= 300_000
+}
+
+/// Unknown quota is noted when it starts, and only for model turns.
+priv fn unknown() needs { llm.fake.Lab } fails { kit.Error } {
+    two()?
+    llm.fake.on("tok-a", "/v1/messages", 200, [], "{}")
+    let start = kit.now()
+    let _ = ask()
+    llm.fake.pass(60_000)
+    let _ = ask()
+    assert unknown_quota()?.lookup("claude") == .Some("$start") && unknown_quota()?.len() == 1
+    llm.fake.add("c", .Codex)?
+    llm.fake.on("tok-c", "/backend-api/codex/models", 200, [], "{\"models\":[]}")
+    let _ = send_to("/codex/backend-api/codex/models", "{\"model\":\"gpt-5\"}", [])
+    assert unknown_quota()?.lookup("codex") is .None
+}
+
+/// A store that takes no telemetry still serves.
+priv fn unrecorded() needs { llm.fake.Lab } fails { kit.Error } {
+    two()?
+    serves("tok-a")
+    let _ = db.Db.run("drop table proxy_requests", [])?
+    let _ = db.Db.run("drop table token_usage", [])?
+    assert ask().text == STREAM
+}
+
+/// Oversized bodies, web pages and other machines are refused.
+priv fn limits() needs { llm.fake.Lab } fails { kit.Error } {
+    two()?
+    let x = web.call("POST", "/", std.text.repeat("a", 100))
+    assert proxy(.Claude, mut x, "/v1/messages", Limits { body: 16 }) == .Failed
+    assert web.reply_of(move x).0 == 413
+    let page = web.call("POST", "/anthropic/v1/messages", "{}")
+    page.req.headers.set("Origin", "https://evil.example") ?? ()
+    assert route(mut page)
+    assert web.reply_of(move page).0 == 403
+    for origin in ["null", "chrome-extension://x", "HTTP://x"] { assert is_from_page(web.Request { method: "GET", path: "/", headers: web.headers([("Origin", origin.clone())]) }) }
+    for origin in ["app://x", "vscode-webview://x"] { assert !is_from_page(web.Request { method: "GET", path: "/", headers: web.headers([("Origin", origin.clone())]) }) }
+    assert !is_from_page(web.Request { method: "GET", path: "/", headers: web.headers([("Sec-Fetch-Site", "none")]) })
+    let far = web.call("POST", "/anthropic/v1/messages", "{}", .Tailnet)
+    assert !route(mut far) && !far.answered()
+    let _ = web.reply_of(move far)
+    let other = web.call("GET", "/anthropics", "")
+    assert !route(mut other)
+    let _ = web.reply_of(move other)
+}
+
+/// An account's state says what it needs.
+priv fn states() needs { llm.fake.Lab } fails { kit.Error } {
+    two()?
+    assert account_status(llm.fake.account("a", .Claude, 2.0))?.state == .Ready
+    let c = llm.fake.login("a", "n1")
+    c.expires_at = kit.now() - 1000
+    let _ = store.put(c)?
+    assert account_status(llm.fake.account("a", .Claude, 2.0))?.state == .Refreshing
+    c.holder = "server"
+    let _ = store.put(c)?
+    let s = account_status(llm.fake.account("a", .Claude, 2.0))?
+    assert s.state == .WaitingForHolder { holder: "server" } && s.waiting_for == .Some("server") && s.expired && !s.needs_login
+    let tomorrow = kit.now() + 86_400_000
+    cooldown.start("b", .Transient, tomorrow)?
+    assert account_status(llm.fake.account("b", .Claude, 1.0))?.state == .Cooling { until: tomorrow, reason: .Transient }
+    // Nothing of a login is in what the app gets.
+    assert !std.json.encode(s).contains("tok-a") && !std.json.encode(s).contains("rt-a")
+}
+
+/// Runs scenario `n`; false when there is none.
+priv fn scenario(n: u64) -> bool needs { llm.fake.Lab } fails { kit.Error } {
+    llm.fake.begin()?
+    match n {
+        0 => forwards()?,
+        1 => quota_moves()?,
+        2 => all_out()?,
+        3 => own_login()?,
+        4 => uncertain()?,
+        5 => cut_short()?,
+        6 => alone()?,
+        7 => refusals()?,
+        8 => rate_limits()?,
+        9 => renewed_token()?,
+        10 => bad_logins()?,
+        11 => aliases()?,
+        12 => continuations()?,
+        13 => sessions()?,
+        14 => waits()?,
+        15 => unknown()?,
+        16 => unrecorded()?,
+        17 => limits()?,
+        18 => states()?,
+        _ => return false,
+    }
+    true
+}
+// Every scenario has a daemon of its own. They share one test because each test compiles all it reaches again.
+test "the proxy picks, moves and answers" {
+    let n: u64 = 0
+    let more = true
+    while more {
+        provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()), llm.fake.ByToken } {
+            let c = kit.test_home("/tmp/none")
+            let d = db.open(":memory:")?
+            provide { std.sys.Clock.Test, home.Home.Of(move c), db.Db.Live(move d), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh } { more = scenario(n)? }
+        }
+        n += 1
+    }
+}

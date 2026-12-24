@@ -1,0 +1,152 @@
+/// Everything the user has to fix by hand, each pointing at the page where they fix it (packages/protocol/attention.ts).
+/// What clears on its own (a reached limit, an offline laptop, an expired login a machine refreshes by itself) or that
+/// the user chose (a disabled account) is left out.
+namespace fixes
+
+@derive(Eq)
+pub struct Problem {
+    pub key: str
+    pub page: app.Page
+    pub title: str
+    pub detail: str = ""
+    /// Signing in to this login again, from the daemon's own machine, fixes it.
+    pub sign_in: str = ""
+}
+
+/// The daemon's `state`, or for one without a kind known here, what the account's flags say.
+pub fn account_state(a: data.AccountStatus) -> str {
+    let known: Vec<str> = ["ready", "needs-login", "waiting-for-holder", "refresh-failed", "refreshing", "disabled", "exhausted", "cooling"]
+    if a.state is .Some(s) && known.contains(s.kind) { return s.kind.clone() }
+    if a.waiting_for is .Some(_) { "waiting-for-holder" } else if a.needs_login || a.expired { "needs-login" } else if a.refresh_error is .Some(_) { "refresh-failed" }
+        else if !a.account.enabled { "disabled" } else if a.exhausted { "exhausted" } else { "ready" }
+}
+/// What an account needs before it can serve sessions again; empty while it works.
+pub fn account_problem(a: data.AccountStatus) -> str {
+    if !a.account.enabled { return "Disabled" }
+    match account_state(a) {
+        "waiting-for-holder" => "Waiting for ${if a.state is .Some(s) && s.holder is .Some(h) { h.clone() } else { a.waiting_for.clone() ?? "" }}"
+        "needs-login" => "Needs sign-in"
+        "refresh-failed" => "Refresh failed"
+        "disabled" => "Disabled"
+        "exhausted" => "Limit reached"
+        "cooling" => if a.state is .Some(s) && s.reason == .Some("rate") { "Rate limited" } else { "Backing off" }
+        _ => ""
+    }
+}
+/// It has to be signed in to again, not only refreshed by the machine that holds it.
+pub fn needs_login(a: data.AccountStatus) -> bool { a.account.enabled && account_state(a) == "needs-login" }
+
+/// Negative, zero or positive as version `a` is before, equal to or after `b`, number by number.
+fn compare(a: str, b: str) -> i64 {
+    let x = [std.num.parse_u64(p) ?? 0 for p in a.split(".")]
+    let y = [std.num.parse_u64(p) ?? 0 for p in b.split(".")]
+    for i in 0..std.num.max(x.len(), y.len()) {
+        let l = if i < x.len() { x[i] } else { 0 }
+        let r = if i < y.len() { y[i] } else { 0 }
+        if l != r { return if l < r { -1 } else { 1 } }
+    }
+    0
+}
+/// Machines on an older release than the newest one here. One that reports none predates reporting, so it is older too.
+pub fn outdated(nodes: Vec<data.Node>) -> Vec<str> {
+    let newest = ""
+    for n in nodes { if n.version is .Some(v) && (newest.is_empty() || compare(v, newest) > 0) { newest = v.clone() } }
+    if newest.is_empty() { return [] }
+    [n.id.clone() for n in nodes if (if n.version is .Some(v) { compare(v, newest) < 0 } else { true })]
+}
+
+/// The node protocol that knows project groups.
+const GROUPS: i64 = 19
+/// The machines where a group's assignments won't take effect until Agentgate is updated there.
+pub fn without_groups(d: data.Status) -> Vec<str> { [n.id.clone() for n in d.nodes if n.id != d.node && (n.protocol ?? 0) < GROUPS] }
+pub fn group_notice(d: data.Status) -> str {
+    let old = without_groups(d)
+    if old.is_empty() { "" } else { "Project groups will take effect on ${words.joined(old)} after you update Agentgate there." }
+}
+
+pub fn problems(d: data.Status) -> Vec<Problem> {
+    let out: Vec<Problem> = []
+    if d.local_claude_login is .Some(l) && l.state == "needs-login" {
+        let who = if l.email is .Some(e) { "$e: " } else { "" }
+        out.push(Problem { key: "claude-code:login", page: .Accounts, title: "Sign in to Claude Code on this machine", detail: "${who}run agentgate accounts claude-code login, then start a new thread" })
+    }
+    for a in d.accounts {
+        if !a.account.enabled { continue }
+        let key = "account:${a.account.id}"
+        match account_state(a) {
+            "needs-login" => out.push(Problem { key, page: .Accounts, title: "Sign in to ${a.account.label} again" })
+            "refresh-failed" => out.push(Problem { key, page: .Accounts, title: "${a.account.label} couldn't refresh its login", detail: a.refresh_error.clone() ?? "" })
+            _ => ()
+        }
+    }
+    for s in d.servers {
+        if s.needs_login { out.push(Problem { key: "server:${s.id}", page: .Servers, title: "Sign in to ${s.name()}" }) }
+        else if s.available == .Some(false) || s.refresh_error is .Some(_) {
+            out.push(Problem { key: "server:${s.id}", page: .Servers, title: "${s.name()} can't connect", detail: s.refresh_error.clone() ?? "" })
+        }
+    }
+    let unlinked = [e.path.clone() for e in d.skill_health.errors]
+    for c in d.skill_conflicts { unlinked.push(c.clone()) }
+    if !unlinked.is_empty() { out.push(Problem { key: "skills:links", page: .Skills, title: "${words.count(unlinked.len(), "skill", "skills")} couldn't be linked", detail: words.joined(unlinked) }) }
+    for r in d.skill_repos {
+        if r.error is .Some(e) { out.push(Problem { key: "repo:${r.url}", page: .Skills, title: "${std.text.replace(r.url, "https://github.com/", "")} couldn't sync", detail: e.clone() }) }
+    }
+    d.file_errors.for_each { id, why => out.push(Problem { key: "files:$id", page: .Projects, title: "Env files for $id aren't syncing", detail: why.clone() }) }
+    versions(d, mut out)
+    // A running service keeps the environment it started with: only a restart gives its agent sessions the variables.
+    if d.shell_vars is .Some(v) {
+        for name in v.setup.restart {
+            out.push(Problem { key: "restart:$name", page: .Machines, title: "$name on ${d.node} started before the shell variables, so its agent sessions miss them", detail: "Restart it: systemctl --user restart $name" })
+        }
+    }
+    for n in d.nodes {
+        if n.update is .Some(u) && u.state == "failed" { out.push(Problem { key: "update:${n.id}", page: .Machines, title: "Update failed on ${n.id}", detail: u.error.clone() ?? "" }) }
+        // An offline machine fails to sync until it is back, which is expected.
+        else if n.online && n.sync_error is .Some(e) { out.push(Problem { key: "sync:${n.id}", page: .Machines, title: "${n.id} isn't syncing", detail: e.clone() }) }
+    }
+    for l in d.logins { login(l, mut out) }
+    // Without it a machine neither shares nor receives T3 projects, and its threads can't be handed off.
+    let no_t3 = [n.id.clone() for n in d.nodes if n.t3 == .Some(false)]
+    if !no_t3.is_empty() {
+        out.push(Problem {
+            key: "t3", page: .T3, title: "T3 Code isn't connected on ${words.joined(no_t3)}",
+            detail: "Projects there don't sync with your other machines, and threads there can't be handed off. Connect it from T3 Code → Machines, or run agentgate t3 connect --node ${if no_t3.len() == 1 { no_t3[0].clone() } else { "<node>" }}.",
+        })
+    }
+    if d.relay is .Some(r) {
+        let why = r.push_error.clone() ?? (r.pull_error.clone() ?? "")
+        if !why.is_empty() { out.push(Problem { key: "relay", page: .Machines, title: "The relay isn't syncing", detail: why }) }
+    }
+    out
+}
+
+fn versions(d: data.Status, mut out: Vec<Problem>) {
+    let old = if d.projects.any({ p => p.is_group() }) { without_groups(d) } else { [] }
+    let behind = outdated(d.nodes)
+    if !old.is_empty() {
+        let others = [n.clone() for n in behind if !old.contains(n)]
+        let also = if others.is_empty() { "" } else { " Also on an older version · ${words.joined(others)}." }
+        out.push(Problem { key: "versions", page: .Machines, title: "Update Agentgate to use project groups on every machine", detail: "${group_notice(d)}$also" })
+    } else if !behind.is_empty() {
+        out.push(Problem {
+            key: "versions", page: .Machines, title: "${words.count(behind.len(), "machine", "machines")} on an older version",
+            detail: "${words.joined(behind)}. Paired machines work best on the same release.",
+        })
+    }
+}
+
+/// A login in place but not working, such as a shared Infisical session that expired on every machine at once.
+fn login(l: data.SharedLogin, mut out: Vec<Problem>) {
+    if l.problems.is_empty() { return }
+    let same = l.problems.all({ p => p.problem == l.problems[0].problem })
+    // One reason reads once; differing reasons are listed per machine.
+    let why = if same { l.problems[0].problem.clone() } else { std.text.join(["${p.node}: ${p.problem}" for p in l.problems], "; ") }
+    // Infisical names its profiles that need a sign-in here, rather than every profile's reason on every machine.
+    let expired: Vec<str> = if l.profiles is .Some(ps) { [p.name.clone() for p in ps if p.problem is .Some(_)] } else { [] }
+    let signs_in = data.LOGIN_KINDS.any({ k => k.id == l.id && k.signs_in })
+    out.push(Problem {
+        key: "login:${l.id}", page: .Machines, title: "The ${data.login_name(l.id)} login doesn't work on ${words.joined([p.node.clone() for p in l.problems])}",
+        detail: if expired.is_empty() { "${l.account}: $why" } else { "${words.joined(expired)} ${if expired.len() == 1 { "needs" } else { "need" }} a new sign-in" },
+        sign_in: if signs_in { l.id.clone() } else { "" },
+    })
+}

@@ -1,0 +1,46 @@
+/// What the app needs of macOS that `ui` and `ui.desktop` do not cover (native/mac.m). Everything here runs on the main
+/// thread. On Linux each is a stub that says no.
+namespace native
+
+/// `File` is any file, looked for from the folder `name` on; `Open` and `Save` are for a backup.
+@derive(Copy, Eq, Show)
+pub enum Pick { Folder, File, Open, Save }
+
+extern service Sys {
+    fn dark() -> u32 = "agentgate_dark"
+    fn visible() -> u32 = "agentgate_visible"
+    fn opened() = "agentgate_opened"
+    fn activate(bundle: [u8]) = "agentgate_activate"
+    fn show() = "agentgate_show"
+    fn reduced() -> u32 = "agentgate_reduced_motion"
+    fn tray(title: [u8], items: [u8]) = "agentgate_tray"
+    fn tray_close() = "agentgate_tray_close"
+    fn tray_take() -> i64 = "agentgate_tray_take"
+}
+
+/// macOS shows windows dark. None where the system does not say (Linux asks its desktop, `local.prefers_dark`).
+pub fn is_dark() -> Option<bool> needs { Sys } { match Sys.dark() { 0 => .Some(false), 1 => .Some(true), _ => .None } }
+/// Some of the window can be seen.
+pub fn is_visible() -> bool needs { Sys } { Sys.visible() != 0 }
+pub fn reduces_motion() -> bool needs { Sys } { Sys.reduced() != 0 }
+/// The window has opened: puts it where it was last time, and keeps it there from now on.
+pub fn opened() needs { Sys } { Sys.opened() }
+/// Brings the copy of this app that already runs to the front.
+pub fn activate_other() needs { Sys } { Sys.activate("dev.agentgate.desktop") }
+/// Brings this app's window to the front, out of the Dock when it is there.
+pub fn show() needs { Sys } { Sys.show() }
+
+/// One line of the menu bar item's menu. A disabled one is a heading; an empty text is a separator.
+@derive(Eq)
+pub struct TrayItem { pub text: str, pub checked: bool = false, pub enabled: bool = true }
+/// Shows the menu bar item, or changes it.
+pub fn show_tray(title: str, items: Vec<TrayItem>) needs { Sys } {
+    let lines = ["${if i.enabled { "1" } else { "0" }}${if i.checked { "1" } else { "0" }}${std.text.replace(i.text, "\n", " ")}" for i in items]
+    Sys.tray(title, std.text.join(lines, "\n"))
+}
+pub fn close_tray() needs { Sys } { Sys.tray_close() }
+/// The index of the item chosen since the last call.
+pub fn take_tray() -> Option<u64> needs { Sys } {
+    let i = Sys.tray_take()
+    if i < 0 { .None } else { .Some(i.to_u64()) }
+}

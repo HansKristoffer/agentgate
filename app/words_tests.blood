@@ -1,0 +1,30 @@
+namespace words
+
+const AT: i64 = 1_798_080_076_000
+
+test "counts, sizes and durations read as the React app wrote them" {
+    assert compact(317_800_000_000.0) == "317.8B" && compact(14_000_000.0) == "14M" && compact(24_210.0) == "24.2K" && compact(80.0) == "80" && compact(999_960.0) == "1M"
+    assert duration(660_000.0) == "11 min" && duration(90_500.0) == "1 min 31 s" && duration(999.0) == "999 ms" && duration(5_400_000.0) == "1 h 30 min" && duration(7_200_000.0) == "2 h"
+    assert bytes(16_777_216.0) == "16 MiB" && bytes(1536.0) == "1.5 KiB" && bytes(12.0) == "12 B"
+    assert grouped(1234567.0) == "1,234,567" && grouped(58.0) == "58" && plain(1.50) == "1.5" && plain(-3.0) == "-3"
+    assert window("5h") == "5-hour" && window("7d:opus") == "Weekly Opus" && window("month") == "month" && plan("claude_max") == "Max"
+    assert reset_in(.Some(AT + 13_620_000), AT) == "in 3 h 47 min" && reset_in(.Some(AT), AT) == "reset passed" && reset_in(.None, AT) == "" && reset_in(.Some(AT + 1), AT) == "in 1 min"
+}
+
+test "local time follows the clocks changing" {
+    // Copenhagen: summer time from 2026-03-29 01:00 UTC to 2026-10-25 01:00 UTC.
+    let z = Zone { from: [0, 1_774_746_000_000, 1_792_890_000_000], offset: [3_600_000, 7_200_000, 3_600_000] }
+    assert z.short(AT) == "Dec 24, 03:41" && z.full(AT) == "Dec 24, 2026, 03:41:16"
+    let morning = z.parse("2026-10-25 08:00") ?? 0
+    assert z.clock(morning) == "08:00"
+    // That day has 25 hours, and both of its midnights are found.
+    let start = z.midnight(morning)
+    assert z.short(start) == "Oct 25, 00:00" && z.add_days(start, 1) - start == 25 * 3_600_000
+    assert z.short(z.add_days(start, -1)) == "Oct 24, 00:00"
+    assert z.parse("tomorrow") is .None && z.parse("2026-10-25 25:00") is .None && z.parse("2026-12-24") == .Some(z.midnight(AT))
+}
+
+test "a model identifier is not an address or free text" {
+    assert is_model("claude-opus-5-6") && is_model("openai/gpt-5.2:high")
+    assert !is_model("") && !is_model("https://x") && !is_model("two words") && !is_model("-x")
+}

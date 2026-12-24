@@ -1,0 +1,30 @@
+/// gh's login for github.com. Every machine runs `gh auth login` with its token, and `gh auth setup-git`, through which
+/// git uses it over HTTPS, as T3 Code does when it clones a synced project.
+namespace logins.github
+
+fn saved() -> Option<programs.Ran> needs { kit.Machine } fails { kit.Error } { programs.gh(["auth", "token", "--hostname", "github.com"])? }
+
+pub fn read() -> protocol.Login needs { kit.Machine, db.Db } fails { kit.Error } {
+    let .Some(token) = saved()? else { fail kit.user("gh is not installed") }
+    if !token.ok || token.out.is_empty() { fail kit.user("gh is not logged in to github.com (gh auth login)") }
+    let user = programs.gh(["config", "get", "--host", "github.com", "user"])?
+    .Github { from: store.node_id()?, account: if user is .Some(u) && u.ok { u.out.clone() } else { "" }, token: token.out.clone() }
+}
+pub fn apply(token: str) needs { kit.Machine } fails { kit.Error } {
+    let .Some(now) = saved()? else { fail kit.user("install gh to sign in to GitHub") }
+    if !now.ok || now.out != token {
+        let login = programs.gh(["auth", "login", "--hostname", "github.com", "--git-protocol", "https", "--with-token"], token)?
+        if !(login is .Some(l) && l.ok) { fail kit.user("gh auth login failed") }
+    }
+    let git = programs.gh(["auth", "setup-git", "--hostname", "github.com"])?
+    if !(git is .Some(g) && g.ok) { fail kit.user("gh auth setup-git failed") }
+}
+/// Why the token does not work, asked of GitHub.
+pub fn check(from: str, token: str) -> Option<str> needs { http.Client } {
+    let req = (try {
+        http.ClientRequest.get("https://api.github.com/user").with_header("Authorization", "token $token")?.with_header("User-Agent", "agentgate")?
+    }).ok()?
+    let r = (try web.fetch(req.with_timeout(web.within(15_000)))).ok()?
+    if r.status != 401 { return .None }
+    .Some("GitHub rejected the shared token; run gh auth login on $from, then agentgate logins share github")
+}

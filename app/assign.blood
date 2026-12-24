@@ -1,0 +1,531 @@
+/// Where servers and skills are used: the rules of groups and tool prefixes, and the picker of groups and projects that
+/// every dialog shares. A dialog calls `assign.start` when it opens, draws `assign.picker`, and asks `assign.picked` for
+/// the choice when it is sent. `assign.open_for` is the whole dialog for something that exists.
+namespace assign
+
+// The rules (packages/protocol/src/skills.ts, project-assignment.ts, skill-assignment.ts)
+
+pub fn is_group(id: str) -> bool { id.starts_with("group:") && !id.contains("/") }
+pub fn is_virtual(id: str) -> bool { id.starts_with("@") }
+pub fn is_repository(id: str) -> bool { id != "*" && !is_virtual(id) && !is_group(id) }
+pub fn group_name(id: str) -> str { id.strip_prefix("group:") ?? id.clone() }
+pub fn project_label(id: str) -> str { if is_group(id) { "Group · ${group_name(id)}" } else { id.clone() } }
+pub fn members_label(members: Vec<str>) -> str {
+    if members.is_empty() { "No repositories yet" } else if members.len() > 3 { "${members.len()} repositories · ${words.joined(members)}" } else { words.joined(members) }
+}
+/// Some remote daemons can edit groups but still need a separate assignment after creating something.
+pub fn supports_groups(d: data.Status) -> bool { d.daemon.project_assignments || d.nodes.any({ n => n.id == d.node && (n.protocol ?? 0) >= 19 }) }
+
+/// Which server each tool prefix of a project means.
+pub struct Mapping { pub id: str, pub mcp: Map<str, str> }
+pub fn mapping(p: data.Project) -> Mapping { Mapping { id: p.id.clone(), mcp: p.mcp.clone() } }
+/// The tool prefix a project gives a server, if it uses it.
+pub fn alias_of(mcp: Map<str, str>, server: str) -> Option<str> {
+    for (prefix, id) in mcp.entries() { if id == server { return .Some(prefix.clone()) } }
+    .None
+}
+/// Why a project can't take the server under its own name: something else has that prefix. Empty when it can.
+pub fn prefix_conflict(p: Mapping, server: str) -> str {
+    if alias_of(p.mcp, server) is .None && p.mcp.get_view_str(server) is .Some(owner) { "Prefix $server is in use by $owner" } else { "" }
+}
+
+/// The groups a repository is in, however its name is capitalized.
+pub fn groups_for(projects: Vec<data.Project>, id: str) -> Vec<data.Project> {
+    if !is_repository(id) { return [] }
+    let key = std.text.lower(id)
+    [p.clone() for p in projects if is_group(p.id) && (if p.members is .Some(ms) { ms.any({ x => std.text.lower(x) == key }) } else { false })]
+}
+/// Direct mappings win. Among groups the first by id wins, regardless of the order they synced in.
+pub fn servers_of(own: Map<str, str>, groups: Vec<Mapping>) -> Map<str, str> {
+    let sorted = groups.clone()
+    sorted.sort_by({ a, b => std.text.cmp(b.id, a.id) })
+    let out: Map<str, str> = Map.new()
+    for g in sorted { g.mcp.for_each { k, x => out.insert(k.clone(), x.clone()) } }
+    own.for_each { k, x => out.insert(k.clone(), x.clone()) }
+    out
+}
+fn once(mut list: Vec<str>, x: str) { if !list.contains(x) { list.push(x.clone()) } }
+
+/// Where one server or skill is used: the projects it is assigned to, and the words a search finds it by, which include
+/// the repositories that get it from a group.
+pub struct Used { pub direct: Vec<str> = [], pub words: Vec<str> = [] }
+pub fn usage(projects: Vec<data.Project>, servers: bool) -> Map<str, Used> {
+    let out: Map<str, Used> = Map.new()
+    let groups = [p.clone() for p in projects if is_group(p.id)]
+    for p in projects {
+        let direct: Vec<str> = []
+        for id in if servers { p.mcp.values() } else { p.skills.clone() } { once(mut direct, id) }
+        for id in direct {
+            let u = out.take_or(id, Used {})
+            u.direct.push(p.id.clone())
+            u.words.push(if p.id != "*" { p.id.clone() } else if servers { "Global defaults" } else { "Every session" })
+            out.insert(id.clone(), move u)
+        }
+        let from = groups_for(groups, p.id)
+        let ids: Vec<str> = []
+        if servers { if !from.is_empty() { for id in servers_of(p.mcp, [mapping(g) for g in from]).values() { once(mut ids, id) } } }
+        else { for g in from { for id in g.skills { once(mut ids, id) } } }
+        for id in ids {
+            if direct.contains(id) { continue }
+            let u = out.take_or(id, Used {})
+            u.words.push(p.id.clone())
+            out.insert(id.clone(), move u)
+        }
+    }
+    out
+}
+
+/// What the picker offers: groups, repositories, then virtual projects, those chosen when it opened first, so that a row
+/// stays where it is when it is ticked. A server that starts in each worktree has none on a virtual project.
+pub fn targets(projects: Vec<data.Project>, opened: Vec<str>, per_session: bool) -> Vec<data.Project> {
+    let out: Vec<data.Project> = []
+    for kind in 0..3u64 {
+        for chosen in [true, false] {
+            for p in projects {
+                let is = match kind { 0 => is_group(p.id), 1 => is_repository(p.id), _ => is_virtual(p.id) && !per_session }
+                if is && opened.contains(p.id) == chosen { out.push(p.clone()) }
+            }
+        }
+    }
+    out
+}
+
+/// What a project's servers become when `servers` are ticked. Every prefix it has stays until its server is unticked; a new
+/// one gets its own id. `changes` is what to send, with null for a prefix that goes.
+pub struct Edits { pub mcp: Map<str, str>, pub changes: Vec<(str, std.json.Value)>, pub conflict: Option<Taken> = .None }
+@derive(Eq)
+pub struct Taken { pub prefix: str, pub owner: str }
+pub fn server_edits(base: Map<str, str>, servers: Vec<str>) -> Edits {
+    let out = Edits { mcp: Map.new(), changes: [] }
+    for (prefix, id) in base.entries() { if servers.contains(id) { out.mcp.insert(prefix.clone(), id.clone()) } else { out.changes.push(work.v(prefix, .Null)) } }
+    for id in servers {
+        if alias_of(base, id) is .Some(_) { continue }
+        if out.mcp.lookup(id) is .Some(owner) { out.conflict = .Some(Taken { prefix: id.clone(), owner }); break }
+        out.mcp.insert(id.clone(), id.clone())
+        // Its own name was another server's until now.
+        out.changes.retain({ c => c.0 != id })
+        out.changes.push(work.s(id, id))
+    }
+    out
+}
+
+/// Where a project gets each server from besides itself, as (server, source). A group or the defaults get no credit for a
+/// prefix that another mapping overrides.
+pub fn server_sources(own: Map<str, str>, groups: Vec<Mapping>, defaults: Option<Mapping>) -> Vec<(str, str)> {
+    let inherited = servers_of(Map.new(), groups)
+    let out: Vec<(str, str)> = []
+    let all = groups.clone()
+    if defaults is .Some(g) { all.push(g.clone()) }
+    for source in all {
+        for (prefix, id) in source.mcp.entries() {
+            if inherited.get_view_str(prefix) is .Some(x) && x != id { continue }
+            if own.get_view_str(prefix) is .Some(x) && x != id { continue }
+            let one = (id.clone(), if source.id == "*" { "Global defaults" } else { "group ${group_name(source.id)}" })
+            if !out.contains(one) { out.push(one) }
+        }
+    }
+    out
+}
+/// A project's mapping as it will be saved with these choices. Custom prefixes survive.
+pub fn server_choice(p: Mapping, id: str, chosen: Vec<str>) -> Mapping {
+    let on = chosen.contains(p.id)
+    if on == (alias_of(p.mcp, id) is .Some(_)) { return p.clone() }
+    let mcp: Map<str, str> = Map.new()
+    if on { mcp.insert(id.clone(), id.clone()) }
+    for (prefix, x) in p.mcp.entries() { if on || x != id { mcp.insert(prefix.clone(), x.clone()) } }
+    Mapping { id: p.id.clone(), mcp }
+}
+/// The repositories whose own assignment a chosen group makes needless. Never one with a prefix of its own, even if the
+/// group has the same server. `server` is empty for a skill.
+pub fn covered(projects: Vec<data.Project>, chosen: Vec<str>, server: str) -> Vec<str> {
+    let groups = [p.clone() for p in projects if is_group(p.id)]
+    let out: Vec<str> = []
+    if !groups.any({ g => chosen.contains(g.id) }) { return out }
+    for p in projects {
+        if !is_repository(p.id) || !chosen.contains(p.id) { continue }
+        let from = groups_for(groups, p.id)
+        if !from.any({ g => chosen.contains(g.id) }) { continue }
+        if !server.is_empty() {
+            if p.mcp.entries().any({ e => e.1 == server && e.0 != server }) { continue }
+            if servers_of(Map.new(), [server_choice(mapping(g), server, chosen) for g in from]).lookup(server) != .Some(server.clone()) { continue }
+        }
+        out.push(p.id.clone())
+    }
+    out
+}
+
+/// The skills a project's form offers, those it already has first. `redundant`: in every session already and not the
+/// project's own, so the form folds it into a note instead of a box that would change nothing.
+pub struct SkillChoice { pub id: str, pub selected: bool, pub redundant: bool, pub detail: str }
+pub fn skill_choices(d: data.Status, project: str, opened: Vec<str>, groups: Vec<data.Project>, selected: Vec<str>) -> Vec<SkillChoice> {
+    // Public endpoints only receive explicit choices. Groups can keep a skill if it later stops being global.
+    let global: Vec<str> = []
+    if project != "*" && !is_virtual(project) { for p in d.projects { if p.id == "*" { global = p.skills.clone() } } }
+    let key = std.text.lower(project)
+    let local: Vec<str> = []
+    for c in d.checkouts { if project == "*" || std.text.lower(c.project) == key { for id in c.skills { once(mut local, id) } } }
+    let catalog = [k.id.clone() for k in d.skills]
+    // The order stays as choices change, and a choice that disappeared meanwhile can still be taken back.
+    let ids: Vec<str> = []
+    for id in opened { once(mut ids, id) }
+    for id in catalog { if !global.contains(id) { once(mut ids, id) } }
+    for id in catalog { once(mut ids, id) }
+    for id in selected { once(mut ids, id) }
+    let out: Vec<SkillChoice> = []
+    for id in ids {
+        let notes: Vec<str> = ["From group ${group_name(g.id)}" for g in groups if g.skills.contains(id)]
+        if global.contains(id) { notes.push("Also available in every session") }
+        if local.contains(id) { notes.push(if project == "*" { "A local repository has its own skill with this name. Claude Code runs this one instead." } else { "Also present in a local repository checkout" }) }
+        if !catalog.contains(id) { notes.push("Unavailable in the synced catalog. Uncheck to remove the assignment.") }
+        let on = selected.contains(id)
+        out.push(SkillChoice { id: id.clone(), selected: on, redundant: is_repository(project) && global.contains(id) && !on && !opened.contains(id), detail: words.dotted(notes) })
+    }
+    out
+}
+
+/// Any name a person types as an id: "PostHog Work" becomes "posthog-work", "Café" "cafe". Empty when nothing usable is
+/// left. The daemon makes the real one the same way.
+pub fn slug(name: str) -> str {
+    let out: str = ""
+    let gap = false
+    for c in name.chars() {
+        let plain = letter(c)
+        // A mark that hangs on the letter before it, as in a decomposed é, is no gap.
+        if plain.is_empty() { if c < 0x300 || c > 0x36f { gap = true }; continue }
+        if gap && !out.is_empty() { out.push("-") }
+        gap = false
+        out.push(plain)
+        if out.len() >= 64 { break }
+    }
+    while out.len() > 64 || out.ends_with("-") { out = out[0..out.len() - 1].clone() }
+    out
+}
+/// A letter or digit in lower case without its accent; empty for anything else.
+fn letter(c: u32) -> str {
+    if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') { return std.text.from_scalar(c) }
+    if c >= 'A' && c <= 'Z' { return std.text.from_scalar(c + 32) }
+    // The accented letters of Latin-1 and Latin Extended-A by code point, `-` where there is no plain one.
+    let latin = "aaaaaa-ceeeeiiii-nooooo--uuuuy--aaaaaa-ceeeeiiii-nooooo--uuuuy-y"
+    let extended = "aaaaaaccccccccdd--eeeeeeeeeegggggggghh--iiiiiiiii---jjkk-llllll----nnnnnn---oooooo--rrrrrrsssssssstttt--uuuuuuuuuuuuwwyyyzzzzzzs"
+    let found = if c >= 0xc0 && c <= 0xff { latin.byte((c - 0xc0).to_u64()) } else if c >= 0x100 && c <= 0x17f { extended.byte((c - 0x100).to_u64()) } else { '-' }
+    if found == '-' { "" } else { std.text.from_scalar(found.to_u32()) }
+}
+
+// The picker
+
+/// What is being assigned: a server by its id, or skills; `repo` for all the skills of a connected repository.
+pub struct Item { pub server: Option<str> = .None, pub per_session: bool = false, pub skills: Vec<str> = [], pub repo: bool = false }
+/// Something that exists and whose places are being changed.
+@derive(Eq)
+pub enum Target { Server(str), Skill(str), Repo(str) }
+
+pub struct State {
+    pub servers: Map<str, Used> = Map.new()
+    pub skills: Map<str, Used> = Map.new()
+    /// The choice when the picker opened. A save compares with this, never with a later status, so it sends only what was
+    /// changed here and leaves other machines' edits alone.
+    opened: Vec<str> = []
+    pub chosen: Vec<str> = []
+    target: Option<Target> = .None
+    /// The dialog that asked for a new group, and the members ticked for it.
+    back: str = ""
+    members: Vec<str> = []
+}
+pub enum Msg {
+    Open(Target)
+    Tick { id: str, on: bool }
+    Untick(Vec<str>)
+    Save
+    NewGroup
+    Member { id: str, on: bool }
+    CreateGroup
+    GroupCreated
+}
+
+pub const DIALOG: str = "assign"
+const GROUP: str = "assign.group"
+const SEARCH: str = "assign.search"
+const FIND: str = "assign.group.search"
+const NAME: str = "assign.group.name"
+
+/// A picker opens with these projects chosen.
+pub fn start(mut m: app.Model, chosen: Vec<str>) {
+    m.assign.opened = chosen.clone()
+    m.assign.chosen = chosen.clone()
+    m.set(SEARCH, "")
+}
+pub fn direct(used: Map<str, Used>, id: str) -> Vec<str> { if used.get_view_str(id) is .Some(u) { u.direct.clone() } else { [] } }
+/// The dialog that changes where something is used.
+pub fn open_for(mut m: app.Model, t: Target) {
+    let now: Vec<str> = match t {
+        .Server(id) => direct(m.assign.servers, id), .Skill(id) => direct(m.assign.skills, id)
+        .Repo(url) => if m.status is .Some(d) && repo_of(d, url) is .Some(r) { r.projects.clone() } else { [] }
+    }
+    start(mut m, now)
+    m.assign.target = .Some(t.clone())
+    m.open(DIALOG)
+}
+fn repo_of(d: data.Status, url: str) -> Option<data.SkillRepo> {
+    for r in d.skill_repos { if r.url == url { return .Some(r.clone()) } }
+    .None
+}
+fn server_of(d: data.Status, id: str) -> Option<data.Server> {
+    for s in d.servers { if s.id == id { return .Some(s.clone()) } }
+    .None
+}
+fn item_of(d: data.Status, t: Target) -> Item {
+    match t {
+        .Server(id) => Item { server: .Some(id.clone()), per_session: server_of(d, id) is .Some(s) && s.mode == "perSession" }
+        .Skill(id) => Item { skills: [id.clone()] }
+        .Repo(url) => Item { skills: if repo_of(d, url) is .Some(r) { r.skills.clone() } else { [] }, repo: true }
+    }
+}
+pub fn status(mut m: app.Model) {
+    let d = m.status.clone() ?? return
+    m.assign.servers = usage(d.projects, true)
+    m.assign.skills = usage(d.projects, false)
+    // It was deleted elsewhere.
+    if m.shows(DIALOG) && m.assign.target is .Some(.Server(id)) && server_of(d, id) is .None { m.close() }
+}
+
+/// The chosen projects in the picker's order, and those that are gone.
+struct Picked { ids: Vec<str>, missing: Vec<str> }
+fn picks(a: State, d: data.Status, it: Item) -> Picked {
+    let ids = [p.id.clone() for p in targets(d.projects, a.opened, it.per_session) if a.chosen.contains(p.id)]
+    if a.chosen.contains("*") { ids.insert(0, "*") ?? () }
+    let missing = [id.clone() for id in a.chosen if !ids.contains(id) && !(it.per_session && is_virtual(id) && !a.opened.contains(id))]
+    Picked { ids, missing }
+}
+/// What to save. None, and says why, while something chosen is no longer there.
+pub fn picked(mut m: app.Model, it: Item) -> Option<Vec<str>> {
+    let d = m.status.clone() ?? return .None
+    let p = picks(m.assign, d, it)
+    if !p.missing.is_empty() { m.wrong("Remove unavailable selections before saving."); return .None }
+    .Some(p.ids)
+}
+pub fn ids(list: Vec<str>) -> std.json.Value { std.json.Value.parse(std.json.encode<Vec<str>>(list)) ?? .Null }
+
+fn save(mut m: app.Model) {
+    let t = m.assign.target.clone() ?? return
+    let d = m.status.clone() ?? return
+    let now = picked(mut m, item_of(d, t)) ?? return
+    if t is .Repo(_) && now.is_empty() { m.wrong("Choose at least one group or project, or disconnect the repository"); return }
+    let was = m.assign.opened.clone()
+    let add = work.v("add", ids([id.clone() for id in now if !was.contains(id)]))
+    let remove = work.v("remove", ids([id.clone() for id in was if !now.contains(id)]))
+    let job = match t {
+        .Server(id) => work.op("mcp projects", [work.s("id", id), add.clone(), remove.clone()])
+        .Skill(id) => work.op("skills projects", [work.s("id", id), work.v("change", work.object([add.clone(), remove.clone()]))])
+        .Repo(url) => work.op("skills repo projects", [work.s("url", url), work.v("change", work.object([add.clone(), remove.clone()]))])
+    }
+    m.act(app.Act { job, say: if t is .Server(_) { "Saved. Start a new Codex session to see the change." } else { "Saved. New sessions pick it up." }, then: [.CloseDialog] })
+}
+
+fn ticked(list: Vec<str>, id: str, on: bool) -> Vec<str> {
+    let out = [x.clone() for x in list if x != id]
+    if on { out.push(id.clone()) }
+    out
+}
+pub fn update(mut m: app.Model, move msg: Msg) {
+    match msg {
+        .Open(t) => open_for(mut m, t)
+        .Tick { id, on } => m.assign.chosen = ticked(m.assign.chosen, id, on)
+        .Untick(gone) => m.assign.chosen.retain({ id => !gone.contains(id) })
+        .Save => save(mut m)
+        .NewGroup => if m.dialog is .Some(.View(name)) {
+            m.assign.back = name.clone()
+            m.assign.members = [id.clone() for id in m.assign.chosen if is_repository(id)]
+            m.set(NAME, "")
+            m.set(FIND, "")
+            m.open(GROUP, NAME)
+        }
+        .Member { id, on } => m.assign.members = ticked(m.assign.members, id, on)
+        .CreateGroup => if m.status is .Some(d) && group_problem(m, d).is_empty() {
+            let fields: Vec<(str, std.json.Value)> = [work.s("id", group_id(m)), work.v("members", ids(m.assign.members)), work.b("inheritDefaults", false)]
+            m.act(app.Act { job: work.op("project set", fields), say: "Group created and selected", then: [.Assign(.GroupCreated)] })
+        }
+        .GroupCreated => {
+            let id = work.text_of(m.reply, "id")
+            if id.is_empty() { id = group_id(m) }
+            m.assign.chosen = ticked(m.assign.chosen, id, true)
+            m.set(SEARCH, "")
+            app.update(mut m, .CloseDialog)
+        }
+    }
+}
+/// The group's dialog goes back to the one that asked for it.
+pub fn closed(mut m: app.Model, name: str) { if name == GROUP && !m.assign.back.is_empty() { let back = m.assign.back.clone(); m.assign.back = ""; m.open(back) } }
+
+/// Draws this module's own dialogs; false for any other name.
+pub fn dialog(m: app.Model, d: data.Status, name: str, mut v: ui.View<app.Msg>) -> bool {
+    if name == GROUP { new_group(m, d, mut v); return true }
+    if name != DIALOG { return false }
+    let t = m.assign.target.clone() ?? return true
+    let what = match t { .Server(id) => if server_of(d, id) is .Some(s) { s.name() } else { id.clone() }, .Skill(id) => id.clone(), .Repo(url) => data.repo_name(url) }
+    shell.modal(m, mut v, "Where $what is used", WIDTH) { mut v =>
+        picker(m, d, item_of(d, t), WIDTH - 40.0, mut v)
+        part.small(m, mut v, "note", if t is .Repo(_) { "All of the repository's skills are linked to the groups and projects you add and unlinked from the ones you remove." } else { "Repositories appear here after you start a session in them, or add or scan them in Projects." })
+        shell.submit(m, mut v, "Save", [], [.Assign(.Save)])
+    }
+    true
+}
+const WIDTH: f32 = 460.0
+
+/// The groups and projects to choose from, `width` points wide.
+pub fn picker(m: app.Model, d: data.Status, it: Item, width: f32, mut v: ui.View<app.Msg>) {
+    let a = m.assign
+    let all = targets(d.projects, a.opened, it.per_session)
+    let groups = [p.clone() for p in all if is_group(p.id)]
+    let can_group = supports_groups(d)
+    let now = picks(a, d, it)
+    v.col("assign", ui.Box { gap: 8.0 }) { mut v =>
+        v.row("legend", ui.Box { gap: 8.0, align: .Center, min_h: 32.0 }) { mut v =>
+            part.strong(m, mut v, "title", "Use in${if now.ids.is_empty() { "" } else { " · ${now.ids.len()} selected" }}")
+            if can_group { part.button(m, mut v, "group", "New group", part.Button { kind: .Ghost, icon: .Some(.Plus) }, .Assign(.NewGroup)) }
+        }
+        let finds = !m.val(SEARCH).trim().is_empty()
+        if all.len() > 6 || !m.val(SEARCH).is_empty() { part.form_search(m, mut v, SEARCH, "Search groups and projects", "Search groups and projects") }
+        let shown = if finds { [p.clone() for p in all if part.matches(m, SEARCH, "${p.id} ${std.text.join(p.members.clone() ?? [], " ")}")] } else { all.clone() }
+        part.tall_card(m, mut v, "rows", std.num.min(300.0, v.vp().h * 0.34)) { mut v =>
+            if !finds { everywhere(m, d, it, mut v) }
+            for (kind, title) in [(0u64, "Project groups"), (1u64, "Repositories"), (2u64, "Virtual projects")] {
+                let rows = [p.clone() for p in shown if (match kind { 0 => is_group(p.id), 1 => is_repository(p.id), _ => is_virtual(p.id) })]
+                if rows.is_empty() { continue }
+                part.section(m, mut v, title, title)
+                for p in rows { row(m, d, it, groups, p, width, mut v) }
+            }
+            if finds && shown.is_empty() { part.no_match(m, mut v, SEARCH) }
+        }
+        foot(m, d, it, now, !groups.is_empty(), can_group, mut v)
+    }
+}
+fn tick(m: app.Model, id: str) -> app.Msg { .Assign(.Tick { id: id.clone(), on: !m.assign.chosen.contains(id) }) }
+
+/// Global defaults for a server, every session for a skill.
+fn everywhere(m: app.Model, d: data.Status, it: Item, mut v: ui.View<app.Msg>) {
+    let on = m.assign.chosen.contains("*")
+    let global = Mapping { id: "*", mcp: Map.new() }
+    for p in d.projects { if p.id == "*" { global = mapping(p) } }
+    let taken = if it.server is .Some(s) { prefix_conflict(global, s) } else { "" }
+    let detail = if it.server is .Some(_) {
+        let out = d.projects.count({ p => is_repository(p.id) && !p.inherit_defaults })
+        "Every repository${if out > 0 { " except $out that opted out" } else { "" }}"
+    } else { clash(d, it.skills) }
+    if it.server is .Some(s) && alias_of(global.mcp, s) is .Some(prefix) && prefix != s { detail = "$detail · Tool prefix $prefix" }
+    let title = if it.server is .Some(_) { "Global defaults" } else { "Every session" }
+    part.tick_row(m, mut v, "everywhere", title, on, !taken.is_empty() && !on, tick(m, "*")) { mut v =>
+        part.grow(mut v, "text") { mut v =>
+            part.strong(m, mut v, "title", title)
+            part.small(m, mut v, "about", if taken.is_empty() { detail } else { taken })
+        }
+    }
+}
+/// What a skill for every session does to a local checkout that has its own by this name: it is linked into
+/// ~/.claude/skills, and Claude Code ranks personal skills above project ones.
+fn clash(d: data.Status, skills: Vec<str>) -> str {
+    let names: Vec<str> = []
+    let repos: Vec<str> = []
+    for c in d.checkouts { for id in c.skills { if skills.contains(id) { once(mut names, id); once(mut repos, c.project) } } }
+    if names.is_empty() { "All repositories, on every machine" } else { "Claude Code would use this copy of ${words.joined(names)} instead of the local one in ${words.joined(repos)}." }
+}
+/// Where a repository gets the item from besides its own assignment, as the choices are now.
+fn inherited(m: app.Model, d: data.Status, it: Item, groups: Vec<data.Project>, p: data.Project) -> Vec<str> {
+    if !is_repository(p.id) { return [] }
+    let chosen = m.assign.chosen.clone()
+    let from = groups_for(groups, p.id)
+    let .Some(server) = it.server else {
+        let out: Vec<str> = ["group ${group_name(g.id)}" for g in from if chosen.contains(g.id)]
+        if chosen.contains("*") { out.push("Every session") }
+        return out
+    }
+    let global: Option<Mapping> = .None
+    if p.inherit_defaults && chosen.contains("*") {
+        let g = Mapping { id: "*", mcp: Map.new() }
+        for x in d.projects { if x.id == "*" { g = mapping(x) } }
+        global = .Some(server_choice(g, server, chosen))
+    }
+    let found = server_sources(server_choice(mapping(p), server, chosen).mcp, [server_choice(mapping(g), server, chosen) for g in from], global)
+    [f.1.clone() for f in found if f.0 == server]
+}
+fn row(m: app.Model, d: data.Status, it: Item, groups: Vec<data.Project>, p: data.Project, width: f32, mut v: ui.View<app.Msg>) {
+    let on = m.assign.chosen.contains(p.id)
+    let taken = if it.server is .Some(s) { prefix_conflict(mapping(p), s) } else { "" }
+    let from = inherited(m, d, it, groups, p)
+    let prefix = if it.server is .Some(s) && alias_of(p.mcp, s) is .Some(a) && a != s { "Tool prefix $a" } else { "" }
+    let detail = words.dotted([
+        taken.clone(), if is_group(p.id) { members_label(p.members.clone() ?? []) } else { "" }, prefix
+        if from.is_empty() { "" } else { "${if on { "Also via" } else { "Via" }} ${words.joined(from)}" }
+    ])
+    part.tick_row(m, mut v, p.id, project_label(p.id), on, !taken.is_empty() && !on, tick(m, p.id)) { mut v =>
+        part.grow(mut v, "text") { mut v =>
+            part.strong(m, mut v, "title", project_label(p.id))
+            part.two_lines(m, mut v, "about", detail, width - 58.0)
+        }
+    }
+}
+fn foot(m: app.Model, d: data.Status, it: Item, now: Picked, has_groups: bool, can_group: bool, mut v: ui.View<app.Msg>) {
+    // A group that was just created is in the next status, which the dialog waits for.
+    if !now.missing.is_empty() && !m.is_busy() {
+        v.row("missing", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            part.wrong(m, mut v, "text", "Unavailable · ${words.joined([project_label(id) for id in now.missing])}")
+            part.button(m, mut v, "remove", "Remove unavailable", part.Button {}, .Assign(.Untick(now.missing.clone())))
+        }
+    }
+    // A connected repository can have different skills of its own unlinked in each project.
+    let twice: Vec<str> = if it.repo { [] } else { covered(targets(d.projects, m.assign.opened, it.per_session), m.assign.chosen, it.server.clone() ?? "") }
+    if !twice.is_empty() {
+        v.row("covered", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            part.small(m, mut v, "text", "${if twice.len() == 1 { "One direct assignment is" } else { "${twice.len()} direct assignments are" }} covered by a selected group.")
+            part.button(m, mut v, "clear", "Clear duplicates", part.Button {}, .Assign(.Untick(twice.clone())))
+        }
+    } else {
+        part.small(m, mut v, "hint", if !can_group { "Update Agentgate on ${d.node} to use project groups." } else if has_groups { "Group members inherit this automatically. Check a repository to keep a direct assignment too." } else { "Create a group to share this with current and future members." })
+    }
+    if it.per_session && m.assign.chosen.any({ id => is_virtual(id) }) { part.small(m, mut v, "virtual", "Virtual projects have no worktree and won’t be assigned.") }
+    let notice = if now.ids.any({ id => is_group(id) }) { fixes.group_notice(d) } else { "" }
+    if !notice.is_empty() { part.small(m, mut v, "notice", "$notice Keep direct assignments until then.") }
+}
+
+// A new group
+
+fn group_id(m: app.Model) -> str { "group:${m.val(NAME).trim()}" }
+/// Why the group can't be created as it is; empty when it can. An empty name is said once the form is sent.
+fn group_problem(m: app.Model, d: data.Status) -> str {
+    let id = group_id(m)
+    let name = group_name(id)
+    if name.is_empty() { return "" }
+    for i in 0..name.len() { let b = name.byte(i); if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || (b == '-' && i > 0)) || i >= 64 { return "A group's name has lowercase letters, digits and dashes, 64 at most, and starts with a letter or digit." } }
+    for p in d.projects { if std.text.lower(p.id) == id { return "${project_label(p.id)} already exists. Edit it in Projects." } }
+    let gone = gone_members(m, d)
+    if gone.is_empty() { "" } else { "Uncheck unavailable repositories · ${words.joined(gone)}" }
+}
+fn gone_members(m: app.Model, d: data.Status) -> Vec<str> { [id.clone() for id in m.assign.members if !d.projects.any({ p => std.text.lower(p.id) == std.text.lower(id) })] }
+fn new_group(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
+    let gone = gone_members(m, d)
+    let all: Vec<str> = gone.clone()
+    for p in d.projects { if is_repository(p.id) { all.push(p.id.clone()) } }
+    let problem = group_problem(m, d)
+    shell.modal(m, mut v, "New project group", WIDTH) { mut v =>
+        part.field(m, mut v, NAME, "Group name", "Lowercase letters, digits and dashes.", "team")
+        part.small(m, mut v, "note", "This saves the group in Projects and selects it here. Your direct assignments stay selected.")
+        v.col("members", ui.Box { gap: 8.0 }) { mut v =>
+            if all.len() > 6 || !m.val(FIND).is_empty() { part.form_search(m, mut v, FIND, "Search repositories", "Search ${all.len()} repositories") }
+            let shown = [id.clone() for id in all if part.matches(m, FIND, id)]
+            part.tall_card(m, mut v, "rows", 320.0) { mut v =>
+                for id in shown {
+                    let on = m.assign.members.contains(id)
+                    part.tick_row(m, mut v, id, id, on, false, .Assign(.Member { id: id.clone(), on: !on })) { mut v =>
+                        part.grow(mut v, "text") { mut v =>
+                            part.strong(m, mut v, "title", id)
+                            if gone.contains(id) { part.small(m, mut v, "about", "Unavailable. Uncheck to remove.") }
+                        }
+                    }
+                }
+                if all.is_empty() { part.empty(m, mut v, "empty", "", "Add a project first, or save this group and add repositories later.") } else if shown.is_empty() { part.no_match(m, mut v, FIND) }
+            }
+        }
+        part.wrong(m, mut v, "problem", problem)
+        part.small(m, mut v, "notice", fixes.group_notice(d))
+        shell.submit(m, mut v, "Create group", [NAME], [.Assign(.CreateGroup)])
+    }
+}

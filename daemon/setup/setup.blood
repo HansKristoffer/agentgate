@@ -1,0 +1,264 @@
+/// Points this machine's coding tools at agentgate, and back: `setup`, `setup --primary [off]` and `setup --mcp [off]`.
+namespace setup
+
+/// The separate folders `agentgate setup` prepares for T3 Code.
+pub fn claude_dir() -> str needs { home.Home } { std.path.join(home.dir(), "claude") }
+pub fn codex_dir() -> str needs { home.Home } { std.path.join(home.dir(), "codex") }
+/// The user's own.
+pub fn primary_claude_dir() -> str needs { home.Home } { home.under(".claude") }
+pub fn primary_codex_dir() -> str needs { home.Home } { home.env("CODEX_HOME") ?? home.under(".codex") }
+/// The Antigravity CLI (agy) reads its global MCP servers, skills and rules (AGENTS.md) from this folder.
+pub fn antigravity_dir() -> str needs { home.Home } { home.under(".gemini/config") }
+/// Each Antigravity config folder T3 Code made on this machine.
+pub fn t3_antigravity_dirs() -> Vec<str> needs { home.Home, std.sys.Fs } { configs_in(own().t3_antigravity) }
+fn configs_in(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let all = [std.path.join(dir, "${e.name}/config") for e in std.sys.Fs.list(dir) ?? []]
+    [d.clone() for d in all if files.exists(d)]
+}
+
+/// This machine's own coding tools, which `setup --primary` routes.
+priv struct Dirs {
+    claude: str
+    codex: str
+    /// Cursor, the Cursor CLI, and T3's Cursor all read MCP servers from this file.
+    cursor: str
+    /// agy's own `mcp_config.json`.
+    antigravity: str
+    /// T3 Code keeps a config per Antigravity provider here, in `<id>/config`.
+    t3_antigravity: str
+}
+fn own() -> Dirs needs { home.Home } {
+    let t3 = home.env("T3CODE_HOME") ?? ""
+    Dirs {
+        claude: primary_claude_dir(), codex: primary_codex_dir(), cursor: home.under(".cursor/mcp.json"),
+        antigravity: std.path.join(antigravity_dir(), "mcp_config.json"),
+        t3_antigravity: std.path.join(if t3.is_empty() { home.under(".t3") } else { t3 }, "userdata/providers/antigravity"),
+    }
+}
+/// Every Antigravity `mcp_config.json` whose folder exists on this machine: agy's own and those of T3 Code.
+fn antigravity_files(dirs: Dirs) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = if files.exists(folder(dirs.antigravity)) { [dirs.antigravity.clone()] } else { [] }
+    for d in configs_in(dirs.t3_antigravity) { out.push(std.path.join(d, "mcp_config.json")) }
+    protocol.unique(out)
+}
+fn folder(file: str) -> str { std.path.parent(file) ?? "" }
+
+/// The program that tools and the service start as this agentgate.
+pub fn program() -> str needs { home.Home, std.sys.Fs, std.sys.Random } fails { kit.Error } {
+    stable_binary(home.Home.config().exe, std.path.join(home.dir(), "bin"))?
+}
+/// npx, pnpm dlx and bunx run us from a cache they may prune, which would break every config and service written from
+/// there. Copies the binary under the agentgate home and points at that copy instead.
+fn stable_binary(path: str, dir: str) -> str needs { std.sys.Fs, std.sys.Random } fails { kit.Error } {
+    if !(path.contains("/_npx/") || path.contains("/dlx/") || path.contains("/bunx-")) { return path.clone() }
+    let target = std.path.join(dir, "agentgate")
+    // Replaced whole: the installed service may be running the current copy.
+    files.write(target, std.sys.Fs.read(path) catch { e => fail kit.io(e) }, 0o755)?
+    target
+}
+pub fn agent_environment() -> Vec<(str, str)> needs { home.Home } {
+    [("AGENTGATE_HOME", home.dir()), ("AGENTGATE_PORT", "${home.port()}")]
+}
+
+// What the user chose, which the daemon and later installs follow
+
+/// `Pending`: a new store, whose first service install routes.
+@derive(Copy, Eq)
+priv enum Choice { Pending, On, Off }
+/// For `setup --primary`. None on a store from before agentgate asked.
+fn routing_choice() -> store.Note { store.Note.at("setup:routing") }
+/// For `setup --mcp`, which `keep` follows.
+fn mcp_choice() -> store.Note { store.Note.at("setup:mcp") }
+fn chosen(n: store.Note) -> Option<Choice> needs { db.Db } fails { kit.Error } {
+    match n.get()? ?? "" { "pending" => .Some(.Pending), "on" => .Some(.On), "off" => .Some(.Off), _ => .None }
+}
+fn choose(n: store.Note, c: Choice)
+    needs { db.Db } fails { kit.Error } { n.put(match c { .Pending => "pending", .On => "on", .Off => "off" })? }
+/// When `keep` last put the Claude Code entry back, for `status`: `claude mcp remove agentgate` looks the same.
+pub fn restored_at() -> store.Slot<i64> { store.Slot.at("setup:mcpRestoredAt") }
+
+/// Recorded before the servers are taken out as well as after, so `keep` does not put one back meanwhile.
+fn choose_mcp(on: bool) needs { db.Db } fails { kit.Error } {
+    choose(mcp_choice(), if on { .On } else { .Off })?
+    restored_at().clear()?
+}
+/// Whether the user wants the MCP server in their tools: as chosen, or before the choice was recorded, while routed.
+fn is_mcp_wanted(routed: bool) -> bool needs { db.Db } fails { kit.Error } {
+    if chosen(mcp_choice())? is .Some(c) { c == .On } else { routed }
+}
+
+// `setup --primary` and `setup --mcp`
+
+@derive(Copy, Eq)
+priv enum Step { Claude, ClaudeMcp, Codex, Cursor, Antigravity }
+fn Step.name(s: Step) -> str { match s { .Claude | .ClaudeMcp => "Claude Code", .Codex => "Codex", .Cursor => "Cursor", .Antigravity => "Antigravity" } }
+fn Step.take(s: Step, on: bool, dirs: Dirs) -> str needs { kit.Machine, db.Db, logins.Machine, std.sys.Random } fails { kit.Error } {
+    match s {
+        .Claude => primary(on, dirs.claude)?, .ClaudeMcp => claude_mcp(on, dirs.claude)?, .Codex => primary_codex(on, dirs.codex)?,
+        .Cursor => cursor_mcp(on, dirs)?, .Antigravity => antigravity_mcp(on, dirs)?,
+    }
+}
+/// Takes each tool's step in turn. A failure says what did change, since a tool changed before it stays changed.
+fn take_all(verb: str, steps: Vec<Step>, on: bool, dirs: Dirs) -> str
+    needs { kit.Machine, db.Db, logins.Machine, std.sys.Random } fails { kit.Error }
+{
+    let done: Vec<str> = []
+    for s in steps {
+        done.push(s.take(on, dirs) catch { e => {
+            let rest = [r.name() for r in steps.view_of()[done.len() + 1..]]
+            let lines: Vec<str> = ["Could not $verb ${s.name()}: ${e.shown() ?? e.logged()}"]
+            if !done.is_empty() { lines.push("Done before that:"); lines.append_cloned(done) }
+            if !rest.is_empty() { lines.push("Left ${std.text.join(rest, " and ")} unchanged.") }
+            fail kit.user(std.text.join(lines, "\n"))
+        } })
+    }
+    std.text.join(done, "\n")
+}
+
+/// `setup --primary [off]` on this machine: Claude Code, Codex, and the MCP servers of Cursor and Antigravity. Records
+/// the choice, so a later `service install` or the daemon never undoes it, and the result on this node.
+pub fn route_here(on: bool) -> str
+    needs { kit.Machine, store.Writes, logins.Machine, std.sys.Random } fails { kit.Error } { route(on, own())? }
+fn route(on: bool, dirs: Dirs) -> str needs { kit.Machine, store.Writes, logins.Machine, std.sys.Random } fails { kit.Error } {
+    if !on { choose_mcp(false)? }
+    let out = try take_all(if on { "route" } else { "undo routing for" }, [.Claude, .Codex, .Cursor, .Antigravity], on, dirs)
+    // The choice holds even when a step failed, so a later `service install` never routes behind the user's back.
+    choose(routing_choice(), if on { .On } else { .Off })?
+    choose_mcp(on)?
+    publish_routing()?
+    match move out { .Ok(m) => m, .Err(e) => fail e }
+}
+/// `setup --mcp [off]`: only the MCP server, in Claude Code, Cursor and Antigravity.
+pub fn mcp_here(on: bool) -> str needs { kit.Machine, db.Db, logins.Machine, std.sys.Random } fails { kit.Error } { add_mcp(on, own())? }
+fn add_mcp(on: bool, dirs: Dirs) -> str needs { kit.Machine, db.Db, logins.Machine, std.sys.Random } fails { kit.Error } {
+    if !on { choose_mcp(false)? }
+    let out = try take_all(if on { "add agentgate's MCP server to" } else { "remove agentgate's MCP server from" }, [.ClaudeMcp, .Cursor, .Antigravity], on, dirs)
+    choose_mcp(on)?
+    match move out { .Ok(m) => m, .Err(e) => fail e }
+}
+
+/// `init` made this store: its first `service install` routes this machine's own tools, once the daemon answers, so
+/// Claude Code and Codex never point at a port nobody listens on. Stores from before, and users who chose either way with
+/// `setup --primary [off]` or `--no-routing`, are left alone.
+pub fn route_on_install() needs { db.Db } fails { kit.Error } {
+    if chosen(routing_choice())? is .None { choose(routing_choice(), .Pending)? }
+}
+pub fn route_by_default(on: bool) -> Option<str>
+    needs { kit.Machine, store.Writes, logins.Machine, std.sys.Random } fails { kit.Error } { first_route(on, own())? }
+fn first_route(on: bool, dirs: Dirs) -> Option<str>
+    needs { kit.Machine, store.Writes, logins.Machine, std.sys.Random } fails { kit.Error }
+{
+    if chosen(routing_choice())? != .Some(.Pending) { return .None }
+    if !on {
+        choose(routing_choice(), .Off)?
+        return .Some("Left Claude Code, Codex, Cursor and Antigravity as they were. Route them later with agentgate setup --primary.")
+    }
+    // `route` records the choice even when it fails, so this runs once.
+    .Some(route(true, dirs) catch { e => "${e.shown() ?? e.logged()}\nFix that, then run agentgate setup --primary." })
+}
+
+/// `agentgate setup`: Claude and Codex folders that use agentgate, for T3 Code.
+pub fn setup_here() -> str needs { kit.Machine, db.Db, std.sys.Random } fails { kit.Error } { separate(claude_dir(), codex_dir())? }
+fn separate(claude: str, codex: str) -> str needs { kit.Machine, db.Db, std.sys.Random } fails { kit.Error } {
+    let codex_file = std.path.join(codex, "config.toml")
+    let claude_file = std.path.join(claude, ".claude.json")
+    let settings_path = settings_file(claude)
+    let command = mcp_command()?
+    let ours = js.of(server(true)?)
+    let has_limit = reads_text_limit()
+    db.tx({ =>
+        // Read and check all files before changing any of them.
+        let toml = codex_config(files.to_edit(codex_file)?, command, agent_environment(), false)?
+        let cfg = config(claude_file)?
+        let settings = config(settings_path)?
+        cfg = with(cfg, "mcpServers", with(part(cfg, "mcpServers"), "agentgate", ours))
+        cfg = with(cfg, "hasCompletedOnboarding", .Bool(true))
+        let env = part(settings, "env")
+        if has_limit {
+            let limited = std.json.object()
+            limited.push(MCP_TEXT_LIMIT, if env.get_view(MCP_TEXT_LIMIT) is .Some(v) { v.to_owned() } else { .Str(RAISED_TEXT_LIMIT) })
+            if store.without(env, [MCP_TEXT_LIMIT]) is .Object { keys, values } { for i in 0..keys.len() { limited.push(keys.get(i), values.get(i)) } }
+            env = limited.finish()
+        }
+        env = with(with(env, "ANTHROPIC_BASE_URL", .Str(claude_url())), "ANTHROPIC_AUTH_TOKEN", .Str(PLACEHOLDER_TOKEN))
+        files.backup_original(codex_file)?
+        files.backup_original(claude_file)?
+        files.backup_original(settings_path)?
+        files.write(codex_file, toml)?
+        files.write_json(claude_file, cfg)?
+        files.write_json(settings_path, with(settings, "env", env))?
+    })?
+    """
+        Wrote Claude and Codex configuration. Existing settings and first-run backups are preserved.
+
+        In T3 Code → Settings → Providers:
+          Claude: CLAUDE_CONFIG_DIR = $claude
+          Codex: CODEX_HOME = $codex
+
+        Keep the daemon running (agentgate service install). Pin an account in the native app or with agentgate accounts pin <id>.
+        """
+}
+
+// What the daemon looks after
+
+/// Once a minute: the CLI, a hand edit or a tool of the user's can change routing behind the daemon.
+pub fn keep_current() needs { kit.Machine, store.Writes, work.Queue, logins.Machine, std.sys.Random, std.sys.Stdio } fails { kit.Error } {
+    publish_routing()?
+    home.live_only("Keeping agentgate's MCP server in your own coding tools")?
+    let changes = keep(own())?
+    for line in changes { kit.log(line) }
+    // The tools the global skills go to may have changed, and the app shows the MCP state with Claude Desktop's.
+    if !changes.is_empty() { work.soon(.LinkSkills(0)); store.Watcher.changed(.Desktop) }
+}
+/// Keeps this install's entries working. Claude Code can write ~/.claude.json back from a stale copy and drop agentgate's
+/// server: this puts it back while the user wants it (they turned it on, or, on stores from before the choice was
+/// recorded, routing is on). After the binary or port moved, it points this install's entries at the current ones.
+/// Returns what changed.
+fn keep(dirs: Dirs) -> Vec<str> needs { kit.Machine, db.Db, logins.Machine, std.sys.Random } fails { kit.Error } {
+    let changed: Vec<str> = []
+    let routed = is_claude_routed(dirs.claude)
+    if keep_claude_auth(dirs.claude)? { changed.push("Updated agentgate's Claude proxy authentication in ${settings_file(dirs.claude)}") }
+    let ours = server(false)?
+    let claude_json = claude_local.json_in(dirs.claude)
+    // A missing file is Claude Code mid-rewrite or not set up at all; writing one from scratch would lose its state.
+    if files.exists(claude_json) { if keep_server(claude_json, true, ours, routed)? is .Some(line) { changed.push(line) } }
+    let codex_file = std.path.join(dirs.codex, "config.toml")
+    if files.exists(codex_file) && keep_codex(codex_file, ours)? { changed.push("Updated agentgate's MCP server in $codex_file") }
+    let others = [dirs.cursor.clone()].to_vec()
+    others.append_move(antigravity_files(dirs))
+    for file in others { if keep_server(file, false, ours, routed)? is .Some(line) { changed.push(line) } }
+    changed
+}
+
+/// Whether this node's own ~/.claude and ~/.codex use agentgate.
+pub fn primary_state() -> protocol.Routing needs { home.Home, std.sys.Fs } { routing(own()) }
+fn routing(dirs: Dirs) -> protocol.Routing
+    needs { home.Home, std.sys.Fs } { protocol.Routing { claude: is_claude_routed(dirs.claude), codex: is_codex_routed(dirs.codex) } }
+/// Keeps this node's record in step with its own config, which the CLI or a hand edit may change behind the daemon.
+fn publish_routing() needs { store.Writes, home.Home, std.sys.Fs } fails { kit.Error } {
+    let now = primary_state()
+    store.edit_me({ mut me => me.routing = .Some(now) })?
+}
+
+/// What this machine's own coding tools use, however that came about (setup, `keep`, a hand edit or an older version). The
+/// last two are none on a machine without that tool.
+@derive(Copy, Eq)
+pub struct Tools { pub claude: bool, pub codex: bool, pub mcp: bool, pub cursor_mcp: Option<bool>, pub antigravity_mcp: Option<bool> }
+pub fn tools_state() -> Tools needs { home.Home, std.sys.Fs } { tools(own()) }
+fn tools(dirs: Dirs) -> Tools needs { home.Home, std.sys.Fs } {
+    let r = routing(dirs)
+    let agy = antigravity_files(dirs)
+    Tools {
+        claude: r.claude, codex: r.codex, mcp: is_set(part(read_config(claude_local.json_in(dirs.claude)), "mcpServers"), "agentgate"),
+        cursor_mcp: if files.exists(folder(dirs.cursor)) { .Some(has_server(dirs.cursor)) } else { .None },
+        antigravity_mcp: if agy.is_empty() { .None } else { .Some(for file in agy { if !has_server(file) { break false } } else { true }) },
+    }
+}
+
+/// Whether agy's config has this install's MCP server, so it also gets the global skills and AGENTS.md. Another
+/// install's entry, such as the live one seen from a checkout's daemon, does not count.
+pub fn is_antigravity_routed() -> bool needs { home.Home, std.sys.Fs } { is_routed_by_us(own().antigravity) }
+fn is_routed_by_us(file: str) -> bool needs { home.Home, std.sys.Fs } {
+    let .Some(e) = entry(mcp_config(file) ?? .Null) else { return false }
+    store.str_in(part(e, "env"), "AGENTGATE_HOME") == .Some(home.dir())
+}

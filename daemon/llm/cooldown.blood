@@ -1,0 +1,117 @@
+/// Which accounts are left alone for a while, and why.
+namespace cooldown
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Scope { Account, Model }
+/// An account, or one model on it, that is left alone until `retry_at`.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Cooldown {
+    pub account_id: str
+    pub scope: Scope
+    @std.Json(omit_empty: true) pub model: Option<str> = .None
+    pub reason: llm.Failure
+    pub retry_at: i64
+    pub observed_at: i64
+}
+
+pub shareable service Timers {
+    fn list(account: str, now: i64) -> Vec<Cooldown>
+    /// Whether what the app shows changed.
+    fn add(c: Cooldown) -> bool
+    fn drop_account(account: str) -> bool
+    /// Counts one more transient failure in a row and returns how many there were.
+    fn strike(account: str) -> u64
+    fn clear_strikes(account: str)
+}
+priv struct State { timers: Vec<Cooldown>, strikes: Map<str, u64> }
+priv fn state_new() -> Mutex<State> { Mutex.new(State { timers: [], strikes: Map.new() }) }
+/// The most cooldowns kept; the oldest one makes room.
+const MOST: u64 = 5000
+
+pub layer Timers.Live: Timers {
+    let state: Mutex<State> = state_new()
+
+    fn list(account: str, now: i64) -> Vec<Cooldown> {
+        state.with { mut s =>
+            s.timers.retain({ c => c.retry_at > now })
+            s.timers.filter({ c => c.account_id == account })
+        }
+    }
+    fn add(c: Cooldown) -> bool {
+        state.with { mut s =>
+            if s.timers.find_index({ o => o.account_id == c.account_id && o.model == c.model }) is .Some(i) {
+                let before = s.timers[i].clone()
+                s.timers[i] = c.clone()
+                // A shorter cooldown cannot cut a longer one short, and the reason stays the longer one's: a rate limit
+                // followed by a brief transient failure is still a rate limit.
+                if before.retry_at > c.retry_at {
+                    s.timers[i].retry_at = before.retry_at
+                    s.timers[i].reason = before.reason
+                }
+                s.timers[i].retry_at != before.retry_at || s.timers[i].reason != before.reason
+            } else {
+                if s.timers.len() >= MOST { s.timers.drop_front(1) }
+                s.timers.push(c.clone())
+                true
+            }
+        }
+    }
+    fn drop_account(account: str) -> bool {
+        state.with { mut s =>
+            let _ = s.strikes.remove(account)
+            let before = s.timers.len()
+            s.timers.retain({ c => c.account_id != account })
+            s.timers.len() != before
+        }
+    }
+    fn strike(account: str) -> u64 {
+        state.with { mut s =>
+            let n = (s.strikes.lookup(account) ?? 0) + 1
+            s.strikes.insert(account.clone(), n)
+            n
+        }
+    }
+    fn clear_strikes(account: str) { state.with { mut s => let _ = s.strikes.remove(account) } }
+}
+
+/// What rests this account now. With a `model`, other models' cooldowns are left out.
+pub fn list(account: str, model: Option<str> = .None) -> Vec<Cooldown> needs { Timers, std.sys.Clock } {
+    let all = Timers.list(account, kit.now())
+    if model is .None { return all }
+    all.filter({ c => c.scope == .Account || c.model == model })
+}
+pub fn start(account: str, reason: llm.Failure, retry_at: i64, model: Option<str> = .None)
+    needs { store.Writes, Timers } fails { kit.Error }
+{
+    if retry_at <= kit.now() || !store.has(.Account, account)? { return }
+    let changed = Timers.add(Cooldown {
+        account_id: account.clone(), scope: if model is .None { .Account } else { .Model }, model: model.clone(), reason, retry_at,
+        observed_at: kit.now(),
+    })
+    // The app shows the reason and `retryAt`, and works out the end from `retryAt` itself.
+    llm.tell(changed)
+}
+/// The provider answered through this account, so an earlier failure was that request's and not the account's.
+pub fn answered(account: str) needs { Timers } { Timers.clear_strikes(account) }
+
+/// How many transient failures in a row rest an account. One says little about it: the provider may be overloaded, or
+/// one reply slow while the account answers others.
+pub const STRIKES: u64 = 2
+const REST_MS: i64 = 15_000
+/// Rests an account after `STRIKES` failures in a row. The caller first makes sure another one can stand in for it:
+/// resting the only one refuses every session at once for one bad request.
+pub fn rest(account: str) needs { store.Writes, Timers } fails { kit.Error } {
+    Timers.clear_strikes(account)
+    start(account, .Transient, kit.now() + REST_MS)?
+}
+pub fn reset(account: str) needs { store.Watcher, Timers } { llm.tell(Timers.drop_account(account)) }
+
+/// A `Retry-After` header in milliseconds: seconds or a date. A missing or unreadable one waits two seconds.
+pub fn retry_after(headers: http.ClientHeaders, now: i64) -> i64 {
+    let raw = (headers.get("retry-after") ?? "").trim()
+    if raw.is_empty() { return 2000 }
+    if (try std.num.parse_f64(raw)) is .Ok(s) { return std.num.clamp((s * 1000.0).to_i64(), 0, 366 * 86_400_000) }
+    if http.parse_date(raw) is .Some(at) { std.num.max(at.ns / 1_000_000 - now, 0) } else { 2000 }
+}

@@ -1,0 +1,165 @@
+/// Reads a reply's event stream as it passes, in bounded memory: how it ended, what it used, and the id a later request
+/// can continue from. The bytes themselves go on to the client unchanged.
+namespace observer
+
+/// An event larger than this keeps only its head (for its name) and tail (for its usage).
+const EVENT_LIMIT: u64 = 65_536
+const HEAD: u64 = 4096
+const TAIL: u64 = 8192
+
+pub struct Observer {
+    priv held: std.bytes.Bytes
+    /// The start of the event in progress, once it has outgrown `EVENT_LIMIT`.
+    priv head: Option<Vec<u8>>
+    /// Where the search for the event's end goes on.
+    priv scanned: u64
+    pub ended: Option<llm.StreamEnd>
+    pub counts: llm.Counts
+    /// The ids of the responses it announced, for the caller to take.
+    pub responses: Vec<str>
+}
+pub fn Observer.new() -> Observer {
+    Observer { held: std.bytes.Bytes.new(), head: .None, scanned: 0, ended: .None, counts: llm.Counts {}, responses: [] }
+}
+
+pub fn Observer.chunk(mut o: Observer, bytes: [u8]) {
+    let at: u64 = 0
+    // In pieces, so one large chunk never makes one large buffer.
+    while at < bytes.len {
+        let end = std.num.min(at + 16_384, bytes.len)
+        o.held.push_bytes(bytes[at..end])
+        at = end
+        o.split()
+    }
+}
+/// An event ends at a blank line; the text after the last one stays.
+priv fn Observer.split(mut o: Observer) {
+    let from: u64 = 0
+    let n = o.held.len()
+    loop {
+        let nl = std.bytes.find_byte(o.held.view_of(), std.num.max(from, o.scanned), n, '\n')
+        if nl >= n { break }
+        let next = if nl + 1 < n && o.held.byte(nl + 1) == '\r' { nl + 2 } else { nl + 1 }
+        // The blank line may still be on its way.
+        if next >= n { o.scanned = nl; break }
+        o.scanned = nl + 1
+        if o.held.byte(next) != '\n' { continue }
+        let end = if nl > from && o.held.byte(nl - 1) == '\r' { nl - 1 } else { nl }
+        let slice = o.held.view_of()[from..end]
+        let next_counts = updated_counts(o.counts, slice)
+        let name = if o.head is .Some(h) { name_of(h) } else { name_of(slice) }
+        let created: Option<str> = if name == "response.created" && o.head is .None { response_id(slice) } else { .None }
+        o.counts = next_counts
+        match name {
+            "response.failed" | "response.incomplete" | "error" => { o.ended = .Some(.ProviderError) },
+            "response.completed" | "message_stop" => if o.ended != .Some(.ProviderError) { o.ended = .Some(.Completed) },
+            "response.created" => if created is .Some(id) { o.responses.push(id) },
+            _ => (),
+        }
+        o.head = .None
+        from = next + 1
+        o.scanned = from
+    }
+    if o.scanned < n && std.bytes.find_byte(o.held.view_of(), o.scanned, n, '\n') >= n { o.scanned = n }
+    o.held.consume(from)
+    o.scanned = if o.scanned > from { o.scanned - from } else { 0 }
+    if o.held.len() > EVENT_LIMIT {
+        if o.head is .None { o.head = .Some(o.held.view_of()[..HEAD].to_vec()) }
+        let gone = o.held.len() - TAIL
+        o.held.consume(gone)
+        o.scanned = if o.scanned > gone { o.scanned - gone } else { 0 }
+    }
+}
+/// Claude reports usage in `message_start` and cumulatively in `message_delta`, Codex once in `response.completed`, so
+/// the largest value per field is the total. Read from text rather than JSON because Codex's `response.completed`
+/// carries the whole output and is often too large to keep; its usage sits at the end, inside the tail.
+priv fn updated_counts(c: llm.Counts, event: [u8]) -> llm.Counts {
+    let at = last(event, b"\"usage\":") ?? return c
+    let usage = event[at..]
+    // Codex counts cached tokens inside input_tokens.
+    let cached = field(usage, "cached_tokens")
+    llm.Counts {
+        input: std.num.max(c.input, field(usage, "input_tokens") - cached), output: std.num.max(c.output, field(usage, "output_tokens")),
+        cache_read: std.num.max(c.cache_read, field(usage, "cache_read_input_tokens") + cached),
+        cache_write: std.num.max(c.cache_write, field(usage, "cache_creation_input_tokens")),
+    }
+}
+priv fn last(b: [u8], word: [u8]) -> Option<u64> {
+    let out: Option<u64> = .None
+    let at = std.bytes.find(b, 0, b.len, word)
+    while at < b.len { out = .Some(at); at = std.bytes.find(b, at + 1, b.len, word) }
+    out
+}
+priv fn field(b: [u8], name: str) -> i64 {
+    let word = "\"$name\":"
+    let at = std.bytes.find(b, 0, b.len, word) + word.len()
+    while at < b.len && is_blank(b[at]) { at += 1 }
+    let n: i64 = 0
+    while at < b.len && protocol.is_digit(b[at]) && n < 100_000_000_000 { n = n * 10 + (b[at] - '0').to_i64(); at += 1 }
+    n
+}
+priv fn is_blank(b: u8) -> bool { b == ' ' || b == '\t' || b == '\r' || b == '\n' }
+
+priv fn trim_start_bytes(b: [u8]) -> u64 {
+    let i: u64 = 0
+    while i < b.len && is_blank(b[i]) { i += 1 }
+    i
+}
+priv fn trim_end_bytes(b: [u8]) -> u64 {
+    let i = b.len
+    while i > 0 && is_blank(b[i - 1]) { i -= 1 }
+    i
+}
+priv fn starts_bytes(b: [u8], prefix: [u8]) -> bool { b.len >= prefix.len && b[..prefix.len].eq(prefix) }
+
+/// The event's name: its `event:` line, else the leading `type` of its data, which every Claude and Codex event has.
+priv fn name_of(event: [u8]) -> str {
+    let typed: str = ""
+    let pos: u64 = 0
+    let n = event.len
+    while pos <= n {
+        let nl = std.bytes.find_byte(event, pos, n, '\n')
+        let end = if nl > pos && event[nl - 1] == '\r' { nl - 1 } else { nl }
+        let line = event[pos..end]
+        if starts_bytes(line, b"event:") {
+            let rest = line[6..]
+            let s = trim_start_bytes(rest)
+            let e = trim_end_bytes(rest)
+            if s < e {
+                let sp = std.bytes.find_byte(rest, s, e, ' ')
+                return std.text.from_utf8_lossy(rest[s..sp])
+            }
+            return ""
+        }
+        if typed.is_empty() && starts_bytes(line, b"data:") {
+            let cur = line[5..]
+            cur = cur[trim_start_bytes(cur)..]
+            if starts_bytes(cur, b"{") {
+                cur = cur[1..]
+                cur = cur[trim_start_bytes(cur)..]
+                if starts_bytes(cur, b"\"type\"") {
+                    cur = cur[6..]
+                    cur = cur[trim_start_bytes(cur)..]
+                    if starts_bytes(cur, b":") {
+                        cur = cur[1..]
+                        cur = cur[trim_start_bytes(cur)..]
+                        if starts_bytes(cur, b"\"") {
+                            cur = cur[1..]
+                            let q = std.bytes.find_byte(cur, 0, cur.len, '"')
+                            if q < cur.len { typed = std.text.from_utf8_lossy(cur[..q]) }
+                        }
+                    }
+                }
+            }
+        }
+        if nl >= n { break }
+        pos = nl + 1
+    }
+    typed
+}
+priv fn response_id(event: [u8]) -> Option<str> {
+    let data: Vec<str> = []
+    for line in std.text.from_utf8_lossy(event).lines() { data.push(std.text.strip_prefix(line, "data:") ?? continue) }
+    let v = std.json.Value.parse(std.text.join(data, "\n")) ?? return .None
+    store.str_in(llm.object_in(v, "response")?, "id")
+}

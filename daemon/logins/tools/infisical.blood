@@ -1,0 +1,180 @@
+/// The Infisical CLI's login. The CLI keeps one profile per account, instance or organization, and every profile signed
+/// in on the sharing machine is shared, so a project in any of them works everywhere: `--profile`, `INFISICAL_PROFILE` or
+/// a directory bound with `infisical profile bind` picks one (`infisical_repos.blood`).
+namespace logins.infisical
+
+/// The node protocol that understands every Infisical CLI profile (`sessions`).
+const PROFILES_PROTOCOL: u64 = 13
+
+fn config_file() -> str needs { home.Home } { home.under(".infisical/infisical-config.json") }
+fn keyring(profile: str) -> str needs { home.Home } { home.under("infisical-keyring/$profile") }
+
+// The CLI's config
+
+/// This machine's CLI config, or none when it has none it can read.
+fn local() -> Option<std.json.Value> needs { home.Home, std.sys.Fs } {
+    let v = files.json<std.json.Value>(config_file())?
+    if v.is_object() { .Some(v) } else { .None }
+}
+fn profiles(config: std.json.Value) -> Vec<std.json.Value> { foreign.items(config, "profiles") }
+fn names(config: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in profiles(config) { if store.str_in(p, "name") is .Some(n) { out.push(n) } }
+    out
+}
+fn local_names() -> Vec<str> needs { home.Home, std.sys.Fs } { names(local() ?? .Null) }
+fn named(config: std.json.Value, name: str) -> Option<std.json.Value> { profiles(config).find({ p => store.str_in(p, "name") == .Some(name.clone()) }) }
+/// A keyring file name the CLI could have written; a name from another machine becomes a file name here.
+fn is_file_name(s: str) -> bool { !s.is_empty() && !s.contains("/") && !s.starts_with(".") }
+
+/// The profile the CLI signs in with. Since profiles (0.44) the CLI leaves `loggedInUserEmail` empty and keeps the session
+/// in the keyring file named after `activeProfile`; older configs name it by email.
+priv struct Active { name: Option<str>, email: Option<str> }
+fn active(config: std.json.Value) -> Active {
+    let .Some(name) = foreign.text(config, "activeProfile") else {
+        let email = store.str_in(config, "loggedInUserEmail")
+        return Active { name: email.clone(), email }
+    }
+    Active { email: if named(config, name) is .Some(p) { store.str_in(p, "email") } else { .None }, name: .Some(name) }
+}
+
+/// Every session a shared login signs in, by profile, the default first: one in a login from before `sessions`.
+fn sessions_of(account: str, config: str, session: str, sessions: Option<Map<str, str>>) -> Map<str, str> {
+    if sessions is .Some(s) { return s.clone() }
+    let out: Map<str, str> = Map.new()
+    let name = active(std.json.Value.parse(config) ?? .Null).name ?? account.clone()
+    out.insert(name.clone(), session.clone())
+    out
+}
+
+// Sharing
+
+pub fn read() -> protocol.Login needs { home.Home, db.Db, std.sys.Fs } fails { kit.Error } {
+    if !files.exists(config_file()) { fail kit.user("the Infisical CLI is not logged in") }
+    let config = std.json.Value.parse(files.text(config_file()) ?? "") catch { _ => fail kit.user("the Infisical CLI config could not be read") }
+    let Active { name: .Some(profile), email: .Some(email) } = active(config) else { fail kit.user("the Infisical CLI is not logged in") }
+    if profile.is_empty() || email.is_empty() { fail kit.user("the Infisical CLI is not logged in") }
+    if store.str_in(config, "vaultBackendType") != .Some("file") {
+        fail kit.user("the Infisical CLI keeps its login in the system keychain; run `infisical vault set file`, then `infisical login`")
+    }
+    if !files.exists(keyring(profile)) { fail kit.user("the Infisical login file is missing; run `infisical login`") }
+    let session = files.text(keyring(profile)) ?? fail kit.Error.Unreadable
+
+    // The default profile first, then every other one signed in here. A node from before `sessions` gets the default only.
+    let every = store.nodes_below(PROFILES_PROTOCOL)?.is_empty()
+    let sessions: Map<str, str> = Map.new()
+    sessions.insert(profile.clone(), session.clone())
+    if every { for n in names(config) {
+        if n != profile && is_file_name(n) && files.text(keyring(n)) is .Some(t) && !t.is_empty() { sessions.insert(n.clone(), t.clone()) }
+    } }
+    // Other machines get no profiles, users or keyring files beyond these.
+    let listed = profiles(config).filter({ p => store.str_in(p, "name") is .Some(n) && sessions.contains(n) })
+    let emails = [store.str_in(p, "email") for p in listed]
+    emails.push(.Some(email.clone()))
+    let users = foreign.items(config, "loggedInUsers").filter({ u => emails.contains(store.str_in(u, "email")) })
+    // Bindings name this machine's directories; every machine keeps its own (`apply`), and gets the repositories they cover.
+    let shared = foreign.with(store.without(config, ["directoryProfiles"]), "loggedInUsers", .Some(foreign.list(users)))
+    let has_list = config.get_view("profiles") is .Some(.List(_))
+    let text = foreign.with(shared, "profiles", if has_list { .Some(foreign.list(listed)) } else { .None }).encode()
+    let trees = if every { skills.checkout_trees()? } else { [] }
+    let repos: Map<str, str> = if every { db.tx({ => shared_repos(trees, own_bindings(config)?, sessions)? })? } else { Map.new() }
+    .Infisical {
+        from: store.node_id()?, account: email, config: std.json.format_pretty(text) ?? text, keyring: session,
+        sessions: if every { .Some(sessions) } else { .None }, repos: if repos.is_empty() { .None } else { .Some(repos) },
+    }
+}
+
+pub fn apply(config: str, sessions: Map<str, str>) needs { home.Home, db.Db, std.sys.Fs, std.sys.Random } fails { kit.Error } {
+    let known = sessions.keys()
+    if known.any({ n => !is_file_name(n) }) { fail kit.user("the shared Infisical profile name is not a file name") }
+    let shared = std.json.Value.parse(config) catch { _ => fail kit.Error.Unreadable }
+    known.append_cloned(names(shared))
+    db.tx({ =>
+        // This machine's directory bindings stay, as long as the profile they select is still here.
+        let kept: Map<str, str> = Map.new()
+        for (dir, name) in foreign.members_in(local() ?? .Null, "directoryProfiles") {
+            if name is .Str(n) && known.contains(n) { kept.insert(dir.clone(), n.clone()) }
+        }
+        files.backup_original(config_file())?
+        for (n, session) in sessions.entries() {
+            files.backup_original(keyring(n))?
+            files.write(keyring(n), session)?
+        }
+        files.write_json(config_file(), with_bindings(shared, kept))?
+    })?
+}
+
+/// Why one profile's session does not work here, from the CLI's own status command.
+fn session_problem(account: str, profile: Option<str>) -> Option<str> needs { kit.Machine } fails { kit.Error } {
+    let args: Vec<str> = ["login", "status", "--json"]
+    if profile is .Some(p) { args.push("--profile"); args.push(p.clone()) }
+    // Output this check cannot read is no telling, so no problem is reported.
+    let .Some(r) = programs.infisical(args)? else { return .None }
+    let at = r.out.find("{") ?? return .None
+    let v = (try std.json.Value.parse(r.out[at..].clone())).ok() ?? return .None
+    if !(v.get_view("sessions") is .Some(.List(_))) { return .None }
+    for s in foreign.items(v, "sessions") {
+        if store.str_in(s, "principalType") != .Some("user") { continue }
+        let its = if profile is .Some(p) { (store.str_in(s, "profile") ?? p.clone()) == p } else { store.str_in(s, "email") == .Some(account.clone()) }
+        if !its { continue }
+        let status = store.str_in(s, "status")
+        if status == .Some("rejected") { return .Some("Infisical rejected the session; it was signed out or revoked") }
+        if status != .Some("expired") { return .None }
+        let exp = foreign.number(foreign.field(s, "token") ?? .Null, "exp")
+        let day = if exp is .Some(e) { " on ${kit.iso((e * 1000.0).to_i64())[0..10]}" } else { "" }
+        return .Some("the Infisical session expired$day")
+    }
+    .Some("the Infisical CLI here is not signed in as ${profile ?? account.clone()}")
+}
+
+/// `infisical login status` first shipped in 0.43.86; an older CLI would take `status` as an argument and start a login.
+fn has_status(version: str) -> bool {
+    let v = logins.first("([0-9]+\\.[0-9]+\\.[0-9]+)", version) ?? return false
+    let parts = v.split(".").map({ p => std.num.parse_u64(p) ?? 0 })
+    parts[0] != 0 || parts[1] > 43 || (parts[1] == 43 && parts[2] >= 86)
+}
+/// Asked of the CLI's own status command, when it has one that never starts a login; never includes a token. A login from
+/// before `sessions` is checked as the CLI's default profile, which it is on this machine.
+pub fn check(account: str, sessions: Option<Map<str, str>>) -> logins.Health needs { kit.Machine } fails { kit.Error } {
+    if !(programs.infisical(["--version"])? is .Some(v) && has_status(v.out)) { return logins.Health {} }
+    let each: Vec<Option<str>> = if sessions is .Some(s) { s.keys().map({ n => Option.Some(n.clone()) }) } else { [.None] }
+    let problems: Vec<str> = []
+    let expired: Map<str, str> = Map.new()
+    for profile in each {
+        let .Some(why) = session_problem(account, profile)? else { continue }
+        problems.push(if each.len() > 1 { "${profile ?? ""}: $why" } else { why.clone() })
+        if profile is .Some(p) { expired.insert(p.clone(), why) }
+    }
+    logins.Health {
+        problem: if problems.is_empty() { .None } else { .Some(protocol.first_units(std.text.join(problems, "; "), 1000)) },
+        expired: if expired.is_empty() { .None } else { .Some(expired) },
+    }
+}
+
+/// A shared profile, with its account, its organization and why it does not work here.
+@derive(Eq, std.Json)
+pub struct Profile {
+    pub name: str
+    @std.Json(omit_empty: true) pub email: Option<str>
+    @std.Json(omit_empty: true) pub organization: Option<str>
+    @std.Json(omit_empty: true) pub problem: Option<str>
+}
+/// The shared profiles, the default first.
+pub fn profile_list(config: str, sessions: Map<str, str>, expired: Option<Map<str, str>>) -> Vec<Profile> {
+    let c = std.json.Value.parse(config) ?? .Null
+    let out: Vec<Profile> = []
+    for name in sessions.keys() {
+        let p = named(c, name) ?? .Null
+        out.push(Profile {
+            name: name.clone(), email: store.str_in(p, "email"), organization: foreign.text(p, "organizationName"),
+            problem: if expired is .Some(e) { e.lookup(name) } else { .None },
+        })
+    }
+    out
+}
+/// Who a login signs in as: every account its shared profiles use.
+pub fn shown_account(account: str, config: str, sessions: Map<str, str>) -> str {
+    let all: Vec<str> = [account.clone()]
+    for p in profile_list(config, sessions, .None) { if p.email is .Some(e) && !e.is_empty() { all.push(e.clone()) } }
+    std.text.join(protocol.unique(all), ", ")
+}

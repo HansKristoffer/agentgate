@@ -1,0 +1,6 @@
+namespace link
+
+test "text counts and cuts as JavaScript does, never inside a character" {
+    assert protocol.units("aæ🩸") == 4 && protocol.first_units("aæ🩸b", 3) == "aæ" && protocol.first_units("aæ🩸b", 4) == "aæ🩸"
+    assert last_units("aæ🩸b", 3) == "🩸b" && last_units("ab", 5) == "ab"
+}

@@ -1,3 +1,7 @@
+# Keep this filename: npm's trusted publishing names release.yml.
+#
+# A tag of an earlier TypeScript release is published again from its own workflow:
+#   gh workflow run release.yml --ref <tag> -f tag=<tag>
 name: release
 on:
   push:
@@ -5,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing release tag to recover (for example v0.5.0)
+        description: Existing release tag to publish again (for example v1.0.0)
         required: true
         type: string
 permissions:
@@ -13,6 +17,7 @@ permissions:
 concurrency:
   group: release
   cancel-in-progress: false
+
 jobs:
   # Keeps a release PR open with the next version and changelog; merging it tags and creates the release.
   release-please:
@@ -29,78 +34,90 @@ jobs:
     steps:
       - uses: googleapis/release-please-action@5c625bfb5d1ff62eadeeb3772007f7f66fdcf071 # v4.4.1
         id: release
-  # `agentgate mcp` for Linux, which only a Linux machine of the same kind builds. publish builds the macOS ones.
-  mcp:
+
+  # The tag everything below is made from.
+  tag:
     needs: release-please
     if: always() && (needs.release-please.outputs.created == 'true' || github.event_name == 'workflow_dispatch')
-    strategy:
-      matrix:
-        include:
-          - os: ubuntu-latest
-            target: linux-x64
-          - os: ubuntu-24.04-arm
-            target: linux-arm64
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-        with:
-          ref: ${{ inputs.tag || needs.release-please.outputs.tag }}
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0; the version is packageManager in package.json
-      - run: sudo apt-get update && sudo apt-get install -y musl-dev
-      # A release up to 0.57, published again, has no such program.
-      - if: hashFiles('scripts/mcp.ts') != ''
-        run: bun run build:mcp
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: mcp-${{ matrix.target }}
-          path: dist/mcp/
-  publish:
-    needs: [release-please, mcp]
-    if: always() && needs.mcp.result == 'success' && (needs.release-please.outputs.created == 'true' || github.event_name == 'workflow_dispatch')
-    # macOS, to sign the macOS binaries with codesign. CI covers the Linux binaries.
-    runs-on: macos-latest
-    timeout-minutes: 20
-    permissions:
-      contents: write
-      id-token: write # npm provenance
-    env:
-      TAG: ${{ inputs.tag || needs.release-please.outputs.tag }}
-    steps:
-      - name: Validate the existing release tag
+      - id: tag
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || needs.release-please.outputs.tag }}
         run: |
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      # npm.ts imports targets.ts, and that mcp.ts, so they go into one folder.
-      - name: Keep package recovery tools
-        run: mkdir -p "$RUNNER_TEMP/npm" && cp scripts/npm.ts scripts/targets.ts scripts/mcp.ts "$RUNNER_TEMP/npm/"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+  # Both Linux programs, each tried on the oldest CPU it is for, and the checks and unit tests optimized as a release is.
+  linux:
+    needs: tag
+    if: always() && needs.tag.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
-          ref: ${{ env.TAG }}
+          ref: ${{ needs.tag.outputs.tag }}
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0; the version is packageManager in package.json
-      - run: node -e 'if (require("./package.json").version !== process.env.TAG.slice(1)) process.exit(1)'
+      - run: node -e 'if ("v" + require("./package.json").version !== process.argv[1]) process.exit(1)' "${{ needs.tag.outputs.tag }}"
       - run: bun install --frozen-lockfile
+      - run: scripts/build.sh linux-x64 linux-arm64
+      - run: bun scripts/test.ts check unit relay-shell --release
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: linux
+          path: dist/agentgate-linux-*
+
+  # The Arm program on a real Arm machine.
+  arm64:
+    needs: [tag, linux]
+    if: always() && needs.linux.result == 'success'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: ${{ needs.tag.outputs.tag }}
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0; the version is packageManager in package.json
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          pattern: mcp-*
-          path: dist/mcp
-          merge-multiple: true
-      # Before the signing certificate is here.
-      - if: hashFiles('scripts/mcp.ts') != ''
-        run: bun run build:mcp
-      - run: bun run typecheck
-      - run: bun test
-      # Into a temporary keychain that scripts/build.ts signs from. Fail rather than publish unsigned binaries.
-      - name: Import the signing certificate
+          name: linux
+          path: dist
+      - run: chmod +x dist/agentgate-linux-arm64 && bun scripts/smoke.ts dist/agentgate-linux-arm64
+
+  # Both macOS programs and the app, signed and notarized.
+  mac:
+    needs: tag
+    if: always() && needs.tag.result == 'success'
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: ${{ needs.tag.outputs.tag }}
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0; the version is packageManager in package.json
+      # The updater's signer, by the hash in bun.lock.
+      - run: bun install --frozen-lockfile
+      # Everything that compiles runs before the signing keys are here.
+      - run: bun scripts/test.ts check unit app --release
+      - run: scripts/build.sh darwin-arm64 darwin-x64
+      - run: app/package-mac.sh
+      # Into a temporary keychain. An App Store Connect key rather than an Apple ID: no 2FA in CI.
+      - name: Import the signing certificate and the notarization key
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_KEY_CONTENT: ${{ secrets.APPLE_API_KEY_CONTENT }}
         run: |
-          [ -n "$APPLE_CERTIFICATE" ] && [ -n "$APPLE_SIGNING_IDENTITY" ] || { echo "::error::Missing Apple signing secrets"; exit 1; }
+          for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_API_KEY_CONTENT; do
+            [ -n "${!name}" ] || { echo "::error::Missing secret $name"; exit 1; }
+          done
+          echo "$APPLE_API_KEY_CONTENT" > "$RUNNER_TEMP/AuthKey.p8"
           keychain="$RUNNER_TEMP/signing.keychain-db"
           password=$(uuidgen)
           echo "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
@@ -111,25 +128,52 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple: -k "$password" "$keychain"
           security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
           rm "$RUNNER_TEMP/certificate.p12"
-      - run: bun run build
+      # Fails on a missing secret rather than make an app that macOS refuses or that installed ones cannot update to.
+      - run: app/release-mac.sh
         env:
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-      - run: codesign --verify --strict dist/agentgate-darwin-arm64 dist/agentgate-darwin-x64
-      - run: bun scripts/smoke.ts dist/agentgate-darwin-arm64
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY_PATH: ${{ runner.temp }}/AuthKey.p8
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: mac
+          path: |
+            dist/agentgate-darwin-*
+            dist/mac/*.dmg
+            dist/mac/*.tar.gz
+            dist/mac/*.sig
+            dist/mac/latest.json
+
+  # Only when all of it is there: scripts/pack.ts takes no program that scripts/check.ts did not pass.
+  publish:
+    needs: [tag, linux, arm64, mac]
+    if: always() && needs.linux.result == 'success' && needs.arm64.result == 'success' && needs.mac.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      id-token: write # npm provenance
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: ${{ needs.tag.outputs.tag }}
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0; the version is packageManager in package.json
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: "24"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: dist
+          merge-multiple: true
       # The script skips versions already on npm, so a failed run can be rerun.
-      - run: bun "$RUNNER_TEMP/npm/npm.ts" "$TAG" --publish
-      - run: gh release upload "$TAG" dist/agentgate-* dist/SHA256SUMS --clobber
-        env:
+      - run: bun scripts/pack.ts --publish
+      # latest.json last: installed apps look at it, and what it names must be there.
+      - env:
           GH_TOKEN: ${{ github.token }}
-  desktop:
-    permissions:
-      contents: write
-    needs: release-please
-    if: always() && (needs.release-please.outputs.created == 'true' || github.event_name == 'workflow_dispatch')
-    uses: ./.github/workflows/build-macos.yml
-    with:
-      tag_name: ${{ inputs.tag || needs.release-please.outputs.tag }}
-    secrets: inherit
+          TAG: ${{ needs.tag.outputs.tag }}
+        run: |
+          gh release upload "$TAG" --clobber dist/agentgate-*-arm64 dist/agentgate-*-x64 dist/SHA256SUMS dist/THIRD-PARTY-NOTICES.txt dist/mac/*.dmg dist/mac/*.tar.gz dist/mac/*.sig
+          gh release upload "$TAG" --clobber dist/mac/latest.json

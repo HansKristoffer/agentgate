@@ -1,0 +1,71 @@
+namespace service
+
+test "service definitions carry the environment, and systemd's dollars and percents are escaped where it expands them" {
+    let env = [("PATH", "/bin"), ("AGENTGATE_HOME", "/home/$$literal"), ("AGENTGATE_PORT", "9876")].to_vec()
+    let u = unit(["/path$$literal/%binary"], env)
+    assert u.contains("ExecStart=\"/path$$$$literal/%%binary\" \"serve\"")
+    assert u.contains("Environment=\"AGENTGATE_HOME=/home/$$literal\"\nEnvironment=\"AGENTGATE_PORT=9876\"")
+    let p = plist(["/a & <b>"], env, "/logs")
+    assert p.contains("<array><string>/a &amp; &lt;b></string><string>serve</string></array>")
+    assert p.contains("<key>AGENTGATE_PORT</key><string>9876</string>") && p.contains("<string>/logs/agentgate.log</string>")
+}
+
+/// A program on the test's PATH, first of its name.
+priv fn program(name: str, script: str) needs { ag.All } fails { kit.Error } {
+    files.write("${home.Home.config().user}/bin/$name", "#!/bin/sh\n$script\n", 0o755)?
+}
+
+priv fn rotates(root: str) needs { ag.All } fails { kit.Error } {
+    let file = "$root/logs/agentgate.log"
+    files.write(file, "12345")?
+    let before = std.sys.Fs.stat(file) catch { e => fail kit.io(e) }
+    rotate("$root/logs", 100)?
+    assert files.text(file) == .Some("12345")
+    rotate("$root/logs", 1)?
+    // launchd keeps the file open, so it stays the same one.
+    let after = std.sys.Fs.stat(file) catch { e => fail kit.io(e) }
+    assert files.text("$file.1") == .Some("12345") && after.len == 0 && after.inode == before.inode
+    files.write(file, "6")?
+    rotate("$root/logs", 1)?
+    assert files.text("$file.1") == .Some("6") && files.text("$file.2") == .Some("12345")
+}
+
+/// Only the service manager's own process counts, so a daemon started by hand is not stopped.
+priv fn own_process() needs { ag.All } fails { kit.Error } {
+    let me = std.sys.Process.pid()
+    let cases: Vec<(str, bool)> = [
+        ("\tpid = ${me + 1}", false), ("MainPID=${me + 1}", false), ("MainPID=0", false), ("", false), ("\tstate = running\n\tpid = $me", true), ("MainPID=$me", true),
+    ]
+    for (answer, want) in cases {
+        program("systemctl", "printf '%s\\n' '$answer'")?
+        program("launchctl", "printf '%s\\n' '$answer'")?
+        assert is_own_process() == want
+    }
+}
+
+priv fn readiness() needs { ag.All, http.ClientStubCtrl } fails { kit.Error } {
+    http.ClientStubCtrl.on_get("/up", 200, "{}")
+    http.ClientStubCtrl.on_get("/down", 503, "")
+    wait_until_ready("http://127.0.0.1:1/up", 1000)?
+    let late = try wait_until_ready("http://127.0.0.1:1/down", 50)
+    assert late is .Err(.User(m)) && m.contains("did not become ready") && m.contains("cannot connect until the daemon is running")
+}
+
+priv fn all(root: str) needs { ag.All, http.ClientStubCtrl } fails { kit.Error } {
+    rotates(root)?
+    own_process()?
+    readiness()?
+}
+test "logs rotate in place, the service knows its own process, and readiness needs an answer" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
+        let d = db.open(":memory:")?
+        provide { db.Db.Live(move d) } {
+            let t = std.r#test.TempDir.with_prefix("ag")?
+            let c = kit.test_home(t.path())
+            c.env.insert("PATH", "${t.path()}/bin:/usr/bin:/bin")
+            let r = provide { home.Home.Of(move c), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh } { try all(t.path()) }
+            std.r#test.TempDir.close(move t)?
+            if r is .Err(e) { fail e }
+        }
+    }
+}

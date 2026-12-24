@@ -1,0 +1,7 @@
+Package {
+    name: "relayt"
+    deps: [
+        Dep { name: "relayd" }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

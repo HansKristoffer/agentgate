@@ -1,0 +1,117 @@
+/// gcloud's application-default credentials, which Google's client libraries and `gcloud auth application-default
+/// print-access-token` read: an `authorized_user` refresh token for gcloud's own OAuth client. Google does not rotate it,
+/// so every machine can use the same one; a Workspace session policy can still end it, daily for some organizations.
+/// gcloud's own account login is separate and left alone.
+namespace gcloud
+
+/// An application-default login. `quota_project_id` is the project Google bills calls to.
+@derive(Eq, std.Json)
+pub struct Adc { pub client_id: str, pub client_secret: str, pub refresh_token: str, @std.Json(omit_empty: true) pub quota_project_id: Option<str> }
+/// What Google gave for a refresh token: nothing when it did not answer, and never again anything once it `refused`.
+@derive(Eq)
+pub struct Token {
+    pub refused: bool = false
+    @std.Json(omit_empty: true) pub token: Option<str> = .None
+    @std.Json(omit_empty: true) pub expires_in: Option<i64> = .None
+}
+
+fn file() -> str needs { home.Home } {
+    let dir = home.env("CLOUDSDK_CONFIG") ?? ""
+    std.path.join(if dir.is_empty() { home.under(".config/gcloud") } else { dir }, "application_default_credentials.json")
+}
+priv struct Saved { login: Adc, account: str }
+/// The login in a credentials file, with the account it names, when that is a person's.
+fn parse(text: str) -> Option<Saved> {
+    let v = (try std.json.Value.parse(text)).ok()?
+    if store.str_in(v, "type") != .Some("authorized_user") { return .None }
+    if v.get_view("account") is .Some(a) && !a.is_str() { return .None }
+    .Some(Saved {
+        login: Adc {
+            client_id: foreign.text(v, "client_id")?, client_secret: foreign.text(v, "client_secret")?,
+            refresh_token: foreign.text(v, "refresh_token")?, quota_project_id: store.str_in(v, "quota_project_id"),
+        }
+        account: store.str_in(v, "account") ?? ""
+    })
+}
+/// The shared login, whatever this machine has.
+fn shared() -> Option<Saved> needs { db.Db } fails { kit.Error } {
+    if logins.get(.Gcloud)? is .Some(.Gcloud { account, credentials, .. }) && parse(credentials) is .Some(s) {
+        .Some(Saved { account: account.clone(), ..s })
+    } else { .None }
+}
+/// This machine's application-default login (its own, or the shared one `apply` wrote here), else the shared record. A
+/// checkout's dev daemon reads only the record, never the real home's login.
+pub fn local_adc() -> Option<Adc> needs { home.Home, db.Db, std.sys.Fs } fails { kit.Error } {
+    let own: Option<Saved> = if home.is_dev() { .None } else { parse(files.text(file()) ?? "") }
+    if own is .Some(s) { return .Some(s.login.clone()) }
+    if shared()? is .Some(s) { .Some(s.login.clone()) } else { .None }
+}
+
+/// Set once Google refused this refresh token for good, which holds for every use of it, after a restart too.
+fn refused(c: Adc) -> store.Slot<bool> { store.Slot.at("gcloud:refused:${kit.sha256_hex(c.refresh_token)}") }
+pub fn is_refused(c: Adc) -> bool needs { db.Db } fails { kit.Error } { refused(c).get()? == .Some(true) }
+/// An access token. The account lookup, the health check and MCP can all ask at once, so one exchange runs at a time per
+/// login, shared by everyone who asks.
+pub fn token(c: Adc) -> Token needs { db.Db, http.Client, flights.Flights, std.tasks.Tasks } fails { kit.Error } {
+    if is_refused(c)? { return Token { refused: true } }
+    let landed = flights.once(.ExchangeGoogle(kit.sha256_hex(c.refresh_token)), { => .Ok(.Google(exchange(c))) })?
+    let .Google(t) = landed else { fail kit.Error.Unreadable }
+    if t.refused { let _ = refused(c).put(true)? }
+    t
+}
+fn exchange(c: Adc) -> Token needs { http.Client } {
+    let form: str = ""
+    for (k, v) in [("client_id", c.client_id.clone()), ("client_secret", c.client_secret.clone()), ("refresh_token", c.refresh_token.clone())] {
+        form.push("$k=")
+        std.enc.push_percent(mut form, v, .Form)
+        form.push("&")
+    }
+    form.push("grant_type=refresh_token")
+    let req = (try http.ClientRequest.post("https://oauth2.googleapis.com/token").with_text_body(form).with_header("Content-Type", "application/x-www-form-urlencoded")).ok()
+        ?? return Token {}
+    let r = (try web.fetch(req.with_timeout(web.within(15_000)))).ok() ?? return Token {}
+    let v = (try std.json.Value.parse_bytes(r.body)).ok() ?? return Token {}
+    let why = store.str_in(v, "error") ?? ""
+    Token {
+        refused: r.status == 400 && (why == "invalid_grant" || why == "invalid_rapt"),
+        token: if r.is_ok() { store.str_in(v, "access_token") } else { .None },
+        expires_in: if foreign.number(v, "expires_in") is .Some(s) { .Some(std.num.max(s.to_i64(), 0)) } else { .None },
+    }
+}
+@derive(std.Json)
+priv struct Person { email: str }
+/// The Google account an access token belongs to, or none when it has expired or Google cannot be reached.
+pub fn email_of(token: Option<str>) -> Option<str> needs { http.Client } {
+    let req = (try http.ClientRequest.get("https://openidconnect.googleapis.com/v1/userinfo").with_bearer(token?)).ok()?
+    let p = (try web.fetch_json<Person>(req.with_timeout(web.within(15_000)))).ok()?
+    if logins.is_email(p.email) { .Some(p.email.clone()) } else { .None }
+}
+
+pub fn read() -> protocol.Login needs { home.Home, db.Db, http.Client, flights.Flights, std.sys.Fs, std.tasks.Tasks } fails { kit.Error } {
+    let text = files.text(file()) ?? ""
+    let .Some(own) = parse(text) else { fail kit.user("gcloud has no application-default login (gcloud auth application-default login)") }
+    let account = own.account.clone()
+    if account.is_empty() && shared()? is .Some(s) && s.login.refresh_token == own.login.refresh_token { account = s.account.clone() }
+    if account.is_empty() { account = email_of(token(own.login)?.token) ?? "" }
+    .Gcloud { from: store.node_id()?, account, credentials: text }
+}
+pub fn apply(credentials: str) needs { home.Home, std.sys.Fs, std.sys.Random } fails { kit.Error } {
+    let at = file()
+    if files.text(at) == .Some(credentials.clone()) { return }
+    files.backup_original(at)?
+    files.write(at, credentials)?
+}
+pub fn check(credentials: str) -> Option<str> needs { db.Db, http.Client, flights.Flights, std.tasks.Tasks } fails { kit.Error } {
+    let saved = parse(credentials) ?? return .None
+    if !token(saved.login)?.refused { return .None }
+    .Some("Google ended the gcloud application-default login; run agentgate logins signin gcloud on a machine with a browser")
+}
+/// `gcloud auth application-default login`, which opens the browser itself on macOS.
+pub fn sign_in(screen: programs.Screen) needs { kit.Machine, work.Queue, logins.Memory } fails { kit.Error } {
+    home.live_only("Signing in to Google Cloud")?
+    match programs.browser_login("gcloud", ["auth", "application-default", "login"], "(https://accounts\\.google\\.com/\\S+)\\s", screen)? {
+        .Some(.SignedIn) => ()
+        .Some(.NoPage) | .Some(.Failed(_)) => fail kit.user("the gcloud login did not finish")
+        .None => fail kit.user("install the Google Cloud CLI (gcloud) to sign in")
+    }
+}

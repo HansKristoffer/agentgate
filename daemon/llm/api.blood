@@ -1,0 +1,121 @@
+/// The control API's reads about the proxy, and its account checks. What changes an account is an operation
+/// (`control.Accounts`).
+namespace llm.api
+
+pub fn route(mut x: web.Exchange) -> bool needs { credentials.Renewal, pool.Serving, token_history.Totals } fails { kit.Error } {
+    let path = std.text.strip_prefix(x.req.path, "/api") ?? return false
+    let json: str = match x.req.method {
+        "GET" => match path {
+            "/requests" => {
+                let f = filter(x.req)?
+                telemetry.flush()
+                x.json_bytes(200, telemetry.requests_json(f)?)
+                return true
+            }
+            "/proxy/tokens" => { telemetry.flush(); token_history.per_model(since(x.req)?)? }
+            "/proxy/tokens/hours" => { telemetry.flush(); token_history.per_hour(since(x.req)?)? }
+            "/proxy/route" => {
+                let q = query(x.req, ["provider", "model"])?
+                let by = protocol.Provider.from_id(q.lookup("provider") ?? "") ?? fail protocol.bad("provider", "must be claude, codex or cursor")
+                std.json.encode(routing.route(by, model_of(q.lookup("model"))?)?)
+            }
+            _ => {
+                let m = web.matches("/requests/:id", path) ?? return false
+                telemetry.flush()
+                std.json.encode(telemetry.request_detail(m[0])? ?? fail kit.not_found("request"))
+            }
+        }
+        "POST" => if path == "/accounts/batch" {
+            let b = read<checks.Batch>(x.req)?
+            let ok = b.ids.len() >= 1 && b.ids.len() <= 100 && b.ids.all({ id => !id.is_empty() && id.len() <= 512 })
+            protocol.need(ok, "ids", "must be 1 to 100 account ids")?
+            watched(mut x, .Batch(b))?
+        } else {
+            let m = web.matches("/accounts/:id/verify", path) ?? return false
+            if !store.has(.Account, m[0])? { fail kit.not_found("account") }
+            let v = if x.req.body.is_empty() { checks.Verify {} } else { read<checks.Verify>(x.req)? }
+            v.model = model_of(v.model)?
+            if v.probe && v.model is .None { fail kit.user("Choose a model for the quota-consuming probe") }
+            watched(mut x, .Verify { id: m[0].clone(), how: v })?
+        }
+        _ => return false
+    }
+    x.json(200, json)
+    true
+}
+
+/// The CLI's request timeout (`cli.api`) is longer than this, so it never gives up first.
+const CHECK_NS: u64 = 90_000_000_000
+priv enum Check { Batch(checks.Batch), Verify { id: str, how: checks.Verify } }
+priv fn Check.run(c: Check) -> str needs { credentials.Renewal, pool.Serving } fails { kit.Error } {
+    match c {
+        .Batch(b) => std.json.encode(checks.batch(b))
+        .Verify { id, how } => std.json.encode(checks.verify(id, how)?)
+    }
+}
+/// Runs a check in a task of its own, so its caller can be watched: once it has left, or the time is up, what is still
+/// running is cancelled, and says so.
+priv fn watched(mut x: web.Exchange, c: Check) -> str needs { credentials.Renewal, pool.Serving } fails { kit.Error } {
+    let ended: std.sync.Channel<()> = std.sync.Channel.new(1)
+    let out = scope {
+        let t = fork { let r = try c.run(); let _ = ended.try_send(()); r }
+        if !is_done(mut x, ended) { std.tasks.scope_token().cancel() }
+        std.tasks.Task.join_ok(move t)
+    }
+    std.sync.Channel.release(move ended)
+    match move out { .Ok(json) => json, .Err(e) => fail e }
+}
+priv fn is_done(mut x: web.Exchange, ended: std.sync.Channel<()>) -> bool needs { std.sys.Clock, std.sys.Net } {
+    let until = std.sys.Clock.now() + CHECK_NS
+    while std.sys.Clock.now() < until && x.alive() && !std.tasks.scope_cancelled() { if ended.recv_timeout(200_000_000) is .Ok(_) { return true } }
+    false
+}
+
+// What a request says
+
+priv fn read<T: std.Json>(r: web.Request) -> T fails { kit.Error } {
+    std.json.decode_bytes<T>(r.body) catch { b => fail protocol.bad(b.path() ?? "", "expected ${b.expected}") }
+}
+/// The query, which may name only `known` parameters.
+priv fn query(r: web.Request, known: Vec<str>) -> Map<str, str> fails { kit.Error } {
+    let out: Map<str, str> = Map.new()
+    for each in r.query.split("&") {
+        if each.is_empty() { continue }
+        let (name, value) = kit.split_once(each, "=") ?? (each.clone(), "")
+        let key = web.decode(name)
+        if !known.contains(key) { fail protocol.bad(key, "is not a parameter") }
+        out.insert(key, web.decode(value))
+    }
+    out
+}
+priv fn whole(q: Map<str, str>, name: str) -> Option<i64> fails { kit.Error } {
+    let raw = q.lookup(name) ?? return .None
+    let n = std.num.parse_i64(raw) ?? -1
+    protocol.need(n >= 0, name, "must be a whole number")?
+    .Some(n)
+}
+priv fn model_of(name: Option<str>) -> Option<str> fails { kit.Error } {
+    let m = (name ?? return .None).trim()
+    protocol.need(protocol.is_model_id(m), "model", "Use a model identifier, not a URL or arbitrary text")?
+    .Some(m)
+}
+priv fn since(r: web.Request) -> i64 fails { kit.Error } { whole(query(r, ["since"])?, "since")? ?? 0 }
+
+/// One of an enum's words.
+priv fn one_of<T: std.Json>(q: Map<str, str>, name: str) -> Option<T> fails { kit.Error } {
+    let raw = q.lookup(name) ?? return .None
+    .Some(llm.from_word<T>(raw) ?? fail protocol.bad(name, "is not valid"))
+}
+priv fn filter(r: web.Request) -> telemetry.Filter fails { kit.Error } {
+    let q = query(r, ["provider", "account", "model", "outcome", "failure", "search", "since", "until", "cursor", "limit"])?
+    let (account, model, search): (str, str, str) = (q.lookup("account") ?? "", q.lookup("model") ?? "", q.lookup("search") ?? "")
+    protocol.need(account.len() <= 512, "account", "is not valid")?
+    if q.contains("model") { protocol.need(protocol.is_model_id(model.trim()), "model", "is not valid")? }
+    protocol.need(search.len() <= 128, "search", "at most 128 characters")?
+    let limit = whole(q, "limit")? ?? 50
+    protocol.need(limit >= 1 && limit <= 100, "limit", "must be 1 to 100")?
+    telemetry.Filter {
+        provider: one_of(q, "provider")?, account, model, outcome: one_of(q, "outcome")?, failure: one_of(q, "failure")?, search,
+        since: whole(q, "since")?, until: whole(q, "until")?, cursor: whole(q, "cursor")?, limit: limit.to_u64(),
+    }
+}

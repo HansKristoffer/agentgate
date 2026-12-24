@@ -1,0 +1,53 @@
+/// An Infisical machine identity (Universal Auth), for tools that run unattended, since an Infisical user login expires
+/// and cannot be renewed. The user enters it rather than sharing one. Every node, the one it was set on included, keeps it
+/// in ~/.infisical/universal-auth.json, which hanzio reads when its process has no client credentials; forgetting it
+/// removes that file everywhere.
+namespace logins.identity
+
+/// As that file has it, and as Infisical signs it in (without `site_url`).
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct Identity { pub client_id: str, pub client_secret: str, @std.Json(omit_empty: true) pub site_url: Option<str> }
+
+fn file() -> str needs { home.Home } { home.under(".infisical/universal-auth.json") }
+
+/// Checks it with Infisical, by default at the site this machine's CLI uses, then keeps it on every machine.
+pub fn set(i: Identity) needs { logins.All } fails { kit.Error } {
+    home.live_only("Setting the Infisical machine identity")?
+    let before = logins.revision(.InfisicalIdentity)?
+    let site = logins.origin(i.site_url ?? logins.infisical.site()) ?? fail protocol.bad("siteUrl", "is not a URL")
+    let req = http.ClientRequest.post("$site/api/v1/auth/universal-auth/login").with_json<Identity>(Identity { site_url: .None, ..i.clone() })
+    let r = web.fetch_following(req.with_timeout(web.within(15_000))) catch {
+        e => fail if e == .Cancelled { kit.Error.Cancelled } else { kit.user("Infisical at $site is not reachable") }
+    }
+    if !r.is_ok() { fail kit.user("Infisical at $site did not accept this client id and secret (${r.status})") }
+    db.tx({ =>
+        store.check_revision(.Login, protocol.LoginId.InfisicalIdentity.id(), before)?
+        let _ = store.put<protocol.Login>(.InfisicalIdentity {
+            from: store.node_id()?, account: i.client_id.clone(), client_secret: i.client_secret.clone(), site_url: site.clone(),
+        })?
+    })?
+    logins.sync_all([.InfisicalIdentity])?
+}
+
+pub fn apply(account: str, client_secret: str, site_url: str) needs { home.Home, std.sys.Fs, std.sys.Random } fails { kit.Error } {
+    let i = Identity { client_id: account.clone(), client_secret: client_secret.clone(), site_url: .Some(site_url.clone()) }
+    files.write_json(file(), js.of<Identity>(i))?
+}
+/// A forgotten identity must stop being used here too, or tools keep authenticating with it. Only a file this node wrote
+/// goes.
+pub fn tidy() needs { home.Home, db.Db, store.Watcher, std.sys.Fs } fails { kit.Error } {
+    if logins.state(.InfisicalIdentity)?.hash is .None { return }
+    files.remove(file())?
+    logins.set_state(.InfisicalIdentity, .None)?
+}
+
+namespace logins
+
+/// What the Infisical MCP server preset signs in with: the machine identity, which is on every node.
+pub fn infisical_mcp_env() -> Vec<(str, str)> needs { db.Db } fails { kit.Error } {
+    let .Some(.InfisicalIdentity { account, client_secret, site_url, .. }) = get(.InfisicalIdentity)? else {
+        fail kit.user("Infisical: set an Infisical machine identity first (agentgate logins identity, or Shared logins in the app)")
+    }
+    [("INFISICAL_UNIVERSAL_AUTH_CLIENT_ID", account.clone()), ("INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET", client_secret.clone()), ("INFISICAL_HOST_URL", site_url.clone())]
+}

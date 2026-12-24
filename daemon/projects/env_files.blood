@@ -1,0 +1,183 @@
+/// A project's env files as its `project files` commands and the app change them.
+namespace checkout
+
+pub struct Owned { pub key: str, pub project: str }
+/// The project and store key of the checkout at `top`.
+pub fn project_at(top: str) -> Owned needs { kit.Machine, db.Db } fails { kit.Error } {
+    let k = key(top)?
+    let .Some(project) = project_for_key(k)? else { fail kit.user("this repository's origin is not on github.com, so its files cannot sync") }
+    Owned { key: k, project }
+}
+
+/// Changes the paths `project files add` keeps, on the record as it is now.
+@inline
+fn edit_list(project: str, change: (Vec<str>) -> Vec<str>) needs { store.Writes } fails { kit.Error } {
+    db.tx({ =>
+        let p = store.get<protocol.Project>(project)? ?? protocol.Project.new(project)
+        let next = protocol.unique(change(p.file_list ?? []))
+        next.sort()
+        if p.file_list != .Some(next.clone()) { p.file_list = .Some(next); let _ = store.put(p)? }
+    })?
+}
+
+/// Saves files from a checkout into the store (now, as a deliberate save) and keeps them on the project's file list.
+pub fn add(top: str, paths: Vec<str>) -> str needs { skills.All } fails { kit.Error } {
+    let o = project_at(top)?
+    let put: Vec<Put> = []
+    for path in paths {
+        if !protocol.is_safe_path(path) { fail kit.user("$path is not a plain path inside the checkout") }
+        let .Some(data) = disk.file("$top/$path")? else { fail kit.user("$path is not a file in $top") }
+        if data.len() > MAX_FILE_BYTES { fail kit.user("$path is larger than 1 MiB") }
+        put.push(Put.now(path, data))
+    }
+    skills.Memory.begin(.Files)
+    defer skills.Memory.end(.Files)
+    write_store(store_dir(o.key), put, [])?
+    edit_list(o.project) { had => let all = had.clone(); all.append_cloned(paths); all }?
+    let _ = reconcile(o.key)?
+    o.project
+}
+
+/// Saves one file the app picked, after checking it belongs to a checkout of `project`.
+pub fn add_at(project: str, file: str) -> str needs { skills.All } fails { kit.Error } {
+    let at = disk.real(file)?
+    let found = git.output(disk.parent(at), ["rev-parse", "--show-toplevel"], 10_000) ?? fail kit.user("That file is not in a checkout of a repository")
+    let top = disk.real(found)?
+    let owner = project_at(top)?.project
+    if std.text.lower(owner) != std.text.lower(project) { fail kit.user("That file is in a checkout of $owner, not $project") }
+    add(top, [std.path.relative(top, at)])?
+}
+
+fn no_store(project: str) -> kit.Error { kit.user("$project has no file store") }
+
+/// Drops files from the project's file list and the store; other machines remove them from their stores too.
+pub fn remove(project: str, paths: Vec<str>) -> str needs { skills.All } fails { kit.Error } {
+    let id = store.canonical_project(project)?
+    let k = key_for_project(id) ?? fail no_store(id)
+    skills.Memory.begin(.Files)
+    defer skills.Memory.end(.Files)
+    write_store(store_dir(k), [], paths)?
+    let listed = if store.get<protocol.Project>(id)? is .Some(p) { p.file_list is .Some(_) } else { false }
+    if listed { edit_list(id) { had => had.filter { f => !paths.contains(f) } }? }
+    let _ = reconcile(k)?
+    id
+}
+
+/// One of a project's files on this machine: its canonical project, store key and what the store holds, if anything.
+struct Named { project: str, key: str, file: Option<Stored> }
+fn stored_file(project: str, path: str) -> Named needs { home.Home, db.Db, std.sys.Fs } fails { kit.Error } {
+    let id = store.canonical_project(project)?
+    let k = key_for_project(id) ?? fail no_store(id)
+    if !protocol.is_safe_path(path) { fail kit.user("$path is not a plain path inside the checkout") }
+    let have = read_store(store_dir(k))?
+    if have.state == .Unsupported { fail kit.user("the file store has a newer format; update agentgate") }
+    if have.state == .Pending { fail busy("the file store is being written; try again") }
+    let file = have.files.lookup(path)
+    if file is .Some(f) && !f.is_shared() { fail kit.user("$path is kept for one machine only") }
+    Named { project: id, key: k, file }
+}
+fn sha_of(f: Option<Stored>) -> str { if f is .Some(x) { x.sha256.clone() } else { kit.sha256_hex("") } }
+
+@derive(Eq, std.Json)
+pub struct Content { pub content: str, pub sha256: str }
+/// A file's text as this machine's store has it, for editing; empty when it is not saved yet. `sha256` is the text's
+/// (`cat | shasum -a 256`), so a save can refuse to replace a newer version.
+pub fn content(project: str, path: str) -> Content needs { home.Home, db.Db, std.sys.Fs } fails { kit.Error } {
+    let n = stored_file(project, path)?
+    let data: Vec<u8> = if n.file is .Some(f) { f.data ?? [] } else { [] }
+    let text = data.to_str() catch { _ => fail kit.user("$path is not text, so it cannot be edited here") }
+    Content { content: text, sha256: sha_of(n.file) }
+}
+
+/// This machine's checkouts of a repository: the main ones registered and the ones agentgate made, each with every
+/// worktree of its repository.
+fn checkouts_of(project: str, k: str) -> Vec<str> needs { kit.Machine, db.Db } fails { kit.Error } {
+    let known: Vec<str> = []
+    for (cwd, p) in skills.registered_checkouts()?.entries() { if std.text.lower(p) == std.text.lower(project) { known.push(cwd.clone()) } }
+    for (cwd, x) in created()?.entries() { if x == k { known.push(cwd.clone()) } }
+    let out: Vec<str> = []
+    for cwd in known {
+        if !disk.leads(cwd) { continue }
+        out.push(disk.real(cwd)?)
+        for tree in git.checkouts(cwd) { out.push(disk.real(tree)?) }
+    }
+    protocol.unique(out)
+}
+
+/// What this machine's checkouts did with a save.
+@derive(Copy, Eq, std.Json)
+pub struct Followed { pub updated: u64 = 0, pub kept: u64 = 0, pub pulled: u64 = 0, pub failed: u64 = 0 }
+pub fn Followed.parts(f: Followed) -> Vec<str> {
+    let out: Vec<str> = []
+    for (n, what) in [(f.updated, "updated"), (f.kept, "kept"), (f.pulled, "pulled"), (f.failed, "failed")] { if n > 0 { out.push("$n $what") } }
+    out
+}
+@derive(Eq, std.Json)
+pub struct Saved { pub project: str, pub checkouts: Followed }
+
+/// Saves a file's new text for every machine, creating it when it is not saved yet. This machine's checkouts of the
+/// repository that hold the previous version, or none, get the new one (through buncargo's pull where they use it); a
+/// checkout with its own edits keeps them. With `expected`, the sha256 of the text an editor opened, a version saved in
+/// the meantime is not replaced. Logs what each checkout did, never the contents.
+pub fn set(project: str, path: str, text: str, expected: Option<str>) -> Saved needs { skills.All } fails { kit.Error } {
+    let first = stored_file(project, path)?
+    if text.len() > MAX_FILE_BYTES { fail kit.user("$path is larger than 1 MiB") }
+    let checkouts = checkouts_of(first.project, first.key)?
+    let plain: Vec<str> = []
+    let pulling: Vec<str> = []
+    for cwd in checkouts { if uses_buncargo(cwd) { pulling.push(cwd.clone()) } else { plain.push(cwd.clone()) } }
+    let done = save(project, path, text, expected, plain)?
+    // Buncargo keeps its own record of each checkout's copy, so its pull decides whether a checkout takes the new one.
+    for cwd in pulling {
+        if (try buncargo(cwd, ["files", "pull", path.clone()])) is .Err(e) { did_not_follow(cwd, e)?; done.failed += 1 } else { done.pulled += 1 }
+    }
+    let parts = done.parts()
+    kit.log("checkout files: ${first.project} $path saved; followed ${checkouts.len()} ${if checkouts.len() == 1 { "checkout" } else { "checkouts" }}${if parts.is_empty() { "" } else { " (${std.text.join(parts, ", ")})" }}")
+    Saved { project: first.project, checkouts: done }
+}
+fn did_not_follow(cwd: str, e: kit.Error) needs { std.sys.Stdio } fails { kit.Error } {
+    if e is .Cancelled { fail kit.Error.Cancelled }
+    kit.log("checkout files: $cwd: ${skills.why(e)}")
+}
+/// The part of a save no other write may come between.
+fn save(project: str, path: str, text: str, expected: Option<str>, plain: Vec<str>) -> Followed needs { skills.All } fails { kit.Error } {
+    skills.Memory.begin(.Files)
+    defer skills.Memory.end(.Files)
+    let n = stored_file(project, path)?
+    if expected is .Some(sha) && sha != sha_of(n.file) { fail kit.user("$path changed since you opened it; open it again to see the new version") }
+    let done = Followed {}
+    // Before the store changes: `place_edit` tells the previous version from a checkout's own edits by the store.
+    for cwd in plain {
+        match (try place_edit(n.key, cwd, path, std.bytes.of_str(text))) {
+            .Ok(true) => done.updated += 1,
+            .Ok(false) => done.kept += 1,
+            .Err(e) => { did_not_follow(cwd, e)?; done.failed += 1 },
+        }
+    }
+    write_store(store_dir(n.key), [Put.now(path, std.bytes.of_str(text))], [])?
+    // A file made here is listed like one `add` saved, so handoffs carry a checkout's edits to it.
+    if n.file is .None { edit_list(n.project) { had => let all = had.clone(); all.push(path.clone()); all }? }
+    let _ = reconcile(n.key)?
+    done
+}
+
+/// Whether a file is in the store, and for whom.
+pub enum Kept { No, Here, Everywhere(str) }
+/// A file of the store, or one only listed. `Everywhere` has when it was saved.
+pub struct Shown { pub path: str, pub listed: bool, pub kept: Kept }
+pub struct Listing { pub project: str, pub files: Vec<Shown>, pub error: Option<str> }
+/// Each store file of the checkout's repository, whether it is listed, and the project's sync error.
+pub fn listing(top: str) -> Listing needs { kit.Machine, db.Db } fails { kit.Error } {
+    let o = project_at(top)?
+    let have = read_store(store_dir(o.key))?
+    let listed: Vec<str> = if store.get<protocol.Project>(o.project)? is .Some(p) { p.file_list ?? [] } else { [] }
+    let paths = have.files.keys()
+    paths.append_cloned(listed)
+    paths = protocol.unique(paths)
+    paths.sort()
+    let shown = [Shown {
+        path: path.clone(), listed: listed.contains(path),
+        kept: if have.files.lookup(path) is .Some(f) { if f.is_shared() { .Everywhere(f.updated_at) } else { .Here } } else { .No },
+    } for path in paths]
+    Listing { files: shown, error: if have.state == .Unsupported { .Some("the store has a newer format") } else { errors()?.lookup(o.project) }, project: o.project }
+}

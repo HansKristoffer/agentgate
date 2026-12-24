@@ -1,0 +1,54 @@
+/// JSON whose shape is another tool's: read by the field, and changed only where it has to be.
+namespace foreign
+
+pub fn field(v: std.json.Value, key: str) -> Option<std.json.Value> { if v.get_view(key) is .Some(f) { .Some(f.to_owned()) } else { .None } }
+pub fn number(v: std.json.Value, key: str) -> Option<f64> { field(v, key)?.as_f64() }
+/// A string that is not empty. `store.str_in` also gives an empty one.
+pub fn text(v: std.json.Value, key: str) -> Option<str> {
+    let s = store.str_in(v, key)?
+    if s.is_empty() { .None } else { .Some(s) }
+}
+/// The items of the list under `key`; none for anything else.
+pub fn items(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    if v.get_view(key) is .Some(.List(all)) { [all.get(i).clone() for i in 0..all.len()] } else { [] }
+}
+/// The members of the object under `key`; none for anything else.
+pub fn members_in(v: std.json.Value, key: str) -> Vec<(str, std.json.Value)> { if v.get_view(key) is .Some(m) { members(m) } else { [] } }
+pub fn members(v: std.json.Value) -> Vec<(str, std.json.Value)> {
+    if v is .Object { keys, values } { [(keys.get(i).clone(), values.get(i).clone()) for i in 0..keys.len()] } else { [] }
+}
+
+/// `v` with `key` set, in its place when it is there and last when not; none takes it out.
+pub fn with(v: std.json.Value, key: str, value: Option<std.json.Value>) -> std.json.Value {
+    let out = std.json.object()
+    let placed = false
+    for (k, old) in members(v) {
+        if k != key { out.push(k, old); continue }
+        if value is .Some(new) && !placed { out.push(key, new) }
+        placed = true
+    }
+    if value is .Some(new) && !placed { out.push(key, new) }
+    out.finish()
+}
+
+/// Whether two values are the same whatever order their members are in.
+pub fn is_same(a: std.json.Value, b: std.json.Value) -> bool {
+    match (a, b) {
+        (.Object { .. }, .Object { .. }) => {
+            let mine = members(a)
+            mine.len() == members(b).len() && mine.all({ m => b.get_view(m.0) is .Some(theirs) && is_same(m.1, theirs) })
+        }
+        (.List(x), .List(y)) => {
+            if x.len() != y.len() { return false }
+            for i in 0..x.len() { if !is_same(x.get(i), y.get(i)) { return false } }
+            true
+        }
+        (.Number(_), .Number(_)) => a.as_f64() == b.as_f64()
+        _ => a == b
+    }
+}
+pub fn list(items: Vec<std.json.Value>) -> std.json.Value {
+    let out: buf<std.json.Value> = std.buf.new()
+    for v in items { out.push(v.clone()) }
+    .List(out)
+}

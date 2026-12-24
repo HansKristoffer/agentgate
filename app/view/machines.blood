@@ -1,0 +1,503 @@
+/// The paired machines: pairing and removing them, the logins they share, the relay between them, and one machine's
+/// health (`view.machine_health`).
+namespace view.machines
+
+/// A join command on show. `known` are the machines there were then, so the one that joins can be told apart.
+struct Shown { command: str, relay: bool, rotated: bool = false, known: Option<Vec<str>> = .None }
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Folders { worktrees_dir: str, clone_dir: str }
+pub struct State {
+    shown: Option<Shown> = .None
+    folders: Option<Folders> = .None
+    /// The machine whose health is shown in place of the list.
+    pub health: str = ""
+    pub samples: Map<str, data.Health> = Map.new()
+    /// The chart and the point of it under the pointer.
+    pub chart: str = ""
+    pub point: i64 = -1
+}
+pub enum Msg {
+    Pair(str)
+    Paired { relay: bool }
+    Unpaired
+    Rotated
+    Updated(str)
+    CleanedUp
+    Shared
+    Health(str)
+    Point { chart: str, at: i64 }
+    EditFolders
+}
+
+/// Starts a login's browser sign-in on the daemon's machine, which then shares it with every machine. Infisical takes a
+/// `profile` (else the next one that expired), or with `add` another account or organization as that new profile.
+pub fn sign_in(id: str, profile: str, add: bool) -> app.Act {
+    let fields: Vec<(str, std.json.Value)> = [work.s("id", id)]
+    work.maybe(mut fields, "profile", profile)
+    if add { fields.push(work.b("add", true)) }
+    app.Act { job: work.op("logins signin", fields), then: [.OpenPage], say: "Finish signing in to ${data.login_name(id)} in your browser. Every machine signs in with it once you're done." }
+}
+
+const HEALTH: str = "machines.health"
+pub fn reads(m: app.Model) -> Vec<feed.Read> {
+    let node = m.machines.health.clone()
+    if !node.is_empty() { return [feed.Read { key: "health:$node", job: work.op("health", [work.s("node", node)]), every: 5_000 }] }
+    [feed.Read { key: "folders", job: work.op("t3 dirs", []), every: 300_000, fresh: 60_000 }]
+}
+pub fn arrived(mut m: app.Model, key: str, text: str) -> bool {
+    if key == "folders" { m.machines.folders = .Some(std.json.decode<Folders>(text) ?? return false) }
+    if key.starts_with("health:") { m.machines.samples.insert(key[7..].clone(), std.json.decode<data.Health>(text) ?? return false) }
+    true
+}
+pub fn typed(mut m: app.Model, key: str) { if key == HEALTH { m.machines.health = m.val(HEALTH) } }
+pub fn status(mut m: app.Model) {
+    // The machine the command was for has joined: say so, and the dialog has done its job.
+    let d = m.status.clone() ?? return
+    if m.machines.shown is .Some(s) && s.known is .Some(known) {
+        for n in d.nodes {
+            if !known.contains(n.id) {
+                m.say("${n.id} joined")
+                m.machines.shown = .None
+                if m.shows("command") { m.close() }
+                return
+            }
+        }
+    }
+    if !m.machines.health.is_empty() && !d.nodes.any({ n => n.id == m.machines.health }) { m.machines.health = "" }
+}
+
+pub fn update(mut m: app.Model, move msg: Msg) {
+    match msg {
+        .Pair(method) => {
+            let relay = method == "relay"
+            let fields: Vec<(str, std.json.Value)> = [work.s("method", method)]
+            work.maybe(mut fields, "name", m.val("pair.name").trim())
+            let key = m.val("pair.key").trim().clone()
+            if relay { work.maybe(mut fields, "relayUrl", m.val("pair.url").trim()) }
+            let ops: Vec<work.Op> = []
+            if relay && !key.is_empty() { ops.push(work.input("relay key", [work.s("key", key)])) }
+            ops.push(work.input("pair", fields))
+            m.act(app.Act { job: .Chain { ops, carry: "" }, then: [.Machines(.Paired { relay })] })
+        }
+        .Paired { relay } => {
+            let reply = std.json.Value.parse(m.reply) ?? .Null
+            let known: Vec<str> = if m.status is .Some(d) { [n.id.clone() for n in d.nodes] } else { [] }
+            m.machines.shown = .Some(Shown { command: work.text_of(m.reply, "command"), relay, known: .Some(known) })
+            m.set("pair.name", "")
+            m.set("pair.key", "")
+            m.open("command")
+            if reply.get_view("notes") is .Some(.List(notes)) { for i in 0..notes.len() { m.say(notes.get(i).as_str() ?? "") } }
+        }
+        // Removing a relay machine changes the relay's secret, which every machine that stays has to hear.
+        .Unpaired => {
+            let r = std.json.Value.parse(m.reply) ?? .Null
+            if r.get_view("rotated") is .Some(x) && x.get_view("command") is .Some(c) { m.machines.shown = .Some(Shown { command: c.as_str() ?? "", relay: true, rotated: true }); m.open("command") }
+        }
+        .Rotated => { m.machines.shown = .Some(Shown { command: work.text_of(m.reply, "command"), relay: true, rotated: true }); m.open("command") }
+        .Updated(node) => {
+            let r = std.json.Value.parse(m.reply) ?? .Null
+            let version = work.text_of(m.reply, "version")
+            let restarts = r.get_view("restarting") is .Some(.Bool(true))
+            m.say(if version.is_empty() { "$node already runs the latest release" } else if restarts { "$node installed Agentgate $version and is restarting" } else { "$node installed Agentgate $version; restart Agentgate there to use it" })
+        }
+        .CleanedUp => {
+            let left = (try std.json.Value.parse(m.reply)) is .Ok(r) && r.get_view("cleanupPending") is .Some(.Bool(true))
+            m.say(if left { "Some old relay groups could not be deleted yet" } else { "Old groups deleted" })
+        }
+        .Shared => if (try std.json.Value.parse(m.reply)) is .Ok(r) && r.get_view("results") is .Some(.List(items)) {
+            for i in 0..items.len() {
+                let text = items.get(i).encode()
+                let why = work.text_of(text, "skipped")
+                let account = work.text_of(text, "account")
+                m.say(if why.is_empty() { "Shared${if account.is_empty() { "" } else { " $account" }}; every machine signs in with it" } else { "Not shared: $why" })
+            }
+        }
+        .Health(node) => { m.machines.health = node.clone(); m.set(HEALTH, node); m.machines.point = -1 }
+        .Point { chart, at } => { m.machines.chart = chart.clone(); m.machines.point = at }
+        .EditFolders => if m.machines.folders is .Some(f) {
+            let (w, c) = (f.worktrees_dir.clone(), f.clone_dir.clone())
+            m.set("folders.worktrees", w)
+            m.set("folders.clones", c)
+            m.open("folders")
+        }
+    }
+}
+
+// The page
+
+fn dialog_msg(name: str) -> app.Msg { .Dialog(.View(name.clone())) }
+pub fn actions(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
+    if !m.machines.health.is_empty() { part.machine_select(m, mut v, HEALTH, [n.id.clone() for n in d.nodes], d.node); return }
+    part.button(m, mut v, "join", "Join another machine", part.Button {}, .All([.Fill([("join.command", "")]), dialog_msg("join")]))
+    part.button(m, mut v, "pair", "Pair a machine", part.Button { kind: .Primary, icon: .Some(.Plus) }, dialog_msg("pair"))
+}
+
+pub fn page(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
+    if !m.machines.health.is_empty() { view.machine_health.page(m, m.machines.health, mut v); return }
+    let old = fixes.outdated(d.nodes)
+    v.col("machines", ui.Box { gap: 8.0 }) { mut v =>
+        part.card(m, mut v, "list") { mut v => for n in d.nodes { machine(m, d, n, old.contains(n.id), mut v) } }
+        part.foot(m, mut v, "foot", "Each machine serves its own agents and keeps working offline. Always-on machines refresh tokens while your laptop is away.")
+    }
+    logins(m, d, mut v)
+    view.shell_variables.group(m, d, mut v)
+    if d.relay is .Some(r) { relay(m, r, mut v) }
+    if m.machines.folders is .Some(f) {
+        part.panel_with(m, mut v, "folders", "Handoff folders", "Where threads handed to ${d.node} place worktrees and cloned repositories", { mut v => part.button(m, mut v, "change", "Change", part.Button {}, .Machines(.EditFolders)) }) { mut v =>
+            part.item(m, mut v, "worktrees") { mut v => part.label(m, mut v, "Worktrees", f.worktrees_dir) }
+            part.item(m, mut v, "clones") { mut v => part.label(m, mut v, "Clones", f.clone_dir) }
+        }
+    }
+}
+
+fn routing_text(r: data.Routing) -> str {
+    if r.claude && r.codex { "Claude Code and Codex use Agentgate" } else if r.claude { "Only Claude Code uses Agentgate" } else if r.codex { "Only Codex uses Agentgate" } else { "Claude Code and Codex use their own logins" }
+}
+fn machine(m: app.Model, d: data.Status, n: data.Node, old: bool, mut v: ui.View<app.Msg>) {
+    let own = n.id == d.node
+    let by_relay = n.via.contains("relay")
+    let by_tailnet = n.via.contains("tailnet")
+    let state = if n.update is .Some(u) { u.state.clone() } else { "" }
+    let version = if n.update is .Some(u) { u.version.clone() ?? "" } else { "" }
+    let seen = if n.sync_error is .Some(e) { e.clone() } else if own { "" } else { "Last seen ${m.zone.short(n.last_seen)}" }
+    let second = words.dotted([seen, if n.routing is .Some(r) { routing_text(r) } else { "" }])
+    part.item(m, mut v, n.id) { mut v =>
+        part.machine_tile(m, mut v, .Monitor)
+        part.grow(mut v, "about") { mut v =>
+            part.line(mut v, "name") { mut v =>
+                part.dot(m, mut v, "dot", if n.online { .Good } else { .Bad }, if n.online { "Online" } else { "Offline" })
+                part.word(mut v, "id", n.id, part.style(m.look.ink, 13.0, ui.FACE_MEDIUM))
+                if own { part.badge(m, mut v, "own", "This machine") }
+                if n.always_on { part.badge(m, mut v, "always", "Always on", .Good) }
+                if m.is_pending("always-on:${n.id}") { part.working(m, mut v, "saving", "Saving") }
+            }
+            part.small(m, mut v, "path", words.dotted([
+                if by_tailnet && by_relay { "Tailscale and relay" } else if by_tailnet { "Tailscale" } else if by_relay { "Relay" } else { "" }
+                n.url.clone() ?? (if by_relay { "" } else { "Tailscale address not available" }), if n.version is .Some(x) { "v$x" } else { "" }
+            ]))
+            if n.sync_error is .Some(_) { part.wrong(m, mut v, "second", second) } else { part.small(m, mut v, "second", second) }
+            if state == "failed" { part.wrong(m, mut v, "failed", "Update failed: ${if n.update is .Some(u) { u.error.clone() ?? "" } else { "" }}") }
+        }
+        if state == "installing" || state == "restarting" || m.is_pending("update:${n.id}") { part.working(m, mut v, "update", if state == "restarting" { "Restarting on $version" } else { "Installing update" }) }
+        else if state == "installed" { part.word(mut v, "update", "Restart Agentgate on ${n.id} to use $version", part.style(m.look.muted, 12.0)) }
+        else if old { part.button(m, mut v, "update", if state == "failed" { "Retry update" } else { "Update" }, part.Button {}, .Act(app.Act { job: work.op("nodes update", [work.s("node", n.id)]), key: "update:${n.id}", then: [.Machines(.Updated(n.id.clone()))] })) }
+        part.menu(m, mut v, "More for ${n.id}") { => machine_menu(m, d, n, by_relay) }
+    }
+}
+fn machine_menu(m: app.Model, d: data.Status, n: data.Node, by_relay: bool) -> Vec<app.Item> {
+    let id = n.id.clone()
+    let here = n.online || id == d.node
+    let routed = n.routing is .Some(r) && r.claude && r.codex
+    let items: Vec<app.Item> = []
+    if here { items.push(app.Item { label: "Show health", send: [.Machines(.Health(id.clone()))] }) }
+    let always = app.Act {
+        job: work.op("nodes always-on", [work.s("node", id), work.b("on", !n.always_on)]), key: "always-on:$id"
+        say: if n.always_on { "$id is no longer always on" } else { "$id is always on: it takes care of token refreshes while your other machines are away" }
+    }
+    items.push(app.Item { label: if n.always_on { "No longer always on" } else { "Mark as always on" }, send: [.Act(always)] })
+    if here {
+        let act = app.Act { job: work.op("nodes route", [work.s("node", id), work.b("on", !routed)]), say: if routed { "Claude Code and Codex on $id use their own logins again" } else { "Claude Code and Codex on $id now use Agentgate" } }
+        items.push(app.Item { label: if routed { "Stop routing Claude Code and Codex" } else { "Route Claude Code and Codex" }, send: [.Ask(app.Question {
+            text: if routed { "Stop routing $id's Claude Code and Codex? They go back to the logins they had before, and stop if they had none." } else { "Route $id's own Claude Code and Codex through Agentgate? This changes ~/.claude and ~/.codex on $id; you can undo it here." }
+            ok: if routed { "Stop routing" } else { "Route" }, then: [.Act(act)]
+        })] })
+    }
+    // Removing a machine can hand out a new relay secret and endpoint URLs, so only the daemon's own machine does it.
+    if id != d.node && m.is_local() {
+        let act = app.Act { job: work.op("unpair", [work.s("node", id)]), say: if by_relay { "" } else { "Machine unpaired" }, then: [.Machines(.Unpaired)] }
+        let endpoints = if d.projects.any({ p => p.remote is .Some(_) }) { " Virtual projects get new URLs and secrets, because $id knows the current ones; update them in Grok." } else { "" }
+        items.push(app.Item { label: if by_relay { "Remove" } else { "Unpair" }, danger: true, send: [.Ask(app.Question {
+            text: "${if by_relay { "Remove $id? The relay secret changes: every other relay machine must join again with the new command. Also remove $id's Tailscale pairing on every machine you keep, because a new relay secret cannot revoke those links." } else { "Unpair $id? It will stop syncing with this node." }}$endpoints"
+            ok: if by_relay { "Remove and rotate" } else { "Unpair" }, danger: true, then: [.Act(act)]
+        })] })
+    }
+    items
+}
+
+// The logins one machine shares, which every other machine signs in with
+
+fn logins(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
+    v.col("logins", ui.Box { gap: 8.0 }) { mut v =>
+        part.panel(m, mut v, "panel", "Shared logins", "Share CLI logins across every machine, including servers that join later") { mut v =>
+            for k in data.LOGIN_KINDS {
+                if !k.shared { continue }
+                let l = d.logins.find_index({ x => x.id == k.id }) ?? d.logins.len()
+                let login: Option<data.SharedLogin> = if l < d.logins.len() { .Some(d.logins[l].clone()) } else { .None }
+                shared_login(m, d, k, login, mut v)
+                if k.id == "infisical" { profiles(m, login, mut v) }
+            }
+            identity(m, d, mut v)
+        }
+        if !m.is_local() { part.foot(m, mut v, "foot", "Sharing and signing in use this machine's own logins, so they are only available on the daemon's own machine. To sign in to Infisical on a server without a browser, run agentgate logins signin infisical there in a terminal.") }
+    }
+}
+/// Why the login does not work on `node`; empty when it does.
+fn problem_at(l: data.SharedLogin, node: str) -> str {
+    for p in l.problems { if p.node == node { return p.problem.clone() } }
+    ""
+}
+fn shared_login(m: app.Model, d: data.Status, k: data.LoginKind, login: Option<data.SharedLogin>, mut v: ui.View<app.Msg>) {
+    let off = !m.is_local()
+    let share = app.Msg.Act(app.Act { job: work.op("logins share", [work.s("id", k.id)]), then: [.Machines(.Shared)] })
+    part.item(m, mut v, k.id) { mut v =>
+        part.machine_tile(m, mut v, .KeyRound)
+        if login is .Some(l) { login_state(m, d, k, l, share, mut v) } else {
+            part.label(m, mut v, k.name, "Not shared")
+            part.button(m, mut v, "share", "Share", part.Button { off }, share.clone())
+        }
+    }
+}
+fn login_state(m: app.Model, d: data.Status, k: data.LoginKind, l: data.SharedLogin, share: app.Msg, mut v: ui.View<app.Msg>) {
+    let off = !m.is_local()
+    let from_here = l.from == d.node
+    let broken = problem_at(l, d.node)
+    let trouble = l.error is .Some(_) || !l.problems.is_empty()
+    // A shared login usually breaks the same way everywhere (an Infisical session expires on every machine at once), so a
+    // machine with this machine's problem is named, not repeated.
+    let same = [p.node.clone() for p in l.problems if p.node != d.node && !broken.is_empty() && p.problem == broken]
+    // Infisical's profile rows carry its problems here, one each.
+    let expired: u64 = if l.profiles is .Some(ps) { ps.count({ p => p.problem is .Some(_) }) } else { 0 }
+    let why = l.error.clone() ?? (if l.profiles is .Some(_) { "" } else { broken.clone() })
+    let signs_in = k.signs_in && l.profiles is .None
+    let sign = app.Msg.Act(sign_in(k.id, "", false))
+    let state = if from_here { if trouble { "Needs attention" } else { "Shared from this machine" } } else if !l.signed_in { "Not signed in here" } else if !broken.is_empty() { "Not working here" } else if trouble { "Needs attention" } else { "Signed in here" }
+    part.grow(mut v, "about") { mut v =>
+        part.line(mut v, "name") { mut v =>
+            part.word(mut v, "text", k.name, part.style(m.look.ink, 13.0, ui.FACE_MEDIUM))
+            part.badge(m, mut v, "state", state, if (from_here || l.signed_in) && !trouble { .Good } else { .Plain })
+        }
+        part.small(m, mut v, "whose", "${if l.account.is_empty() { "Signed in" } else { l.account.clone() }} · shared from ${l.from}${if l.holder is .Some(h) { " · refreshed by $h" } else { "" }}")
+        part.wrong(m, mut v, "why", why)
+        if l.error is .None && expired > 0 { part.wrong(m, mut v, "expired", "${if expired == 1 { "1 profile needs" } else { "$expired profiles need" }} a new sign-in") }
+        if !same.is_empty() { part.small(m, mut v, "same", "${if !why.is_empty() || expired > 0 { "Same on" } else { "Also not working on" }} ${words.joined(same)}") }
+        for p in l.problems { if p.node != d.node && !same.contains(p.node) { part.wrong(m, mut v, "at:${p.node}", "${p.node}: ${p.problem}") } }
+        if !l.waiting.is_empty() { part.small(m, mut v, "waiting", "${words.joined(l.waiting)} ${if l.waiting.len() == 1 { "has" } else { "have" }} not picked up this login yet") }
+    }
+    if signs_in && !l.problems.is_empty() { part.button(m, mut v, "sign-in", "Sign in again", part.Button { off }, sign.clone()) }
+    if from_here { part.button(m, mut v, "share", "Share again", part.Button { off }, share.clone()) }
+    part.menu(m, mut v, "More for ${k.name}") { =>
+        let items: Vec<app.Item> = []
+        // A session can end before anyone sees a problem, such as gcloud's daily one in some organizations.
+        if signs_in && l.problems.is_empty() && !off { items.push(app.Item { label: "Sign in again", send: [sign.clone()] }) }
+        items.push(app.Item { label: "Stop sharing", danger: true, send: [.Ask(app.Question {
+            text: "Stop sharing the ${k.name} login? Machines already signed in stay signed in.", ok: "Stop sharing", danger: true
+            then: [.Act(app.Act { job: work.op("logins forget", [work.s("id", k.id)]), say: "${k.name} login no longer shared" })]
+        })] })
+        items
+    }
+}
+
+/// One row per shared Infisical CLI profile with its own sign-in, as each session expires on its own, and a way to sign in
+/// to another account or organization as a new profile.
+fn profiles(m: app.Model, login: Option<data.SharedLogin>, mut v: ui.View<app.Msg>) {
+    let off = !m.is_local()
+    let all: Vec<data.LoginProfile> = if login is .Some(l) { l.profiles.clone() ?? [] } else { [] }
+    for p in all {
+        part.item(m, mut v, "profile:${p.name}") { mut v =>
+            indent(mut v)
+            // The repositories bound to a profile are chosen per repository under Projects.
+            let repos: Vec<str> = []
+            if login is .Some(l) { l.repos.for_each { repo, name => if name == p.name { repos.push(repo.clone()) } } }
+            part.grow(mut v, "about") { mut v =>
+                part.line(mut v, "name") { mut v =>
+                    part.word(mut v, "text", p.name, part.style(m.look.ink, 13.0, ui.FACE_MEDIUM))
+                    if p.problem is .None { part.badge(m, mut v, "state", "Signed in", .Good) }
+                }
+                // A profile named after its account would repeat the email.
+                let email = p.email.clone() ?? ""
+                let whose = words.dotted([if email == p.name { "" } else { email }, p.organization.clone() ?? ""])
+                part.small(m, mut v, "whose", if whose.is_empty() { "Infisical profile" } else { whose })
+                if !repos.is_empty() { part.small(m, mut v, "repos", "Used by ${words.joined(repos)}") }
+                part.wrong(m, mut v, "why", p.problem.clone() ?? "")
+            }
+            if p.problem is .Some(_) { part.button(m, mut v, "sign-in", "Sign in", part.Button { kind: .Primary, off }, .Act(sign_in("infisical", p.name, false))) }
+            if !off && (p.problem is .None || all.len() > 1) {
+                part.menu(m, mut v, "More for ${p.name}") { =>
+                    let items: Vec<app.Item> = []
+                    if p.problem is .None { items.push(app.Item { label: "Sign in again", send: [.Act(sign_in("infisical", p.name, false))] }) }
+                    if all.len() > 1 {
+                        items.push(app.Item { label: "Remove profile", danger: true, send: [.Ask(app.Question {
+                            text: "Remove the Infisical profile ${p.name} from every machine? Its session is signed out, and you can add it again with Add sign-in.", ok: "Remove", danger: true
+                            then: [.Act(app.Act { job: work.op("logins remove", [work.s("profile", p.name)]), say: "Removed ${p.name} from every machine" })]
+                        })] })
+                    }
+                    items
+                }
+            }
+        }
+    }
+    part.item(m, mut v, "add-profile") { mut v =>
+        indent(mut v)
+        part.small(m, mut v, "about", "Sign in to another Infisical account or organization; every machine gets it as a new profile")
+        part.button(m, mut v, "add", "Add sign-in", part.Button { icon: .Some(.Plus), off }, .All([.Fill([("infisical.profile", "")]), dialog_msg("infisical")]))
+    }
+}
+/// Lines a profile's row up with the login's name, past its icon.
+fn indent(mut v: ui.View<app.Msg>) { v.spacer("indent", .Fixed(30.0), .Fixed(1.0)) }
+
+/// An Infisical machine identity on every machine, for tools that run unattended. Unlike a user login it does not expire.
+fn identity(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
+    let at = d.logins.find_index({ l => l.id == "infisical-identity" }) ?? d.logins.len()
+    let found: Option<data.SharedLogin> = if at < d.logins.len() { .Some(d.logins[at].clone()) } else { .None }
+    part.item(m, mut v, "identity") { mut v =>
+        part.machine_tile(m, mut v, .KeyRound)
+        part.grow(mut v, "about") { mut v =>
+            part.line(mut v, "name") { mut v =>
+                part.word(mut v, "text", "Infisical machine identity", part.style(m.look.ink, 13.0, ui.FACE_MEDIUM))
+                if found is .Some(l) { part.badge(m, mut v, "state", if l.signed_in { "On this machine" } else { "Not on this machine yet" }, if l.signed_in { .Good } else { .Plain }) }
+            }
+            part.small(m, mut v, "whose", if found is .Some(l) { "${l.account} · set from ${l.from}" } else { "Non-expiring Universal Auth credentials for unattended tools like hanzio" })
+            if found is .Some(l) { part.wrong(m, mut v, "why", l.error.clone() ?? "") }
+        }
+        part.button(m, mut v, "set", if found is .Some(_) { "Replace" } else { "Set" }, part.Button { off: !m.is_local() }, .All([.Fill([("identity.id", ""), ("identity.secret", ""), ("identity.url", "")]), dialog_msg("identity")]))
+        if found is .Some(_) {
+            part.menu(m, mut v, "More for the Infisical machine identity") { =>
+                [app.Item { label: "Remove from every machine", danger: true, send: [.Ask(app.Question {
+                    text: "Remove the Infisical machine identity from every machine?", ok: "Remove", danger: true
+                    then: [.Act(app.Act { job: work.op("logins forget", [work.s("id", "infisical-identity")]), say: "Infisical machine identity removed" })]
+                })] }]
+            }
+        }
+    }
+}
+
+// The relay
+
+fn relay(m: app.Model, r: data.Relay, mut v: ui.View<app.Msg>) {
+    let where = if r.hosted { "Agentgate relay" } else if r.url.is_empty() { "No active group" } else { r.url.clone() }
+    let states: Vec<str> = []
+    if r.reconciling { states.push("Reconciling") }
+    if r.rotating { states.push("Rotation pending") }
+    if r.cleanup_pending { states.push("Old group cleanup pending") }
+    part.panel_with(m, mut v, "relay", "Relay", "$where · end-to-end encrypted", { mut v =>
+        if !r.url.is_empty() { part.button(m, mut v, "reconcile", "Reconcile now", part.Button { pending: "Relay reconciled" }, .Act(app.Act { job: work.op("relay reconcile", []), key: "Relay reconciled", say: "Relay reconciled" })) }
+    }) { mut v =>
+        part.item(m, mut v, "state") { mut v =>
+            part.grow(mut v, "about") { mut v =>
+                part.line(mut v, "states") { mut v =>
+                    if states.is_empty() { part.badge(m, mut v, "ok", "In sync", .Good) }
+                    for s in states { part.badge(m, mut v, s, s) }
+                }
+                if r.push_error is .Some(e) { part.wrong(m, mut v, "push", "Upload: $e") }
+                if r.pull_error is .Some(e) { part.wrong(m, mut v, "pull", "Download: $e") }
+                if (r.rotated_at ?? 0) > 0 { part.small(m, mut v, "rotated", "The relay secret was rotated after an interruption. Every other relay machine must join again; add a machine over the relay to see the command.") }
+                if (r.skipped ?? 0) > 0 { part.small(m, mut v, "skipped", "${r.skipped ?? 0} entries could not be decrypted or validated. Update all nodes and reconcile to retry them.") }
+            }
+            part.menu(m, mut v, "More for the relay") { => relay_menu(m, r) }
+        }
+    }
+}
+fn relay_menu(m: app.Model, r: data.Relay) -> Vec<app.Item> {
+    let items: Vec<app.Item> = []
+    if r.cleanup_pending {
+        items.push(app.Item { label: "Retry old group cleanup", send: [.Act(app.Act { job: work.op("relay cleanup", []), then: [.Machines(.CleanedUp)] })] })
+        items.push(app.Item { label: "Stop retrying old group cleanup", send: [.Act(app.Act { job: work.op("relay cleanup", [work.b("abandon", true)]), say: "Cleanup stopped" })] })
+    }
+    // The new secret, the service key and leaving are for the daemon's own machine.
+    if !m.is_local() { return items }
+    items.push(app.Item { label: "Service key", send: [.Fill([("relay.key", "")]), dialog_msg("relay-key")] })
+    if r.url.is_empty() { return items }
+    items.push(app.Item { label: "Rotate relay secret", send: [.Ask(app.Question {
+        text: "Move to a new relay secret? Every other relay machine must join again with the new command.", ok: "Rotate", danger: true
+        then: [.Act(app.Act { job: work.op("relay rotate", []), then: [.Machines(.Rotated)] })]
+    })] })
+    items.push(app.Item { label: "Leave relay", danger: true, send: [leave(false)] })
+    items.push(app.Item { label: "Leave and delete the group", danger: true, send: [leave(true)] })
+    items
+}
+fn leave(wipe: bool) -> app.Msg {
+    .Ask(app.Question {
+        text: if wipe { "Stop using the relay on this machine and delete the group from the relay? Other machines in the group stop syncing through it." } else { "Stop using the relay on this machine? Other machines keep their copies and can keep using the group." }
+        ok: if wipe { "Leave and delete" } else { "Leave relay" }, danger: true
+        then: [.Act(app.Act { job: work.op("relay leave", if wipe { [work.b("wipe", true)] } else { [] }), say: "Left the relay" })]
+    })
+}
+
+// Dialogs
+
+const WIDTH: f32 = 460.0
+const INNER: f32 = 418.0
+/// Runs an operation with the dialog's fields and closes the dialog once it worked.
+fn save(op: str, move fields: Vec<(str, std.json.Value)>, say: str) -> Vec<app.Msg> { [.Act(app.Act { job: work.op(op, move fields), say: say.clone(), then: [.CloseDialog] })] }
+
+pub fn dialog(m: app.Model, d: data.Status, name: str, mut v: ui.View<app.Msg>) {
+    match name {
+        "shell-variables" => view.shell_variables.dialog(m, mut v)
+        "pair" => pair(m, mut v)
+        "command" => if m.machines.shown is .Some(s) { command(m, s, mut v) }
+        "join" => shell.modal(m, mut v, "Join another machine", WIDTH) { mut v =>
+            part.area(m, mut v, "join.command", "Pairing command", "", "The command from Pair a machine on the other machine", 4, INNER)
+            shell.submit(m, mut v, "Join machine", ["join.command"], save("join", [work.s("command", m.val("join.command").trim())], "Machine paired"))
+        }
+        "relay-key" => shell.modal(m, mut v, "Relay service key", WIDTH) { mut v =>
+            part.para(m, mut v, "about", "Only for your own relay, when it asks for one. The Agentgate relay needs none.")
+            part.secret(m, mut v, "relay.key", "Service key", "", "", INNER)
+            v.row("clear", ui.Box { justify: .End }) { mut v => part.button(m, mut v, "button", "Clear", part.Button {}, .All(save("relay key", [work.v("key", .Null)], "Relay service key cleared"))) }
+            shell.submit(m, mut v, "Save", ["relay.key"], save("relay key", [work.s("key", m.val("relay.key").trim())], "Relay service key saved"))
+        }
+        "folders" => shell.modal(m, mut v, "Handoff folders on ${d.node}", WIDTH) { mut v =>
+            part.field(m, mut v, "folders.worktrees", "Worktrees", "", "")
+            part.field(m, mut v, "folders.clones", "Clones", "", "")
+            let fields: Vec<(str, std.json.Value)> = [work.s("worktrees", m.val("folders.worktrees").trim()), work.s("clones", m.val("folders.clones").trim())]
+            let act = app.Act { job: work.op("t3 dirs", fields), say: "Handoff folders saved", then: [.CloseDialog, .Reload("folders")] }
+            shell.submit(m, mut v, "Save", ["folders.worktrees", "folders.clones"], [.Act(act)])
+        }
+        "infisical" => shell.modal(m, mut v, "Add an Infisical sign-in", WIDTH) { mut v =>
+            part.para(m, mut v, "about", "Pick the account and organization in your browser. Bind a repository to the profile with infisical profile bind in its checkout, and every machine's checkouts of it use the profile.")
+            part.field(m, mut v, "infisical.profile", "Profile name", "Letters, digits and @ . _ + -, starting with a letter or digit", "work")
+            shell.submit(m, mut v, "Sign in", ["infisical.profile"], [.CloseDialog, .Act(sign_in("infisical", m.val("infisical.profile").trim(), true))])
+        }
+        "identity" => shell.modal(m, mut v, "Infisical machine identity", WIDTH) { mut v =>
+            part.para(m, mut v, "about", "Create a machine identity with Universal Auth in Infisical (Organization → Access Control → Identities) and give it access to your projects. agentgate checks it with Infisical, then writes it to ~/.infisical/universal-auth.json on every machine.")
+            part.field(m, mut v, "identity.id", "Client ID", "", "")
+            part.secret(m, mut v, "identity.secret", "Client secret", "", "", INNER)
+            part.field(m, mut v, "identity.url", "Infisical URL", "Leave empty for the instance the Infisical CLI here uses", "https://eu.infisical.com")
+            let fields: Vec<(str, std.json.Value)> = [work.s("clientId", m.val("identity.id").trim()), work.s("clientSecret", m.val("identity.secret").trim())]
+            work.maybe(mut fields, "siteUrl", m.val("identity.url").trim())
+            shell.submit(m, mut v, "Save", ["identity.id", "identity.secret"], save("logins identity", fields, "Infisical machine identity set on every machine"))
+        }
+        _ => ()
+    }
+}
+fn pair(m: app.Model, mut v: ui.View<app.Msg>) {
+    let off = !m.is_local() || m.is_busy()
+    shell.modal(m, mut v, "Pair another machine", WIDTH) { mut v =>
+        part.field(m, mut v, "pair.name", "Name of the other machine", "Leave empty to use its hostname.", "mac-mini")
+        part.para(m, mut v, "about", "Choose how the other machine connects.")
+        if !m.is_local() { part.small(m, mut v, "remote", "A pairing code or relay invite lets whoever has it read every login, so it is only shown on the daemon's own machine. Pair from there, or run agentgate pair there.") }
+        part.card(m, mut v, "ways") { mut v =>
+            for (way, which, title, about, words) in [("tailnet", look.Icon.Network, "Same network (Tailscale)", "Direct peer sync on your tailnet. Expires in 10 minutes.", "Use Tailscale"), ("relay", look.Icon.Globe, "Agentgate relay", "Works on any network. End-to-end encrypted.", "Use the relay")] {
+                part.item(m, mut v, way) { mut v =>
+                    part.machine_tile(m, mut v, which)
+                    part.label(m, mut v, title, about)
+                    part.button(m, mut v, "use", words, part.Button { kind: .Primary, off }, .Machines(.Pair(way.clone())))
+                }
+            }
+        }
+        if m.is_local() {
+            part.more(m, mut v, "pair.more", "Self-hosted relay", "Optional · leave empty for the hosted Agentgate relay") { mut v =>
+                part.field(m, mut v, "pair.url", "Relay URL", "", "https://agentgate-relay.example.workers.dev")
+                part.secret(m, mut v, "pair.key", "Relay service key", "Only when your own relay asks for one.", "", INNER - 28.0)
+            }
+        }
+    }
+}
+fn command(m: app.Model, s: Shown, mut v: ui.View<app.Msg>) {
+    let about = if s.rotated { "Run this on every relay machine you keep. The old secret no longer reaches this machine." }
+        else if s.relay { "Run this on the other machine. It installs Agentgate, joins this machine, starts the service and routes that machine's Claude Code and Codex through Agentgate." }
+        else { "Start Tailscale on the other machine, then run this there. It installs Agentgate, joins this machine, starts the service and routes that machine's Claude Code and Codex through Agentgate. The code expires in 10 minutes." }
+    shell.modal(m, mut v, if s.rotated { "New relay secret" } else { "Pair another machine" }, 520.0) { mut v =>
+        part.para(m, mut v, "about", about)
+        part.output(m, mut v, "command", s.command)
+        v.row("copy", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            if s.known is .Some(_) {
+                part.spinner(mut v, "spin", 14.0, m.look.muted)
+                part.small(m, mut v, "waiting", "Waiting for the other machine to join")
+            }
+            v.space()
+            part.copy(m, mut v, "button", "Copy command", s.command, "Pairing command copied")
+        }
+        part.small(m, mut v, "note", if s.relay { "This invite does not expire. Anyone who has it can read every account and MCP login: share it privately. If it leaks, remove and re-add machines to change the secret." } else { "Pair only machines you control. Working account and MCP credentials are copied to each paired node." })
+    }
+}

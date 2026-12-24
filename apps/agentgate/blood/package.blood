@@ -1,7 +1,0 @@
-Package {
-    name: "shim"
-    version: "0.1.0"
-    entry: "shim.main"
-    toolchain: "0.0.21"
-    ffi: Ffi {}
-}

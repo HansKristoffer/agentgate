@@ -1,0 +1,109 @@
+/// The shell variables every machine's shells and agent sessions get, as a group of the Machines page, and whether the
+/// daemon's own machine reads them. Values are shown and edited only there.
+namespace view.shell_variables
+
+pub struct State {
+    /// The values when the dialog opened: a save sends only what differs from them.
+    opened: Vec<(str, str)> = []
+    wrong: str = ""
+}
+pub enum Msg { Loaded, Save, SetUp { undo: bool } }
+
+pub const DIALOG: str = "shell-variables"
+
+pub fn update(mut m: app.Model, move msg: Msg) {
+    match msg {
+        .Loaded => {
+            let r = std.json.Value.parse(m.reply) ?? .Null
+            // It has the values.
+            m.reply = ""
+            if !(m.page is .Machines) { return }
+            let found: Vec<(str, str)> = []
+            if r.get_view("vars") is .Some(.Object { keys, values }) { for i in 0..keys.len() { found.push((keys.get(i).clone(), values.get(i).as_str() ?? "")) } }
+            env_rows.open(mut m, [env_file.Row { key: x.0.clone(), value: x.1.clone() } for x in found], true)
+            m.shell_vars = State { opened: found }
+            m.open(DIALOG)
+        }
+        .Save => {
+            let rows = env_rows.now(m)
+            m.shell_vars.wrong = env_file.problem(rows, true)
+            if !m.shell_vars.wrong.is_empty() { return }
+            let next = env_file.changes(m.shell_vars.opened, rows)
+            if next.is_empty() { app.update(mut m, .CloseDialog); return }
+            m.act(app.Act { job: work.op("env set", [work.v("vars", work.object(next))]), say: "Saved for every machine", then: [.CloseDialog] })
+        }
+        .SetUp { undo } => {
+            let r = std.json.Value.parse(m.reply) ?? .Null
+            let notes: Vec<str> = []
+            if r.get_view("notes") is .Some(.List(list)) { for i in 0..list.len() { notes.push(list.get(i).as_str() ?? "") } }
+            let none = !(r.get_view("changes") is .Some(.List(list)) && list.len() > 0)
+            m.say(if none { "Nothing changed" } else if undo { "This machine's shells no longer read them" } else { "This machine's shells read them now" }, std.text.join(notes, " "))
+        }
+    }
+}
+/// The dialog closed, or the app leaves the page or the daemon.
+pub fn done(mut m: app.Model) { env_rows.forget(mut m); m.shell_vars = State {} }
+
+fn read() -> app.Act { app.Act { job: work.op("env get", []), then: [.ShellVars(.Loaded)] } }
+fn set_up(undo: bool) -> app.Msg { .Act(app.Act { job: work.op("env setup", if undo { [work.b("undo", true)] } else { [] }), then: [.ShellVars(.SetUp { undo })] }) }
+
+pub fn group(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
+    let .Some(shell) = d.shell_vars else { return }
+    let local = m.is_local()
+    v.col("shell-variables", ui.Box { gap: 8.0 }) { mut v =>
+        part.panel_with(m, mut v, "panel", "Shell variables", "Environment variables every machine's terminals, setup scripts and agent sessions get, like a registry token", { mut v =>
+            if local { part.button(m, mut v, "edit", if shell.vars.is_empty() { "Add variables" } else { "Edit" }, part.Button {}, .Act(read())) }
+        }) { mut v =>
+            for x in shell.vars {
+                part.item(m, mut v, x.name) { mut v =>
+                    part.machine_tile(m, mut v, .Terminal)
+                    part.grow(mut v, "about") { mut v =>
+                        part.code(m, mut v, "name", x.name)
+                        part.small(m, mut v, "from", "Set on ${x.from} · ${words.ago(x.updated_at, m.now)}")
+                    }
+                    part.menu(m, mut v, "More for ${x.name}") { =>
+                        [app.Item { label: "Remove from every machine", danger: true, send: [.Ask(app.Question {
+                            text: "Remove ${x.name} from every machine?", ok: "Remove", danger: true
+                            then: [.Act(app.Act { job: work.op("env rm", [work.v("names", assign.ids([x.name.clone()]))]), say: "${x.name} removed" })]
+                        })] }]
+                    }
+                }
+            }
+            here(m, shell.setup, local, mut v)
+        }
+        if !local { part.foot(m, mut v, "foot", "Values can only be seen and edited on that machine: in the app there, or with agentgate env set in a terminal.") }
+    }
+}
+fn base_name(path: str) -> str { let parts = path.split("/"); parts[parts.len() - 1].clone() }
+/// Whether the shells of the daemon's machine load them.
+fn here(m: app.Model, s: data.ShellSetup, local: bool, mut v: ui.View<app.Msg>) {
+    let bash = s.bash_env.clone() ?? ""
+    let ready = s.hooks.all({ h => h.on }) && bash != "off"
+    let any = s.hooks.any({ h => h.on }) || bash == "on"
+    part.item(m, mut v, "here") { mut v =>
+        part.grow(mut v, "about") { mut v =>
+            part.line(mut v, "name") { mut v =>
+                part.word(mut v, "text", "This machine", part.style(m.look.ink, 13.0, ui.FACE_MEDIUM))
+                part.badge(m, mut v, "state", if ready { "Shells read them" } else if s.off { "Off" } else { "Not set up" }, if bash == "taken" { .Warn } else if ready { .Good } else { .Plain })
+            }
+            part.small(m, mut v, "how", if ready { "Loaded from ${s.file} by ${words.joined([base_name(h.path) for h in s.hooks])}${if bash == "on" { " and BASH_ENV" } else { "" }}" }
+                else if s.off { "You stopped loading them on this machine, so its shells don't get them." }
+                else { "Each machine adds a line that loads them to its shell startup files by itself once there is a variable." })
+            if bash == "taken" { part.wrong(m, mut v, "taken", "BASH_ENV is set to something else here, so commands agents run with bash -c miss them.") }
+            for name in s.restart { part.wrong(m, mut v, "restart:$name", "$name started before the variables were set up, so its agent sessions miss them. Restart it: systemctl --user restart $name") }
+        }
+        if local && !ready { part.button(m, mut v, "set-up", if s.off { "Turn on" } else { "Set up" }, part.Button {}, set_up(false)) }
+        if local && any { part.menu(m, mut v, "More for this machine") { => [app.Item { label: "Stop loading them here", send: [set_up(true)] }] } }
+    }
+}
+
+const WIDTH: f32 = 620.0
+pub fn dialog(m: app.Model, mut v: ui.View<app.Msg>) {
+    shell.modal(m, mut v, "Shell variables", WIDTH) { mut v =>
+        part.para(m, mut v, "about", "Saved for every machine. Values are used exactly as typed. New terminals, setup scripts and agent commands get them; shells that are already open don't.")
+        v.row("tools", ui.Box { justify: .End }) { mut v => env_rows.eye(m, mut v) }
+        env_rows.draw(m, mut v, WIDTH - 40.0)
+        part.wrong(m, mut v, "wrong", m.shell_vars.wrong)
+        shell.submit(m, mut v, "Save", [], [.ShellVars(.Save)])
+    }
+}

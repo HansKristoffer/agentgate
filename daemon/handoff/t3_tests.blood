@@ -1,0 +1,158 @@
+namespace t3
+
+fn why(r: Result<(), kit.Error>) -> str { if r is .Err(e) { e.logged() } else { "" } }
+
+test "a pairing link gives its server and token, and only this machine's T3 Code is used" {
+    assert parse_pairing("http://127.0.0.1:3773/pair#token=ab%2Bc")? == Pairing { url: "http://127.0.0.1:3773", token: "ab+c" }
+    assert parse_pairing("http://127.0.0.1:3773/pair?token=x")?.token == "x"
+    assert (try parse_pairing("nonsense")) is .Err(.User(m)) && m.starts_with("expected a T3 Code pairing link")
+    assert (try parse_pairing("http://127.0.0.1:3773/pair")) == .Err(kit.user("the pairing link has no token"))
+    // A LAN address, which T3 shows with network access on, goes to loopback instead.
+    assert loopback("http://192.168.1.2:3773/pair")? == "http://127.0.0.1:3773" && loopback("http://localhost:3773")? == "http://localhost:3773"
+    assert (try loopback("https://t3.example.com/pair")) is .Err(.User(m)) && m.contains("on this machine")
+}
+test "a thread's link is encoded as T3 encodes it" {
+    assert hosted_thread_link("env", "import:claude.agent(1)") == "https://app.t3.codes/threads/env/import%3Aclaude%2Eagent%281%29"
+}
+test "a refused call says why, and a missing permission how to fix it" {
+    assert failure("a", "[{\"_tag\":\"Fail\",\"error\":{\"_tag\":\"X\",\"message\":\"thread not found\"}}]") == kit.user("T3 Code on a: thread not found")
+    assert failure("a", "[{\"_tag\":\"Die\",\"defect\":\"boom\"},{\"_tag\":\"Fail\",\"error\":{\"_tag\":\"Y\"}}]") == kit.user("T3 Code on a: boom; Y")
+    assert failure("a", "null") == kit.user("T3 Code on a: request failed")
+    let denied = failure("b", "[{\"error\":{\"_tag\":\"EnvironmentAuthorizationError\",\"requiredScope\":\"o\",\"requiredPermission\":\"source-control:write\"}}]")
+    assert is_denied(denied) && denied.logged() == "T3 Code on b has not given agentgate the source-control:write permission; pair it again: Connect T3 Code under Machines on the T3 Code page, or agentgate t3 connect on b"
+}
+
+fn active(dir: str) needs { std.sys.Fs, std.sys.Random } fails { kit.Error } {
+    let bin = "$dir/runtime/versions/0.1.9-nightly.20261110.4452/t3"
+    // T3 Code keeps no versions here, as without its self-updating service.
+    assert active_t3(dir) is .None
+    files.write(bin, "#!/bin/sh\n", 0x1ed)?
+    files.write("$dir/runtime/service-state.json", "{ half-written")?
+    assert active_t3(dir) is .None
+    files.write("$dir/runtime/service-state.json", "{\"protocol\":3,\"activeVersion\":\"0.1.8\"}")?
+    assert active_t3(dir) is .None
+    files.write("$dir/runtime/service-state.json", "{\"activeVersion\":\"../0.1.9-nightly.20261110.4452\"}")?
+    assert active_t3(dir) is .None
+    files.write("$dir/runtime/service-state.json", "{\"activeVersion\":\"0.1.9-nightly.20261110.4452\",\"update\":{}}")?
+    assert active_t3(dir) == .Some(bin)
+}
+test "the t3 command is the running T3 Code server's own binary when T3 Code names one" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys } { let dir = handoff.testing.folder()?; defer { std.sys.Fs.remove_tree(dir) ?? () }; active(dir)? }
+}
+
+/// Answers a pairing as T3 Code does.
+fn answers(token_status: u16) needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.on_post("/oauth/token", token_status, "{\"access_token\":\"secret\",\"expires_in\":2592000}")
+    http.ClientStubCtrl.on_get("/.well-known/t3/environment", 200, "{\"environmentId\":\"env\",\"label\":\"laptop\"}")
+    http.ClientStubCtrl.on_get("/api/orchestration/shell", 200, "{\"threads\":[],\"projects\":[]}")
+}
+/// A stand-in for `t3` on PATH.
+fn fake(dir: str, body: str) needs { std.sys.Fs, std.sys.Random } fails { kit.Error } { files.write("$dir/.t3/runtime/versions/1/t3", "#!/bin/sh\necho \"$$@\" > $dir/args\n$body", 0x1ed)? }
+
+fn connects(dir: str) needs { ag.All, http.ClientStubCtrl, std.sys.Clock.TestControl } fails { kit.Error } {
+    let _ = store.put(protocol.Node { id: "a", url: .None, protocol: .None, version: .None, routing: .None, login_problems: .None, login_checked: .None, t3: .None })?
+    assert state()? == NodeState { connected: false } && (try client()) is .Err(.User(m)) && m.contains("not connected on a")
+    publish()?
+    // The machine's own `t3`, when it has one, is not this test's: only what follows depends on ours.
+    answers(200)
+    let before = store.Changes.snapshot(true).token
+    let s = connect_with(Connect { pairing_url: .Some("http://192.168.1.2:3773/pair#token=t") })?
+    assert store.local("t3:expiresAt")? == .Some("${s.expires_at ?? 0}")
+    assert s.connected && s.url == .Some("http://127.0.0.1:3773") && s.label == .Some("laptop") && s.repair == .Some(false)
+    assert store.Changes.snapshot(true).token != before && !std.json.encode(s).contains("secret")
+    assert store.get<protocol.Node>("a")? is .Some(n) && n.t3 == .Some(true)
+    let sent = http.ClientStubCtrl.requests()
+    assert sent[0].body is .Text(form) && (std.url.query_param(form, "subject_token") ?? "") == "t" && (std.url.query_param(form, "client_label") ?? "") == "agentgate a"
+    assert sent.len() == 3 && sent[2].headers.get("authorization") == .Some("Bearer secret") && sent[2].headers.get("x-t3-orchestration-protocol") == .Some("2")
+
+    // Connecting takes one of its three forms.
+    for c in [Connect {}, Connect { url: .Some("http://127.0.0.1:1") }, Connect { create: .Some(false) }, Connect { pairing_url: .Some("x"), create: .Some(true) }] {
+        assert (try connect_with(c)) is .Err(.Invalid { .. })
+    }
+
+    // T3 Code's own `t3 pair` creates the link: shown to the user, or redeemed to connect.
+    files.write("$dir/.t3/runtime/service-state.json", "{\"activeVersion\":\"1\"}")?
+    fake(dir, "echo \"Pairing URL: http://127.0.0.1:3773/pair#token=fresh\"\necho \"Expires: 2026-10-14T12:05:00.000Z\"\necho \"\"\necho \"Note: This URL is only reachable from this machine.\"")?
+    assert create_pairing_link(true)? == PairingLink { url: "http://127.0.0.1:3773/pair#token=fresh", expires_at: .Some("2026-10-14T12:05:00.000Z"), notes: ["This URL is only reachable from this machine."] }
+    assert files.text("$dir/args") == .Some("pair --log-level error --tailscale\n")
+    assert connect_with(Connect { create: .Some(true) })?.connected
+    assert files.text("$dir/args") == .Some("pair --log-level error --label agentgate a\n")
+    // A failure says why and which t3 ran, and never repeats stdout, where a token would be.
+    let bin = "$dir/.t3/runtime/versions/1/t3"
+    fake(dir, "echo \"Token: secret-token\"\necho \"No running T3 Code server found.\" >&2\nexit 1")?
+    assert (try create_pairing_link(false)) == .Err(kit.user("t3 pair failed on a ($bin): No running T3 Code server found."))
+    fake(dir, "echo \"USAGE: t3 pair [--label text]. Token: secret-token\"")?
+    assert (try create_pairing_link(false)) == .Err(kit.user("t3 pair failed on a ($bin): it printed no pairing link"))
+
+    // A token near its end asks for a new pairing; an expired one is not used.
+    std.sys.Clock.Test.advance(std.time.millis(28 * 86_400_000))
+    assert state()?.connected && state()?.repair == .Some(true)
+    std.sys.Clock.Test.advance(std.time.millis(3 * 86_400_000))
+    assert !state()?.connected && (try client()) is .Err(.User(m)) && m.contains("expired")
+    publish()?
+    assert store.get<protocol.Node>("a")? is .Some(n) && n.t3 == .Some(false)
+    disconnect()?
+    assert state()? == NodeState { connected: false } && store.locals("t3:")?.is_empty()
+}
+/// A lifetime no clock can hold is still a connection.
+fn lasting() needs { ag.All, http.ClientStubCtrl } fails { kit.Error } {
+    http.ClientStubCtrl.on_post("/oauth/token", 200, "{\"access_token\":\"secret\",\"expires_in\":1e300}")
+    http.ClientStubCtrl.on_get("/api/orchestration/shell", 200, "{\"threads\":[],\"projects\":[]}")
+    assert connect(Pairing { url: "http://127.0.0.1:3773", token: "t" })?.connected
+}
+fn refused() needs { ag.All, http.ClientStubCtrl } fails { kit.Error } {
+    answers(400)
+    let p = Pairing { url: "http://127.0.0.1:3773", token: "another-servers-token" }
+    assert (try connect(p)) is .Err(.User(m)) && m.contains("single-use and expires")
+    assert (try connect(p, "/opt/t3")) is .Err(.User(m)) && m.contains("rejected the pairing token /opt/t3 had just created") && !m.contains("another-servers-token")
+}
+/// The CLI's words and the app's calls, for a node that has no T3 Code yet.
+fn asked() needs { ag.All, control.All } fails { kit.Error } {
+    assert cli.typed("t3")? == "T3 Code is not connected. With T3 Code running, run: agentgate t3 connect" && cli.typed("t3 status")? == cli.typed("t3")?
+    assert cli.typed("t3 history off")?.starts_with("Copying a returning thread's messages into T3 Code is off on every machine.") && !store.settings()?.t3_handoff_history
+    assert cli.typed("t3 sync on")? == "T3 project sync is on on every machine" && cli.typed("t3 sync")? == cli.typed("t3 sync on")?
+    assert cli.typed("t3 sync maybe")? == "failed: t3 sync [on|off]" && cli.typed("t3 connect --url http://127.0.0.1:1")? == "failed: --token is required"
+    assert cli.typed("t3 disconnect")? == "disconnected"
+    // Only the running daemon moves threads.
+    assert cli.typed("handoff t")? == "failed: agentgate is not running (agentgate serve or service start)" && cli.typed("handoffs cancel")? == "failed: handoffs cancel <id> [--node <node>]"
+
+    assert cli.answered("t3 history", "{\"on\":true}")? == "{\"on\":true}" && cli.answered("t3 disconnect", "{}")? == "null"
+    assert cli.answered("t3 disconnect", "{\"node\":\"b\"}")? == "400 b is not paired with a over Tailscale or a relay"
+    assert cli.answered("handoff", "{\"threadId\":\"\"}")? == "400 threadId: must have 1 to 512 characters"
+    assert cli.answered("handoff", "{\"threadId\":\"t\",\"from\":\"b\"}")?.starts_with("400 ") && cli.answered("t3 connect", "{\"connect\":{}}")?.starts_with("400 connect: expected a pairing link")
+    assert cli.answered("handoffs cancel", "{\"id\":\"x\"}")? == "400 no handoff x started on a"
+}
+test "the t3 and handoff commands and operations say what they did, or why not" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
+        let dir = handoff.testing.folder()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { home.Home.Of(handoff.testing.config(dir)), db.Db.Live(db.open(":memory:")?), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh, control.Live } {
+            handoff.testing.begin("a")?
+            handoff.testing.check(try asked())
+        }
+    }
+}
+test "agentgate pairs with T3 Code by link or by T3 Code's own command, and asks again before the token ends" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
+        let dir = handoff.testing.folder()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { std.sys.Clock.Test } {
+            provide { home.Home.Of(handoff.testing.config(dir)), db.Db.Live(db.open(":memory:")?), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh } {
+                handoff.testing.begin("a")?
+                handoff.testing.check(try connects(dir))
+            }
+        }
+    }
+}
+test "a refused pairing token is explained without repeating it" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
+        let dir = handoff.testing.folder()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { home.Home.Of(handoff.testing.config(dir)), db.Db.Live(db.open(":memory:")?), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh } {
+            handoff.testing.begin("a")?
+            handoff.testing.check(try refused())
+            http.ClientStubCtrl.clear_routes()
+            handoff.testing.check(try lasting())
+        }
+    }
+}

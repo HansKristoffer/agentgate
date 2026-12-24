@@ -1,0 +1,52 @@
+/// Reading text that people, tools and services write, and the order lists are kept in.
+namespace logins
+
+/// The first group of `pattern` in `text`. The patterns are ours, so one that does not compile is a mistake here.
+pub fn first(pattern: str, text: str) -> Option<str> {
+    let c = matcher(pattern).captures(text)?
+    c.text(text, 1)
+}
+priv fn matcher(pattern: str) -> regex.Matcher { regex.Matcher.compile(pattern, regex.CompileOptions {}) catch { _ => assert false } }
+
+/// Terminal colors taken out.
+pub fn without_colors(s: str) -> str {
+    let out: str = ""
+    let at: u64 = 0
+    for c in matcher("\\x1b\\[[0-9;]*m").captures_all(s) { if c.group(0) is .Some(g) { out.push(s[at..g.0]); at = g.1 } }
+    out.push(s[at..])
+    out
+}
+
+/// Zod's idea of an email address, which the TypeScript daemon checks with.
+pub fn is_email(s: str) -> bool {
+    !s.starts_with(".") && !s.contains("..")
+        && first("^(([A-Za-z0-9_'+.-]*)[A-Za-z0-9_+-]@([A-Za-z0-9][A-Za-z0-9-]*\\.)+[A-Za-z]{2,})$", s).is_some()
+}
+
+/// The scheme, host and port of a URL.
+pub fn origin(url: str) -> Option<str> {
+    let rest = first("^((?:https?|HTTPS?)://[^/?#\\\\]+)", url.trim())?
+    let whole = http.url_text((try http.parse_url(rest)).ok()?)
+    .Some(whole[0..whole.find_from("/", 8) ?? whole.len()].clone())
+}
+
+/// How JavaScript's `localeCompare` orders text, so lists and files keep the order the TypeScript daemon gave them:
+/// punctuation, digits, then letters whatever their case, and only between equals the lower case first.
+pub fn by_locale(a: str, b: str) -> Ordering {
+    let x: Vec<std.text.Char> = [c for c in a.chars()]
+    let y: Vec<std.text.Char> = [c for c in b.chars()]
+    let tie: Ordering = .Equal
+    for i in 0..std.num.min(x.len(), y.len()) {
+        let (p, q) = (weight(x[i]), weight(y[i]))
+        if p.0 != q.0 { return p.0.cmp(q.0) }
+        if tie is .Equal { tie = p.1.cmp(q.1) }
+    }
+    if x.len() != y.len() { x.len().cmp(y.len()) } else { tie }
+}
+const PUNCTUATION: str = " _-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$$0123456789"
+priv fn weight(c: u32) -> (u64, u64) {
+    if c >= 'A' && c <= 'Z' { return (100 + (c - 'A').to_u64(), 1) }
+    if c >= 'a' && c <= 'z' { return (100 + (c - 'a').to_u64(), 0) }
+    if c < 128 { return (PUNCTUATION.find(std.text.from_scalar(c)) ?? 0, 0) }
+    (c.to_u64() + 200, 0)
+}

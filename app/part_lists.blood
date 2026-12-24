@@ -1,0 +1,137 @@
+/// The pieces of long lists: rows to tick, names under a repository, descriptions cut to two lines.
+namespace part
+
+/// A description of at most two lines, `width` points wide, the rest of it left out behind an ellipsis. Pointing at a cut
+/// one shows it whole.
+pub fn two_lines(m: app.Model, mut v: ui.View<app.Msg>, key: str, words: str, width: f32) {
+    if words.is_empty() { return }
+    let s = style(m.look.muted, 12.0)
+    let space = v.measure_text("a b", s.font) - v.measure_text("ab", s.font)
+    let more = v.measure_text("…", s.font)
+    let lines: Vec<str> = [""]
+    let used: f32 = 0.0
+    let cut = false
+    for (w, joined) in pieces(mut v, std.text.replace(words, "\n", " "), s.font, width - more) {
+        let wide = v.measure_text(w, s.font)
+        let last = lines.len() - 1
+        let gap = if joined || lines[last].is_empty() { 0.0 } else { space }
+        if !lines[last].is_empty() && used + gap + wide > width - (if last == 1 { more } else { 0.0 }) {
+            if last == 1 { cut = true; break }
+            lines.push(w.clone())
+            used = wide
+        } else {
+            used += gap + wide
+            if gap > 0.0 { lines[last].push(" ") }
+            lines[last].push(w)
+        }
+    }
+    if cut { lines[1].push("…") }
+    v.col(key, ui.Box { style: v.style(ui.Style { clip_children: true }) }) { mut v => for i in 0..lines.len() { word(mut v, "$i", lines[i], s) } }
+    if cut { tip(m, mut v, words) }
+}
+
+/// The words of a text. One too long for a line, such as an address, comes in parts, each but its first marked as joined.
+fn pieces(mut v: ui.View<app.Msg>, words: str, font: ui.Font, width: f32) -> Vec<(str, bool)> {
+    let out: Vec<(str, bool)> = []
+    for w in words.split(" ") {
+        if w.is_empty() { continue }
+        let wide = v.measure_text(w, font)
+        if wide <= width { out.push((w.clone(), false)); continue }
+        let count = edit.letters(w, 0, w.len())
+        let n = std.num.max(1u64, (count.to_f32() * 0.9 * width / wide).to_u64())
+        let at: u64 = 0
+        while at < w.len() {
+            let to = edit.at_column(w, (at, w.len()), n)
+            out.push((w[at..to].clone(), at > 0))
+            at = to
+        }
+    }
+    out
+}
+/// A row's name beside its badges: on one line when it fits in `room` points, else broken into several.
+pub fn name(m: app.Model, mut v: ui.View<app.Msg>, key: str, words: str, room: f32) {
+    let s = style(m.look.ink, 13.0, ui.FACE_MEDIUM)
+    if v.measure_text(words, s.font) <= room { word(mut v, key, words, s) } else { v.text_box(key, words, .Fixed(room), .Hug, v.style(s)) }
+}
+
+/// Small tags after an icon, on as many lines of `width` points as they need.
+pub fn tags(m: app.Model, mut v: ui.View<app.Msg>, key: str, which: look.Icon, title: str, names: Vec<str>, width: f32) {
+    let font = look.font(11.5, ui.FACE_MEDIUM)
+    let lines: Vec<Vec<str>> = [[]]
+    let used: f32 = 19.0
+    for n in names {
+        let wide = v.measure_text(n, font) + 18.0
+        let at = lines.len() - 1
+        if !lines[at].is_empty() && used + wide > width { lines.push([n.clone()]); used = 19.0 + wide } else { lines[at].push(n.clone()); used += wide }
+    }
+    v.col(key, ui.Box { gap: 4.0, style: v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 3.0, right: 0.0, bottom: 0.0 } }) }) { mut v =>
+        v.describe(0, "$title: ${words.joined(names)}")
+        for i in 0..lines.len() {
+            v.row_ix(i, ui.Box { gap: 4.0, align: .Center }) { mut v =>
+                if i == 0 { icon(mut v, "icon", which, 13.0, m.look.muted) } else { v.spacer("icon", .Fixed(13.0), .Fixed(1.0)) }
+                for j in 0..lines[i].len() { badge(m, mut v, "$j", lines[i][j]) }
+            }
+        }
+    }
+}
+
+/// A row with a tick at its start. All of it can be pressed, unless it is `off`.
+@inline
+pub fn tick_row(m: app.Model, mut v: ui.View<app.Msg>, key: str, name: str, on: bool, off: bool, move msg: app.Msg, body: (mut ui.View<app.Msg>) -> ()) {
+    let s = ui.Style { bg: .Some(m.look.surface), pad: ui.Insets.xy(13.0, 8.0), hover_bg: if off { .None } else { .Some(look.stepped(m.look.surface, m.look.ink, 0.03)) } }
+    v.row(key, ui.Box { align: .Center, min_h: 40.0, style: v.style(s) }) { mut v =>
+        if !off { v.on_click(move msg) }
+        v.describe((if on { ui.CHECKED } else { 0 }) | (if off { ui.DISABLED } else { 0 }), name)
+        v.row("in", ui.Box { gap: 12.0, align: .Center, style: v.style(ui.Style { opacity: if off { 0.5 } else { 1.0 } }) }) { mut v =>
+            tick(m, mut v, on)
+            body(mut v)
+        }
+    }
+}
+/// A list inside a dialog: rows in a card that scrolls by itself past `most` points.
+@inline
+pub fn tall_card(m: app.Model, mut v: ui.View<app.Msg>, key: str, most: f32, rows: (mut ui.View<app.Msg>) -> ()) {
+    // Unlike a column, a scrolling one keeps clear of its own border.
+    v.scroll(key, ui.Box { h: .Hug, max_h: most, pad: ui.Insets.zero(), ..card_box(mut v, m.look) }) { mut v => rows(mut v) }
+}
+/// The name of the rows after it, inside a card.
+pub fn section(m: app.Model, mut v: ui.View<app.Msg>, key: str, words: str) {
+    v.col(key, ui.Box { style: v.style(ui.Style { bg: .Some(m.look.fill), pad: ui.Insets.xy(13.0, 6.0) }) }) { mut v => text(mut v, "text", words, style(m.look.muted, 12.0, ui.FACE_MEDIUM)) }
+}
+/// What a group says before it has anything, with a picture.
+pub fn nothing(m: app.Model, mut v: ui.View<app.Msg>, key: str, which: look.Icon, title: str, about: str) {
+    v.col(key, ui.Box { gap: 6.0, align: .Center, style: v.style(ui.Style { bg: .Some(m.look.surface), pad: ui.Insets.xy(24.0, 28.0) }) }) { mut v =>
+        icon(mut v, "icon", which, 22.0, m.look.faint)
+        v.spacer("gap", .Fixed(1.0), .Fixed(2.0))
+        centered(mut v, "title", title, style(m.look.ink, 14.0, ui.FACE_SEMIBOLD), 480.0)
+        centered(mut v, "about", about, style(m.look.muted, 13.0), 380.0)
+    }
+}
+/// What a filtered list says when nothing is left of it.
+pub fn no_match(m: app.Model, mut v: ui.View<app.Msg>, name: str) { empty(m, mut v, "no-match", "", "Nothing matches \"${m.val(name)}\".") }
+/// A search box as a card's first row.
+pub fn search_row(m: app.Model, mut v: ui.View<app.Msg>, name: str, title: str, hint: str) { item(m, mut v, "search") { mut v => search(m, mut v, name, title, hint) } }
+/// A search box inside a dialog.
+pub fn form_search(m: app.Model, mut v: ui.View<app.Msg>, name: str, title: str, hint: str) { search(m, mut v, name, title, hint) }
+/// Copies `words`: a small button that shows while the pointer is in the row around it.
+pub fn copy_word(m: app.Model, mut v: ui.View<app.Msg>, key: str, name: str, words: str, done: str) {
+    let s = v.style(ui.Style { radius: 6.0, hover_bg: .Some(m.look.fill), opacity: 0.0, hover_opacity: .Some(1.0), inherit_hover: true })
+    v.row(key, ui.Box { w: .Fixed(20.0), h: .Fixed(18.0), align: .Center, justify: .Center, style: s }) { mut v =>
+        v.on_click(.Copy { text: words.clone(), done: done.clone() })
+        v.describe(0, name)
+        icon(mut v, "icon", .Copy, 12.0, m.look.muted)
+    }
+}
+/// The width a dialog of `want` points gets in this window.
+pub fn dialog_width(v: ui.View<app.Msg>, want: f32) -> f32 { std.num.min(want, v.vp().w - 32.0) }
+/// A dialog's two halves beside each other, such as a form and where to use it. Each is `half` points wide.
+pub const PAIR: f32 = 832.0
+pub fn half(v: ui.View<app.Msg>) -> f32 { (dialog_width(v, PAIR) - 40.0 - 24.0) / 2.0 }
+@inline
+pub fn pair(mut v: ui.View<app.Msg>, left: (mut ui.View<app.Msg>) -> (), right: (mut ui.View<app.Msg>) -> ()) {
+    let w = half(v)
+    v.row("pair", ui.Box { gap: 24.0 }) { mut v =>
+        v.col("left", ui.Box { w: .Fixed(w), gap: 14.0 }) { mut v => left(mut v) }
+        v.col("right", ui.Box { w: .Fixed(w), gap: 14.0 }) { mut v => right(mut v) }
+    }
+}

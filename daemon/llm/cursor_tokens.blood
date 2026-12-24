@@ -1,0 +1,188 @@
+/// Cursor's token usage never passes the proxy in full, so it is read from Cursor for every account this node holds.
+namespace cursor
+
+const USAGE_EVENTS: str = "https://cursor.com/api/dashboard/get-filtered-usage-events"
+const TOKENS_EVERY_MS: i64 = 900_000
+/// How far back the latest read goes: Cursor publishes some usage late.
+const LATE_MS: i64 = 604_800_000
+
+/// How much is read, and in what pieces. One request for all history does not finish before the read is abandoned, so the
+/// year is taken a week at a time.
+@derive(Copy)
+pub struct Reach { pub span: i64 = 31_622_400_000, pub chunk: i64 = 604_800_000, pub page: i64 = 1000 }
+
+/// Where JavaScript's whole numbers end.
+const SAFE: i64 = 9_007_199_254_740_992
+/// Token counts are non-negative whole numbers; anything else means Cursor changed its format.
+priv fn count(v: Option<view std.json.Value>) -> i64 fails { kit.Error } {
+    let .Some(n) = v else { return 0 }
+    if n is .Null { return 0 }
+    if n is .Number(t) { let whole = std.num.parse_i64(t.text) ?? -1; if whole >= 0 && whole < SAFE { return whole } }
+    fail kit.user("Invalid Cursor token count")
+}
+/// Connect's JSON sends 64-bit numbers as text.
+priv fn whole(v: Option<view std.json.Value>) -> i64 fails { kit.Error } {
+    if v is .Some(.Str(s)) { let n = std.num.parse_i64(s) ?? -1; if n >= 0 && n < SAFE { return n } }
+    count(v)?
+}
+priv fn is_absent(v: std.json.Value, key: str) -> bool { v.get_view(key) is .None | .Some(.Null) }
+/// Whether an event was paid from a plan's included allowance, whose kinds come as numbers or names.
+priv fn is_included(kind: Option<view std.json.Value>) -> bool {
+    match kind {
+        .Some(.Number(n)) => n.text == "3" || n.text == "4" || n.text == "8" || n.text == "9",
+        .Some(.Str(s)) => {
+            let name = std.text.strip_prefix(s, "USAGE_EVENT_KIND_") ?? s.clone()
+            name == "INCLUDED_IN_PRO" || name == "INCLUDED_IN_BUSINESS" || name == "INCLUDED_IN_PRO_PLUS" || name == "INCLUDED_IN_ULTRA"
+        },
+        _ => false,
+    }
+}
+
+/// Tokens in the included allowance, per model per day. The usage-event list often omits them: included calls have no
+/// per-request breakdown, while the API pool does.
+priv fn included_spend(access: str, since: i64, until: i64) -> Vec<std.json.Value> needs { http.Client } fails { kit.Error } {
+    let ask = "{\"periodStartMs\":\"$since\",\"periodEndMs\":\"$until\",\"groupBy\":\"SPEND_GROUP_BY_CATEGORY_MODEL\",\"spendType\":\"SPEND_TYPE_INCLUDED\"}"
+    let answer = connect("aiserver.v1.DashboardService/GetDailySpendByCategory", access, ask, 30_000, 4_194_304)?
+    let unknown = kit.user("Unrecognized Cursor included usage")
+    if !(answer is .Object { .. }) { fail unknown }
+    // Protobuf's JSON leaves an empty list out, so a week without included usage names none.
+    for key in ["dailySpend", "daily_spend"] {
+        if is_absent(answer, key) { continue }
+        return llm.list_in(answer, key) ?? fail unknown
+    }
+    []
+}
+
+/// Hourly token totals per model from `since` to `until`, both included, from the usage history Cursor's dashboard shows.
+/// That endpoint takes the session cookie the website sets, built from the same access token. Included-pool tokens come
+/// from the daily spend series and are added on top of the per-request API pool.
+priv fn usage_history(access: str, since: i64, until: i64, page_size: i64) -> token_history.Hours
+    needs { http.Client } fails { kit.Error }
+{
+    let subject = (llm.text_in(llm.claims(access), "sub") ?? "").split("|")
+    let user = subject[subject.len() - 1].clone()
+    if !protocol.all(user, 512, { b => protocol.is_alnum(b) || b == '_' || b == '-' }) { fail kit.user("Cursor login did not identify the account") }
+    let cookie = "WorkosCursorSessionToken="
+    std.enc.push_percent(mut cookie, "$user::$access", .Component)
+    let hours = token_history.Hours.new()
+    let included: Map<str, i64> = Map.new()
+    let page: i64 = 1
+    loop {
+        // A read that would need more pages is refused, not cut short.
+        if page > 1000 { fail kit.user("Cursor usage history is too long to read") }
+        let headers = web.headers([("Content-Type", "application/json"), ("Origin", WEBSITE)])
+        provider.set(mut headers, "Cookie", cookie)?
+        let r = web.fetch(http.ClientRequest {
+            method: .Post, url: USAGE_EVENTS, headers, timeout: web.within(45_000), max_response_bytes: 16 * 1024 * 1024,
+            body: .Text("{\"startDate\":\"$since\",\"endDate\":\"$until\",\"page\":$page,\"pageSize\":$page_size}"),
+        })?
+        if !r.is_ok() { fail kit.Error.Call { reason: "Cursor usage history returned ${r.status}", status: r.status } }
+        let answer = std.json.Value.parse_bytes(r.body) catch { _ => fail unread() }
+        let incomplete = kit.user("Incomplete Cursor usage history")
+        let rows: Vec<std.json.Value> = if is_absent(answer, "usageEventsDisplay") { [] } else { llm.list_in(answer, "usageEventsDisplay") ?? fail incomplete }
+        let total = count(answer.get_view("totalUsageEventsCount"))?
+        let got = rows.len().to_i64()
+        // A short page would silently drop usage, so the window is not saved at all.
+        if got > page_size || got < std.num.min(page_size, total - (page - 1) * page_size) { fail incomplete }
+        for row in rows { take_event(row, since, until, mut hours, mut included)? }
+        if page * page_size >= total { break }
+        page += 1
+    }
+    for row in included_spend(access, since, until)? {
+        let model = llm.text_in(row, "category") ?? ""
+        if model.is_empty() || is_absent(row, "day") { fail kit.user("Invalid Cursor included usage") }
+        let at = whole(row.get_view("day"))?
+        if at < since || at > until { continue }
+        let all = whole(row.get_view(if is_absent(row, "totalTokens") { "total_tokens" } else { "totalTokens" }))?
+        // One total per model per day, kept on input. Included events that already had a breakdown are subtracted.
+        let extra = all - (included.lookup(day_key(at, model)) ?? 0)
+        if extra > 0 { hours.add(at, model, llm.Counts { input: extra }) }
+    }
+    hours
+}
+priv fn day_key(at: i64, model: str) -> str { "${at - at % 86_400_000}:$model" }
+priv fn take_event(row: std.json.Value, since: i64, until: i64, mut hours: token_history.Hours, mut included: Map<str, i64>) fails { kit.Error } {
+    // Request-based included calls have no token breakdown; the daily series counts them.
+    let .Some(used) = llm.object_in(row, "tokenUsage") else { return }
+    let model = llm.text_in(row, "model") ?? fail kit.user("Invalid Cursor usage event")
+    let at = whole(row.get_view("timestamp")) catch { _ => fail kit.user("Invalid Cursor usage event") }
+    if at < since || at > until { return }
+    let c = llm.Counts {
+        input: count(used.get_view("inputTokens"))?, output: count(used.get_view("outputTokens"))?,
+        cache_read: count(used.get_view("cacheReadTokens"))?, cache_write: count(used.get_view("cacheWriteTokens"))?,
+    }
+    hours.add(at, model, c)
+    if is_included(row.get_view("kind")) { included.insert(day_key(at, model), (included.lookup(day_key(at, model)) ?? 0) + c.total()) }
+}
+
+/// How far an account's history has been read.
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Progress {
+    @std.Json(omit_empty: true) read_at: Option<i64> = .None
+    @std.Json(omit_empty: true) tried_at: Option<i64> = .None
+    @std.Json(omit_empty: true) covered_to: Option<i64> = .None
+}
+priv fn progress(account: str) -> store.Slot<Progress> { store.Slot.at("cursorTokens:$account") }
+
+/// Replaces one half-open window `[since, until)` and remembers how far back this account has been read.
+priv fn save_window(id: str, since: i64, until: i64, hours: token_history.Hours, covered_to: i64, read_at: i64)
+    needs { db.Db, std.sys.Clock } fails { kit.Error }
+{
+    db.tx({ =>
+        if store.has(.Account, id)? {
+            let window = [store.text(id), store.int(since), store.int(until)]
+            let _ = db.Db.run("delete from cursor_tokens where account = ? and hour >= ? and hour < ?", window)?
+            for h in hours.rows() {
+                if h.hour < since || h.hour >= until { continue }
+                let _ = db.Db.run("insert into cursor_tokens values (?,?,?,?,?,?,?)", [
+                    store.text(id), store.int(h.hour), store.text(h.model), store.int(h.counts.input), store.int(h.counts.output),
+                    store.int(h.counts.cache_read), store.int(h.counts.cache_write),
+                ])?
+            }
+            let _ = progress(id).put(Progress { read_at: .Some(read_at), tried_at: .Some(kit.now()), covered_to: .Some(covered_to) })?
+        }
+    })?
+}
+
+/// Every minute. The first reads walk back a year; later ones replace the last week. A read that saved nothing is retried
+/// on the next pass, and a finished one waits 15 minutes.
+pub fn poll_tokens(r: Reach = Reach {}) needs { credentials.Renewal } fails { kit.Error } {
+    let me = store.node_id()?
+    for a in store.list<protocol.Account>()? {
+        if work.Queue.is_stopping() || std.tasks.scope_cancelled() { return }
+        if a.provider != .Cursor || !a.enabled { continue }
+        let c = store.get<protocol.Credential>(a.id)? ?? continue
+        if c.is_dead() || c.holder != me { continue }
+        let done = progress(a.id).get()? ?? Progress {}
+        if done.covered_to is .Some(_) && kit.now() - (done.tried_at ?? 0) < TOKENS_EVERY_MS { continue }
+        let _ = progress(a.id).put(Progress { tried_at: .Some(kit.now()), ..done })?
+        read_account(a.id, done.covered_to, r) catch {
+            e => if !std.tasks.scope_cancelled() { llm.event("cursor", a.id, llm.why(e)) }
+        }
+    }
+}
+priv fn read_account(id: str, covered_to: Option<i64>, r: Reach) needs { credentials.Renewal } fails { kit.Error } {
+    // Windows are half-open, [since, until), while `usage_history` takes inclusive bounds: hence the -1 below.
+    let end = kit.now() + 1
+    let floor = hour_of(end - r.span)
+    let older = covered_to ?? end
+    let access = credentials.current(id)?.access_token
+    // Once any week is stored, the latest week is read again.
+    if covered_to is .Some(_) { read_window(id, access, hour_of(end - LATE_MS), end, older, end - 1, r)? }
+    while older > floor {
+        if work.Queue.is_stopping() { return }
+        let since = hour_of(std.num.max(floor, older - r.chunk))
+        read_window(id, access, since, older, since, end - 1, r)?
+        older = since
+    }
+}
+priv fn hour_of(at: i64) -> i64 { at - at % 3_600_000 }
+priv fn read_window(id: str, access: str, since: i64, until: i64, covered_to: i64, read_at: i64, r: Reach)
+    needs { db.Db, http.Client, std.sys.Clock, std.tasks.Tasks } fails { kit.Error }
+{
+    let hours = try { with_timeout(std.time.millis(45_000)) { usage_history(access, since, until - 1, r.page)? } } catch {
+        std.tasks.Timeout { .. } => fail kit.user("Cursor usage history timed out"), e => fail e,
+    }
+    save_window(id, since, until, hours, std.num.min(covered_to, since), read_at)?
+}

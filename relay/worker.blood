@@ -1,0 +1,119 @@
+/// The Worker: which object a request is for, and the checks every route makes before it touches one: the deployment
+/// key, the shape of the group id and its token, then the limit per address.
+namespace worker
+
+/// A path segment as the router reads it.
+fn segment(s: str) -> str {
+    if !s.contains("%") { return s.clone() }
+    let out: str = ""
+    std.enc.push_percent_decode(mut out, s) catch { std.Malformed { .. } => return s.clone() }
+    out
+}
+struct Target { path: Vec<str>, query: str }
+/// The path of an absolute URL, in segments, and its query.
+fn target(url: str) -> Target {
+    let from = (url.find("://") ?? 0) + 3
+    let rest = if from < url.len() { url[from..].clone() } else { "" }
+    let (whole, _) = core.cut(rest, "#")
+    let (path, query) = core.cut(whole, "?")
+    let out: Vec<str> = []
+    // The first part is the host.
+    for s in path.split("/").view_of()[1..] { out.push(segment(s)) }
+    Target { path: out, query }
+}
+
+pub fn step(x: core.Step) -> core.Next {
+    let e = x.e
+    let t = target(e.url)
+    let p = t.path.view_of()
+    // HEAD is GET without the body, which the shell leaves out.
+    let method = if e.method == "HEAD" { "GET" } else { e.method.clone() }
+    let n = p.len()
+    if n <= 1 {
+        let home = method == "GET" && (n == 0 || p[0].is_empty())
+        return if home { .Reply(core.Reply { status: 200, headers: [["content-type", "text/plain;charset=UTF-8"]], body: "agentgate relay\n" }) } else { missing() }
+    }
+    if p[1].is_empty() { return missing() }
+    match p[0] {
+        "mcp" if n == 2 => {
+            if method == "POST" { return to_endpoint(e, "mcp", p[1]) }
+            .Reply(core.rpc_fault(405, "Method not allowed").plain().with("allow", "POST"))
+        }
+        "e" => {
+            if n == 2 && method == "PUT" { return to_endpoint(e, "update", p[1]) }
+            if n == 2 && method == "DELETE" { return to_endpoint(e, "delete", p[1]) }
+            if n == 3 && p[2] == "connect" && method == "GET" { return to_endpoint(e, "connect", p[1]) }
+            missing()
+        }
+        "g" => {
+            if n == 5 && p[2] == "n" && !p[3].is_empty() {
+                if p[4] == "call" && method == "POST" { return to_channel(e, "call", p[1], p[3]) }
+                if p[4] == "connect" && method == "GET" { return to_channel(e, "connect", p[1], p[3]) }
+            }
+            if n == 2 && method == "POST" { return to_group(e, "create", p[1], "", true) }
+            if n == 2 && method == "DELETE" { return to_group(e, "delete", p[1], t.query, false) }
+            if n == 3 && p[2] == "push" && method == "POST" { return to_group(e, "push", p[1], "", true) }
+            if n == 3 && (p[2] is "changes" | "nodes") && method == "GET" { return to_group(e, p[2], p[1], t.query, false) }
+            missing()
+        }
+        _ => missing()
+    }
+}
+fn missing() -> core.Next { .Reply(core.fault(404, "not found", "").plain()) }
+
+struct Passed { group: str = "", auth: str = "", ip: str }
+/// Where the deployment key and the group's token are checked. The limit per address comes after, in the shell.
+fn gate(e: core.Event, relay_key: bool, group: Option<str>) -> Result<Passed, core.Next> {
+    let key = e.settings.key()
+    if relay_key && !key.is_empty() && !core.is_same(core.sha256_hex(e.headers.relay_key ?? ""), core.sha256_hex(key)) {
+        return .Err(.Reply(core.fault(401, "relay key required", "relayKey").plain()))
+    }
+    let out = Passed { ip: core.sha256_hex("agentgate-relay-ip/${e.headers.ip ?? "unknown"}") }
+    if group is .Some(g) {
+        if !core.is_hex_id(g, 32) { return .Err(.Reply(core.fault(400, "invalid group", "shape").plain())) }
+        let .Some(token) = core.bearer(e.headers.authorization) else { return .Err(.Reply(core.fault(401, "unauthorized", "").plain())) }
+        out.group = g.clone()
+        out.auth = core.sha256_hex(token)
+    }
+    .Ok(out)
+}
+fn limited() -> core.Reply { core.fault(429, "too many requests", "rate").plain().retry(60) }
+
+fn to_group(e: core.Event, op: str, group: str, query: str, has_body: bool) -> core.Next {
+    let g = match gate(e, true, .Some(group.clone())) { .Ok(g) => g.clone(), .Err(n) => return n.clone() }
+    let over = core.fault(413, "request too large", "size").plain()
+    .Pass {
+        object: "GROUPS", name: g.group.clone(), limit: g.ip.clone(), limited: limited(), headers: .None,
+        request: .Some(core.GroupRequest { op: op.clone(), group_id: g.group, auth_hash: g.auth, ip_hash: g.ip, query: query.clone() }),
+        max: if has_body { .Some(core.MESSAGE_BYTES) } else { .None },
+        over: if has_body { .Some(over) } else { .None },
+    }
+}
+
+/// Remote MCP endpoints. The public route can't require x-relay-key: clients like Grok only send a bearer token.
+fn to_endpoint(e: core.Event, op: str, key: str) -> core.Next {
+    if !core.is_token(key, 22) { return missing() }
+    let g = match gate(e, op != "mcp", .None) { .Ok(g) => g.clone(), .Err(n) => return n.clone() }
+    // Only the headers the endpoint reads; the other x-agentgate-* come from here, never from the caller.
+    let headers: Vec<Vec<str>> = [["x-agentgate-op", op.clone()], ["x-agentgate-key", key.clone()], ["x-agentgate-ip", g.ip.clone()]]
+    let h = e.headers
+    add(mut headers, "authorization", h.authorization)
+    add(mut headers, "content-type", h.content_type)
+    add(mut headers, "content-length", h.content_length)
+    add(mut headers, "mcp-protocol-version", h.mcp_version)
+    add(mut headers, "upgrade", h.upgrade)
+    if op == "connect" { add(mut headers, "x-agentgate-node", h.node) }
+    .Pass { object: "ENDPOINTS", name: key.clone(), limit: g.ip, limited: limited(), headers: .Some(headers), request: .None, max: .None, over: .None }
+}
+/// Node channel: group members call each other (thread handoff). Same token and deployment key as sync.
+fn to_channel(e: core.Event, op: str, group: str, node: str) -> core.Next {
+    let g = match gate(e, true, .Some(group.clone())) { .Ok(g) => g.clone(), .Err(n) => return n.clone() }
+    let headers: Vec<Vec<str>> = [
+        ["x-agentgate-op", op.clone()], ["x-agentgate-group", g.group.clone()], ["x-agentgate-auth", g.auth],
+        ["x-agentgate-ip", g.ip.clone()], ["x-agentgate-node", node.clone()],
+    ]
+    add(mut headers, "content-length", e.headers.content_length)
+    add(mut headers, "upgrade", e.headers.upgrade)
+    .Pass { object: "CHANNELS", name: g.group, limit: g.ip, limited: limited(), headers: .Some(headers), request: .None, max: .None, over: .None }
+}
+fn add(mut headers: Vec<Vec<str>>, name: str, value: Option<str>) { if value is .Some(v) { headers.push([name.clone(), v.clone()]) } }

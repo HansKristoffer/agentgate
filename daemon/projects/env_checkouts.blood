@@ -1,0 +1,156 @@
+/// The env files inside checkouts and worktrees: giving each the ones it has not had yet, and telling its own edits from
+/// the store's.
+namespace checkout
+
+// Buncargo
+
+@derive(std.Json)
+struct Installed { bin: std.json.Value = .Null }
+/// The checkout's own buncargo CLI. Not `bunx buncargo`: without `node_modules/.bin` links (a worktree set up without
+/// them) bunx falls back to a global buncargo, which can be a version without `files`.
+fn buncargo_bin(cwd: str) -> Option<str> needs { std.sys.Fs } {
+    let dir = "$cwd/node_modules/buncargo"
+    let bin = files.json<Installed>("$dir/package.json")?.bin
+    let path = if bin is .Str(s) { s.clone() } else { store.str_in(bin, "buncargo")? }
+    .Some(std.path.normalize(std.path.join(dir, path)))
+}
+/// A checkout that uses buncargo: `dev.config.ts` and buncargo installed. Buncargo then owns its checkout files.
+fn uses_buncargo(cwd: str) -> bool needs { std.sys.Fs } { disk.leads("$cwd/dev.config.ts") && buncargo_bin(cwd) is .Some(_) }
+
+/// Runs the checkout's buncargo, with the HOME our stores are under. Never reports its output, which may hold values.
+fn buncargo(cwd: str, args: Vec<str>) -> str needs { kit.Machine } fails { kit.Error } {
+    let bin = buncargo_bin(cwd) ?? fail kit.user("buncargo is not installed in this checkout")
+    let argv: Vec<str> = [proc.which("bun") ?? "bun", bin]
+    argv.append_cloned(args)
+    let r = proc.run(argv, proc.Options { timeout_ms: 120_000, cwd: cwd.clone(), env: [("HOME", disk.parent(disk.parent(root())))] })?
+    if !r.ok { fail kit.user("buncargo ${args[0]} ${args[1]} failed (exit ${if r.code is .Some(c) { "$c" } else { "null" }})") }
+    r.out
+}
+
+/// The store's files into a checkout: buncargo's pull where the checkout uses it, else each missing file (of `only`, when
+/// given), never overwriting one.
+pub fn fill(cwd: str, key: str, only: Option<Vec<str>>) needs { kit.Machine } fails { kit.Error } {
+    if uses_buncargo(cwd) { let _ = buncargo(cwd, ["files", "pull"])?; return }
+    for (path, f) in read_store(store_dir(key))?.files.entries() {
+        let data = f.data ?? continue
+        if only is .Some(list) && !list.contains(path) { continue }
+        if disk.entry("$cwd/$path")? is .Some(_) { continue }
+        disk.make(disk.parent("$cwd/$path"))?
+        disk.put_new("$cwd/$path", data, 0x180)?
+    }
+}
+
+@derive(std.Json)
+struct FileState { path: str, state: str, machine: bool = false }
+@derive(std.Json)
+struct Report { version: u64, files: Vec<FileState> }
+
+/// The checkout files that differ from the store in `cwd`, which a handoff carries: buncargo's local edits and conflicts,
+/// or, without buncargo, the listed files that differ from the store. Never a machine file.
+pub fn local_edits(cwd: str, listed: Vec<str>) -> Vec<str> needs { kit.Machine } fails { kit.Error } {
+    let out: Vec<str> = []
+    if uses_buncargo(cwd) {
+        let said = buncargo(cwd, ["files", "status", "--json"])?
+        // The error says nothing of the output, which may hold values.
+        let unknown = kit.user("buncargo files status answered in a format agentgate does not know")
+        let status = std.json.decode<Report>(said) catch { _ => fail unknown }
+        if status.version != 1 { fail unknown }
+        for f in status.files {
+            if f.machine || (f.state != "local-edits" && f.state != "conflict") || !protocol.is_safe_path(f.path) { continue }
+            if disk.file("$cwd/${f.path}")? is .Some(_) { out.push(f.path.clone()) }
+        }
+        return out
+    }
+    let have = read_store(store_dir(key(cwd)?))?
+    for path in listed {
+        if !protocol.is_safe_path(path) { continue }
+        let .Some(data) = disk.file("$cwd/$path")? else { continue }
+        let same = if have.files.get_view(path) is .Some(e) { !e.is_shared() || e.sha256 == digest(data) } else { false }
+        if !same { out.push(path.clone()) }
+    }
+    out
+}
+
+/// Every file the store manages for this checkout, machine-specific ones included: a handoff's snapshot leaves them to
+/// the store, which carries the edits (`local_edits`) and keeps each machine's own.
+pub fn managed(cwd: str, listed: Vec<str>) -> Vec<str> needs { kit.Machine } fails { kit.Error } {
+    let out = listed.clone()
+    out.append_move(move read_store(store_dir(key(cwd)?))?.files.keys())
+    protocol.unique(out)
+}
+
+/// Writes a handed-off checkout file unless the checkout has its own edits to it (different from both the arriving copy
+/// and the store's). Says false when it kept the checkout's own.
+pub fn place_edit(key: str, cwd: str, path: str, data: [u8]) -> bool needs { home.Home, std.sys.Fs } fails { kit.Error } {
+    let target = "$cwd/$path"
+    if disk.entry(target)? is .Some(st) {
+        if !(st.kind is .File) { return false }
+        let current = disk.file(target)? ?? []
+        if std.bytes.eq(current, data) { return true }
+        // Edited here.
+        if !(read_store(store_dir(key))?.files.lookup(path) is .Some(e) && e.sha256 == digest(current)) { return false }
+    }
+    disk.make(disk.parent(target))?
+    disk.put(target, data, 0x180)?
+    true
+}
+
+// What the sync fills
+
+/// One checkout to fill as a job of its own, for a checkout's buncargo, which can take a while.
+@derive(Eq)
+pub struct Fill { pub cwd: str, pub key: str, pub only: Option<Vec<str>> }
+
+/// Per checkout or worktree, the files it has had.
+const FILLED: store.Slot<Map<str, Vec<str>>> = store.Slot.at("checkoutFiles:filled")
+/// Every checkout and worktree of a repository this node registered, such as a worktree T3 Code just made, gets each of
+/// the repository's files it has not had yet, once: one it has is never replaced, and one deleted there stays deleted.
+/// The files are there before that is noted: a daemon stopping in between would leave the worktree without them for good.
+fn fill_trees() needs { kit.Machine, db.Db, work.Queue, std.sys.Stdio } fails { kit.Error } {
+    let was = FILLED.get()? ?? Map.new()
+    let next: Map<str, Vec<str>> = Map.new()
+    for t in skills.checkout_trees()? {
+        let id = store.canonical_project(t.project)?
+        let p = store.get<protocol.Project>(id)?
+        let synced = if p is .Some(x) { !(x.files ?? []).is_empty() } else { false }
+        let k = key_for_project(id) ?? ""
+        let paths: Vec<str> = if synced && !k.is_empty() { read_store(store_dir(k))?.shared() } else { [] }
+        for tree in t.trees {
+            let had = was.lookup(tree) ?? []
+            let missing = paths.filter { x => !had.contains(x) }
+            if !missing.is_empty() { fill_now(Fill { cwd: tree.clone(), key: k.clone(), only: .Some(missing.clone()) }) }
+            had.append_cloned(missing)
+            had.sort()
+            if !had.is_empty() { next.insert(tree.clone(), had) }
+        }
+    }
+    let _ = FILLED.set(if next.is_empty() { .None } else { .Some(next) })?
+}
+
+fn fill_now(f: Fill)
+    needs { kit.Machine, work.Queue, std.sys.Stdio } { if uses_buncargo(f.cwd) { work.soon(.FillCheckout(f.clone())) } else { fill_or_log(f) } }
+pub fn fill_or_log(f: Fill) needs { kit.Machine, std.sys.Stdio } {
+    if (try fill(f.cwd, f.key, f.only)) is .Err(e) && !(e is .Cancelled) { kit.log("checkout files: ${f.cwd}: ${skills.why(e)}") }
+}
+
+/// Checkouts agentgate made itself, path → store key, which later store updates reach too.
+const CREATED: store.Slot<Map<str, str>> = store.Slot.at("checkoutFiles:checkouts")
+fn created() -> Map<str, str> needs { db.Db } fails { kit.Error } { CREATED.get()? ?? Map.new() }
+pub fn remember(path: str, key: str) needs { db.Db } fails { kit.Error } {
+    db.tx({ =>
+        let all = created()?
+        all.insert(path.clone(), key.clone())
+        let _ = CREATED.put(all)?
+    })?
+}
+fn fill_created(k: str) needs { kit.Machine, db.Db, work.Queue, std.sys.Stdio } fails { kit.Error } {
+    db.tx({ =>
+        let all = created()?
+        let had = all.len()
+        all.retain({ path, _ => disk.leads(path) })
+        if all.len() < had { let _ = CREATED.put(all)? }
+    })?
+    for (path, key) in created()?.entries() {
+        if key == k { fill_now(Fill { cwd: path.clone(), key: k.clone(), only: .None }) }
+    }
+}

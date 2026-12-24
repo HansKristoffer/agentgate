@@ -1,0 +1,163 @@
+/// Codex's config.toml: agentgate owns its two tables and the provider choice in it, and keeps every other line as the
+/// user wrote it.
+namespace setup
+
+fn mcp_command() -> Vec<str> needs { home.Home, std.sys.Fs, std.sys.Random } fails { kit.Error } { [program()?, "mcp"] }
+fn is_codex_routed(dir: str) -> bool needs { std.sys.Fs } {
+    (try toml_of(files.text(std.path.join(dir, "config.toml")) ?? "")) is .Ok(t) && t.get_str("model_provider") == .Some("agentgate")
+}
+
+const PLACEHOLDER_AUTH: str = "{\"OPENAI_API_KEY\":\"agentgate\"}\n"
+
+/// `setup --primary` for Codex: points it at the daemon, keeping its login as last resort.
+fn primary_codex(on: bool, dir: str) -> str needs { home.Home, db.Db, std.sys.Fs, std.sys.Random } fails { kit.Error } {
+    if dir == primary_codex_dir() { home.live_only("Changing your own Codex config")? }
+    if !files.exists(dir) { return "No Codex home at $dir; skipped Codex." }
+    let command = mcp_command()?
+    db.tx({ => if on { route_codex(dir, command)? } else { unroute_codex(dir)? } })?
+}
+fn route_codex(dir: str, command: Vec<str>) -> str needs { home.Home, std.sys.Fs, std.sys.Random } fails { kit.Error } {
+    let file = std.path.join(dir, "config.toml")
+    let auth = std.path.join(dir, "auth.json")
+    let existing = files.to_edit(file)?
+    let current = toml_of(existing)?.get_str("model_provider")
+    keep_undo(file, Undo { had_value: current.is_some() && current != .Some("agentgate"), value: if current is .Some(c) { .Some(.Str(c)) } else { .None } })?
+    files.backup_original(file)?
+    files.write(file, codex_config(existing, command, agent_environment(), true)?)?
+    // Like Claude Code: a server set up from scratch has no Codex login, so `codex login status` (which T3 Code checks
+    // before offering Codex) says "Not logged in". The proxy swaps this key for a pool account.
+    if !files.exists(auth) && !uses_keyring(existing) { files.write(auth, PLACEHOLDER_AUTH)? }
+    "New Codex sessions in $dir use agentgate. Undo: agentgate setup --primary off."
+}
+fn unroute_codex(dir: str) -> str needs { std.sys.Fs, std.sys.Random } fails { kit.Error } {
+    let file = std.path.join(dir, "config.toml")
+    let auth = std.path.join(dir, "auth.json")
+    let existing = files.to_edit(file)?
+    if toml_of(existing)?.get_str("model_provider") != .Some("agentgate") {
+        drop_undo(file)
+        return "No agentgate setup change to undo in $file."
+    }
+    let previous = undo_value(file)?
+    let kept = without_agentgate(existing)?
+    if files.text(auth) == .Some(PLACEHOLDER_AUTH) { std.sys.Fs.remove(auth) catch { e => fail kit.io(e) } }
+    files.write(file, "${if previous is .Some(p) { "model_provider = ${quote(p)}\n" } else { "" }}$kept\n")?
+    drop_undo(file)
+    "Restored the previous Codex provider in $file; other settings are preserved."
+}
+fn uses_keyring(config: str) -> bool {
+    config.lines().any({ line => kit.split_once(line, "=") is .Some((key, value)) && key.trim() == "cli_auth_credentials_store" && value.trim_start().starts_with("\"keyring\"") })
+}
+/// Points this install's entry at the current binary and port. Whether it changed anything.
+fn keep_codex(file: str, ours: Server) -> bool needs { home.Home, db.Db, std.sys.Fs, std.sys.Random } fails { kit.Error } {
+    let command = mcp_command()?
+    db.tx({ =>
+        let existing = files.to_edit(file)?
+        let cfg = toml_of(existing)?
+        // Only while `setup --primary` routes Codex: rewriting would otherwise switch the user's provider back.
+        let edits = cfg.get_str("model_provider") == .Some("agentgate") && codex_entry(cfg) is .Some(e) && is_stale(e, ours)
+        if edits { files.write(file, codex_config(existing, command, agent_environment(), true)?)? }
+        edits
+    })?
+}
+/// agentgate's entry, in the shape the JSON configs have it.
+fn codex_entry(config: toml.Value) -> Option<std.json.Value> {
+    let e = config.get_table("mcp_servers")?.get("agentgate")?
+    (try std.json.Value.parse(toml.encode_json(e, false))).ok()
+}
+
+// The text
+
+/// A tool's config that agentgate reads but could not write back safely.
+priv fn toml_of(text: str) -> toml.Value fails { kit.Error } {
+    toml.parse(std.text.strip_prefix(text, "\u{feff}") ?? text.clone()) catch { e => fail kit.user("config.toml is not valid TOML (line ${e.line})") }
+}
+
+/// Carries a TOML multi-line string's delimiter across lines: the one still open at the end of `line`, or empty.
+priv fn open_string(line: str, before: str) -> str {
+    let state = before.clone()
+    let single: u8 = 0
+    let i: u64 = 0
+    while i < line.len() {
+        let c = line.byte(i)
+        if !state.is_empty() {
+            if line.matches_at(i, state) { state = ""; i += 2 } else if state == "\"\"\"" && c == '\\' { i += 1 }
+        } else if single != 0 {
+            if single == '"' && c == '\\' { i += 1 } else if c == single { single = 0 }
+        } else if c == '#' { break } else if c == '"' || c == '\'' {
+            let triple = if c == '"' { "\"\"\"" } else { "'''" }
+            if line.matches_at(i, triple) { state = triple; i += 2 } else { single = c }
+        }
+        i += 1
+    }
+    state
+}
+
+/// The `[table]` or `[[table]]` a line starts, without the comment behind it.
+priv fn header(line: str) -> Option<str> {
+    let t = line.trim()
+    if !t.starts_with("[") { return .None }
+    let close = t.find("]") ?? return .None
+    let end = if t.matches_at(close + 1, "]") { close + 2 } else { close + 1 }
+    let rest = t[end..].trim()
+    if close < 2 || !(rest.is_empty() || (rest.starts_with("#") && !line.contains("\r"))) { return .None }
+    .Some(t[0..end].clone())
+}
+
+/// Whether a table is one of agentgate's, or one inside it. The parser that will read the config reads the name.
+priv fn is_ours(header: str) -> bool fails { kit.Error } {
+    let shape = toml_of("$header\n__agentgate_probe = 1")?
+    for group in ["model_providers", "mcp_servers"] {
+        if shape.get_table(group) is .Some(t) { if t.get("agentgate").is_some() { return true } }
+    }
+    false
+}
+
+priv fn is_provider_line(line: str) -> bool {
+    let rest = std.text.strip_prefix(line.trim_start(), "model_provider") ?? return false
+    rest.trim_start().starts_with("=")
+}
+
+/// The config without agentgate's tables and the top-level model_provider line.
+priv fn without_agentgate(existing: str) -> str fails { kit.Error } {
+    let _ = toml_of(existing)?
+    let kept: Vec<str> = []
+    let top = true
+    let ours = false
+    let multiline = ""
+    for line in (std.text.strip_prefix(existing, "\u{feff}") ?? existing.clone()).split("\n") {
+        // A section-looking line inside a multiline value is ordinary content.
+        let inside = !multiline.is_empty()
+        if !inside { if header(line) is .Some(h) { top = false; ours = is_ours(h)? } }
+        multiline = open_string(line, multiline)
+        if ours || (top && !inside && is_provider_line(line)) { continue }
+        kept.push(line.clone())
+    }
+    std.text.join(kept, "\n").trim().clone()
+}
+
+priv fn quote(s: str) -> str { std.json.encode<str>(s) }
+
+/// Owns just the agentgate tables and the provider choice. `primary` is the user's own ~/.codex: Codex sends its own
+/// login along, the proxy's last resort.
+pub fn codex_config(existing: str, command: Vec<str>, env: Vec<(str, str)>, primary: bool) -> str needs { home.Home } fails { kit.Error } {
+    let kept = without_agentgate(existing)?
+    let args = std.text.join([quote(a) for a in command.view_of()[1..]], ", ")
+    let pairs = std.text.join(["${e.0} = ${quote(e.1)}" for e in env], ", ")
+    let text = """
+        model_provider = "agentgate"
+        $kept
+
+        [model_providers.agentgate]
+        name = "agentgate"
+        base_url = ${quote("${home.local_url()}/codex/backend-api/codex")}
+        wire_api = "responses"
+        ${if primary { "requires_openai_auth = true\n" } else { "" }}
+        [mcp_servers.agentgate]
+        command = ${quote(command[0])}
+        args = [$args]
+        env = { $pairs }
+
+        """
+    let _ = toml_of(text)?
+    text
+}

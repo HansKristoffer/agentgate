@@ -1,0 +1,111 @@
+/// The Antigravity CLI's (agy) login. Only the refresh token is shared: Google keeps it valid while each machine fetches
+/// its own access tokens, and the record stays the same until the user signs in again. The rest of the saved login goes
+/// along as is: a Gemini Enterprise (Business) sign-in keeps its Google Cloud project and tier there, and agy treats one
+/// without them as signed out.
+///
+/// agy keeps its login with go-keyring: in the Keychain on macOS, and in a file on Linux without a D-Bus session, which
+/// is every headless server. ponytail: a Linux desktop with a keyring keeps it in the Secret Service instead, which is
+/// neither read nor written here.
+namespace logins.antigravity
+
+const SERVICE: str = "gemini"
+const ACCOUNT: str = "antigravity"
+const PREFIX: str = "go-keyring-base64:"
+/// The node protocol that keeps the `saved` part of the login.
+const SAVED_PROTOCOL: u64 = 18
+const OLD_NODE_GONE_MS: i64 = 86_400_000
+
+fn own_file() -> str needs { home.Home } { home.under(".gemini/antigravity-cli/antigravity-oauth-token") }
+/// T3 Code runs agy with a data folder of its own per provider instance, and agy on Linux keeps the login there instead.
+/// ponytail: T3's default home only; a T3 home moved elsewhere is not found.
+fn t3_files() -> Vec<str> needs { home.Home, std.sys.Fs } {
+    let root = home.under(".t3/userdata/providers/antigravity")
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(root) ?? [] {
+        let dir = "$root/${e.name}/antigravity-acp"
+        if files.is_dir(dir) { out.push("$dir/antigravity-oauth-token") }
+    }
+    out
+}
+
+/// agy's login as it saves it. `saved` is all of it but the token and the method.
+priv struct Local { refresh: str, access: Option<str>, method: str, email: Option<str>, saved: std.json.Value }
+fn parse(raw: Option<str>) -> Option<Local> {
+    let v = (try std.json.Value.parse(raw?)).ok()?
+    let token = foreign.field(v, "token")?
+    // Of another type, it is not a login agy wrote.
+    for (at, key) in [(token.clone(), "access_token"), (v.clone(), "auth_method"), (v.clone(), "id_token_email")] {
+        if at.get_view(key) is .Some(f) && !f.is_str() { return .None }
+    }
+    // The email first, as the TypeScript daemon orders it, so the record stays the same across the two.
+    let saved = std.json.object()
+    if v.get_view("id_token_email") is .Some(e) { saved.push("id_token_email", e) }
+    for (k, x) in foreign.members(store.without(v, ["token", "auth_method", "id_token_email"])) { saved.push(k, x) }
+    .Some(Local {
+        refresh: foreign.text(token, "refresh_token")?, access: store.str_in(token, "access_token"),
+        method: store.str_in(v, "auth_method") ?? "consumer", email: store.str_in(v, "id_token_email"),
+        saved: saved.finish(),
+    })
+}
+/// agy's saved login on this machine, or none when it has none it can use.
+fn local() -> Option<Local> needs { kit.Machine, logins.Machine } {
+    if !logins.Machine.is_mac() { return parse(files.text(own_file())) }
+    let raw = programs.keychain(SERVICE, ACCOUNT, 5_000)?
+    if !raw.starts_with(PREFIX) { return parse(.Some(raw)) }
+    let bytes = (try std.enc.base64_decode_vec(raw[PREFIX.len()..], .Standard)).ok()?
+    parse(.Some(std.text.from_utf8_lossy(bytes)))
+}
+
+/// Whether `here` is the shared login already, whatever else agy saved with it.
+fn is_current(here: Option<Local>, refresh: str, method: str, saved: Map<str, std.json.Value>) -> bool {
+    let .Some(h) = here else { return false }
+    h.refresh == refresh && h.method == method
+        && saved.entries().all({ e => h.saved.get_view(e.0) is .Some(mine) && foreign.is_same(mine, e.1) })
+}
+
+pub fn read() -> protocol.Login needs { kit.Machine, db.Db, http.Client, logins.Machine } fails { kit.Error } {
+    let .Some(l) = local() else { fail kit.user("the Antigravity CLI is not logged in (run agy and sign in)") }
+    // Looking up the account once per login is enough.
+    let known = if logins.get(.Antigravity)? is .Some(.Antigravity { account, refresh_token, .. }) && refresh_token == l.refresh { account.clone() } else { "" }
+    let account = l.email ?? if known.is_empty() { gcloud.email_of(l.access) ?? "" } else { known }
+    // An older node drops `saved`, so while one is around an Enterprise sign-in reaches the others signed out, as before.
+    // One not seen for a day does not hold the rest back: when it returns still old, this goes out without `saved` again
+    // (a machine with a working copy keeps it, see apply), and once it updates, with it, which reaches it as a new
+    // revision.
+    let old = false
+    for n in store.nodes_below(SAVED_PROTOCOL)? { if kit.now() - sync.last_seen(n)? < OLD_NODE_GONE_MS { old = true } }
+    let saved: Map<str, std.json.Value> = Map.new()
+    for (k, v) in foreign.members(l.saved) { saved.insert(k.clone(), v.clone()) }
+    .Antigravity {
+        from: store.node_id()?, account, refresh_token: l.refresh.clone(), auth_method: l.method.clone(),
+        saved: if saved.is_empty() || old { .None } else { .Some(saved) },
+    }
+}
+/// T3 can create a provider instance after the login was applied, including on the sharing machine.
+pub fn is_stale(refresh: str, method: str, saved: Map<str, std.json.Value>) -> bool needs { home.Home, logins.Machine, std.sys.Fs } {
+    !logins.Machine.is_mac() && t3_files().any({ f => !is_current(parse(files.text(f)), refresh, method, saved) })
+}
+pub fn apply(refresh: str, method: str, saved: Map<str, std.json.Value>)
+    needs { kit.Machine, http.Client, logins.Machine, std.sys.Random } fails { kit.Error }
+{
+    // The user shared it to use it everywhere, so a machine without agy gets it.
+    if !programs.has_agy() && !programs.install_agy()? {
+        fail kit.user("installing the Antigravity CLI failed; install it with curl -fsSL https://antigravity.google/cli/install.sh | bash")
+    }
+    // agy fetches an access token with the refresh token the first time it runs.
+    let token = std.json.object()
+    token.push("refresh_token", .Str(refresh.clone()))
+    token.push("token_type", .Str("Bearer"))
+    let whole = std.json.object()
+    for (k, v) in saved.entries() { whole.push(k, v) }
+    let login = foreign.with(foreign.with(whole.finish(), "token", .Some(token.finish())), "auth_method", .Some(.Str(method.clone()))).encode()
+    if !logins.Machine.is_mac() {
+        let all: Vec<str> = [own_file()]
+        all.append_cloned(t3_files())
+        for f in all { if !is_current(parse(files.text(f)), refresh, method, saved) { files.write(f, login)? } }
+        return
+    }
+    if is_current(local(), refresh, method, saved) { return }
+    programs.set_keychain(SERVICE, ACCOUNT, "$PREFIX${std.enc.base64_str(login, .Standard)}")?
+    if !(local() is .Some(now) && now.refresh == refresh) { fail kit.user("the Antigravity login could not be saved in the Keychain") }
+}

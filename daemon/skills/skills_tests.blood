@@ -1,0 +1,72 @@
+/// `agentgate skills` and `agentgate agents-md`, as typed and as the app calls them.
+namespace cli
+
+priv fn skill_words(dir: str) needs { ag.All, control.All } fails { kit.Error } {
+    fixtures.prepare(dir)?
+    disk.put("$dir/SKILL.md", "Check the release.")?
+    let _ = cli.typed("project group create team")?
+    assert fixtures.typed_in(dir, "skills new release --file SKILL.md --project group:team --project org/android")? == "saved release in group:team, org/android"
+    assert fixtures.typed_in(dir, "skills new later --file SKILL.md")?.contains("agentgate skills projects later")
+    assert fixtures.typed_in(dir, "skills new later --file SKILL.md")? == "failed: later already exists; use skills edit"
+    assert fixtures.typed_in(dir, "skills edit release --file SKILL.md")? == "saved release" && fixtures.typed_in(dir, "skills edit none --file SKILL.md")?.contains("No skill none")
+    assert fixtures.typed_in(dir, "skills new x --file missing.md")?.starts_with("2 Could not read missing.md|usage: ")
+    let at = skills.revision("release")? ?? ""
+    let edit = { let v = std.json.object(); v.push("id", .Str("release")); v.push("skillMd", .Str("newer")); v.push("revision", .Str(at)); v.finish().encode() }
+    assert cli.answered("skills edit", edit)? == "null" && cli.answered("skills edit", edit)?.starts_with("409 ")
+    // Nothing is left behind of a skill whose assignment is refused.
+    let before = store.seq()?
+    assert cli.answered("skills new", "{\"id\":\"half\",\"skillMd\":\"x\",\"projects\":[\"org/first\",\"group:gone\"]}")?.contains("No project group")
+    assert store.seq()? == before
+
+    assert cli.typed("skills projects release --remove ORG/ANDROID --add org/new")? == "release is used in group:team, org/new"
+    assert cli.typed("skills projects release org/a --add org/b")?.starts_with("2 Use --add and --remove without") && cli.typed("skills projects release")? == "release is not linked to any project"
+    let url = "https://github.com/owner/skills"
+    skills.set_repo_projects(url, ["owner/app"])?
+    assert cli.typed("skills repo projects $url --add group:team")? == "$url's skills are used in group:team, owner/app"
+    assert cli.typed("skills repo projects owner/skills --remove owner/app --remove group:team")?.contains("or disconnect the repository")
+    assert cli.answered("skills repo projects", "{\"url\":\"$url\",\"change\":{\"projects\":[]}}")?.starts_with("400 ")
+    assert cli.typed("skills repo rm $url")? == "disconnected $url; its skills were removed" && skills.repo_summaries()?.is_empty()
+    assert cli.typed("skills update")? == "Nothing to update" && cli.typed("skills repo sync")? == "Nothing to update"
+    assert cli.typed("skills repo add $url")?.starts_with("2 Choose where its skills go") && cli.typed("skills rm a b")?.starts_with("2 usage: ")
+    assert cli.typed("skills rm later")? == "deleted later" && cli.typed("skills rm later")? == "failed: No skill later"
+
+    assert cli.typed("agents-md")? == "$dir/home/AGENTS.md  (saving it in any editor updates every machine)||(empty)"
+    assert fixtures.typed_in(dir, "agents-md set --file SKILL.md")?.starts_with("Saved;") && cli.typed("agents-md")?.ends_with("||Check the release.")
+    assert cli.answered("agents-md set", "{\"text\":\"x\",\"revision\":\"old\"}")? == "400 Configuration changed. Reload or reapply your draft."
+    assert fixtures.typed_to_daemon(dir, "skills resolve /x keep")?.contains("not a skill that clashes")
+}
+
+priv fn previews(dir: str) needs { ag.All, control.All } fails { kit.Error } {
+    fixtures.prepare(dir)?
+    disk.make("$dir/bin")?
+    disk.put("$dir/bin/npx", "#!/bin/sh\nmkdir -p s/x\nprintf -- '---\\nname: x\\ndescription: does x\\n---\\nv1' > s/x/SKILL.md\nprintf '[{\"status\":\"installed\",\"path\":\"s/x\",\"security\":{\"socket\":\"2 alerts\",\"details\":\"https://skills.sh/x\"}}]'\n", 0x1ed)?
+    assert cli.typed("skills preview owner/pack")? == "x|  does x|  1 file, 38 B|  security: socket: 2 alerts (https://skills.sh/x)"
+    let token = skill_import.preview("owner/pack")?.token
+    assert cli.answered("skills add", "{\"token\":\"$token\",\"ids\":[\"x\"],\"projects\":[\"owner/repo\"]}")? == "{\"installed\":[\"x\"]}"
+    assert fixtures.skills_in("owner/repo")? == ["x"] && fixtures.text_of("x")?.ends_with("v1")
+    assert cli.typed("skills preview owner/pack")?.starts_with("x  installed; this updates it") && cli.typed("skills preview other/pack")?.starts_with("x  Already exists from owner/pack")
+    let other = skill_import.preview("other/pack")?.token
+    assert cli.answered("skills add", "{\"token\":\"$other\",\"ids\":[\"x\"]}")?.starts_with("409 ") && cli.answered("skills add", "{\"token\":\"gone\",\"ids\":[\"x\"]}")?.starts_with("409 ")
+}
+
+/// Runs one of the above on a machine of its own.
+priv enum SkillCase { SkillWords, Previews }
+priv fn on_a_skills_machine(c: SkillCase) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Error } {
+    let dir = fixtures.temp()?
+    let d = db.open(":memory:")?
+    provide { http.DnsLookup, http.Client.Stub(.empty()) } {
+        provide { home.Home.Of(fixtures.home_in(dir)), db.Db.Live(move d), store.Changes.Live("b"), work.Queue.Live(true), ag.Fresh, control.Live } {
+            fixtures.done(dir, try { match c {
+                .SkillWords => skill_words(dir)?
+                .Previews => previews(dir)?
+            } })?
+        }
+    }
+}
+test "the skills commands say what they did, and refuse without leaving anything behind" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_a_skills_machine(.SkillWords)? }
+}
+
+test "an install takes the reviewed preview, with its audit" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_a_skills_machine(.Previews)? }
+}

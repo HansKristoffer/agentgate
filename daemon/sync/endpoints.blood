@@ -1,0 +1,219 @@
+/// The remote endpoints this node serves: it keeps a WebSocket open to the relay for each, tells the relay which secret to
+/// accept, and answers each request from its gateway.
+namespace remote
+
+/// Requests in flight per endpoint.
+pub const IN_FLIGHT: u64 = 4
+pub const TIMEOUT_NS: u64 = 600_000_000_000
+const RESPONSE_CHARS: u64 = 4 * 1024 * 1024
+
+@derive(Eq)
+pub struct Served {
+    pub remote: protocol.Remote
+    /// Which start of the endpoint this is. A socket from an earlier one closes.
+    pub serial: u64
+    pub connected: bool = false
+    pub error: Option<str> = .None
+    /// Servers the last request could not reach, by alias.
+    pub failed: Vec<str> = []
+    pub last_call: Option<i64> = .None
+}
+pub shareable service Endpoints {
+    fn served() -> Map<str, Served>
+    fn get(project: str) -> Option<Served>
+    fn is_current(project: str, serial: u64) -> bool
+    fn start(project: str, r: protocol.Remote)
+    fn stop(project: str)
+    fn renew(project: str, r: protocol.Remote)
+    /// Status shows an endpoint's connection and error. True when either moved.
+    fn report(project: str, serial: u64, connected: bool, error: Option<str>) -> bool
+    fn called(project: str, serial: u64, at: i64, failed: Option<Vec<str>>)
+}
+priv struct Serving { all: Map<str, Served>, serial: u64 }
+priv fn serving() -> Mutex<Serving> { Mutex.new(Serving { all: Map.new(), serial: 0 }) }
+
+pub layer Endpoints.Live: Endpoints {
+    let m: Mutex<Serving> = serving()
+
+    fn served() -> Map<str, Served> { m.with { mut s => s.all.clone() } }
+    fn get(project: str) -> Option<Served> { m.with { mut s => s.all.lookup(project) } }
+    fn is_current(project: str, serial: u64) -> bool { m.with { mut s => if s.all.get_view_str(project) is .Some(e) { e.serial == serial } else { false } } }
+    fn start(project: str, r: protocol.Remote) {
+        m.with { mut s =>
+            s.serial += 1
+            s.all.insert(project.clone(), Served { remote: r.clone(), serial: s.serial })
+        }
+    }
+    fn stop(project: str) { m.with { mut s => let _ = s.all.remove(project) } }
+    fn renew(project: str, r: protocol.Remote) { m.with { mut s => let _ = s.all.modify(project, { mut e => e.remote = r.clone() }) } }
+    fn report(project: str, serial: u64, connected: bool, error: Option<str>) -> bool {
+        m.with { mut s =>
+            let moved = false
+            let _ = s.all.modify(project, { mut e =>
+                if e.serial == serial && (e.connected != connected || e.error != error) {
+                    e.connected = connected
+                    e.error = error.clone()
+                    moved = true
+                }
+            })
+            moved
+        }
+    }
+    fn called(project: str, serial: u64, at: i64, failed: Option<Vec<str>>) {
+        m.with { mut s =>
+            let _ = s.all.modify(project, { mut e =>
+                if e.serial == serial {
+                    e.last_call = .Some(at)
+                    if failed is .Some(f) { e.failed = f.clone() }
+                }
+            })
+        }
+    }
+}
+priv fn report(project: str, serial: u64, connected: bool, error: Option<str>) needs { store.Watcher, Endpoints } {
+    if Endpoints.report(project, serial, connected, error) { store.Watcher.changed(.Status) }
+}
+
+/// Every 30 s, and whenever a project changed: starts, restarts or stops endpoints to match the records, and retries
+/// what the relay did not take.
+pub fn reconcile() needs { db.Db, work.Queue, Endpoints } fails { kit.Error } {
+    let me = store.node_id()?
+    let used: Set<str> = Set.new()
+    let wanted: Map<str, protocol.Remote> = Map.new()
+    for p in store.list<protocol.Project>()? {
+        let r = p.remote.clone() ?? continue
+        let _ = used.insert(r.key.clone())
+        if r.served_by != me { continue }
+        if r.enabled { wanted.insert(p.id.clone(), r) } else {
+            // A disabled endpoint served here: tell the relay, so it refuses requests even from a stale copy.
+            work.soon(.EndpointPut(p.id.clone()))
+        }
+    }
+    for (id, s) in Endpoints.served().entries() {
+        let next = wanted.lookup(id)
+        if !(next is .Some(n) && n.key == s.remote.key && n.token == s.remote.token && n.relay == s.remote.relay) {
+            Endpoints.stop(id)
+            // No record names this endpoint any more. A start before the change arrived may have recreated it on the relay.
+            if !used.contains(s.remote.key) { queue_delete(s.remote)? }
+        } else if s.connected {
+            // Until the relay acknowledges a new secret it still accepts the old one, so a failed push is retried on
+            // every pass; `put` sends nothing once the relay has it.
+            if next is .Some(n) { Endpoints.renew(id, n) }
+            work.soon(.EndpointPut(id.clone()))
+        } else if next is .Some(n) && n.secret != s.remote.secret {
+            Endpoints.stop(id) // Restarted below, e.g. after a deletion.
+        }
+    }
+    let running = Endpoints.served()
+    for (id, r) in wanted.entries() {
+        if running.contains(id) { continue }
+        Endpoints.start(id, r)
+        work.soon(.EndpointSocket(id.clone()))
+    }
+    for key in DELETED.ids()? { if !used.contains(key) { DELETED.of(key).clear()? } }
+    if !deletions()?.is_empty() { work.soon(.EndpointDeletions) }
+}
+/// Pushes for one endpoint run one at a time, so an older secret can never land after a newer one.
+pub fn push(project: str) needs { home.Home, db.Db, store.Watcher, http.Client, Endpoints } fails { kit.Error } {
+    let r = (store.get<protocol.Project>(project)? ?? return).remote ?? return
+    let before = Endpoints.get(project)
+    if (try put(r)) is .Err(e) && before is .Some(s) && s.connected { report(project, s.serial, true, .Some(described(e))) }
+}
+/// The endpoint, if this start of it is still the one.
+priv fn current(project: str, serial: u64) -> Option<Served> needs { Endpoints } {
+    if Endpoints.get(project) is .Some(s) && s.serial == serial { .Some(s) } else { .None }
+}
+pub fn keep_socket(project: str) needs { ag.All } {
+    if Endpoints.get(project) is .Some(s) { socket.keep(.Endpoint { project: project.clone(), serial: s.serial }) }
+}
+
+/// What the relay last acknowledged of an endpoint, by its key: see `pushed`.
+const PUSHED: store.Notes = store.Notes.at("remote:pushed:")
+/// Endpoints that the relay deleted, by key, with the secret each had.
+const DELETED: store.Notes = store.Notes.at("remote:deleted:")
+/// Enough of a secret to tell it from the next one.
+priv fn start_of(secret: str) -> str { secret[0..8].clone() }
+priv fn pushed(r: protocol.Remote) -> str { "${start_of(r.secret)}:${r.enabled}" }
+
+/// Status text for a failed push. Only a refusal worded here shows as it is.
+priv fn described(e: kit.Error) -> str {
+    match e { .User(m) => m.clone(), .Call { reason: "timed out", .. } => "could not reach the relay: timed out", _ => "could not reach the relay" }
+}
+const WAS_DELETED: str = "the relay deleted this endpoint; create a new URL"
+
+/// Tells the relay the hash of the secret it should accept, and whether the endpoint is on.
+priv fn put(r: protocol.Remote) needs { home.Home, db.Db, http.Client } fails { kit.Error } {
+    // The relay deleted this endpoint (another machine made a new URL or deleted the project): pushing it again would
+    // recreate it with the old token, so wait for the record to change.
+    if DELETED.of(r.key).get()? == .Some(start_of(r.secret)) { fail kit.user(WAS_DELETED) }
+    if PUSHED.of(r.key).get()? == .Some(pushed(r)) { return }
+    let req = http.ClientRequest.put("${r.relay}/e/${r.key}").with_json_body("{\"secretHash\":\"${kit.sha256_hex(r.secret)}\",\"enabled\":${r.enabled}}").with_timeout(web.within(10_000))
+    let res = web.fetch(relay.signed(req, r.token, relay.service_key_for(r.relay)?)?)?
+    if res.status == 401 { fail kit.user("the relay refused this endpoint's token; create a new URL") }
+    if !res.is_ok() { fail kit.user("the relay answered ${res.status}") }
+    PUSHED.of(r.key).put(pushed(r))?
+}
+
+// The socket's side
+
+pub fn dial(project: str, serial: u64) -> socket.Dial needs { home.Home, db.Db, http.Client, Endpoints } fails { kit.Error } {
+    let r = (current(project, serial) ?? fail kit.Error.Cancelled).remote
+    put(r)?
+    let headers = relay.headers(r.token, relay.service_key_for(r.relay)?)
+    headers.push(("x-agentgate-node", store.node_id()?))
+    socket.Dial { url: socket.ws_url("${r.relay}/e/${r.key}/connect"), headers }
+}
+pub fn up(project: str, serial: u64) needs { store.Watcher, Endpoints } { report(project, serial, true, .None) }
+/// Returns the least the next attempt waits. Close codes from apps/relay/src/remote.ts.
+pub fn down(project: str, serial: u64, d: socket.Down) -> u64 needs { db.Db, store.Watcher, Endpoints } {
+    let s = current(project, serial) ?? return 0
+    let key = s.remote.key
+    let (why, wait): (Option<str>, u64) = match d {
+        .Untried(e) => (.Some(described(e)), 0)
+        // A refused upgrade: the next attempt pushes the endpoint again in case the relay lost it.
+        .Refused => { PUSHED.of(key).clear() ?? (); (.Some("could not connect to the relay"), 0) }
+        .Closed { code: 4001, .. } => { DELETED.of(key).put(start_of(s.remote.secret)) ?? (); (.Some(WAS_DELETED), 0) }
+        // Another connection took the endpoint, e.g. a second machine serving it: reconnecting at once would only take it
+        // back and start a duel.
+        .Closed { code: 4000, .. } => (.Some("another connection took over this endpoint"), 30_000)
+        .Closed { .. } => (s.error, 0)
+    }
+    report(project, serial, false, why)
+    wait
+}
+
+/// `retry` means this node did not start the request.
+@derive(std.Json)
+priv struct Response { t: str = "res", id: str, status: u16, headers: Map<str, str>, body: str, @std.Json(omit_empty: true) retry: Option<bool> }
+priv fn response(id: str, status: u16, kind: str, body: str) -> str {
+    let headers: Map<str, str> = Map.new()
+    if !kind.is_empty() { headers.insert("content-type", kind.clone()) }
+    std.json.encode(Response { id: id.clone(), status, headers, body: body.clone(), retry: .None })
+}
+/// The JSON-RPC error an MCP request gets when no server handled it.
+priv fn failure(id: str, status: u16, code: i64, message: str) -> str {
+    response(id, status, "application/json", "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":$code,\"message\":${std.json.encode<str>(message)}},\"id\":null}")
+}
+pub fn busy(id: str) -> str { std.json.encode(Response { id: id.clone(), status: 503, headers: Map.new(), body: "", retry: .Some(true) }) }
+/// The answer to a request that took too long, which is cancelled.
+pub fn late(project: str, serial: u64, id: str) -> str
+    needs { store.Watcher, Endpoints } { failed_request(project, serial, id, "a request failed: timed out") }
+/// Status gets a fixed text: an error's own can carry a URL, a header or an upstream server's answer.
+priv fn failed_request(project: str, serial: u64, id: str, shown: str) -> str needs { store.Watcher, Endpoints } {
+    if Endpoints.get(project) is .Some(s) { report(project, serial, s.connected, .Some(shown.clone())) }
+    failure(id, 500, -32603, "agentgate failed to handle the request")
+}
+
+/// Answers a client's request from the gateway, in this process: a public request must not borrow loopback's trust.
+pub fn answer(project: str, serial: u64, f: socket.Frame) -> str needs { handoff.All, link.All, Endpoints, skills.Memory } {
+    let x = web.call("POST", "/mcp", f.body, .Channel)
+    for (name, value) in f.headers.entries() { x.req.headers.set(name, value) ?? () }
+    let missing = (try mcp.answer_remote(project, mut x)).ok()
+    let answered = x.answered()
+    let (status, headers, body) = web.into_reply(move x)
+    Endpoints.called(project, serial, kit.now(), missing)
+    if missing is .None || !answered { return failed_request(project, serial, f.id, "a request failed") }
+    let text = std.text.from_utf8_lossy(body)
+    if text.len() > RESPONSE_CHARS && protocol.units(text) > RESPONSE_CHARS { return failure(f.id, 413, -32000, "response too large for the relay (4 MiB)") }
+    response(f.id, status, headers.get("content-type") ?? "", text)
+}

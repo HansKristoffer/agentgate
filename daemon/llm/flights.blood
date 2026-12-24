@@ -1,0 +1,95 @@
+/// One run of a piece of work at a time: whoever asks for it while it runs waits for that run and gets what it came to.
+namespace flights
+
+@derive(Eq)
+pub enum Errand {
+    Refresh { kind: store.Kind, id: str }
+    ReadUsage { account: str }
+    FindModels { account: str }
+    /// A Google login for an access token, by the hash of its refresh token.
+    ExchangeGoogle { login: str }
+    UpdateSkill { id: str }
+    SyncSkillRepo { url: str }
+}
+/// What a run came to: whether it did anything, or the token it got.
+@derive(Eq)
+pub enum Landing { Did(bool), Google(gcloud.Token) }
+
+@derive(Copy, Eq)
+pub enum Seat { Lead, Join(u64) }
+
+/// `landed`: what it came to, once it is over.
+priv struct Flight { errand: Errand, n: u64, waiting: u64, landed: Option<Result<Landing, kit.Error>> }
+priv struct Board { next: u64, flights: Vec<Flight> }
+priv fn board_new() -> Mutex<Board> { Mutex.new(Board { next: 1, flights: [] }) }
+
+pub shareable service Flights {
+    /// `Lead`: nobody runs it, so the caller does, and must `land` it.
+    fn board(errand: Errand) -> Seat
+    fn land(errand: Errand, outcome: Result<Landing, kit.Error>)
+    /// What flight `n` came to, once it has. Each waiter takes it once, or gives up with `leave`.
+    fn outcome(n: u64) -> Option<Result<Landing, kit.Error>>
+    fn leave(n: u64)
+}
+pub layer Flights.Live: Flights {
+    let state: Mutex<Board> = board_new()
+
+    fn board(errand: Errand) -> Seat {
+        state.with { mut b =>
+            if b.flying(errand) is .Some(i) {
+                b.flights[i].waiting += 1
+                Seat.Join(b.flights[i].n)
+            } else {
+                b.flights.push(Flight { errand: errand.clone(), n: b.next, waiting: 0, landed: .None })
+                b.next += 1
+                Seat.Lead
+            }
+        }
+    }
+    fn land(errand: Errand, outcome: Result<Landing, kit.Error>) {
+        state.with { mut b =>
+            let i = b.flying(errand) ?? return
+            if b.flights[i].waiting == 0 { let _ = try b.flights.swap_remove(i) } else { b.flights[i].landed = .Some(outcome.clone()) }
+        }
+    }
+    fn outcome(n: u64) -> Option<Result<Landing, kit.Error>> {
+        state.with { mut b =>
+            let i = b.flights.find_index({ f => f.n == n }) ?? return .None
+            let out = b.flights[i].landed.clone()
+            if out is .Some(_) { b.leave(n) }
+            out
+        }
+    }
+    fn leave(n: u64) { state.with { mut b => b.leave(n) } }
+}
+priv fn Board.flying(b: Board, errand: Errand) -> Option<u64> { b.flights.find_index({ f => f.landed is .None && f.errand == errand }) }
+priv fn Board.leave(mut b: Board, n: u64) {
+    let i = b.flights.find_index({ f => f.n == n }) ?? return
+    b.flights[i].waiting -= 1
+    if b.flights[i].waiting == 0 && b.flights[i].landed is .Some(_) { let _ = try b.flights.swap_remove(i) }
+}
+
+/// Waits for flight `n`, or until the caller is cancelled.
+pub fn wait(n: u64) -> Landing needs { Flights, std.tasks.Tasks } fails { kit.Error } {
+    loop {
+        if Flights.outcome(n) is .Some(r) { match r { .Ok(v) => return v.clone(), .Err(e) => fail e.clone() } }
+        std.tasks.sleep(std.time.millis(10)) catch { _ => { Flights.leave(n); fail kit.Error.Cancelled } }
+    }
+}
+
+/// Runs `work` unless it already runs, and returns what the run came to.
+@inline
+pub fn once(errand: Errand, work: () -> Result<Landing, kit.Error> from { work }) -> Landing
+    needs { Flights, std.tasks.Tasks } fails { kit.Error }
+{
+    match Flights.board(errand) {
+        .Join(n) => wait(n)?
+        .Lead => {
+            let out = work()
+            Flights.land(errand, out)
+            match out { .Ok(v) => v.clone(), .Err(e) => fail e.clone() }
+        }
+    }
+}
+/// Whether a run did anything.
+pub fn Landing.did(l: Landing) -> bool { l == Landing.Did(true) }

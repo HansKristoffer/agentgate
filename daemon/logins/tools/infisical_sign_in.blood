@@ -1,0 +1,95 @@
+/// Signing the Infisical CLI in again in the browser, and deleting one of its profiles.
+namespace logins.infisical
+
+/// The API address of the instance this machine's CLI signs in to by default, as its config spells it: on the default
+/// profile, or at the top level in a config from before profiles.
+fn domain() -> Option<str> needs { home.Home, std.sys.Fs } {
+    let c = local()?
+    let chosen = profiles(c).get_cloned(0)
+    if store.str_in(c, "activeProfile") is .Some(name) && named(c, name) is .Some(p) { chosen = .Some(p) }
+    if chosen is .Some(p) && foreign.text(p, "domain") is .Some(d) { return .Some(d) }
+    foreign.text(c, "LoggedInUserDomain")
+}
+/// The Infisical instance this machine's CLI is signed in to, else Infisical Cloud (US).
+pub fn site() -> str needs { home.Home, std.sys.Fs } { logins.origin(domain() ?? "") ?? "https://app.infisical.com" }
+
+/// The profile this machine's CLI keeps `account`'s session under: the default one, when it is that account's.
+fn profile_for(account: str) -> str needs { home.Home, std.sys.Fs } fails { kit.Error } {
+    let c = local() ?? .Null
+    let theirs: Vec<Option<str>> = [store.str_in(p, "name") for p in profiles(c) if store.str_in(p, "email") == .Some(account.clone())]
+    let default = store.str_in(c, "activeProfile")
+    if default is .Some(name) && theirs.contains(default) { return name.clone() }
+    for each in theirs { if each is .Some(name) { return name.clone() } }
+    // A config from before profiles.
+    if profiles(c).is_empty() && store.str_in(c, "loggedInUserEmail") == .Some(account.clone()) { return account.clone() }
+    fail kit.user("the Infisical CLI here has no login for $account; run infisical login in a terminal, then agentgate logins share infisical")
+}
+/// The profile names the CLI accepts (`ValidateProfileName`).
+fn is_profile_name(s: str) -> bool {
+    protocol.all(s, 64, { b => protocol.is_alnum(b) || b == '@' || b == '.' || b == '_' || b == '+' || b == '-' }) && protocol.is_alnum(s.byte(0))
+}
+fn has_flag(help: str, flag: str) -> bool { logins.first("($flag)(?:[^A-Za-z0-9_]|$$)", help).is_some() }
+
+/// The profile to sign in to, once it is one that can be.
+fn profile_to(which: logins.Which) -> str needs { home.Home, db.Db, std.sys.Fs } fails { kit.Error } {
+    let known = local_names()
+    if which is .New(name) {
+        if !is_profile_name(name) {
+            fail kit.user("name the new Infisical profile with up to 64 letters, digits and @ . _ + -, starting with a letter or digit")
+        }
+        if known.contains(name) { fail kit.user("the Infisical CLI here already has a profile $name; sign in to it again instead") }
+        return name.clone()
+    }
+    let .Some(shared) = logins.get(.Infisical)? else {
+        fail kit.user("Infisical is not shared; run infisical login, then agentgate logins share infisical")
+    }
+    if which is .Known(name) {
+        if !known.contains(name) { fail kit.user("the Infisical CLI here has no profile $name; infisical profile list shows them") }
+        return name.clone()
+    }
+    if (logins.state(.Infisical)?.expired ?? Map.new()).keys().get_cloned(0) is .Some(name) { name } else { profile_for(shared.account())? }
+}
+
+/// Signs the CLI here in to a profile and returns its name; `logins` then shares the fresh login. A new profile leaves the
+/// CLI's default alone. The CLI opens the browser on macOS; in a terminal it also takes the token the browser shows when
+/// it cannot reach a headless server.
+pub fn sign_in(which: logins.Which, screen: programs.Screen) -> str
+    needs { kit.Machine, db.Db, work.Queue, logins.Memory } fails { kit.Error }
+{
+    home.live_only("Signing in to Infisical")?
+    let profile = profile_to(which)?
+    let add = which is .New(_)
+    let .Some(help) = programs.infisical(["login", "--help"])? else { fail kit.user("install the Infisical CLI to sign in") }
+    if !help.ok || !has_flag(help.out, "--profile") || (add && !has_flag(help.out, "--save-as")) {
+        fail kit.user("update the Infisical CLI to sign in from Agentgate; on macOS, run brew upgrade infisical")
+    }
+
+    // An explicit profile never moves the CLI's default, so the other profiles' unbound directories keep theirs. A new
+    // profile has no instance yet, and without --domain the CLI asks for one on a terminal the daemon does not have.
+    let args: Vec<str> = ["login", if add { "--save-as" } else { "--profile" }, profile.clone()]
+    if add && domain() is .Some(d) { args.push("--domain"); args.push(d) }
+    match programs.browser_login("infisical", args, "(https?://\\S+callback_port=[0-9]+)[\\s&\\x1b]", screen)? {
+        .Some(.SignedIn) => profile
+        .Some(.Failed(printed)) => fail kit.user(other_account(printed, profile) ?? "the Infisical login did not finish")
+        .Some(.NoPage) => fail kit.user("the Infisical login did not finish")
+        .None => fail kit.user("install the Infisical CLI to sign in")
+    }
+}
+/// A browser already signed in to Infisical finishes the login at once as that account, which the CLI will not store
+/// under another account's profile.
+fn other_account(printed: str, profile: str) -> Option<str> {
+    let said = logins.first("but you signed in as (\\S+)", logins.without_colors(printed))?
+    let other = if said.len() > 1 { (try std.text.strip_suffix(said, ".")).ok() ?? said } else { said }
+    .Some("the browser is signed in to Infisical as $other, not the account of profile $profile; sign out of Infisical in the browser and try again, or use Add sign-in to keep $other as a new profile")
+}
+
+/// Deletes a CLI profile here, which also revokes its session with Infisical. The last one stays: stop sharing instead.
+pub fn delete_profile(profile: str) needs { kit.Machine, db.Db } fails { kit.Error } {
+    home.live_only("Removing an Infisical profile")?
+    if !store.has(.Login, "infisical")? { fail kit.user("Infisical is not shared") }
+    let known = local_names()
+    if !known.contains(profile) { fail kit.user("the Infisical CLI here has no profile $profile") }
+    if known.len() == 1 { fail kit.user("$profile is the only Infisical profile; stop sharing Infisical instead") }
+    let .Some(deleted) = programs.infisical(["profile", "delete", profile.clone()])? else { fail kit.user("install the Infisical CLI to remove a profile") }
+    if !deleted.ok { fail kit.user("the Infisical CLI could not delete the profile $profile") }
+}

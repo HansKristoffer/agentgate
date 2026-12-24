@@ -1,0 +1,327 @@
+/// One machine's health, inside Machines: what its daemon measures, asked every 5 seconds while it shows.
+namespace view.machine_health
+
+@derive(Copy, Eq, Show)
+enum Level { Fine, High, Critical }
+fn level(share: f64, high: f64 = 0.7, critical: f64 = 0.9) -> Level { if share >= critical { .Critical } else if share >= high { .High } else { .Fine } }
+/// The share of time something waited: a few percent is noticeable, 25% painful.
+fn stalled(percent: f64) -> Level { level(percent / 100.0, 0.1, 0.25) }
+
+/// Its text colours are darker than the app's own, because the numbers themselves carry them.
+fn ink(t: look.Look, l: Level) -> ui.Color {
+    match l {
+        .Fine => ui.Color.from_rgb(if t.dark { 0x4cc38a } else { 0x188050 }, 1.0), .High => ui.Color.from_rgb(if t.dark { 0xe5a54a } else { 0x9a5a09 }, 1.0)
+        .Critical => ui.Color.from_rgb(if t.dark { 0xf0717b } else { 0xcc3340 }, 1.0)
+    }
+}
+
+fn gb(n: f64) -> str { if n >= 1000.0 { "${words.fixed(n / 1000.0, 2)} TB" } else { "${words.fixed(n, 0)} GB" } }
+/// Docker prints "783.1MB"; the rest of the page puts a space before the unit.
+fn docker(text: Option<str>) -> str {
+    let s = text.clone() ?? return "?"
+    let i: u64 = 0
+    while i < s.len() && (std.text.is_ascii_digit(s.byte(i)) || s.byte(i) == '.') { i += 1 }
+    if i == 0 || i == s.len() || s.byte(i) == ' ' { s } else { "${s[0..i]} ${s[i..]}" }
+}
+fn docker_gb(text: Option<str>) -> f64 {
+    let s = docker(text)
+    let at = s.find(" ") ?? return 0.0
+    let n = std.num.parse_f64(s[0..at]) ?? return 0.0
+    let unit = std.text.upper(s[at + 1..])
+    if unit.starts_with("TB") { n * 1000.0 } else if unit.starts_with("GB") { n } else if unit.starts_with("MB") { n / 1000.0 } else if unit.starts_with("KB") { n / 1e6 } else { n / 1e9 }
+}
+
+struct Tile { name: str, value: str, about: str, level: Level = .Fine }
+
+/// Tiles joined by hairlines, two to a row where there is no room for all.
+fn strip(m: app.Model, mut v: ui.View<app.Msg>, key: str, tiles: Vec<Tile>) {
+    let t = m.look
+    let across: u64 = if shell.page_width(m, v) < 820.0 { 2 } else { tiles.len() }
+    v.col(key, ui.Box { gap: 1.0, style: v.style(ui.Style { bg: .Some(t.border), border: .Some(t.border), border_w: 1.0, radius: 12.0, pad: ui.Insets.all(1.0), clip_children: true }) }) { mut v =>
+        let i: u64 = 0
+        while i < tiles.len() {
+            v.row_ix(i, ui.Box { gap: 1.0 }) { mut v =>
+                for j in i..i + across { if j < tiles.len() { tile(m, tiles[j], j, mut v) } else { v.col_ix(j, ui.Box { h: .Fill, min_h: 82.0, style: v.style(ui.Style { bg: .Some(t.surface) }) }) { mut _v => () } } }
+            }
+            i += across
+        }
+    }
+}
+fn tile(m: app.Model, x: Tile, i: u64, mut v: ui.View<app.Msg>) {
+    let t = m.look
+    let tone = ink(t, x.level)
+    v.col_ix(i, ui.Box { h: .Fill, gap: 2.0, min_h: 82.0, style: v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.xy(16.0, 12.0) }) }) { mut v =>
+        v.row("name", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            v.rect("dot", ui.Box { w: .Fixed(6.0), h: .Fixed(6.0), style: v.style(ui.Style { bg: .Some(if x.level is .High { ui.Color.from_rgb(if t.dark { 0xf0a35c } else { 0xd97706 }, 1.0) } else { tone }), radius: 3.0 }) })
+            part.text(mut v, "text", x.name, part.style(t.muted, 12.0))
+            // The dot, the number's colour and this word say it together, so it never rests on colour alone.
+            if !(x.level is .Fine) { part.word(mut v, "level", if x.level is .Critical { "Critical" } else { "High" }, part.style(tone, 11.0, ui.FACE_SEMIBOLD)) }
+        }
+        part.text(mut v, "value", x.value, part.style(if x.level is .Fine { t.ink } else { tone }, 21.0, ui.FACE_SEMIBOLD))
+        part.text(mut v, "about", x.about, part.style(t.muted, 11.5))
+    }
+}
+fn title(m: app.Model, mut v: ui.View<app.Msg>, words: str) { part.text(mut v, words, words, part.style(m.look.ink, 13.5, ui.FACE_SEMIBOLD)) }
+
+// The last hour
+
+@derive(Copy, Eq, Show)
+enum Of { Cpu, Load, Memory, StallCpu, StallMemory, StallIo, Agents, Runners }
+fn value(p: data.HealthPoint, of: Of) -> f64 {
+    match of { .Cpu => p.cpu, .Load => p.load_per_cpu, .Memory => p.memory, .StallCpu => p.pressure_cpu, .StallMemory => p.pressure_memory, .StallIo => p.pressure_io, .Agents => p.agents, .Runners => p.runners_busy }
+}
+@derive(Copy, Eq, Show)
+enum Unit { Whole, Percent, Tenths, Hundredths }
+fn shown(n: f64, u: Unit) -> str { match u { .Whole => words.fixed(n, 0), .Percent => "${words.round(n)}%", .Tenths => "${words.fixed(n, 1)}%", .Hundredths => words.fixed(n, 2) } }
+
+struct Line { of: Of, name: str = "", series: u64 = 0 }
+struct Chart { name: str, about: str, lines: Vec<Line>, unit: Unit, max: f64, mark: str = "" }
+/// The highest of the lines, at least `least`, rounded up to a whole `step`.
+fn ceiling(points: Vec<data.HealthPoint>, lines: Vec<Line>, least: f64, step: f64) -> f64 {
+    let top = least
+    for p in points { for l in lines { top = std.num.max(top, value(p, l.of)) } }
+    std.f64.ceil(top / step - 1e-9) * step
+}
+
+const HIGH: f32 = 150.0
+const LEFT: f32 = 46.0
+const TOP: f32 = 6.0
+const PLOT: f32 = 124.0
+/// The points to draw: at most one for each two points of width, the highest there, so a spike never disappears.
+fn thinned(points: Vec<data.HealthPoint>, of: Of, most: u64) -> Vec<(f64, f64)> {
+    let each = std.num.max(1u64, (points.len() + most - 1) / most)
+    let out: Vec<(f64, f64)> = []
+    let i: u64 = 0
+    while i < points.len() {
+        let best = i
+        for j in i..std.num.min(points.len(), i + each) { if value(points[j], of) > value(points[best], of) { best = j } }
+        out.push((points[best].t, value(points[best], of)))
+        i += each
+    }
+    out
+}
+fn chart(m: app.Model, points: Vec<data.HealthPoint>, c: Chart, width: f32, mut v: ui.View<app.Msg>) {
+    let t = m.look
+    v.col(c.name, ui.Box { w: .Fixed(width), h: .Fill, gap: 10.0, style: v.style(ui.Style { bg: .Some(t.surface), border: .Some(t.border), border_w: 1.0, radius: 12.0, pad: ui.Insets.xy(16.0, 15.0) }) }) { mut v =>
+        v.col("head", ui.Box { gap: 2.0 }) { mut v =>
+            part.text(mut v, "name", c.name, part.style(t.ink, 13.5, ui.FACE_SEMIBOLD))
+            part.small(m, mut v, "about", c.about)
+        }
+        // One line needs no legend: the title names it.
+        if c.lines.len() > 1 {
+            part.line(mut v, "legend") { mut v =>
+                for l in c.lines {
+                    v.rect("key:${l.name}", ui.Box { w: .Fixed(10.0), h: .Fixed(2.0), style: v.style(ui.Style { bg: .Some(t.series[l.series]) }) })
+                    part.word(mut v, l.name, l.name, part.style(t.muted, 11.5))
+                }
+            }
+        }
+        // The history lives in the daemon's memory, so it starts over after a restart or a minute nobody watched.
+        if points.len() < 2 { v.col("empty", ui.Box { h: .Fixed(HIGH), align: .Center, justify: .Center }) { mut v => part.centered(mut v, "text", "Collecting samples, one every 5 seconds…", part.style(t.muted, 12.0), 300.0) } } else { plot(m, points, c, width - 34.0, mut v) }
+    }
+}
+fn plot(m: app.Model, points: Vec<data.HealthPoint>, c: Chart, width: f32, mut v: ui.View<app.Msg>) {
+    let t = m.look
+    let first = points[0].t
+    let last = points[points.len() - 1].t
+    let span = std.num.max(1.0, last - first)
+    let across = width - LEFT
+    let quiet = part.style(t.muted, 11.0)
+    let near: i64 = if m.machines.chart == c.name && m.machines.point < points.len().to_i64() { m.machines.point } else { -1 }
+    v.stack("plot", ui.Box { w: .Fixed(width), h: .Fixed(HIGH) }) { mut v =>
+        v.canvas_static("grid", ui.Size { w: width, h: HIGH }) { mut g =>
+            for i in 0..3u64 { let y = TOP + PLOT * i.to_f32() / 2.0; g.line(ui.canvas.Pt { x: LEFT, y }, ui.canvas.Pt { x: width, y }, ui.canvas.StrokeStyle { width: 1.0, ink: t.border }) }
+            if !c.mark.is_empty() && c.max >= 1.0 { let y = high(1.0, c.max); g.line(ui.canvas.Pt { x: LEFT, y }, ui.canvas.Pt { x: width, y }, ui.canvas.StrokeStyle { width: 1.0, ink: t.muted, dash_period: 8.0, dash_duty: 0.5, caps: ui.CAP_DASH }) }
+        }
+        for i in 0..3u64 { v.stack_ix(i, ui.Box { w: .Fixed(LEFT - 6.0) }) { mut v => part.put(mut v, "at", 0.0, std.num.max(0.0, TOP + PLOT * i.to_f32() / 2.0 - 7.0), LEFT - 6.0) { mut v => part.text(mut v, "text", shown(c.max * (2 - i).to_f64() / 2.0, c.unit), ui.Style { text_align: .Some(.Right), ..quiet }) } } }
+        for l in c.lines {
+            let line = thinned(points, l.of, std.num.min(250u64, (across / 2.0).to_u64()))
+            v.canvas_static("line:${l.name}", ui.Size { w: width, h: HIGH }) { mut g =>
+                let st = ui.canvas.StrokeStyle { width: 2.0, ink: t.series[l.series], caps: ui.CAP_ROUND }
+                for i in 1..line.len() { g.line(spot(line[i - 1], first, span, across, c.max), spot(line[i], first, span, across, c.max), st) }
+            }
+        }
+        if !c.mark.is_empty() && c.max >= 1.0 { part.put(mut v, "mark", LEFT + 4.0, std.num.max(0.0, high(1.0, c.max) - 17.0), 200.0) { mut v => part.word(mut v, "text", c.mark, quiet) } }
+        part.put(mut v, "from", LEFT, HIGH - 16.0, 60.0) { mut v => part.word(mut v, "text", m.zone.clock(first.to_i64()), quiet) }
+        part.put(mut v, "to", width - 60.0, HIGH - 16.0, 60.0) { mut v => part.text(mut v, "text", m.zone.clock(last.to_i64()), ui.Style { text_align: .Some(.Right), ..quiet }) }
+        if near >= 0 { reading(m, points[near.to_u64()], c, first, span, across, mut v) }
+        v.describe(0, "${c.name} over the last hour")
+    }
+    v.on_input { move e =>
+        let share = ui.clamp01((e.x - LEFT) / across).to_f64()
+        let at = first + share * span
+        let best: u64 = 0
+        for i in 0..points.len() { if off(points[i].t, at) < off(points[best].t, at) { best = i } }
+        match e.kind {
+            .Move => if near == best.to_i64() { .Pass } else { .Send(.Machines(.Point { chart: c.name.clone(), at: best.to_i64() })) }
+            .Leave => .Send(.Machines(.Point { chart: "", at: -1 }))
+            _ => .Pass
+        }
+    }
+}
+fn off(a: f64, b: f64) -> f64 { if a > b { a - b } else { b - a } }
+fn high(n: f64, max: f64) -> f32 { TOP + PLOT * (1.0 - ui.clamp01((n / max).to_f32())) }
+fn spot(p: (f64, f64), first: f64, span: f64, across: f32, max: f64) -> ui.canvas.Pt { ui.canvas.Pt { x: LEFT + ((p.0 - first) / span).to_f32() * across, y: high(p.1, max) } }
+/// The sample nearest the pointer, marked and read out.
+fn reading(m: app.Model, p: data.HealthPoint, c: Chart, first: f64, span: f64, across: f32, mut v: ui.View<app.Msg>) {
+    let t = m.look
+    let x = LEFT + ((p.t - first) / span).to_f32() * across
+    v.canvas_static("near", ui.Size { w: LEFT + across + 4.0, h: HIGH }) { mut g =>
+        g.line(ui.canvas.Pt { x, y: TOP }, ui.canvas.Pt { x, y: TOP + PLOT }, ui.canvas.StrokeStyle { width: 1.0, ink: t.muted })
+        for l in c.lines {
+            let at = ui.canvas.Pt { x, y: high(value(p, l.of), c.max) }
+            g.arc(at, 2.5, 0.0, 6.2831855, ui.canvas.StrokeStyle { width: 5.0, ink: t.surface })
+            g.arc(at, 2.0, 0.0, 6.2831855, ui.canvas.StrokeStyle { width: 4.0, ink: t.series[l.series] })
+        }
+    }
+    let words = "${m.zone.clock(p.t.to_i64())}\n${std.text.join(["${if c.lines.len() > 1 { "${l.name} " } else { "" }}${shown(value(p, l.of), c.unit)}" for l in c.lines], "\n")}"
+    let w: f32 = if c.lines.len() > 1 { 130.0 } else { 70.0 }
+    part.put(mut v, "reading", std.num.max(LEFT, std.num.min(LEFT + across - w, x + 10.0)), TOP, w) { mut v => part.bubble(m, mut v, words) }
+}
+
+// The page
+
+fn services(m: app.Model, h: data.Health, mut v: ui.View<app.Msg>) {
+    let all: Vec<(str, Option<bool>)> = [("Tailscale", .Some(h.services.tailscale)), ("Docker", h.services.docker), ("T3 Code", h.services.t3_code)]
+    part.line(mut v, "services") { mut v => for (name, up) in all { if up is .Some(on) { part.badge(m, mut v, name, "$name ${if on { "up" } else { "down" }}", if on { .Good } else { .Bad }) } } }
+}
+
+pub fn page(m: app.Model, node: str, mut v: ui.View<app.Msg>) {
+    let t = m.look
+    let key = "health:$node"
+    let h = m.machines.samples.lookup(node)
+    let at = if m.feed.slot(key) is .Some(s) { s.at } else { 0 }
+    let age = std.num.max(0i64, words.round((m.now - at).to_f64() / 1000.0))
+    let late = at > 0 && age > 20
+    let why = m.feed.error(key)
+    v.col("top", ui.Box { gap: 10.0 }) { mut v =>
+        v.row("back", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            v.on_click(.Machines(.Health("")))
+            part.icon(mut v, "icon", .ArrowLeft, 13.0, t.muted)
+            part.word(mut v, "text", "Back to Machines", ui.Style { hover_color: .Some(t.ink), inherit_hover: true, ..part.style(t.muted, 12.5, ui.FACE_MEDIUM) })
+        }
+        v.row("head", ui.Box { gap: 16.0 }) { mut v =>
+            part.grow(mut v, "name") { mut v =>
+                part.text(mut v, "host", if h is .Some(x) { x.host.clone() } else { node.clone() }, part.style(t.ink, 17.0, ui.FACE_SEMIBOLD))
+                let about = if at == 0 { "Asking $node…" } else if late { "No answer for $age s" } else { "Updated $age s ago, every 5 s${if h is .Some(x) { " · up ${words.round(x.uptime_hours)} h" } else { "" }}" }
+                part.text(mut v, "age", about, part.style(if late { ink(t, .Critical) } else { t.muted }, 13.0))
+            }
+            if h is .Some(x) { services(m, x, mut v) }
+        }
+        if !why.is_empty() { part.callout(m, mut v, "wrong", .Warn, "", why) { mut _v => () } }
+    }
+    if h is .Some(x) { sections(m, x, mut v) } else if why.is_empty() {
+        part.card(m, mut v, "waiting") { mut v =>
+            part.item(m, mut v, "row") { mut v =>
+                part.spinner(mut v, "spin", 16.0, t.muted)
+                part.text(mut v, "text", "Measuring $node. The first sample takes about 5 seconds.", part.style(t.muted, 13.0))
+            }
+        }
+    }
+}
+@inline
+fn section(m: app.Model, mut v: ui.View<app.Msg>, name: str, body: (mut ui.View<app.Msg>) -> ()) {
+    let key = name.clone()
+    v.col(key, ui.Box { gap: 10.0 }) { mut v =>
+        title(m, mut v, name)
+        body(mut v)
+    }
+}
+
+fn storage(h: data.Health) -> Vec<Tile> {
+    let out: Vec<Tile> = []
+    if h.disk.inodes_used_percent is .Some(p) {
+        let of = if h.disk.inodes_used is .Some(u) && h.disk.inodes_total is .Some(t) { "${words.compact(u)} of ${words.compact(t)}" } else { "Root filesystem" }
+        out.push(Tile { name: "Inodes used", value: "${words.fixed(p, 0)}%", about: of, level: level(p / 100.0, 0.35, 0.75) })
+    }
+    if h.workload.worktrees is .Some(w) { out.push(Tile { name: "T3 worktrees", value: words.grouped(w.count), about: w.path.clone(), level: level(w.count, 50.0, 200.0) }) }
+    if h.workload.containers.disk is .Some(d) && (d.volumes_count is .Some(_) || d.volumes is .Some(_)) {
+        // Many unused volumes slow the disk and Docker itself long before the disk is full.
+        let n = d.volumes_count ?? 0.0
+        let unused = docker_gb(d.volumes_reclaimable)
+        let about = words.dotted([
+            if d.volumes_active is .Some(a) { "${words.plain(a)} active" } else { "" }, if d.volumes_count is .Some(_) && d.volumes is .Some(_) { docker(d.volumes) } else { "" }
+            if d.volumes_reclaimable is .Some(_) { "${docker(d.volumes_reclaimable)} reclaimable" } else { "" }
+        ])
+        let l: Level = if n >= 500.0 || unused >= 50.0 { .Critical } else if n >= 100.0 || unused >= 20.0 { .High } else { .Fine }
+        out.push(Tile { name: "Docker volumes", value: if d.volumes_count is .Some(c) { words.grouped(c) } else { docker(d.volumes) }, about, level: l })
+    }
+    out
+}
+
+fn sections(m: app.Model, h: data.Health, mut v: ui.View<app.Msg>) {
+    let w = h.workload
+    section(m, mut v, "Resources") { mut v =>
+        strip(m, mut v, "tiles", [
+            Tile { name: "CPU used", value: "${words.fixed(h.cpu_used_percent, 0)}%", about: "${words.plain(h.cpus)} cores", level: level(h.cpu_used_percent / 100.0) }
+            Tile { name: "Load per core", value: words.fixed(h.load.per_cpu_1m, 2), about: "${words.plain(h.load.m1)} · ${words.plain(h.load.m5)} · ${words.plain(h.load.m15)} (1, 5, 15 min)", level: level(h.load.per_cpu_1m) }
+            Tile { name: "Memory used", value: "${words.fixed(h.memory.used_percent, 0)}%", about: "${gb(h.memory.used_gb)} of ${gb(h.memory.total_gb)}", level: level(h.memory.used_percent / 100.0) }
+            Tile { name: "Disk used", value: "${words.fixed(h.disk.used_percent, 0)}%", about: "${gb(h.disk.used_gb)} of ${gb(h.disk.total_gb)}, ${gb(h.disk.free_gb)} free", level: level(h.disk.used_percent / 100.0) }
+        ])
+    }
+    let kept = storage(h)
+    if !kept.is_empty() { section(m, mut v, "Storage hygiene") { mut v => strip(m, mut v, "tiles", kept) } }
+    section(m, mut v, "Workload") { mut v =>
+        let idle = w.runners.total - w.runners.busy
+        let tiles = [
+            Tile { name: "Agents running", value: words.plain(w.agents.claude + w.agents.codex), about: "Claude Code ${words.plain(w.agents.claude)} · Codex ${words.plain(w.agents.codex)}" }
+            Tile { name: "CI runners busy", value: "${words.plain(w.runners.busy)} of ${words.plain(w.runners.total)}", about: if w.runners.total > 0.0 && idle <= 0.0 { "Every runner busy, jobs queue" } else { "${words.plain(idle)} idle" }, level: level(if w.runners.total > 0.0 { w.runners.busy / w.runners.total } else { 0.0 }, 0.75, 1.0) }
+            Tile { name: "Containers running", value: words.plain(w.containers.running), about: if w.containers.disk is .Some(d) { "Images ${docker(d.images)}, volumes ${docker(d.volumes)}" } else { "Disk use not measured yet" } }
+            Tile { name: "Out-of-memory kills", value: words.plain(w.oom_kills.last_hour), about: "In the last hour, ${words.plain(w.oom_kills.since_boot)} since boot", level: if w.oom_kills.last_hour > 0.0 { .Critical } else { .Fine } }
+        ]
+        // How late agentgate's own event loop ran: a tenth of a second is noticeable, half a second stalls requests.
+        let all: Vec<Tile> = [x.clone() for x in tiles]
+        if h.daemon_lag is .Some(l) { all.push(Tile { name: "Agentgate event loop", value: "${words.plain(l.worst_ms)} ms", about: "Worst, p99 ${words.plain(l.p99_ms)} ms, last minute", level: level(l.worst_ms / 1000.0, 0.1, 0.5) }) }
+        strip(m, mut v, "tiles", all)
+    }
+    section(m, mut v, "Pressure and I/O") { mut v =>
+        strip(m, mut v, "tiles", [
+            Tile { name: "CPU pressure", value: "${words.fixed(h.pressure.cpu, 1)}%", about: "Waiting for a core, last 10 s", level: stalled(h.pressure.cpu) }
+            Tile { name: "Memory pressure", value: "${words.fixed(h.pressure.memory, 1)}%", about: "Waiting for memory, last 10 s", level: stalled(h.pressure.memory) }
+            Tile { name: "I/O pressure", value: "${words.fixed(h.pressure.io, 1)}%", about: "Waiting for disk, last 10 s", level: stalled(h.pressure.io) }
+            Tile { name: "Disk busy", value: "${words.fixed(h.disk_io.busy_percent, 0)}%", about: "Read ${words.fixed(h.disk_io.read_mb_s, 1)} MB/s · write ${words.fixed(h.disk_io.write_mb_s, 1)} MB/s", level: level(h.disk_io.busy_percent / 100.0) }
+            Tile { name: "Network", value: "${words.fixed(h.network.in_mbit_s, 1)} Mbit/s", about: "In; ${words.fixed(h.network.out_mbit_s, 1)} Mbit/s out (${h.network.interface})" }
+        ])
+    }
+    section(m, mut v, "Last hour") { mut v => charts(m, h.history, mut v) }
+    section(m, mut v, "Top programs by CPU") { mut v => programs(m, h.top_processes, mut v) }
+}
+fn charts(m: app.Model, points: Vec<data.HealthPoint>, mut v: ui.View<app.Msg>) {
+    let load: Vec<Line> = [Line { of: .Load }]
+    let stalls: Vec<Line> = [Line { of: .StallCpu, name: "CPU" }, Line { of: .StallMemory, name: "Memory", series: 1 }, Line { of: .StallIo, name: "I/O", series: 2 }]
+    let busy: Vec<Line> = [Line { of: .Agents, name: "Agents" }, Line { of: .Runners, name: "Busy CI runners", series: 1 }]
+    let all: Vec<Chart> = [
+        Chart { name: "CPU used", about: "Share of every core's time", lines: [Line { of: .Cpu }], unit: .Percent, max: 100.0 }
+        Chart { name: "Load per core", about: "Runnable tasks per core, 1-minute average", lines: load.clone(), unit: .Hundredths, max: ceiling(points, load, 1.2, 0.2), mark: "1.0 = every core busy" }
+        Chart { name: "Memory used", about: "Share of memory not available to new programs", lines: [Line { of: .Memory }], unit: .Percent, max: 100.0 }
+        Chart { name: "Time stalled waiting", about: "Share of time some task waited for the resource", lines: stalls, unit: .Tenths, max: ceiling(points, stalls, 10.0, 10.0) }
+        Chart { name: "Agents and busy CI runners", about: "Claude Code and Codex sessions, and runners on a job", lines: busy, unit: .Whole, max: ceiling(points, busy, 4.0, 2.0) }
+    ]
+    let page = shell.page_width(m, v)
+    let two = page >= 760.0
+    let width = if two { (page - 16.0) / 2.0 } else { page }
+    let step: u64 = if two { 2 } else { 1 }
+    v.col("charts", ui.Box { gap: 16.0 }) { mut v =>
+        let i: u64 = 0
+        while i < all.len() {
+            v.row_ix(i, ui.Box { gap: 16.0 }) { mut v => for j in i..std.num.min(all.len(), i + step) { chart(m, points, all[j], width, mut v) } }
+            i += step
+        }
+    }
+}
+fn programs(m: app.Model, all: Vec<data.Program>, mut v: ui.View<app.Msg>) {
+    let t = m.look
+    part.card(m, mut v, "programs") { mut v =>
+        program(mut v, t, "head", ["Program", "Processes", "CPU (cores)", "Memory"], part.style(t.muted, 11.5, ui.FACE_MEDIUM))
+        for p in all { program(mut v, t, p.program, [p.program.clone(), words.plain(p.processes), words.fixed(p.cpu_cores, 2), "${words.fixed(p.memory_gb, 2)} GB"], part.style(t.ink, 13.0)) }
+    }
+}
+fn program(mut v: ui.View<app.Msg>, t: look.Look, key: str, cells: [str; 4], s: ui.Style) {
+    v.row(key, ui.Box { gap: 16.0, align: .Center, style: v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.xy(16.0, 9.0) }) }) { mut v =>
+        part.text(mut v, "name", cells[0], s)
+        let right = v.style(ui.Style { text_align: .Some(.Right), ..s })
+        v.text_box("processes", cells[1], .Fixed(96.0), .Hug, right)
+        v.text_box("cpu", cells[2], .Fixed(110.0), .Hug, right)
+        v.text_box("memory", cells[3], .Fixed(110.0), .Hug, right)
+    }
+}

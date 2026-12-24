@@ -1,0 +1,100 @@
+/// agentgate's own MCP server in the configs of Claude Code, Cursor and Antigravity, which all have it as `mcpServers`.
+namespace setup
+
+/// The server as those tools store it. Only Claude Code's has a `type`.
+@derive(std.Json)
+priv struct Server {
+    @std.Json(rename: "type", omit_empty: true) kind: Option<str>
+    command: str
+    args: Vec<str>
+    env: Map<str, str>
+}
+fn server(is_claude: bool) -> Server needs { home.Home, std.sys.Fs, std.sys.Random } fails { kit.Error } {
+    let env: Map<str, str> = Map.new()
+    for (k, v) in agent_environment() { env.insert(k.clone(), v.clone()) }
+    Server { kind: if is_claude { .Some("stdio") } else { .None }, command: program()?, args: ["mcp"], env }
+}
+
+/// agentgate's entry among a config's servers; anything that is not a server counts as none.
+fn entry(config: std.json.Value) -> Option<std.json.Value> {
+    let servers = part(config, "mcpServers")
+    let .Some(e) = servers.get_view("agentgate") else { return .None }
+    let env_fits = if e.get_view("env") is .Some(v) { v.is_object() } else { true }
+    if e.get_view("command").is_some() && e.get_view("args").is_some() && env_fits { .Some(e.to_owned()) } else { .None }
+}
+/// Whether an entry of this install names an older binary or port. One naming another agentgate home belongs to another
+/// install and stays.
+fn is_stale(e: std.json.Value, ours: Server) -> bool {
+    let env = part(e, "env")
+    store.str_in(env, "AGENTGATE_HOME") == ours.env.lookup("AGENTGATE_HOME")
+        && (store.str_in(e, "command") != .Some(ours.command.clone()) || part(e, "args").encode() != std.json.encode(ours.args)
+            || store.str_in(env, "AGENTGATE_PORT") != ours.env.lookup("AGENTGATE_PORT"))
+}
+
+/// A tool's `mcpServers` config; agy ships an empty one.
+fn mcp_config(file: str) -> std.json.Value needs { std.sys.Fs } fails { kit.Error } {
+    if files.to_edit(file)?.trim().is_empty() { std.json.object().finish() } else { config(file)? }
+}
+fn has_server(file: str) -> bool needs { std.sys.Fs } { is_set(part(mcp_config(file) ?? .Null, "mcpServers"), "agentgate") }
+/// Puts agentgate's MCP server into a config, or takes it out; the other servers stay. False when there was none to take out.
+fn write_server(file: str, on: bool, is_claude: bool) -> bool needs { home.Home, db.Db, std.sys.Fs, std.sys.Random } fails { kit.Error } {
+    let ours = if on { js.of(server(is_claude)?) } else { std.json.Value.Null }
+    db.tx({ =>
+        let root = mcp_config(file)?
+        let servers = part(root, "mcpServers")
+        let changes = on || is_set(servers, "agentgate")
+        if changes {
+            files.backup_original(file)?
+            files.write_json(file, with(root, "mcpServers", if on { with(servers, "agentgate", ours) } else { store.without(servers, ["agentgate"]) }))?
+        }
+        changes
+    })?
+}
+/// Points this install's entry at the current binary and port, and puts back one that is gone while the user wants it.
+/// Returns what it did, or none.
+fn keep_server(file: str, is_claude: bool, ours: Server, routed: bool) -> Option<str>
+    needs { home.Home, db.Db, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { kit.Error }
+{
+    let did = db.tx({ =>
+        // An empty config is how agy ships its own, but Claude Code's in the middle of a rewrite, which fails here.
+        let found = entry(if is_claude { config(file)? } else { mcp_config(file)? })
+        // A tool that arrived after `setup` (agy or a T3 Antigravity provider makes its folder on its first run), or one
+        // this version added, gets the server while the user wants it.
+        let edits = if found is .Some(e) { is_stale(e, ours) } else { is_mcp_wanted(routed)? && files.exists(folder(file)) }
+        if edits {
+            let _ = write_server(file, true, is_claude)?
+            if is_claude && found.is_none() { let _ = restored_at().put(kit.now())? }
+        }
+        if !edits { "" } else if found.is_some() { "Updated" } else if is_claude { "Put back" } else { "Added" }
+    })?
+    if did.is_empty() { .None } else { .Some("$did agentgate's MCP server in $file") }
+}
+
+// `setup --mcp`, one tool each
+
+/// Just the MCP server in Claude Code's user config. Claude Desktop's Code tab loads the same file.
+fn claude_mcp(on: bool, dir: str) -> str needs { home.Home, db.Db, std.sys.Fs, std.sys.Random } fails { kit.Error } {
+    if dir == primary_claude_dir() { home.live_only("Changing your own Claude Code config")? }
+    let file = claude_local.json_in(dir)
+    if !write_server(file, on, true)? { return "No agentgate MCP server in $file." }
+    if on { "New Claude Code sessions, including Claude Desktop's Code tab, get agentgate's MCP servers. Undo: agentgate setup --mcp off." } else { "Removed the agentgate MCP server from $file." }
+}
+/// The same for the configs of another tool. A machine without the tool's folder has no such tool and is skipped.
+fn tool_mcp(name: str, on: bool, configs: Vec<str>) -> str needs { home.Home, db.Db, std.sys.Fs, std.sys.Random } fails { kit.Error } {
+    if on && !files.exists(folder(configs[0])) { return "No $name at ${folder(configs[0])}; skipped $name." }
+    let changed: Vec<str> = []
+    for file in configs { if write_server(file, on, false)? { changed.push(file.clone()) } }
+    if on { "New $name sessions get agentgate's MCP servers. Undo: agentgate setup --mcp off." }
+        else if changed.is_empty() { "No agentgate MCP server in ${std.text.join(configs, ", ")}." }
+        else { "Removed the agentgate MCP server from ${std.text.join(changed, ", ")}." }
+}
+fn cursor_mcp(on: bool, dirs: Dirs) -> str needs { home.Home, db.Db, std.sys.Fs, std.sys.Random } fails { kit.Error } {
+    if dirs.cursor == own().cursor { home.live_only("Changing your own Cursor config")? }
+    tool_mcp("Cursor", on, [dirs.cursor.clone()])?
+}
+/// agy and any T3 Code Antigravity provider on this machine.
+fn antigravity_mcp(on: bool, dirs: Dirs) -> str needs { home.Home, db.Db, std.sys.Fs, std.sys.Random } fails { kit.Error } {
+    if dirs.antigravity == own().antigravity { home.live_only("Changing your own Antigravity config")? }
+    let all = antigravity_files(dirs)
+    tool_mcp("Antigravity", on, if all.is_empty() { [dirs.antigravity.clone()] } else { all })?
+}

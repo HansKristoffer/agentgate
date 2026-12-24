@@ -1,0 +1,115 @@
+/// Claude Code's settings.json: which server its requests go to, and with which login.
+namespace setup
+
+/// What a routed tool sends as its key when it has no login of its own: the proxy swaps it for a pool account's token.
+pub const PLACEHOLDER_TOKEN: str = "agentgate"
+/// How many characters Claude Code keeps of a server's instructions: 4,096 unless this says otherwise, which the merged
+/// instructions of every server share.
+const MCP_TEXT_LIMIT: str = "CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH"
+/// Claude Code uses the one number for tool descriptions as well, and this is its default for those loaded through tool
+/// search, so none of them gets shorter.
+const RAISED_TEXT_LIMIT: str = "16384"
+
+fn settings_file(dir: str) -> str { std.path.join(dir, "settings.json") }
+fn claude_url() -> str needs { home.Home } { "${home.local_url()}/anthropic" }
+fn is_claude_routed(dir: str) -> bool needs { home.Home, std.sys.Fs } {
+    store.str_in(part(read_config(settings_file(dir)), "env"), "ANTHROPIC_BASE_URL") == .Some(claude_url())
+}
+
+/// The `env` of a config folder's settings.json.
+fn claude_env(dir: str) -> std.json.Value needs { std.sys.Fs } fails { kit.Error } { part(config(settings_file(dir))?, "env") }
+/// Writes `env` back after a first-run backup, or leaves it out once it is empty.
+fn save_claude_env(dir: str, env: std.json.Value) needs { std.sys.Fs, std.sys.Random } fails { kit.Error } {
+    let file = settings_file(dir)
+    let settings = config(file)?
+    files.backup_original(file)?
+    files.write_json(file, if env.len() == 0 { store.without(settings, ["env"]) } else { with(settings, "env", env) })?
+}
+/// Edits it: `set` adds or replaces, `unset` removes. An edit that changes nothing writes nothing.
+///
+/// This and every other edit of a config here reads and writes it in one transaction: a request, the minute's `keep` and
+/// the CLI can all edit the same file, and one that wrote back what it read before another's edit would undo that.
+pub fn edit_claude_env(dir: str, set: Vec<(str, str)>, unset: Vec<str>) needs { db.Db, std.sys.Fs, std.sys.Random } fails { kit.Error } {
+    db.tx({ =>
+        let before = claude_env(dir)?
+        let env = store.without(before, unset)
+        for (k, v) in set { env = with(env, k, .Str(v.clone())) }
+        if env.encode() != before.encode() { save_claude_env(dir, env)? }
+    })?
+}
+
+/// Whether Claude Code here is new enough to make room for every server's instructions. An older one ignores the limit
+/// and keeps 4,096 characters whatever agentgate sends, so there it would cost the last servers all of theirs.
+fn reads_text_limit() -> bool needs { kit.Machine } {
+    let .Some(bin) = proc.which("claude") else { return false }
+    let r = proc.run([bin, "--version"], proc.Options { timeout_ms: 10_000 }) catch { _ => return false }
+    let version = r.out[0..r.out.skip_bytes(0, { b => protocol.is_digit(b) || b == '.' })].clone()
+    r.ok && version.split(".").len() >= 3 && update.compare_versions(version, "2.1.280") >= 0
+}
+
+/// A saved identity counts unless the credentials say that the login has ended.
+fn has_own_login(dir: str) -> bool needs { kit.Machine, logins.Machine } {
+    (files.exists(std.path.join(dir, ".credentials.json")) || is_set(read_config(claude_local.json_in(dir)), "oauthAccount")) && claude_local.read(dir).is_none()
+}
+/// Claude Code needs a usable login even though the proxy replaces it. A missing or ended one (`own_login` false) gets
+/// the placeholder; a healthy native login keeps Claude's connectors, which any auth token disables. User-configured
+/// auth stays theirs.
+fn proxy_auth(env: std.json.Value, own_login: bool) -> std.json.Value {
+    let placeholder = store.str_in(env, "ANTHROPIC_AUTH_TOKEN") == .Some(PLACEHOLDER_TOKEN)
+    let theirs = is_set(env, "ANTHROPIC_API_KEY") || (is_set(env, "ANTHROPIC_AUTH_TOKEN") && !placeholder)
+    if theirs || own_login != placeholder { return env.clone() }
+    if own_login { store.without(env, ["ANTHROPIC_AUTH_TOKEN"]) } else { with(env, "ANTHROPIC_AUTH_TOKEN", .Str(PLACEHOLDER_TOKEN)) }
+}
+
+/// Keeps a routed install usable when its native login ends, and restores native auth after a sign-in so connectors
+/// work. Whether it changed anything.
+fn keep_claude_auth(dir: str) -> bool needs { kit.Machine, db.Db, logins.Machine, std.sys.Random } fails { kit.Error } {
+    if !is_claude_routed(dir) { return false }
+    let own_login = has_own_login(dir)
+    db.tx({ =>
+        let env = claude_env(dir)?
+        let next = proxy_auth(env, own_login)
+        // Routing may have been undone meanwhile.
+        let edits = is_claude_routed(dir) && next.encode() != env.encode()
+        if edits { save_claude_env(dir, next)? }
+        edits
+    })?
+}
+
+/// `setup --primary` for Claude Code: its MCP server, base URL and, without a login of its own, the placeholder.
+fn primary(on: bool, dir: str) -> str needs { kit.Machine, db.Db, logins.Machine, std.sys.Random } fails { kit.Error } {
+    let _ = claude_mcp(on, dir)?
+    if on { route_claude(dir)? } else { unroute_claude(dir)? }
+}
+fn route_claude(dir: str) -> str needs { kit.Machine, db.Db, logins.Machine, std.sys.Random } fails { kit.Error } {
+    let own_login = has_own_login(dir)
+    let limited = reads_text_limit()
+    db.tx({ =>
+        let env = claude_env(dir)?
+        let before: Option<std.json.Value> = if env.get_view("ANTHROPIC_BASE_URL") is .Some(v) { .Some(v.to_owned()) } else { .None }
+        keep_undo(settings_file(dir), Undo { had_value: before.is_some(), value: before })?
+        env = with(env, "ANTHROPIC_BASE_URL", .Str(claude_url()))
+        if limited && env.get_view(MCP_TEXT_LIMIT) is .None | .Some(.Null) { env = with(env, MCP_TEXT_LIMIT, .Str(RAISED_TEXT_LIMIT)) }
+        save_claude_env(dir, proxy_auth(env, own_login))?
+    })?
+    "New Claude sessions in $dir use agentgate. Undo: agentgate setup --primary off.\nKeep the daemon running."
+}
+fn unroute_claude(dir: str) -> str needs { home.Home, db.Db, std.sys.Fs, std.sys.Random } fails { kit.Error } {
+    let file = settings_file(dir)
+    let undone = db.tx({ =>
+        let previous = undo_value(file)?
+        let env = claude_env(dir)?
+        let ours = store.str_in(env, "ANTHROPIC_BASE_URL") == .Some(claude_url())
+        let undoes = ours || files.exists(undo_file(file))
+        if undoes {
+            if ours { env = if previous is .Some(url) { with(env, "ANTHROPIC_BASE_URL", .Str(url)) } else { store.without(env, ["ANTHROPIC_BASE_URL"]) } }
+            for (key, value) in [("ANTHROPIC_AUTH_TOKEN", PLACEHOLDER_TOKEN), (MCP_TEXT_LIMIT, RAISED_TEXT_LIMIT)] {
+                if store.str_in(env, key) == .Some(value.clone()) { env = store.without(env, [key.clone()]) }
+            }
+            save_claude_env(dir, env)?
+            drop_undo(file)
+        }
+        undoes
+    })?
+    if undone { "Restored the previous base URL in $file; other settings are preserved." } else { "No agentgate setup change to undo in $file." }
+}

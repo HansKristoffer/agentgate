@@ -1,0 +1,144 @@
+/// The proxy between a real client and a real provider, both on loopback sockets.
+namespace llm.live
+
+/// What the fake provider is told to do, and what it noticed.
+priv shareable service Stage {
+    fn release()
+    fn is_released() -> bool
+    fn notice_cut()
+    fn cuts() -> u64
+}
+priv fn none() -> Atomic<u64> { Atomic.new(0u64) }
+priv fn off() -> Atomic<bool> { Atomic.new(false) }
+priv layer Stage.Live: Stage {
+    let released: Atomic<bool> = off()
+    let cut: Atomic<u64> = none()
+    fn release() { released.store(true, .Release) }
+    fn is_released() -> bool { released.load(.Acquire) }
+    fn notice_cut() { let _ = cut.fetch_add(1, .AcqRel) }
+    fn cuts() -> u64 { cut.load(.Acquire) }
+}
+
+/// Sends the start of a reply, and the rest once released. `/v1/messages/never` never answers.
+priv layer Provider: web.App needs { kit.Sys, Stage } {
+    fn limit(_path: str) -> u64 { pool.READ_LIMIT }
+    fn handle(mut x: web.Exchange) {
+        if x.req.path == "/v1/messages/count" { x.text(200, "${x.req.body.len()}"); return }
+        if x.req.path != "/v1/messages/never" {
+            x.start(200, web.headers([("Content-Type", "text/event-stream")])) ?? ()
+            x.chunk("event: message_start\ndata: {}\n\n") ?? ()
+        }
+        while !Stage.is_released() {
+            if !x.alive() || std.tasks.scope_cancelled() { Stage.notice_cut(); return }
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        x.chunk("event: message_stop\ndata: {}\n\n") ?? ()
+        x.finish()
+    }
+}
+priv layer Proxy: web.App needs { ag.All } {
+    fn limit(_path: str) -> u64 { pool.READ_LIMIT }
+    fn handle(mut x: web.Exchange) { let _ = pool.route(mut x) }
+}
+/// Sends what is meant for Claude to a local port.
+priv layer Local(port: u16): http.Client needs { http.Client } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let to = req.clone()
+        to.url = std.text.replace(req.url, "https://api.anthropic.com", "http://127.0.0.1:$port")
+        http.Client.open(to)?
+    }
+    ..
+}
+
+priv fn provide_for(fd: std.os.Fd, stop: Atomic<bool>) needs { kit.Sys, Stage } {
+    provide { Provider } { web.serve(fd, .Loopback, stop) ?? () }
+}
+priv fn proxy_on(fd: std.os.Fd, stop: Atomic<bool>, upstream: u16) needs { ag.All } {
+    provide { Local(upstream) } { provide { Proxy } { web.serve(fd, .Loopback, stop) ?? () } }
+}
+
+priv fn open(port: u16, path: str, body: str) -> http.OpenedResponse needs { http.Client } fails { http.ClientError } {
+    http.Client.open(http.ClientRequest.post("http://127.0.0.1:$port/anthropic/v1/messages$path").with_json_body(body).with_timeout(http.ClientTimeout { total_ms: 20_000 }))?
+}
+/// Waits for something another thread does.
+@inline
+priv fn soon(ok: () -> bool from { ok }) -> bool needs { std.sys.Clock } {
+    for _ in 0..500 { if ok() { return true }; std.sys.Clock.sleep(std.time.millis(10)) }
+    false
+}
+priv fn outcome() -> llm.Outcome needs { db.Db } {
+    let page = telemetry.requests(telemetry.Filter { limit: 1 }) ?? return .Pending
+    page.requests[0].outcome
+}
+
+priv fn scenarios(port: u16) needs { ag.All, Stage } fails { kit.Error, http.ClientError } {
+    // A client that leaves ends the provider's work, though nothing more came from it.
+    let cuts = Stage.cuts()
+    let (_, _, gone) = http.OpenedResponse.into_parts(open(port, "", "{\"model\":\"m\",\"stream\":true}")?)
+    let first = try http.Client.read_body(mut gone, 1024)
+    http.Client.close_body_quiet(move gone)
+    assert first is .Ok(c) && std.text.from_utf8_lossy(c.data).contains("message_start")
+    assert soon({ => Stage.cuts() > cuts })
+    assert soon({ => outcome() == .Cancelled })
+
+    // What the provider has sent is with the client before the rest exists.
+    let (status, _, body) = http.OpenedResponse.into_parts(open(port, "", "{\"model\":\"m\",\"stream\":true}")?)
+    let start = try http.Client.read_body(mut body, 1024)
+    let before = Stage.is_released()
+    Stage.release()
+    let rest = try http.Client.read_body(mut body, 1024)
+    http.Client.close_body_quiet(move body)
+    assert status == 200 && !before && start is .Ok(c) && std.text.from_utf8_lossy(c.data) == "event: message_start\ndata: {}\n\n"
+    assert rest is .Ok(c) && std.text.from_utf8_lossy(c.data).contains("message_stop")
+    assert soon({ => outcome() == .Success })
+
+    // Most of the largest body there may be.
+    let large = web.fetch(http.ClientRequest.post("http://127.0.0.1:$port/anthropic/v1/messages/count").with_json_body(std.text.repeat("0123456789abcdef", 6 * 1024 * 1024)))?
+    assert std.text.from_utf8_lossy(large.body) == "100663296"
+}
+/// Deadlines are the proxy's own: one for the reply's start, one for a silence inside it.
+priv fn deadlines() needs { ag.All, Stage } {
+    let slow = web.call("POST", "/", "{\"model\":\"m\",\"stream\":true}")
+    assert pool.proxy(.Claude, mut slow, "/v1/messages/never", pool.Limits { header_ms: 100 }) == .Failed
+    let (status, text) = web.reply_of(move slow)
+    assert status == 502 && text.contains("outcome uncertain")
+    let silent = web.call("POST", "/", "{\"model\":\"m\",\"stream\":true}")
+    assert pool.proxy(.Claude, mut silent, "/v1/messages", pool.Limits { idle_ms: 100 }) == .Interrupted
+    assert web.reply_of(move silent).0 == 200
+    // A reply that is not streamed may take as long as the model needs, but no longer than the request may.
+    let whole = web.call("POST", "/", "{\"model\":\"m\"}")
+    let t = std.time.Timer.start()
+    assert pool.proxy(.Claude, mut whole, "/v1/messages/never", pool.Limits { header_ms: 50, total_ms: 400 }) == .Failed
+    assert t.elapsed_ms() >= 390
+    let _ = web.reply_of(move whole)
+}
+
+priv fn run_live() needs { ag.All, Stage } fails { kit.Error, std.sys.IoError, http.ClientError } {
+    store.prepare()?
+    store.set_local("node", "n1")?
+    llm.fake.add("a", .Claude)?
+    let there = web.listen(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), 0)?
+    defer std.sys.Net.close_quiet(move there)
+    let here = web.listen(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), 0)?
+    defer std.sys.Net.close_quiet(move here)
+    let stop: Atomic<bool> = Atomic.new(false)
+    let (upstream, port) = (web.port_of(there), web.port_of(here))
+    let ok = scope {
+        let a = fork { provide_for(there, stop) }
+        let b = fork { proxy_on(here, stop, upstream) }
+        provide { Local(upstream) } { deadlines() }
+        let r = try { scenarios(port)?; true } catch { _ => false }
+        stop.store(true, .Release)
+        std.tasks.Task.join_ok(move a)
+        std.tasks.Task.join_ok(move b)
+        r
+    }
+    assert ok
+}
+test "bytes pass as they arrive, and a client that leaves ends the call" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(web.client_config()), Stage.Live } {
+        let c = kit.test_home("/tmp/none")
+        let d = db.open(":memory:")?
+        provide { home.Home.Of(move c), db.Db.Live(move d), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh } { run_live()? }
+    }
+}

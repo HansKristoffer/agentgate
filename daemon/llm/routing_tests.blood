@@ -1,0 +1,162 @@
+namespace routing
+
+const H: i64 = 3_600_000
+priv fn uses(id: str, all: Vec<(str, f64, i64)>) needs { llm.fake.Lab } fails { kit.Error } {
+    quota.record(id, llm.fake.windows(all), .None, .Poll)?
+}
+priv fn chosen(model: str = "claude-sonnet-4-5") -> str needs { llm.fake.Lab } fails { kit.Error } {
+    route(.Claude, .Some(model.clone()))?.account ?? "none"
+}
+priv fn two() needs { llm.fake.Lab } fails { kit.Error } {
+    llm.fake.add("a", .Claude, 2.0)?
+    llm.fake.add("b", .Claude, 1.0)?
+}
+
+/// Quota that would go unused first is spent first.
+priv fn soonest() needs { llm.fake.Lab } fails { kit.Error } {
+    two()?
+    let now = kit.now()
+    let _ = active(.Claude).set(.Some("a"))?
+    // The active account's five-hour window has reset and its week has days left; b's week ends in five hours.
+    uses("a", [("5h", 4.0, now - 60_000), ("7d", 7.0, now + 157 * H)])?
+    uses("b", [("7d", 34.0, now + 5 * H)])?
+    let r = route(.Claude, .Some("claude-sonnet-4-5"))?
+    assert r.account == .Some("b") && r.reason == "soonest reset, then priority" && r.candidates.len() == 2
+    // A fuller five-hour window that resets sooner does not outrank the weekly window.
+    uses("a", [("5h", 80.0, now + H), ("7d", 7.0, now + 157 * H)])?
+    assert chosen()? == "b"
+    // Weeks ending minutes apart are level, so the active account keeps serving.
+    uses("a", [("7d", 7.0, now + 5 * H + 600_000)])?
+    assert chosen()? == "a"
+    // An account at the switch threshold comes last, however soon it resets.
+    uses("b", [("7d", 98.0, now + H)])?
+    let _ = active(.Claude).set(.Some("b"))?
+    assert chosen()? == "a"
+}
+
+/// An account passed over says why.
+priv fn reasons() needs { llm.fake.Lab } fails { kit.Error } {
+    for id in ["busy", "cool", "dead", "full", "off", "other", "picky", "stale"] { llm.fake.add(id, .Claude)? }
+    llm.fake.add("codex", .Codex)?
+    let now = kit.now()
+    cooldown.start("cool", .Rate, now + 60_000)?
+    cooldown.start("busy", .Model, now + 60_000, .Some("opus"))?
+    let dead = llm.fake.login("dead", "n1")
+    dead.needs_login = .Some(true)
+    let _ = store.put(dead)?
+    uses("full", [("7d:opus", 100.0, now + H)])?
+    let off = llm.fake.account("off", .Claude, 0.0)
+    off.enabled = false
+    let _ = store.put(off)?
+    let picky = llm.fake.account("picky", .Claude, 0.0)
+    picky.policy = .Some(protocol.ModelPolicy { exclude_models: .Some(["opus"]) })
+    let _ = store.put(picky)?
+    let _ = models("stale").put(Models { at: now, models: ["sonnet"] })?
+    let why = std.json.encode(route(.Claude, .Some("opus"), Wanted { exclude: ["other"] })?.candidates)
+    for part in [
+        "\"id\":\"busy\",\"eligible\":false,\"reasons\":[\"model unavailable\"]", "\"id\":\"cool\",\"eligible\":false,\"reasons\":[\"cooldown\"]",
+        "\"id\":\"dead\",\"eligible\":false,\"reasons\":[\"login unavailable\"]", "\"id\":\"full\",\"eligible\":false,\"reasons\":[\"quota exhausted\"]",
+        "\"id\":\"off\",\"eligible\":false,\"reasons\":[\"disabled\"]", "\"id\":\"other\",\"eligible\":false,\"reasons\":[\"already attempted\"]",
+        "\"id\":\"picky\",\"eligible\":false,\"reasons\":[\"model excluded\"]", "\"id\":\"stale\",\"eligible\":false,\"reasons\":[\"model unavailable\"]",
+    ] { assert why.contains(part) }
+    assert !why.contains("codex")
+    // A full Opus week leaves the account's other models alone.
+    assert route(.Claude, .Some("sonnet"), Wanted { only: .Some("full") })?.account == .Some("full")
+    // What clears by itself has a time; a login or a policy has none.
+    assert earliest_reset(standings(.Claude, .Some("opus"))?) == .Some(now + 60_000)
+}
+
+/// Priority, pinning and round robin.
+priv fn strategies() needs { llm.fake.Lab } fails { kit.Error } {
+    two()?
+    let s = store.settings()?
+    s.strategy = .Priority
+    let _ = store.put(s)?
+    let _ = active(.Claude).set(.Some("b"))?
+    assert chosen()? == "a"
+    let pinned = llm.fake.account("b", .Claude, 1.0)
+    pinned.pinned = .Some(true)
+    let _ = store.put(pinned)?
+    assert route(.Claude, .None)?.reason == "pinned" && chosen()? == "b"
+    let _ = store.put(llm.fake.account("b", .Claude, 1.0))?
+    s.strategy = .RoundRobin
+    let _ = store.put(s)?
+    for want in ["a", "b", "a"] {
+        assert chosen()? == want
+        begin(.Claude, want, .None, s)
+    }
+    assert Sessions.in_flight("a") == 2
+    Sessions.end("a")
+    Sessions.end("a")
+    Sessions.end("a")
+    assert Sessions.in_flight("a") == 0
+}
+
+/// Sessions and continuations stay where they were, for a while.
+priv fn affinity() needs { llm.fake.Lab } fails { kit.Error } {
+    two()?
+    let s = store.settings()?
+    let at = Wanted { session: .Some("s1") }
+    begin(.Claude, "b", .Some("s1"), s)
+    assert route(.Claude, .None, at)?.reason == "session affinity" && route(.Claude, .None, at)?.account == .Some("b")
+    // Not once it cannot serve, nor after the session went quiet.
+    assert route(.Claude, .None, Wanted { session: .Some("s1"), exclude: ["b"] })?.account == .Some("a")
+    llm.fake.pass(s.affinity_ttl_ms + 1)
+    assert route(.Claude, .None, at)?.reason != "session affinity"
+    begin(.Claude, "b", .Some("s1"), s)
+    reset("b")
+    assert route(.Claude, .None, at)?.reason != "session affinity"
+    // The oldest sessions make room.
+    for i in 0..2001 { begin(.Claude, "b", .Some("n$i"), s) }
+    assert Sessions.account_of("claude:n0", kit.now()) is .None && Sessions.account_of("claude:n1", kit.now()) == .Some("b") && Sessions.account_of("claude:n2000", kit.now()) == .Some("b")
+    remember("resp_1", "a")
+    remember("not an id", "a")
+    assert Sessions.continuation("resp_1", kit.now()) == .Some("a") && Sessions.continuation("not an id", kit.now()) is .None
+    llm.fake.pass(H)
+    assert Sessions.continuation("resp_1", kit.now()) is .None
+}
+
+/// A longer cooldown keeps its reason, and ends by itself.
+priv fn cooling() needs { llm.fake.Lab } fails { kit.Error } {
+    two()?
+    let bumps = store.Changes.snapshot(false).versions.lookup("status")
+    let now = kit.now()
+    cooldown.start("a", .Rate, now + 60_000)?
+    cooldown.start("a", .Transient, now + 15_000)?
+    assert cooldown.list("a").len() == 1 && cooldown.list("a")[0].reason == .Rate && cooldown.list("a")[0].retry_at == now + 60_000
+    // Only a change of what the app shows is news.
+    assert store.Changes.snapshot(false).versions.lookup("status") == .Some((bumps ?? 0) + 1)
+    cooldown.start("a", .Transient, now + 120_000)?
+    assert cooldown.list("a")[0].reason == .Transient
+    llm.fake.pass(120_000)
+    assert cooldown.list("a").is_empty()
+    for (raw, ms) in [("3", 3000i64), ("0.5", 500i64), ("-1", 0i64), ("", 2000i64), ("soon", 2000i64)] { assert cooldown.retry_after(web.headers([("Retry-After", raw.clone())]), 0) == ms }
+    assert cooldown.retry_after(web.headers([("Retry-After", "Thu, 01 Oct 2026 12:00:30 GMT")]), 1_790_856_000_000) == 30_000
+}
+
+/// Runs scenario `n`; false when there is none.
+priv fn scenario(n: u64) -> bool needs { llm.fake.Lab } fails { kit.Error } {
+    llm.fake.begin()?
+    match n {
+        0 => soonest()?,
+        1 => reasons()?,
+        2 => strategies()?,
+        3 => affinity()?,
+        4 => cooling()?,
+        _ => return false,
+    }
+    true
+}
+// Every scenario has a daemon of its own. They share one test because each test compiles all it reaches again.
+test "accounts are chosen and passed over" {
+    let n: u64 = 0
+    let more = true
+    while more {
+        provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()), llm.fake.ByToken } {
+            let c = kit.test_home("/tmp/none")
+            let d = db.open(":memory:")?
+            provide { std.sys.Clock.Test, home.Home.Of(move c), db.Db.Live(move d), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh } { more = scenario(n)? }
+        }
+        n += 1
+    }
+}

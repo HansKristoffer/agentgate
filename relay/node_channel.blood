@@ -1,0 +1,78 @@
+/// A group's node channel: a member calls another member, and the call is forwarded over the WebSocket the target keeps
+/// open. Bodies are sealed by the daemons; the relay checks only the group token and sizes, and stores nothing.
+namespace node_channel
+
+/// A sealed call or reply as sent: base64url of a ~1 MiB chunk plus envelope.
+const BODY_BYTES: u64 = 2 * core.MIB
+/// Calls in flight per target node.
+const IN_FLIGHT: u64 = 8
+const TIMEOUT_MS: u64 = 120_000
+
+pub fn step(mut x: core.Step, body: [u8]) -> core.Next {
+    match x.e.kind {
+        "request" => request(mut x, body)
+        "message" => message(mut x, body)
+        "alarm" => .Done
+        _ => forward.ended(mut x)
+    }
+}
+
+fn request(mut x: core.Step, body: [u8]) -> core.Next {
+    let h = x.e.headers.clone()
+    let auth = h.auth ?? ""
+    let node = h.node ?? ""
+    if x.then("body") { return call(mut x, node, body) }
+    // Any authenticated read proves group membership; the answer is remembered in memory.
+    if x.state.auth is .None && x.e.then.is_empty() {
+        let group = h.group ?? ""
+        let asked = std.json.Value.parse(std.json.encode(core.GroupRequest { op: "nodes", group_id: group.clone(), auth_hash: auth, ip_hash: h.ip_hash ?? "" })) ?? .Null
+        return .Ask { object: "GROUPS", name: group, op: "handle", args: [asked], then: "asked", hold: false }
+    }
+    if x.then("asked") && x.e.answer is .Some(a) && a.get_view("status") is .Some(s) && s.as_u64() == .Some(200) { x.state.auth = .Some(auth.clone()) }
+    if !(x.state.auth is .Some(known) && core.is_same(known, auth)) {
+        let limited = x.state.failures.hit(x.e.settings.failed_auth(), x.e.now, 1)
+        return .Reply(if limited is .Some(s) { core.fault(429, "too many failed attempts", "").retry(s) } else { core.fault(401, "unauthorized", "") })
+    }
+    if h.op == .Some("call") { return call(mut x, node, body) }
+    if h.upgrade != .Some("websocket") { return .Reply(core.fault(426, "expected a WebSocket upgrade", "").plain()) }
+    if !core.is_node(node) { return .Reply(core.fault(400, "invalid node", "shape")) }
+    let old = x.e.sockets.clone()
+    // A node's new connection closes its older ones.
+    for s in old { if s.node == node { x.close(s.id, 4000, "replaced by a newer connection") } }
+    .Accept { node, since: x.e.now }
+}
+
+fn call(mut x: core.Step, node: str, body: [u8]) -> core.Next {
+    let first = !x.then("body")
+    let now = x.e.now
+    if first && x.state.requests.hit(x.e.settings.channel_requests(), now, 1) is .Some(s) { return .Reply(core.fault(429, "too many calls for this group", "rate").retry(s)) }
+    if !core.is_node(node) { return .Reply(core.fault(400, "invalid node", "shape")) }
+    let .Some(socket) = forward.newest(x.e.sockets, .Some(node.clone())) else { return .Reply(core.fault(503, "that machine is not connected to the relay", "offline")) }
+    if forward.in_flight(x.state, socket) >= IN_FLIGHT { return .Reply(core.fault(503, "too many calls in flight", "busy").retry(1)) }
+    if first { return .Read { max: BODY_BYTES, then: "body" } }
+    if x.e.over { return .Reply(core.fault(413, "call too large", "size")) }
+    let fixed = core.repaired(body)
+    let text = core.either(fixed, body)
+    if x.state.bytes.hit(x.e.settings.channel_bytes(), now, core.units(text)) is .Some(s) { return .Reply(core.fault(429, "too much data for this group", "rate").retry(s)) }
+    forward.send(mut x, socket, "", text, TIMEOUT_MS)
+}
+
+/// A frame from a node's socket.
+fn message(mut x: core.Step, body: [u8]) -> core.Next {
+    let socket = x.e.socket
+    let out = std.bytes.Bytes.new()
+    // The body is sealed text inside a small JSON frame; the slack covers the frame's own fields.
+    let read: Option<core.Answer> = if x.e.text && x.e.units <= BODY_BYTES + 1024 { try core.parse_answer(body, BODY_BYTES, false, mut out) } else { .None }
+    let .Some(a) = read else {
+        x.close(socket, 1008, "invalid frame")
+        return .Done
+    }
+    if !forward.awaits(x.state, a.id, socket) { return .Done }
+    if x.state.bytes.hit(x.e.settings.channel_bytes(), x.e.now, core.units(out)) is .Some(_) {
+        forward.settle(mut x, a.id, core.fault(429, "too much data for this group", "rate").retry(60))
+        return .Done
+    }
+    x.raw = move out
+    forward.settle(mut x, a.id, core.Reply { status: 200, headers: [["content-type", "text/plain"], ["cache-control", "no-store"]], raw: true })
+    .Done
+}

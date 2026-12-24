@@ -1,0 +1,365 @@
+/// The MCP servers: connecting, signing in, testing and renaming them, where each is used, and how its tools are offered.
+namespace view.servers
+
+pub struct State {
+    /// A daemon's presets never change, so they are read once per connection.
+    presets: Vec<data.Preset> = []
+    /// The preset chosen before this one, whose name the name field may still have.
+    before: str = ""
+    /// The server being renamed, as it was.
+    renaming: Option<data.Server> = .None
+    /// The server whose tools are shown, as the daemon answered.
+    tools: Option<data.Tested> = .None
+    offered: Vec<str> = []
+    wrong: str = ""
+}
+pub enum Msg {
+    Add
+    Connect
+    Added { assigned: bool }
+    Tools(str)
+    Tested
+    Offer { name: str, on: bool }
+    OfferAll(bool)
+    SaveTools
+    Rename(str)
+    SaveName
+}
+
+const SIGN_IN: str = "Complete the sign-in in your browser. The server connects on its own afterwards."
+/// Google's servers sign in with the shared gcloud login, as under Shared logins on the Machines page.
+fn sign_in(id: str, gcloud: bool) -> app.Act {
+    if gcloud { return app.Act { key: "login:$id", ..view.machines.sign_in("gcloud", "", false) } }
+    app.Act { job: .Send { method: "POST", path: "/servers/${words.encoded(id)}/login", body: "" }, key: "login:$id", say: SIGN_IN, then: [.OpenPage] }
+}
+fn test_job(id: str) -> work.Job { work.op("mcp test", [work.s("id", id)]) }
+
+pub fn reads(m: app.Model) -> Vec<feed.Read> { if m.shows("add") { [feed.Read { key: "presets", job: .Get("/presets"), every: 300_000, fresh: 300_000 }] } else { [] } }
+pub fn arrived(mut m: app.Model, key: str, text: str) -> bool {
+    if key == "presets" { m.servers.presets = std.json.decode<Vec<data.Preset>>(text) ?? return false }
+    true
+}
+fn preset(m: app.Model, id: str) -> Option<data.Preset> {
+    for p in m.servers.presets { if p.id == id { return .Some(p.clone()) } }
+    .None
+}
+pub fn entered(mut m: app.Model) { m.set(SEARCH, "") }
+pub fn typed(mut m: app.Model, key: str) {
+    if key != "server.preset" { return }
+    // The name follows the preset until someone writes one.
+    let name = m.val("server.name")
+    let old = if preset(m, m.servers.before) is .Some(p) { p.label.clone() } else { "" }
+    let now = m.val("server.preset")
+    if name.trim().is_empty() || name == old { m.set("server.name", if preset(m, now) is .Some(p) { p.label.clone() } else { "" }) }
+    m.servers.before = now
+}
+
+/// It starts again in each session's worktree, so it needs one.
+fn per_session(m: app.Model) -> bool {
+    let id = m.val("server.preset")
+    if id.is_empty() { m.val("server.mode") == "stdio" && m.is_on("server.separate") } else { preset(m, id) is .Some(p) && p.mode == .Some("perSession") }
+}
+fn item(m: app.Model) -> assign.Item { assign.Item { server: .Some(assign.slug(m.val("server.name"))), per_session: per_session(m) } }
+fn is_address(s: str) -> bool { let t = s.trim(); (t.starts_with("http://") || t.starts_with("https://")) && !t.contains(" ") && !t.ends_with("//") }
+
+fn connect(mut m: app.Model) {
+    let d = m.status.clone() ?? return
+    let id = m.val("server.preset")
+    let http = m.val("server.mode") == "http"
+    let projects = if d.daemon.project_assignments { assign.picked(mut m, item(m)) ?? return } else { [] }
+    m.servers.wrong = if id.is_empty() && http && !is_address(m.val("server.url")) { "Enter an address, such as https://example.com/mcp." } else { "" }
+    if !m.servers.wrong.is_empty() { return }
+    // The daemon turns the name into the id and tool prefix, and connects to a hosted server right away.
+    let fields: Vec<(str, std.json.Value)> = [work.s("name", m.val("server.name")), work.b("perSession", per_session(m)), work.s("headers", if has_headers(m) { m.val("server.headers").trim() } else { "" })]
+    if !id.is_empty() { fields.push(work.s("target", id)) } else if http { fields.push(work.s("target", m.val("server.url").trim())) } else { fields.push(work.s("command", m.val("server.command").trim())) }
+    if !projects.is_empty() { fields.push(work.v("projects", assign.ids(projects))) }
+    m.act(app.Act { job: work.op("mcp add", fields), then: [.Servers(.Added { assigned: !projects.is_empty() })] })
+}
+fn has_headers(m: app.Model) -> bool {
+    let id = m.val("server.preset")
+    if id.is_empty() { m.val("server.mode") == "http" } else { preset(m, id) is .Some(p) && p.url is .Some(_) }
+}
+
+/// A whole number from a field that may be empty: none for empty. Fails for anything else.
+fn limit(text: str) -> Option<f64> fails { work.Failed } {
+    let t = text.trim()
+    if t.is_empty() { return .None }
+    let n = std.num.parse_u64(t) catch { _ => fail work.failed("A limit is a whole number of characters") }
+    .Some(n.to_f64())
+}
+fn text_or(n: Option<f64>) -> str { if n is .Some(x) { words.plain(x, 0) } else { "" } }
+fn same(a: Option<Vec<str>>, b: Option<Vec<str>>) -> bool {
+    match a { .None => b is .None, .Some(x) => match b { .None => false, .Some(y) => x.len() == y.len() && x.all({ s => y.contains(s) }) } }
+}
+fn defaults_of(text: str, tool: str) -> Option<std.json.Value> fails { work.Failed } {
+    if text.trim().is_empty() { return .None }
+    let bad = "$tool: default arguments are a JSON object, such as {\"limit\": 30}"
+    let value = std.json.Value.parse(text) catch { _ => fail work.failed(bad) }
+    if !(value is .Object { .. }) { fail work.failed(bad) }
+    .Some(value)
+}
+/// One operation per setting that changed.
+fn tool_ops(m: app.Model, t: data.Tested) -> Vec<work.Op> fails { work.Failed } {
+    let old = t.tuning
+    let id = work.s("id", old.id)
+    let ops: Vec<work.Op> = []
+    let list = [x.name.clone() for x in t.tools if m.servers.offered.contains(x.name)]
+    if list.is_empty() { fail work.failed("Offer agents at least one tool") }
+    let only: Option<Vec<str>> = if list.len() == t.tools.len() { .None } else { .Some(list) }
+    if !same(only, old.tools) { let fields: Vec<(str, std.json.Value)> = [id.clone()]; if only is .Some(l) { fields.push(work.v("tools", assign.ids(l))) }; ops.push(work.input("mcp tools", fields)) }
+    let words: Option<str> = match m.val("tools.instructions") { "own" => .None, "hide" => .Some(""), _ => .Some(m.val("tools.text").trim()) }
+    if words != old.instructions { let fields: Vec<(str, std.json.Value)> = [id.clone()]; if words is .Some(w) { fields.push(work.s("instructions", w)) }; ops.push(work.input("mcp instructions", fields)) }
+    let cut = limit(m.val("tools.limit"))?
+    if cut != old.max_result_chars { let fields: Vec<(str, std.json.Value)> = [id.clone()]; if cut is .Some(n) { fields.push(work.v("chars", std.json.Value.from_u64(n.to_u64()))) }; ops.push(work.input("mcp limit", fields)) }
+    for x in t.tools {
+        let was = old.tool_options.lookup(x.name) ?? data.ToolOption { max_result_chars: .None, defaults: .None }
+        let tool = work.s("tool", x.name)
+        let chars = limit(m.val("tool.limit.${x.name}"))?
+        if chars != was.max_result_chars { let fields: Vec<(str, std.json.Value)> = [id.clone(), tool.clone()]; if chars is .Some(n) { fields.push(work.v("chars", std.json.Value.from_u64(n.to_u64()))) }; ops.push(work.input("mcp limit", fields)) }
+        let given = defaults_of(m.val("tool.defaults.${x.name}"), x.name)?
+        let before = if was.defaults is .Some(o) { o.encode() } else { "" }
+        if (if given is .Some(o) { o.encode() } else { "" }) != before { let fields: Vec<(str, std.json.Value)> = [id.clone(), tool.clone()]; if given is .Some(o) { fields.push(work.v("defaults", o.clone())) }; ops.push(work.input("mcp defaults", fields)) }
+    }
+    ops
+}
+
+/// An answer that comes after the user went to another page opens nothing there.
+fn is_shown(m: app.Model) -> bool { m.page is .Servers }
+pub fn update(mut m: app.Model, move msg: Msg) {
+    match msg {
+        .Add => {
+            for key in ["server.name", "server.preset", "server.url", "server.command", "server.separate", "server.headers", "server.more"] { edit.begin(mut m, key, "") }
+            m.set("server.mode", "http")
+            m.servers.before = ""
+            m.servers.wrong = ""
+            assign.start(mut m, [])
+            m.open("add")
+        }
+        .Connect => connect(mut m)
+        .Added { assigned } => {
+            let r = std.json.Value.parse(m.reply) ?? .Null
+            let id = work.text_of(m.reply, "id")
+            if is_shown(m) { m.close() }
+            // An older daemon takes no projects with a new server.
+            if is_shown(m) && m.status is .Some(d) && !d.daemon.project_assignments { assign.open_for(mut m, .Server(id.clone())) }
+            if r.get_view("needsLogin") is .Some(.Bool(true)) { m.act(sign_in(id, r.get_view("gcloud") is .Some(.Bool(true)))) }
+            else { m.say(if assigned { "Server added and assigned" } else { "Server added without assignments" }) }
+        }
+        .Tools(id) => m.act(app.Act { job: test_job(id), key: "test:$id", then: [.Servers(.Tested)] })
+        .Tested => if is_shown(m) {
+            let t = std.json.decode<data.Tested>(m.reply) catch { _ => { m.wrong("The daemon answered with something this version of the app can't read."); return } }
+            m.servers.offered = [x.name.clone() for x in t.tools if t.tuning.tools is .None || (t.tuning.tools is .Some(l) && l.contains(x.name))]
+            m.set("tools.search", "")
+            m.set("tools.instructions", if t.tuning.instructions is .Some(w) { if w.is_empty() { "hide" } else { "replace" } } else { "own" })
+            edit.begin(mut m, "tools.text", t.tuning.instructions.clone() ?? "")
+            m.set("tools.limit", text_or(t.tuning.max_result_chars))
+            for x in t.tools {
+                let o = t.tuning.tool_options.lookup(x.name) ?? data.ToolOption { max_result_chars: .None, defaults: .None }
+                let given = if o.defaults is .Some(v) { v.encode() } else { "" }
+                m.set("tool.limit.${x.name}", text_or(o.max_result_chars))
+                m.set("tool.defaults.${x.name}", given)
+                m.set("tool.more.${x.name}", if o.max_result_chars is .Some(_) || !given.is_empty() { "1" } else { "" })
+            }
+            m.servers.wrong = ""
+            m.servers.tools = .Some(t)
+            m.open("tools")
+        }
+        .Offer { name, on } => { m.servers.offered.retain({ x => x != name }); if on { m.servers.offered.push(name.clone()) } }
+        .OfferAll(on) => m.servers.offered = if on && m.servers.tools is .Some(t) { [x.name.clone() for x in t.tools] } else { [] }
+        .SaveTools => if m.servers.tools is .Some(t) {
+            m.servers.wrong = ""
+            let saved = "Saved. Running sessions pick up the change."
+            match try tool_ops(m, t) {
+                .Err(e) => m.servers.wrong = e.why.clone()
+                .Ok(ops) => if ops.is_empty() { m.close(); m.say(saved) } else { m.act(app.Act { job: .Chain { ops: ops.clone(), carry: "" }, say: saved, then: [.CloseDialog] }) }
+            }
+        }
+        .Rename(id) => if m.status is .Some(d) {
+            for s in d.servers { if s.id == id { m.servers.renaming = .Some(s.clone()); m.set("rename.label", s.name()); m.set("rename.prefix", s.id); m.open("rename", "rename.label"); return } }
+        }
+        .SaveName => if m.servers.renaming is .Some(s) {
+            let label = m.val("rename.label").trim().clone()
+            let prefix = m.val("rename.prefix").trim().clone()
+            let ops: Vec<work.Op> = []
+            if label != s.name() { ops.push(work.input("mcp label", [work.s("id", s.id), work.s("label", label)])) }
+            if prefix != s.id { ops.push(work.input("mcp rename", [work.s("id", s.id), work.s("to", prefix)])) }
+            if ops.is_empty() { m.close() } else { m.act(app.Act { job: .Chain { ops, carry: "" }, say: "Server renamed", then: [.CloseDialog] }) }
+        }
+    }
+}
+
+// The page
+
+pub fn actions(m: app.Model, _d: data.Status, mut v: ui.View<app.Msg>) { part.button(m, mut v, "add", "Connect server", part.Button { kind: .Primary, icon: .Some(.Plus) }, .Servers(.Add)) }
+
+const SEARCH: str = "servers.search"
+pub fn page(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
+    part.card(m, mut v, "servers") { mut v =>
+        if d.servers.is_empty() { part.nothing(m, mut v, "none", .Boxes, "Connect your first MCP server", "Use a hosted server, a preset, or a local command."); return }
+        if d.servers.len() > 6 || !m.val(SEARCH).is_empty() { part.search_row(m, mut v, SEARCH, "Search servers", "Search servers, groups or repositories") }
+        let any = false
+        for s in d.servers {
+            if !part.matches(m, SEARCH, "${s.name()} ${s.id} ${s.endpoint} ${if m.assign.servers.get_view_str(s.id) is .Some(u) { std.text.join(u.words, " ") } else { "" }}") { continue }
+            any = true
+            server(m, s, mut v)
+        }
+        if !any { part.no_match(m, mut v, SEARCH) }
+    }
+}
+fn server(m: app.Model, s: data.Server, mut v: ui.View<app.Msg>) {
+    let used: Vec<str> = [if p == "*" { "Global defaults" } else { assign.project_label(p) } for p in assign.direct(m.assign.servers, s.id)]
+    let signs_in = s.needs_login && s.transport == "http"
+    // What the tile, the menu and the buttons leave.
+    let room = shell.page_width(m, v) - 28.0 - 42.0 - 44.0 - (if used.is_empty() { 82.0 } else { 0.0 }) - (if signs_in { 86.0 } else { 0.0 })
+    part.item(m, mut v, s.id) { mut v =>
+        part.machine_tile(m, mut v, .Boxes)
+        part.grow(mut v, "about") { mut v =>
+            part.line(mut v, "name") { mut v =>
+                dot(m, s, mut v)
+                part.name(m, mut v, "text", s.name(), room - 110.0)
+                part.badge(m, mut v, "state", if s.mode == "perSession" { "Per session" } else if s.logged_in { "Signed in" } else if s.transport == "http" { "HTTP" } else { "Local" }, if s.logged_in { .Good } else { .Plain })
+                if m.is_pending("test:${s.id}") { part.working(m, mut v, "testing", "Testing") }
+                if m.is_pending("login:${s.id}") { part.working(m, mut v, "signing-in", "Starting sign-in") }
+            }
+            part.two_lines(m, mut v, "endpoint", if s.label is .Some(_) { "Tool prefix ${s.id} · ${s.endpoint}" } else { s.endpoint.clone() }, room)
+            part.wrong(m, mut v, "why", s.refresh_error.clone() ?? "")
+            part.two_lines(m, mut v, "used", if used.is_empty() { "Not assigned yet" } else { "Used in ${words.joined(used)}" }, room)
+        }
+        if used.is_empty() { part.button(m, mut v, "assign", "Assign", part.Button {}, .Assign(.Open(.Server(s.id.clone())))) }
+        if signs_in { part.button(m, mut v, "sign-in", "Sign in", part.Button { pending: "login:${s.id}" }, .Act(sign_in(s.id, s.gcloud))) }
+        part.menu(m, mut v, "More for ${s.id}") { =>
+            let items: Vec<app.Item> = [
+                app.Item { label: "Choose groups and projects", send: [.Assign(.Open(.Server(s.id.clone())))] }
+                app.Item { label: "Tools and limits", send: [.Servers(.Tools(s.id.clone()))] }
+            ]
+            if s.transport == "http" && !s.needs_login { items.push(app.Item { label: "Sign in", send: [.Act(sign_in(s.id, s.gcloud))] }) }
+            items.push(app.Item { label: "Rename", send: [.Servers(.Rename(s.id.clone()))] })
+            items.push(app.Item { label: "Delete", danger: true, send: [views.confirm_delete(s.id, app.Act { job: work.op("mcp rm", [work.s("id", s.id)]), say: "Server deleted" })] })
+            items
+        }
+    }
+}
+/// Whether this machine reached the server when it last tried. Pressing it tries again.
+fn dot(m: app.Model, s: data.Server, mut v: ui.View<app.Msg>) {
+    let (state, tone) = match s.available { .None => ("", look.Tone.Plain), .Some(true) => ("Available", look.Tone.Good), .Some(false) => (if s.needs_login { "Needs a login" } else { "Couldn't connect" }, look.Tone.Bad) }
+    let health = if state.is_empty() { "Not checked yet. Click to test." } else { "$state${if s.checked_at is .Some(at) { " · checked ${words.ago(at, m.now)}" } else { "" }}. Click to test again." }
+    v.row("health", ui.Box { w: .Fixed(12.0), h: .Fixed(12.0), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 6.0, hover_bg: .Some(look.stepped(m.look.fill, m.look.ink, 0.1)) }) }) { mut v =>
+        // The daemon keeps the result whether or not it connects, and the next status has it.
+        v.on_click(.Act(app.Act { job: test_job(s.id), key: "test:${s.id}", or: [.Reload("status")] }))
+        v.describe(0, health)
+        part.dot(m, mut v, "dot", tone, "")
+    }
+    part.tip(m, mut v, health)
+}
+
+// Dialogs
+
+const WIDE: f32 = 520.0
+pub fn dialog(m: app.Model, d: data.Status, name: str, mut v: ui.View<app.Msg>) {
+    match name {
+        "add" => add(m, d, mut v)
+        "tools" => if m.servers.tools is .Some(t) { tools(m, t, mut v) }
+        "rename" => shell.modal(m, mut v, "Rename server", 460.0) { mut v =>
+            part.field(m, mut v, "rename.label", "Name", "The name shown here.", "")
+            part.field(m, mut v, "rename.prefix", "Tool prefix", "Agents see its tools as prefix__…. Changing it changes it in every project that uses the server.", "")
+            shell.submit(m, mut v, "Save", ["rename.label", "rename.prefix"], [.Servers(.SaveName)])
+        }
+        _ => ()
+    }
+}
+fn add(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
+    let picks = d.daemon.project_assignments
+    let id = m.val("server.preset")
+    let http = m.val("server.mode") == "http"
+    shell.modal(m, mut v, "Connect an MCP server", if picks { part.dialog_width(v, part.PAIR) } else { WIDE }) { mut v =>
+        if picks { part.pair(mut v, { mut v => server_form(m, part.half(v), mut v) }, { mut v => assign.picker(m, d, item(m), part.half(v), mut v) }) } else {
+            server_form(m, WIDE - 40.0, mut v)
+            part.small(m, mut v, "note", "On this daemon version, choose projects after connecting.")
+        }
+        part.wrong(m, mut v, "wrong", m.servers.wrong)
+        shell.submit(m, mut v, "Connect server", if !id.is_empty() { ["server.name"] } else if http { ["server.name", "server.url"] } else { ["server.name", "server.command"] }, [.Servers(.Connect)], .Some(.ArrowRight))
+    }
+}
+fn server_form(m: app.Model, width: f32, mut v: ui.View<app.Msg>) {
+    let id = m.val("server.preset")
+    let found = preset(m, id)
+    let presets: Vec<(str, str)> = [("", "Custom server")]
+    for p in m.servers.presets { presets.push((p.id.clone(), p.label.clone())) }
+    let slug = assign.slug(m.val("server.name"))
+    part.choice(m, mut v, "server.preset", "Preset", "", presets)
+    part.field(m, mut v, "server.name", "Name", if slug.is_empty() { "Any name. Agents see a short tool prefix made from it." } else { "Agents see its tools as ${slug}__…" }, "e.g. PostHog Work")
+    if !id.is_empty() {
+        part.small(m, mut v, "about", if found is .Some(p) { p.note.clone() ?? (p.url.clone() ?? "Runs a local MCP command.") } else { "Runs a local MCP command." })
+    } else {
+        part.choice(m, mut v, "server.mode", "Connection type", "", [("http", "HTTP server"), ("stdio", "Local command")])
+        if m.val("server.mode") == "http" { part.field(m, mut v, "server.url", "Server URL", "", "https://example.com/mcp") } else {
+            part.field(m, mut v, "server.command", "Command", "", "npx -y @modelcontextprotocol/server-filesystem")
+            part.check(m, mut v, "server.separate", "Start separately in each session's worktree")
+        }
+    }
+    if has_headers(m) {
+        part.more(m, mut v, "server.more", "Extra headers", "Optional HTTP headers sent with every request") { mut v =>
+            part.area(m, mut v, "server.headers", "Headers", "", "Authorization: Bearer …\nx-project-id: …", 3, width - 28.0)
+        }
+    }
+}
+
+/// A definition past this many characters (about 2,000 tokens) is flagged: an agent loads all of it to call the tool.
+const LARGE: f64 = 8000.0
+fn kilobytes(chars: f64) -> str { if chars < 10_000.0 { "${words.fixed(chars / 1000.0, 1)} KB" } else { "${words.round(chars / 1000.0)} KB" } }
+fn tools(m: app.Model, t: data.Tested, mut v: ui.View<app.Msg>) {
+    let all = t.tools.len()
+    let on = m.servers.offered.len()
+    let size: f64 = 0.0
+    for x in t.tools { if m.servers.offered.contains(x.name) { size += x.chars ?? 0.0 } }
+    let replaces = m.val("tools.instructions") == "replace"
+    let inner = WIDE - 40.0
+    shell.modal(m, mut v, "${t.tuning.id} · $all tools", WIDE) { mut v =>
+        v.row("bar", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            part.small(m, mut v, "count", "$on of $all offered${if t.tools.any({ x => x.chars is .Some(_) }) { " · ${kilobytes(size)} of definitions" } else { "" }}")
+            part.button(m, mut v, "all", "Select all", part.Button { kind: .Ghost, off: on == all }, .Servers(.OfferAll(true)))
+            part.button(m, mut v, "none", "None", part.Button { kind: .Ghost, off: on == 0 }, .Servers(.OfferAll(false)))
+        }
+        if all > 8 { part.form_search(m, mut v, "tools.search", "Search tools", "Search $all tools") }
+        part.tall_card(m, mut v, "tools", std.num.max(180.0, std.num.min(420.0, v.vp().h - 150.0 - (if replaces { 470.0 } else { 340.0 })))) { mut v =>
+            let any = false
+            for x in t.tools {
+                if !part.matches(m, "tools.search", "${x.name} ${x.description.clone() ?? ""}") { continue }
+                any = true
+                tool(m, x, mut v)
+            }
+            if all == 0 { part.empty(m, mut v, "empty", "", "This server has no tools.") } else if !any { part.no_match(m, mut v, "tools.search") }
+        }
+        part.choice(m, mut v, "tools.instructions", "Instructions to agents", "", [("own", "The server's own"), ("replace", "Replace them"), ("hide", "Hide them")])
+        if replaces { part.area(m, mut v, "tools.text", "Instructions", "", "", 5, inner) }
+        part.number(m, mut v, "tools.limit", "Cut results past", "Characters. Empty: 20,000. 0: never cut.", 0.0, 1_000_000_000.0)
+        part.wrong(m, mut v, "wrong", m.servers.wrong)
+        shell.submit(m, mut v, "Save", if replaces { ["tools.text"] } else { [] }, [.Servers(.SaveTools)])
+    }
+}
+fn tool(m: app.Model, x: data.Tool, mut v: ui.View<app.Msg>) {
+    let on = m.servers.offered.contains(x.name)
+    let more = "tool.more.${x.name}"
+    v.col(x.name, ui.Box { gap: 6.0, style: v.style(ui.Style { bg: .Some(m.look.surface), pad: ui.Insets.xy(13.0, 10.0) }) }) { mut v =>
+        v.row("offer", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.on_click(.Servers(.Offer { name: x.name.clone(), on: !on }))
+            v.describe(if on { ui.CHECKED } else { 0 }, x.name)
+            part.tick(m, mut v, on)
+            part.code(m, mut v, "name", x.name)
+            if x.chars is .Some(n) && n > LARGE { part.badge(m, mut v, "large", "${kilobytes(n)} definition", .Warn) }
+        }
+        part.small(m, mut v, "about", x.description.clone() ?? "")
+        v.row("more", ui.Box { w: .Hug, gap: 4.0, align: .Center, style: v.style(ui.Style { radius: 5.0, hover_bg: .Some(m.look.fill), pad: ui.Insets.xy(1.0, 2.0) }) }) { mut v =>
+            v.on_click(.Flip(more.clone()))
+            v.describe(if m.is_on(more) { ui.EXPANDED } else { 0 }, "Limit and default arguments of ${x.name}")
+            part.icon(mut v, "icon", if m.is_on(more) { .ChevronDown } else { .ChevronRight }, 12.0, m.look.muted)
+            part.word(mut v, "text", "Limit and default arguments", part.style(m.look.muted, 12.0, ui.FACE_MEDIUM))
+        }
+        if m.is_on(more) {
+            v.col("settings", ui.Box { gap: 10.0, style: v.style(ui.Style { pad: ui.Insets { left: 4.0, top: 0.0, right: 0.0, bottom: 4.0 } }) }) { mut v =>
+                part.number(m, mut v, "tool.limit.${x.name}", "Cut results past", "Characters. Empty: the server's limit. 0: never cut.", 0.0, 1_000_000_000.0)
+                part.field(m, mut v, "tool.defaults.${x.name}", "Default arguments", "JSON a call gets unless the agent passes them.", "{\"limit\": 30}")
+            }
+        }
+    }
+}

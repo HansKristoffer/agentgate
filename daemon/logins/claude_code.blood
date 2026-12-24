@@ -1,0 +1,175 @@
+/// This machine's own Claude Code login, separate from every pooled credential: signing in to it again, and its health.
+namespace control
+
+@derive(ops.Family)
+pub shareable service ClaudeCode {
+    /// sign in to this machine's own Claude Code
+    @ops.op(usage: "accounts claude-code login", daemon: true, local: true)
+    fn login() -> claude_local.Started fails { kit.Error }
+
+    /// cancel Claude Code's browser sign-in
+    @ops.op(usage: "accounts claude-code cancel", daemon: true, local: true)
+    fn cancel() fails { kit.Error }
+
+    /// finish this machine's Claude Code sign-in with a code from stdin
+    @ops.op(usage: "accounts claude-code finish < code.txt", daemon: true, local: true)
+    fn finish(code: str) fails { kit.Error }
+}
+
+pub layer ClaudeCode.Live: ClaudeCode needs { kit.Machine, store.Writes, work.Queue, logins.Machine, logins.Memory } {
+    fn login() -> claude_local.Started fails { kit.Error } { claude_local.start()? }
+    fn cancel() fails { kit.Error } { claude_local.cancel()? }
+    fn finish(code: str) fails { kit.Error } {
+        let given = code.trim()
+        protocol.need(!given.is_empty() && protocol.is_within(given, 8192), "code", "must have 1 to 8192 characters")?
+        claude_local.finish(given)?
+    }
+}
+
+namespace cli
+
+/// `agentgate accounts claude-code ...`: the words after the operation's name.
+pub fn claude_code(name: str, args: Vec<str>) -> u8 needs { control.ClaudeCode, std.sys.Stdio } fails { kit.Error } {
+    none(args)?
+    match name {
+        "accounts claude-code login" => {
+            let page = control.ClaudeCode.login()?.url
+            print(["Finish signing in to Claude Code in your browser:", page, "Then start a new thread."])
+        }
+        "accounts claude-code cancel" => { control.ClaudeCode.cancel()?; say("Claude Code sign-in cancelled") }
+        _ => {
+            let code = (piped() ?? "").trim()
+            if code.is_empty() { fail ops.usage() }
+            control.ClaudeCode.finish(code)?
+            say("Claude Code signed in. Start a new thread.")
+        }
+    }
+    0
+}
+
+// The login itself. Claude Code owns its files and Keychain entries: they are only read, and its tokens never refreshed.
+
+namespace claude_local
+
+/// Claude Code's `.claude.json` for a config folder: beside `~/.claude` for the primary one, inside any other
+/// (`CLAUDE_CONFIG_DIR`).
+pub fn json_in(dir: str) -> str
+    needs { home.Home } { if dir == home.under(".claude") { home.under(".claude.json") } else { std.path.join(dir, ".claude.json") } }
+/// Claude Code's Keychain items for a config folder, most specific first: suffixed with a short hash of the folder (which
+/// Claude Code uses whenever CLAUDE_CONFIG_DIR is set), then for the primary folder the plain name.
+pub fn keychain_names(dir: str) -> Vec<str> needs { home.Home } {
+    let out: Vec<str> = ["Claude Code-credentials-${kit.sha256_hex(dir)[0..8]}"]
+    if dir == home.under(".claude") { out.push("Claude Code-credentials") }
+    out
+}
+/// Who Claude Code is signed in as for a config folder (`oauthAccount`): identity, never tokens.
+pub fn account(dir: str) -> Option<std.json.Value> needs { home.Home, std.sys.Fs } {
+    let a = foreign.field(files.json<std.json.Value>(json_in(dir))?, "oauthAccount")?
+    if a.is_object() { .Some(a) } else { .None }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "kebab-case")
+pub enum Health { NeedsLogin, SigningIn }
+/// What status shows: identity and health. Secrets never enter the store, the API or sync.
+@derive(Eq, std.Json)
+pub struct Login {
+    @std.Json(omit_empty: true) pub email: Option<str> = .None
+    pub state: Health
+    @std.Json(omit_empty: true) pub error: Option<str> = .None
+}
+
+/// A login that only the user can repair, or none. An expired access token can still refresh: only a terminal marker or
+/// the refresh token's expiry requires the user. Missing, locked or unfamiliar credentials are unknown, not proof that a
+/// login failed.
+pub fn read(dir: str) -> Option<Login> needs { kit.Machine, logins.Machine } {
+    if home.is_dev() && dir == home.under(".claude") { return .None }
+    let raw = files.text("$dir/.credentials.json") ?? ""
+    if raw.is_empty() && logins.Machine.is_mac() {
+        for name in keychain_names(dir) { if raw.is_empty() { raw = programs.keychain(name, "", 2_000) ?? "" } }
+    }
+    let oauth = foreign.field((try std.json.Value.parse(raw)).ok()?, "claudeAiOauth")?
+    if oauth.get_view("loginEnded") is .Some(m) && !m.is_str() { return .None }
+    let expires = foreign.number(oauth, "refreshTokenExpiresAt") ?? 0.0
+    let ended = foreign.text(oauth, "loginEnded").is_some() || (expires > 0.0 && expires.to_i64() <= kit.now())
+    if !ended { return .None }
+    let email = store.str_in(account(dir) ?? .Null, "emailAddress")
+    .Some(Login { email: if email is .Some(e) && logins.is_email(e) { email.clone() } else { .None }, state: .NeedsLogin })
+}
+
+fn state() -> store.Slot<Login> { store.Slot.at("claudeCode:login") }
+fn set_state(l: Option<Login>) needs { db.Db, store.Watcher } fails { kit.Error } { if state().set(l)? { store.Watcher.changed(.Status) } }
+const UNFINISHED: str = "Claude Code sign-in did not finish. Try again."
+
+/// The login's health for status, read at most every 30 s.
+pub fn login() -> Option<Login> needs { kit.Machine, store.Writes, logins.Machine, logins.Memory } fails { kit.Error } {
+    if logins.Memory.claude_is_due(kit.now()) {
+        let found = read(home.under(".claude"))
+        // A sign-in that started meanwhile has its own state.
+        db.tx({ => if logins.Memory.running(.ClaudeSignIn) is .None { set_state(found)? } })?
+    }
+    state().get()?
+}
+
+/// The page to open, and whether Claude Code `opened` it itself.
+@derive(Eq, std.Json)
+pub struct Started { pub url: str, pub opened: bool }
+/// Starts the official CLI's own sign-in, which saves this machine's primary login. It never imports that rotating token
+/// into the pool. Asked for again meanwhile, it is the same one.
+pub fn start() -> Started needs { store.Writes, home.Home, work.Queue, logins.Machine, logins.Memory } fails { kit.Error } {
+    home.live_only("Signing in to this machine's Claude Code")?
+    let f = db.tx({ =>
+        let f = logins.Memory.begin(.ClaudeSignIn)
+        if f.mine { set_state(.Some(Login { email: last_email()?, state: .SigningIn }))? }
+        f
+    })?
+    if f.mine { work.soon(.SignInOwnClaude(f.n)) }
+    let told = logins.wait_for_page(f.n)?
+    let .Some(url) = told.url else { fail kit.user(if told.end is .Some(.Failed(.Some(why))) { why } else { UNFINISHED }) }
+    Started { url: url.clone(), opened: logins.Machine.is_mac() }
+}
+fn last_email() -> Option<str> needs { db.Db } fails { kit.Error } { if state().get()? is .Some(l) { l.email.clone() } else { .None } }
+/// Gives a running sign-in the code the browser showed, and waits for it to end.
+pub fn finish(code: str) needs { db.Db, work.Queue, logins.Memory, std.sys.Clock } fails { kit.Error } {
+    let .Some(f) = logins.Memory.running(.ClaudeSignIn) else { fail kit.user("Start Claude Code sign-in again") }
+    logins.Memory.send(f.n, code)
+    let _ = logins.wait(f.n)?
+    if state().get()? is .Some(l) && l.state == .NeedsLogin { fail kit.user(UNFINISHED) }
+}
+pub fn cancel() needs { kit.Machine, store.Writes, work.Queue, logins.Machine, logins.Memory } fails { kit.Error } {
+    let .Some(f) = logins.Memory.running(.ClaudeSignIn) else { return }
+    logins.Memory.cancel(f.n)
+    let _ = logins.wait(f.n)?
+    let _ = login()?
+}
+
+const PAGE: str = "(https://(?:claude\\.com|claude\\.ai)/(?:cai/)?oauth/authorize\\?[^\\s\\x1b]+)[\\s\\x1b]"
+/// How long the CLI may take to print its login page, and the user to sign in there.
+const PAGE_MS: u64 = 15_000
+const SIGN_IN_MS: u64 = 600_000
+
+/// The sign-in that flight `n` is, to its end.
+pub fn run_sign_in(n: u64) needs { kit.Machine, store.Writes, work.Queue, logins.Machine, logins.Memory } fails { kit.Error } {
+    let how: logins.End = .Failed(.None)
+    // Whoever waits hears of it once the state is saved, and also when it could not be.
+    defer logins.Memory.end(n, how)
+    let email = last_email()?
+    let r = try run(n)
+    let now: Option<Login> = if r is .Ok(.SignedIn) { read(home.under(".claude")) } else { .Some(Login { email, state: .NeedsLogin, error: .Some(UNFINISHED) }) }
+    db.tx({ =>
+        set_state(now)?
+        // The next status looks again.
+        logins.Memory.look_at_claude_again()
+    })?
+    how = if r is .Ok(.NoPage) { .Failed(.Some("Claude Code did not open its login page. Try again.")) } else { .Done }
+}
+fn run(n: u64) -> programs.Ended needs { kit.Machine, work.Queue, logins.Memory } fails { kit.Error } {
+    let own = home.under(".local/bin/claude")
+    let bin = if files.exists(own) { own } else { proc.which("claude") ?? fail kit.user("Claude Code is not installed") }
+    let c = proc.command([bin, "auth", "login", "--claudeai"], proc.Options { timeout_ms: SIGN_IN_MS, cwd: home.under("") })
+    // This is the primary login, even when the daemon was launched from an isolated agent session.
+    let env = proc.environment([])
+    env.retain({ e => !["CLAUDE_CONFIG_DIR=", "ANTHROPIC_AUTH_TOKEN=", "ANTHROPIC_API_KEY=", "CLAUDE_CODE_OAUTH_TOKEN="].any({ k => e.starts_with(k) }) })
+    c.env = .Some(env)
+    programs.watch(c, n, programs.Watching { page: PAGE, asks: true, page_ms: PAGE_MS, ms: SIGN_IN_MS })?
+}

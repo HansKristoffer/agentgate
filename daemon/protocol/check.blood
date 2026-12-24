@@ -1,0 +1,326 @@
+/// The rules a record must keep beyond its shape. Each `check` also normalizes: what it returns is what the store keeps.
+namespace protocol
+
+pub fn bad(path: str, message: str) -> kit.Error { kit.Error.Invalid { path: path.clone(), message: message.clone() } }
+pub fn need(ok: bool, path: str, message: str) fails { kit.Error } { if !ok { fail bad(path, message) } }
+/// Whether `s` has at most `max` characters. The TypeScript's limits (zod's) count an emoji as one: a record another
+/// machine accepted is accepted here.
+pub fn is_within(s: str, max: u64) -> bool {
+    if s.len() <= max { return true }
+    let n: u64 = 0
+    for _ in s.chars() { n += 1; if n > max { return false } }
+    true
+}
+fn len(s: str, min: u64, max: u64, path: str) fails { kit.Error } { need(s.len() >= min && is_within(s, max), path, "must have $min to $max characters")? }
+pub fn units(s: str) -> u64 {
+    let n: u64 = 0
+    for c in s.chars() { n += if c > 0xffff { 2 } else { 1 } }
+    n
+}
+/// At most `max` UTF-16 units from the start of `s`.
+pub fn first_units(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    let out: str = ""
+    let n: u64 = 0
+    for c in s.chars() {
+        n += if c > 0xffff { 2 } else { 1 }
+        if n > max { break }
+        std.text.push_scalar(mut out, c)
+    }
+    out
+}
+fn opt_len(s: Option<str>, min: u64, max: u64, path: str) fails { kit.Error } { if s is .Some(v) { len(v, min, max, path)? } }
+/// The largest whole number JavaScript holds exactly. The TypeScript refuses one above it, and adding to one near the end
+/// of ours would end the daemon.
+pub const MAX_WHOLE: i64 = 9_007_199_254_740_991
+/// A count or a time.
+pub fn is_count(n: i64) -> bool { n >= 0 && n <= MAX_WHOLE }
+fn from_zero(n: i64, path: str) fails { kit.Error } { need(is_count(n), path, "must be a whole number from 0")? }
+fn small(n: Option<u64>, path: str) fails { kit.Error } { need((n ?? 0) <= MAX_WHOLE.to_u64(), path, "must be a whole number from 0")? }
+fn opt_zero(n: Option<i64>, path: str) fails { kit.Error } { if n is .Some(v) { from_zero(v, path)? } }
+
+/// An id every record can have.
+pub fn check_id(id: str) fails { kit.Error } { len(id, 1, 512, "id")? }
+
+pub fn ModelPolicy.check(p: ModelPolicy) fails { kit.Error } {
+    need((p.retry_limit ?? 0) <= 10, "retryLimit", "must be 0 to 10")?
+    for list in [p.allow_models.clone() ?? [], p.exclude_models.clone() ?? []] {
+        need(list.len() <= 200, "models", "at most 200 models")?
+        for m in list { need(is_model_id(m), "models", "Use a model identifier, not a URL or arbitrary text")? }
+    }
+}
+pub fn check_aliases(rows: Vec<Alias>) fails { kit.Error } {
+    need(rows.len() <= 200, "aliases", "at most 200 aliases")?
+    let targets: Map<str, str> = Map.new()
+    for r in rows {
+        need(is_model_id(r.alias) && is_model_id(r.target), "aliases", "Use a model identifier, not a URL or arbitrary text")?
+        let key = "${r.provider.id()}:${r.alias}"
+        need(!targets.contains(key), "aliases", "Duplicate alias")?
+        targets.insert(key, r.target.clone())
+    }
+    for r in rows {
+        let next: Option<str> = .Some(r.alias.clone())
+        let hops: u64 = 0
+        while next is .Some(n) {
+            hops += 1
+            need(hops <= rows.len() + 1, "aliases", "Alias cycle")?
+            next = targets.lookup("${r.provider.id()}:$n")
+        }
+    }
+}
+
+pub fn Account.check(a: Account) fails { kit.Error } {
+    need(a.priority.is_finite(), "priority", "must be a number")?
+    if a.policy is .Some(p) { p.check()? }
+}
+pub fn Credential.check(c: Credential) fails { kit.Error } {
+    need(!c.access_token.is_empty(), "accessToken", "must not be empty")?
+    need(!c.refresh_token.is_empty(), "refreshToken", "must not be empty")?
+    from_zero(c.expires_at, "expiresAt")?
+}
+fn has_str(v: std.json.Value, key: str) -> bool { v.get_view(key) is .Some(.Str(_)) }
+fn check_oauth(tokens: Option<std.json.Value>, client: Option<std.json.Value>) fails { kit.Error } {
+    if tokens is .Some(t) { need(has_str(t, "access_token") && has_str(t, "token_type"), "tokens", "are not OAuth tokens")? }
+    if client is .Some(r) { need(has_str(r, "client_id"), "client", "is not a client registration")? }
+}
+/// An answer without the members a TypeScript machine would refuse the whole login for: what a server sent in another
+/// type than OAuth has it. A lifetime sent as text becomes the number it says.
+fn typed(v: Option<std.json.Value>, texts: Vec<str>, numbers: Vec<str>) -> Option<std.json.Value> {
+    let .Some(.Object { keys, values }) = v else { return v.clone() }
+    let out = std.json.object()
+    for i in 0..keys.len() {
+        let key = keys.get(i)
+        let each = values.get(i)
+        if texts.contains(key) && !(each is .Str(_)) { continue }
+        if numbers.contains(key) && !(each is .Number(_)) {
+            let n = (try std.num.parse_f64((each.as_str() ?? "").trim())).ok() ?? continue
+            if n.is_finite() { out.push(key, .Number(std.json.Number { text: js.number(n) })) }
+            continue
+        }
+        out.push(key, each)
+    }
+    .Some(out.finish())
+}
+/// The login as the store keeps it.
+pub fn McpCredential.check(c: McpCredential) -> McpCredential fails { kit.Error } {
+    len(c.instance_id, 1, 512, "instanceId")?
+    len(c.holder, 1, 512, "holder")?
+    opt_zero(c.expires_at, "expiresAt")?
+    opt_len(c.login_id, 1, 512, "loginId")?
+    check_oauth(c.tokens, c.client)?
+    McpCredential {
+        tokens: typed(c.tokens, ["id_token", "scope", "refresh_token"], ["expires_in"]),
+        client: typed(c.client, ["client_secret"], ["client_id_issued_at", "client_secret_expires_at"]), ..c.clone()
+    }
+}
+pub fn RefreshRequest.check(r: RefreshRequest) fails { kit.Error } {
+    need(r.target_kind == "credential" || r.target_kind == "mcpCredential" || r.target_kind == "login", "targetKind", "is not a kind of credential")?
+    len(r.target_id, 1, 512, "targetId")?
+    len(r.token_hash, 1, 512, "tokenHash")?
+    from_zero(r.requested_at, "requestedAt")?
+}
+pub fn QuotaWindow.check(w: QuotaWindow) fails { kit.Error } {
+    len(w.name, 1, 128, "name")?
+    need(w.used_pct >= 0.0 && w.used_pct <= 100.0, "usedPct", "must be 0 to 100")?
+    opt_zero(w.resets_at, "resetsAt")?
+    need((w.duration_ms ?? 1) > 0 && is_count(w.duration_ms ?? 1), "durationMs", "must be positive")?
+    if w.scope is .Some(s) {
+        match s {
+            .Account => (),
+            .Family { family } => need(is_model_id(family), "scope", "is not a model family")?,
+            .Model { model } => need(is_model_id(model), "scope", "is not a model")?,
+        }
+    }
+}
+pub fn Usage.check(u: Usage) fails { kit.Error } {
+    from_zero(u.observed_at, "observedAt")?
+    opt_zero(u.exhausted_until, "exhaustedUntil")?
+    for w in u.windows { w.check()? }
+}
+pub fn Mcp.check(m: Mcp) fails { kit.Error } {
+    opt_len(m.label, 0, 100, "label")?
+    opt_len(m.instructions, 0, 4000, "instructions")?
+    let tools: Vec<str> = m.tools.clone() ?? []
+    need(tools.len() <= 1000, "tools", "at most 1000 tools")?
+    for t in tools { len(t, 0, 200, "tools")? }
+    small(m.max_result_chars, "maxResultChars")?
+    if m.tool_options is .Some(all) { for (name, o) in all.entries() { len(name, 0, 200, "toolOptions")?; small(o.max_result_chars, "toolOptions")? } }
+    if m.oauth is .Some(o) { check_oauth(o.tokens, o.client)? }
+}
+
+/// Keeps ids once each, and checks each is one.
+fn ids(xs: Vec<str>, max: u64, path: str, ok: str -> bool) -> Vec<str> fails { kit.Error } {
+    need(xs.len() <= max, path, "at most $max")?
+    for x in xs { need(ok(x), path, "is not valid")? }
+    unique(xs)
+}
+pub fn check_files(files: Vec<CheckoutFile>) fails { kit.Error } {
+    need(files.len() <= 1000, "files", "at most 1000 files")?
+    let seen: Set<str> = Set.new()
+    for f in files {
+        need(is_within(f.path, 512) && is_safe_path(f.path), "files", "unsafe or reserved skill file path")?
+        need(seen.insert(f.path.clone()), "files", "duplicate checkout file path")?
+        need((try std.time.parse_rfc3339(f.updated_at)) is .Ok(_) && f.updated_at.ends_with("Z"), "files", "is not a time")?
+        if f.data is .Some(d) { need(d.len() <= MAX_SKILL && is_base64(d), "files", "invalid base64 skill file")? }
+        need((f.deleted ?? true), "files", "deleted is only ever true")?
+    }
+}
+/// The project as the store keeps it.
+pub fn Project.check(p: Project) -> Project fails { kit.Error } {
+    len(p.id, 1, 512, "id")?
+    let out = p.clone()
+    out.skills = ids(p.skills, 5000, "skills", { s => is_skill_id(s) })?
+    out.skill_repos = ids(p.skill_repos, 100, "skillRepos", { s => is_skill_repo(s) })?
+    if p.members is .Some(ms) {
+        need(ms.len() <= 5000, "members", "at most 5000 members")?
+        for m in ms { need(is_project_id(m) && is_repository(m), "members", "Choose a repository")? }
+    }
+    if p.remote is .Some(r) {
+        need(is_b64url(r.key, 22) && is_b64url(r.secret, 43) && is_b64url(r.token, 43), "remote", "is not an endpoint")?
+        len(r.served_by, 1, 512, "remote")?
+        need(r.relay.len() <= 2000 && (try http.parse_url(r.relay)) is .Ok(_), "remote", "is not a URL")?
+    }
+    opt_zero(p.seen_at, "seenAt")?
+    opt_len(p.t3_title, 0, 500, "t3Title")?
+    if p.files is .Some(fs) { check_files(fs)? }
+    let list: Vec<str> = p.file_list.clone() ?? []
+    need(list.len() <= 200, "fileList", "at most 200 files")?
+    for f in list { need(is_within(f, 512) && is_safe_path(f), "fileList", "unsafe checkout file path")? }
+    opt_len(p.agents_md, 0, MAX_AGENTS_MD, "agentsMd")?
+    opt_len(p.setup_script, 1, 4096, "setupScript")?
+    out
+}
+pub fn Node.check(n: Node) fails { kit.Error } {
+    opt_len(n.version, 0, 64, "version")?
+    if n.login_problems is .Some(m) { for v in m.values() { len(v, 0, 1000, "loginProblems")? } }
+    small(n.protocol, "protocol")?
+    if n.login_checked is .Some(m) { for v in m.values() { need(v >= -MAX_WHOLE && v <= MAX_WHOLE, "loginChecked", "must be a whole number")? } }
+}
+pub fn Settings.check(s: Settings) fails { kit.Error } {
+    need(s.threshold >= 1.0 && s.threshold <= 100.0, "threshold", "must be 1 to 100")?
+    need(s.retry_limit <= 10, "retryLimit", "must be 0 to 10")?
+    need(s.log_retention >= 100 && s.log_retention <= 100_000, "logRetention", "must be 100 to 100000")?
+    need(s.log_retention_bytes >= 65_536 && s.log_retention_bytes <= 268_435_456, "logRetentionBytes", "must be 65536 to 268435456")?
+    need(s.affinity_ttl_ms >= 1000 && s.affinity_ttl_ms <= 86_400_000, "affinityTtlMs", "must be 1000 to 86400000")?
+    need(s.max_accounts >= 1 && s.max_accounts <= 1000, "maxAccounts", "must be 1 to 1000")?
+    need(s.bootstrap_timeout_ms >= 1000 && s.bootstrap_timeout_ms <= 900_000, "bootstrapTimeoutMs", "must be 1000 to 900000")?
+    check_aliases(s.aliases)?
+}
+pub fn Tokens.check(t: Tokens) fails { kit.Error } {
+    len(t.node, 1, 512, "node")?
+    need(t.rows.len() <= 20_000, "rows", "at most 20000 rows")?
+    for r in t.rows {
+        need(r.provider == "antigravity" || Provider.from_id(r.provider).is_some(), "provider", "is not a provider")?
+        len(r.model, 0, 512, "model")?
+        opt_len(r.account, 0, 512, "account")?
+        for n in [r.hour, r.input, r.output, r.cache_read, r.cache_write] { from_zero(n, "rows")? }
+    }
+}
+pub fn ShellVar.check(v: ShellVar) fails { kit.Error } {
+    need(is_shell_var(v.id), "id", "is not a variable name")?
+    need(is_within(v.value, 32 * 1024), "value", "at most 32 KiB")?
+    need(!v.value.contains("\0"), "value", "a shell variable cannot hold a NUL byte")?
+}
+
+/// The skill as the store keeps it: its files sorted by path, and its size.
+pub fn Skill.check(s: Skill) -> Skill fails { kit.Error } {
+    need(is_skill_id(s.id), "id", "is not a skill id")?
+    len(s.description, 0, 8192, "description")?
+    opt_len(s.source, 0, 2048, "source")?
+    opt_len(s.selector, 0, 256, "selector")?
+    opt_len(s.hash, 0, 128, "hash")?
+    opt_len(s.content_hash, 0, 128, "contentHash")?
+    from_zero(s.updated_at, "updatedAt")?
+    small(s.size, "size")?
+    need(s.files.len() >= 1 && s.files.len() <= MAX_SKILL_FILES, "files", "must have 1 to 5000 files")?
+    let paths: Set<str> = Set.new()
+    let folders: Set<str> = Set.new()
+    let encoded: u64 = 0
+    let size: u64 = 0
+    let readme = false
+    for f in s.files {
+        need(is_within(f.path, 512) && is_safe_path(f.path), "files", "unsafe or reserved skill file path")?
+        encoded += f.data.len()
+        need(encoded <= MAX_SKILL, "files", "skill exceeds 3.75 MiB of encoded data (about 2.8 MiB of files)")?
+        let bytes = std.enc.base64_decode_vec(f.data, .Standard) catch { _ => fail bad("files", "invalid base64 skill file") }
+        size += bytes.len()
+        let path = std.text.lower(f.path)
+        need(paths.insert(path.clone()), "files", "duplicate or case-colliding skill path")?
+        let at: u64 = 0
+        for part in path.split("/") {
+            at += part.len()
+            if at < path.len() { let _ = folders.insert(path[0..at].clone()) }
+            at += 1
+        }
+        if f.path == "SKILL.md" { readme = !std.text.from_utf8_lossy(bytes).trim().is_empty() }
+    }
+    for p in paths.items_view() { need(!folders.contains(p), "files", "skill file/directory collision")? }
+    need(readme, "files", "a nonempty root SKILL.md is required")?
+    let out = s.clone()
+    out.size = .Some(size)
+    out.files.sort_by { a, b => a.path.cmp(b.path) }
+    for f in mut out.files { if f.executable == .Some(false) { f.executable = .None } }
+    out
+}
+
+fn is_keyring_name(s: str) -> bool { !s.is_empty() && is_within(s, 320) && !s.contains("/") && !s.contains("\\") && !s.contains("\0") && s != "." && s != ".." }
+fn parses(text: str) -> bool { (try std.json.Value.parse(text)) is .Ok(v) && !(v is .Null | .Bool(false) | .Str("")) && v.as_f64() != .Some(0.0) }
+pub fn Login.check(l: Login) -> Login fails { kit.Error } {
+    len(l.from(), 1, 512, "from")?
+    match l {
+        .Github { account, token, .. } => { len(account, 0, 320, "account")?; len(token, 1, 4096, "token")? }
+        .Infisical { account, config, keyring, sessions, repos, .. } => {
+            need(is_keyring_name(account), "account", "is not a keyring name")?
+            need(is_within(config, 65_536) && parses(config), "config", "is not Infisical's config")?
+            len(keyring, 1, 65_536, "keyring")?
+            let ss: Map<str, str> = sessions.clone() ?? Map.new()
+            need(ss.len() <= 50, "sessions", "more than 50 Infisical profiles")?
+            for (k, v) in ss.entries() { need(is_keyring_name(k), "sessions", "is not a keyring name")?; len(v, 1, 65_536, "sessions")? }
+            let rs: Map<str, str> = repos.clone() ?? Map.new()
+            need(rs.len() <= 1000, "repos", "more than 1000 Infisical repository bindings")?
+            for (k, v) in rs.entries() { need(is_project_id(k) && is_keyring_name(v), "repos", "is not a repository binding")? }
+        }
+        .InfisicalIdentity { account, client_secret, site_url, .. } => {
+            len(account, 0, 512, "account")?
+            len(client_secret, 1, 4096, "clientSecret")?
+            need(site_url.len() <= 2048 && (try http.parse_url(site_url)) is .Ok(_), "siteUrl", "is not a URL")?
+        }
+        .Opencode { account, credentials, .. } => {
+            len(account, 0, 320, "account")?
+            need(credentials.len() >= 1 && credentials.len() <= 64, "credentials", "must have 1 to 64 keys")?
+            for c in credentials {
+                need(is_opencode_id(c.id) && is_opencode_id(c.integration_id), "credentials", "is not an OpenCode id")?
+                len(c.label, 0, 256, "credentials")?
+                len(c.key, 1, 4096, "credentials")?
+            }
+        }
+        .Antigravity { account, refresh_token, auth_method, saved, .. } => {
+            len(account, 0, 320, "account")?
+            len(refresh_token, 1, 4096, "refreshToken")?
+            len(auth_method, 0, 64, "authMethod")?
+            if saved is .Some(m) { need(std.json.encode(m).len() <= 65_536, "saved", "agy's saved login is over 64 KiB")? }
+        }
+        .Vercel { from, account, token, expires_at, refresh_token, holder, needs_login } => {
+            len(account, 0, 320, "account")?
+            len(token, 1, 4096, "token")?
+            opt_len(refresh_token, 1, 4096, "refreshToken")?
+            opt_len(holder, 1, 512, "holder")?
+            if expires_at is .Some(at) {
+                need(at > 0 && is_count(at), "expiresAt", "must be positive")?
+                // A record from 0.46.0 has seconds.
+                if at < 100_000_000_000 {
+                    return .Vercel {
+                        from: from.clone(), account: account.clone(), token: token.clone(), expires_at: .Some(at * 1000),
+                        refresh_token: refresh_token.clone(), holder: holder.clone(), needs_login,
+                    }
+                }
+            }
+        }
+        .Gcloud { account, credentials, .. } => {
+            len(account, 0, 320, "account")?
+            let kind = if (try std.json.Value.parse(credentials)) is .Ok(v) { v.get_view("type") is .Some(.Str("authorized_user")) } else { false }
+            need(is_within(credentials, 16_384) && kind, "credentials", "is not gcloud's user login")?
+        }
+    }
+    l.clone()
+}

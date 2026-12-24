@@ -1,0 +1,181 @@
+namespace shell_vars
+
+priv fn one(name: str, value: Option<str>) -> Map<str, Option<str>> { let m: Map<str, Option<str>> = Map.new(); m.insert(name.clone(), value.clone()); m }
+priv fn names_and_text() needs { ag.All } fails { kit.Error } {
+    logins.boot(14)?
+    let why = [logins.why(try set(one("MY-TOKEN", .Some("x")))), logins.why(try set(one("PATH", .Some("x")))), logins.why(try set(one("LD_PRELOAD", .Some("x")))), logins.why(try set(one("A", .Some("x\0y"))))]
+    assert why[0].contains("not a variable name") && why[1].contains("can't be shared") && why[2].contains("can't be shared") && why[3].contains("NUL")
+    logins.node("b", 13)?
+    assert logins.why(try set(one("TOKEN", .Some("x")))) == "Update agentgate on b first: older versions can't keep shell variables"
+    // Removing needs no newer machine.
+    assert set(one("TOKEN", .None))? == ["TOKEN"] && store.rec(.ShellVar, "TOKEN")? is .None
+    logins.node("b", 14)?
+
+    let tricky = "it's $$HOME \"quoted\" `cmd` back\\slash"
+    let _ = set(one("TRICKY", .Some(tricky.clone())))?
+    let _ = set(one("NODE_OPTIONS", .Some("--max-old-space-size=8192")))?
+    assert write()? && !write()?
+    assert (std.sys.Fs.stat(file()) catch { e => fail kit.io(e) }).mode & 0x1ff == 0x180
+    for shell in ["/bin/sh", "/bin/bash"] {
+        assert run_in(shell, "printf '%s' \"$$TRICKY\"", [])? == tricky
+        // A bash -c through BASH_ENV reads the file again, and keeps the flags its parent set.
+        let twice = ". '${file()}'; printf '%s' \"$$NODE_OPTIONS\""
+        assert run_in(shell, twice, [])? == "--max-old-space-size=8192"
+        assert run_in(shell, twice, [("NODE_OPTIONS", "--max-old-space-size=8192 --disable-warning=X")])? == "--max-old-space-size=8192 --disable-warning=X"
+        assert run_in(shell, twice, [("NODE_OPTIONS", "--disable-warning=X")])? == "--disable-warning=X --max-old-space-size=8192"
+    }
+    // This machine's own local-env.sh beside it is read last.
+    files.write("${home.dir()}/local-env.sh", "export TRICKY=local\n")?
+    assert run_in("/bin/sh", "printf '%s' \"$$TRICKY\"", [])? == "local"
+    assert !std.json.encode(status()?).contains("quoted") && status()?.vars.map({ v => "${v.name} ${v.from}" }) == ["NODE_OPTIONS a", "TRICKY a"]
+    let before = store.rec(.ShellVar, "TRICKY")?
+    let _ = set(one("TRICKY", .Some(tricky.clone())))?
+    assert store.rec(.ShellVar, "TRICKY")? == before
+    let _ = set(one("TRICKY", .None))?
+    assert !text()?.contains("TRICKY") && values(.None)?.keys() == ["NODE_OPTIONS"]
+    assert !std.json.encode(store.export_backup(false)?).contains("NODE_OPTIONS")
+}
+priv fn run_in(shell: str, code: str, env: Vec<(str, str)>) -> str needs { ag.All } fails { kit.Error } {
+    proc.run([shell.clone(), "-c", ". '${file()}'; $code"], proc.Options { timeout_ms: 5000, env: env.clone() })?.out
+}
+
+const SYSTEMCTL: str = r#"case "$2" in
+show-environment) cat "$HOME/manager" 2>/dev/null ;;
+set-environment) echo "$3" > "$HOME/manager" ;;
+unset-environment) rm "$HOME/manager" ;;
+show) cat "$HOME/pid" ;;
+esac; true"#
+const CONF: str = ".config/environment.d/agentgate.conf"
+priv fn hooks() needs { ag.All } fails { kit.Error } {
+    logins.boot(14)?
+    logins.fake("systemctl", SYSTEMCTL)?
+    let ubuntu = "# ~/.bashrc\ncase $$- in\n    *i*) ;;\n      *) return;;\nesac\n\nalias ll='ls -l'"
+    // What 0.48 and earlier wrote: the block at the end, after the return.
+    logins.put_file(".bashrc", "$ubuntu\n\n$BEGIN\nif [ -f x ]; then . x; fi\n$END\n")?
+    // A dotfile managed elsewhere stays a symlink.
+    logins.put_file("dotfiles/profile", "export EDITOR=vi\n")?
+    std.sys.Fs.symlink(home.under("dotfiles/profile"), home.under(".profile")) catch { e => fail kit.io(e) }
+
+    // The daemon touches no startup file until there is a variable.
+    assert auto_setup()? is .None && logins.get_file(".bashrc").starts_with("# ~/.bashrc")
+    let _ = set(one("TOKEN", .Some("abc")))?
+    let first = setup_shell(false)?
+    assert first.changes == [
+        "${home.under(".bashrc")} loads the shell variables", "${home.under(".profile")} loads the shell variables", "${home.under(CONF)} sets BASH_ENV for user services",
+    ]
+    assert first.notes.len() == 2 && first.notes[0].starts_with("Restart T3 Code")
+    let rc = logins.get_file(".bashrc")
+    assert rc.starts_with(BEGIN) && rc.ends_with("$ubuntu\n") && rc.split(BEGIN).len() == 2
+    assert (std.sys.Fs.lstat(home.under(".profile")) catch { e => fail kit.io(e) }).kind is .Symlink
+    assert logins.get_file("dotfiles/profile") == "export EDITOR=vi\n\n${block()}"
+    assert logins.get_file(CONF).ends_with("\nBASH_ENV=${file()}\n") && logins.get_file("manager") == "BASH_ENV=${file()}\n"
+    let s = status()?.setup
+    assert s.hooks.len() == 2 && !s.hooks.any({ h => !h.on }) && s.bash_env == .Some(.On) && s.off is .None
+    assert setup_shell(false)?.changes.is_empty() && auto_setup()? is .Some(c) && c.changes.is_empty()
+    // A shell that is not interactive has the variables before Ubuntu's return.
+    let r = proc.run(["/bin/bash", "-c", ". '${home.under(".bashrc")}'; printf %s \"$$TOKEN\""], proc.Options { timeout_ms: 5000 })?
+    assert r.out == "abc"
+
+    // A T3 Code service from before BASH_ENV was set shows as needing a restart; this test's own process is one.
+    logins.put_file("pid", "${std.sys.Process.pid()}\n")?
+    note_stale()?
+    assert status()?.setup.restart == .Some(["t3code"])
+    logins.put_file("pid", "0\n")?
+    note_stale()?
+    assert status()?.setup.restart is .None
+
+    assert setup_shell(true)?.changes.len() == 3
+    assert logins.get_file(".bashrc") == "$ubuntu\n" && logins.get_file("dotfiles/profile") == "export EDITOR=vi\n"
+    assert !files.exists(home.under(CONF)) && !files.exists(home.under("manager"))
+    // Undone here, the daemon keeps out until it is set up again.
+    let _ = set(one("OTHER", .Some("x")))?
+    assert auto_setup()? is .None && status()?.setup.off == .Some(true)
+
+    // A BASH_ENV the user set is left alone.
+    logins.put_file(".config/environment.d/mine.conf", " BASH_ENV = /home/me/.bashenv\n")?
+    let taken = setup_shell(false)?
+    assert taken.notes[0].starts_with("BASH_ENV is already set to something else") && !files.exists(home.under(CONF))
+    assert status()?.setup.bash_env == .Some(.Taken) && status()?.setup.off is .None
+}
+priv fn on_a_mac() needs { ag.All } fails { kit.Error } {
+    logins.boot(14)?
+    // No bash files here, but its shell is bash.
+    let c = setup_shell(false)?
+    assert c.changes[0] == "${home.under(".zshenv")} loads the shell variables" && c.notes[0].contains("use zsh for them")
+    assert logins.get_file(".zshenv") == block() && status()?.setup.bash_env is .None
+    let _ = setup_shell(true)?
+    assert !files.exists(home.under(".zshenv"))
+    // Claude Code's settings: agentgate's own value goes in once, the user's own stays.
+    logins.put_file(".claude/settings.json", "{\"env\":{\"BASH_ENV\":\"/mine\"}}")?
+    logins.put_file("agentgate/claude/settings.json", "[]")?
+    let n = setup_shell(false)?.notes
+    assert n[0] == "${home.under(".claude")}/settings.json already sets BASH_ENV, so agentgate left it alone."
+    assert n[1] == "${home.dir()}/claude/settings.json is not a JSON object, so Claude Code there was left without BASH_ENV."
+}
+priv fn in_a_checkout() needs { ag.All } fails { kit.Error } {
+    logins.boot(14)?
+    logins.put_file(".bashrc", "mine")?
+    let _ = set(one("TOKEN", .Some("abc")))?
+    refresh()
+    assert files.exists(file()) && logins.get_file(".bashrc") == "mine"
+    assert logins.why(try setup_shell(false)).starts_with("Hooking shell variables into your shells would change this machine's real setup")
+}
+
+test "variables keep their exact text in every shell, and only names a machine can share are taken" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
+        let t = std.r#test.TempDir.with_prefix("ag")?
+        let r = try {
+            let a = logins.Box { dir: t.path(), name: "a" }
+            let d = a.store()?
+            provide { home.Home.Of(a.config()), db.Db.Live(move d), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } { names_and_text()? }
+        }
+        std.r#test.TempDir.close(move t)?
+        if r is .Err(e) { fail e }
+    }
+}
+test "setup hooks bash and the user manager once, moves an old block, and undo restores every file and stays undone" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
+        let t = std.r#test.TempDir.with_prefix("ag")?
+        let r = try {
+            let (a, b, c) = (logins.Box { dir: t.path(), name: "a" }, logins.Box { dir: t.path(), name: "b" }, logins.Box { dir: t.path(), name: "c" })
+            let d = a.store()?
+            provide { home.Home.Of(a.config()), db.Db.Live(move d), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } { hooks()? }
+            let e = b.store()?
+            provide { home.Home.Of(b.config()), db.Db.Live(move e), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } {
+                provide { logins.Machine.Mac } { on_a_mac()? }
+            }
+            let f = c.store()?
+            provide { home.Home.Of(c.dev()), db.Db.Live(move f), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } { in_a_checkout()? }
+        }
+        std.r#test.TempDir.close(move t)?
+        if r is .Err(e) { fail e }
+    }
+}
+/// A .bashrc in Latin-1, which writing back as UTF-8 text would change.
+priv fn odd_bytes() needs { ag.All } fails { kit.Error } {
+    logins.boot(14)?
+    logins.fake("systemctl", "exit 1")?
+    let rc = home.under(".bashrc")
+    let mine = b"# Jos\xe9\nalias x=y\n"
+    files.write(rc, mine)?
+    let _ = set(one("TOKEN", .Some("abc")))?
+    for undo in [false, true] {
+        let c = setup_shell(undo)?
+        assert c.notes.contains("$rc is not UTF-8 text, so agentgate left it alone.")
+        assert std.bytes.eq(std.sys.Fs.read(rc) ?? [], mine)
+        // The other files are not held up by it.
+        assert c.changes.any({ x => x.contains("/.profile ") }) && !c.changes.any({ x => x.contains("/.bashrc ") })
+    }
+}
+test "a startup file that is not UTF-8 stays as it is, and the others are still hooked" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
+        let t = std.r#test.TempDir.with_prefix("ag")?
+        let r = try {
+            let a = logins.Box { dir: t.path(), name: "a" }
+            let d = a.store()?
+            provide { home.Home.Of(a.config()), db.Db.Live(move d), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } { odd_bytes()? }
+        }
+        std.r#test.TempDir.close(move t)?
+        if r is .Err(e) { fail e }
+    }
+}

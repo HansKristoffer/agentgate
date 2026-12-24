@@ -1,0 +1,419 @@
+/// The window around the views: the sidebar, a page's title and buttons, and what lies over them.
+namespace shell
+
+const SIDEBAR: f32 = 240.0
+/// The widest a page's groups get.
+const PAGE: f32 = 880.0
+
+const GROUPS: [(app.Page, u64); 9] = [
+    (app.Page.Overview, 0), (app.Page.Accounts, 1), (app.Page.Servers, 1), (app.Page.Skills, 1), (app.Page.Projects, 1),
+    (app.Page.Machines, 2), (app.Page.T3, 2), (app.Page.Factory, 2), (app.Page.Activity, 3),
+]
+
+pub fn draw(m: app.Model, mut v: ui.View<app.Msg>) {
+    let whole = v.style(ui.Style { bg: if m.mac { .None } else { .Some(m.look.window) }, font: look.font(13.0) })
+    v.stack("window", ui.Box { h: .Fill, style: whole }) { mut v =>
+        keys(mut v)
+        v.row("main", ui.Box { h: .Fill }) { mut v =>
+            sidebar(m, mut v)
+            card(m, mut v)
+        }
+        if m.dialog is .Some(d) { dialog(m, d, mut v) }
+        if m.question is .Some(q) { question(m, q, mut v) }
+        if m.popup is .Some(p) { popup(m, p, mut v) }
+        toasts(m, mut v)
+        if m.tip is .Some(t) && m.now - t.since >= 500 && m.popup is .None { tip(m, t, mut v) }
+    }
+}
+
+fn keys(mut v: ui.View<app.Msg>) {
+    let cmd = ui.Mods { cmd: true }
+    v.key(.Char { ch: ',' }, cmd, .Go(.Settings))
+    for i in 0..GROUPS.len() { v.key(.Char { ch: '1' + i.to_u32() }, cmd, .Go(GROUPS[i].0)) }
+}
+
+// The sidebar
+
+fn sidebar(m: app.Model, mut v: ui.View<app.Msg>) {
+    let t = m.look
+    let s = v.style(ui.Style { vibrancy: m.mac, pad: ui.Insets { left: 8.0, top: 56.0, right: 8.0, bottom: 14.0 } })
+    v.col("sidebar", ui.Box { w: .Fixed(SIDEBAR), h: .Fill, gap: 2.0, style: s }) { mut v =>
+        v.scroll("pages", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
+            let troubled: Vec<app.Page> = if m.status is .Some(d) { [p.page for p in fixes.problems(d)] } else { [] }
+            for i in 0..GROUPS.len() {
+                let (page, group) = GROUPS[i]
+                if i > 0 && GROUPS[i - 1].1 != group {
+                    v.col("gap$i", ui.Box { style: v.style(ui.Style { pad: ui.Insets.xy(10.0, 6.0) }) }) { mut v => v.rect("line", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(t.side_line) }) }) }
+                }
+                entry(m, mut v, page, troubled.contains(page))
+            }
+        }
+        v.row("foot", ui.Box { gap: 8.0, style: v.style(ui.Style { pad: ui.Insets { left: 4.0, top: 10.0, right: 4.0, bottom: 0.0 } }) }) { mut v =>
+            round(m, mut v, "settings", "Settings", .Settings, m.page is .Settings, .Go(.Settings))
+            round(m, mut v, "help", "Getting started", .CircleHelp, false, .Dialog(.Help))
+            connection(m, mut v)
+        }
+    }
+}
+fn entry(m: app.Model, mut v: ui.View<app.Msg>, page: app.Page, troubled: bool) {
+    let t = m.look
+    let on = m.page == page
+    let clear = ui.Color.clear()
+    let s = v.style(ui.Style { bg: .Some(if on { t.side_row } else { clear }), hover_bg: .Some(if on { t.side_row } else { t.side_hover }), radius: 10.0, pad: ui.Insets.xy(10.0, 0.0) })
+    v.row("$page", ui.Box { h: .Fixed(34.0), gap: 10.0, align: .Center, style: s }) { mut v =>
+        v.on_click(.Go(page))
+        v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, if troubled { "${views.title(page)}, needs attention" } else { views.title(page) })
+        part.icon(mut v, "icon", views.icon(page), 16.0, if on { t.side_ink } else { t.side_muted })
+        part.word(mut v, "title", views.title(page), part.style(t.side_ink, 14.0, ui.FACE_MEDIUM))
+        if troubled || (page is .Factory && view.factory.waiting(m) > 0) { part.dot(m, mut v, "dot", .Warn, "") }
+        if m.status is .Some(d) && views.count(m, d, page) is .Some(n) { v.text_box("count", "$n", .Fill, .Hug, v.style(ui.Style { text_align: .Some(.Right), ..part.style(t.side_muted, 12.0, ui.FACE_REGULAR) })) }
+    }
+}
+fn chip(m: app.Model, on: bool) -> ui.Style {
+    let t = m.look
+    ui.Style { bg: .Some(if on { t.side_row } else { t.side_chip }), hover_bg: .Some(if t.dark { t.side_row } else { ui.Color.from_rgb(0, 0.17) }), radius: 18.0 }
+}
+fn round(m: app.Model, mut v: ui.View<app.Msg>, key: str, name: str, which: look.Icon, on: bool, move msg: app.Msg) {
+    v.row(key, ui.Box { w: .Fixed(36.0), h: .Fixed(36.0), align: .Center, justify: .Center, style: v.style(chip(m, on)) }) { mut v =>
+        v.on_click(move msg)
+        v.describe(0, name)
+        part.icon(mut v, "icon", which, 16.0, m.look.side_ink)
+    }
+    part.tip(m, mut v, name)
+}
+fn connection(m: app.Model, mut v: ui.View<app.Msg>) {
+    let t = m.look
+    let up = m.status is .Some(_) && m.trouble().is_empty()
+    let slot = m.feed.slot("status")
+    let late: i64 = if slot is .Some(s) && s.is_stale(m.now) { (m.now - s.at) / 1000 } else { 0 }
+    v.row("connection", ui.Box { h: .Fixed(36.0), gap: 8.0, align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(14.0, 0.0), ..chip(m, false) }) }) { mut v =>
+        v.on_click(.All(connect_form(m)))
+        v.describe(0, "Connection: ${if up { m.node() } else { "offline" }}")
+        part.dot(m, mut v, "dot", if up { .Good } else { .Plain }, "")
+        v.col("node", ui.Box { style: v.style(ui.Style { clip_children: true }) }) { mut v => let name = part.cut(mut v, if up { m.node() } else { "Offline" }, look.font(14.0, ui.FACE_MEDIUM), if up && late > 0 { 32.0 } else { 62.0 }); part.word(mut v, "name", name, part.style(t.side_ink, 14.0, ui.FACE_MEDIUM)) }
+        if up && late > 0 { part.word(mut v, "late", "${late}s", part.style(t.side_muted, 12.0)) }
+        part.icon(mut v, "icon", .ChevronRight, 14.0, t.side_muted)
+    }
+    part.tip(m, mut v, if up { "Connected to ${m.connection.url}${if late > 0 { " · updated $late s ago" } else { "" }}" } else { "Daemon disconnected" })
+}
+fn connect_form(m: app.Model) -> Vec<app.Msg> { [.Fill([("connect.url", m.connection.url.clone()), ("connect.token", m.connection.token.clone() ?? "")]), .Dialog(.Connect)] }
+
+// The card
+
+fn card(m: app.Model, mut v: ui.View<app.Msg>) {
+    let t = m.look
+    let trouble = m.trouble()
+    v.col("frame", ui.Box { h: .Fill, style: v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 12.0, right: 12.0, bottom: 12.0 } }) }) { mut v =>
+        let s = v.style(ui.Style { bg: .Some(t.surface), radius: 14.0, clip_children: true, shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.08, border_w: if t.dark { 0.5 } else { 0.0 }, border: .Some(ui.Color.from_rgb(0xffffff, 0.08)) })
+        v.col("card", ui.Box { h: .Fill, style: s }) { mut v =>
+            header(m, mut v, !trouble.is_empty())
+            // Its key is the page's, so each page keeps its own place.
+            v.scroll("page:${views.title(m.page)}:${m.machines.health}", ui.Box { h: .Fill, style: v.style(ui.Style { pad: ui.Insets { left: 24.0, top: 16.0, right: 24.0, bottom: 24.0 } }) }) { mut v =>
+                v.col("page", ui.Box { gap: 24.0, max_w: widest(m) }) { mut v =>
+                    if !trouble.is_empty() { banner(m, mut v, trouble) }
+                    if m.status is .Some(d) {
+                        // Shown, but out of use while the daemon can't be reached.
+                        v.stack("view", ui.Box { style: v.style(ui.Style { opacity: if trouble.is_empty() { 1.0 } else { 0.65 } }) }) { mut v =>
+                            v.col("groups", ui.Box { gap: 24.0 }) { mut v => views.page(m, d, mut v) }
+                            if !trouble.is_empty() { cover(mut v) }
+                        }
+                    } else if trouble.is_empty() { loading(m, mut v) } else { welcome(m, mut v) }
+                }
+            }
+        }
+    }
+}
+/// Takes the clicks and the keyboard from what lies under it.
+fn cover(mut v: ui.View<app.Msg>) { v.rect("cover", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.clear()) }) }) }
+
+fn header(m: app.Model, mut v: ui.View<app.Msg>, blocked: bool) {
+    let t = m.look
+    v.col("header", ui.Box { gap: 2.0, style: v.style(ui.Style { pad: ui.Insets { left: 24.0, top: 20.0, right: 24.0, bottom: 8.0 } }) }) { mut v =>
+        v.row("title", ui.Box { gap: 10.0, align: .Center, min_h: 32.0 }) { mut v =>
+            part.word(mut v, "name", views.title(m.page), part.style(t.ink, 22.0, ui.FACE_SEMIBOLD))
+            if !m.is_local() { part.badge(m, mut v, "remote", "Remote") }
+            if !m.pending.is_empty() { part.spinner(mut v, "busy", 16.0, t.muted) }
+            v.space()
+            if m.status is .Some(d) && !blocked { v.row("actions", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v => views.actions(m, d, mut v) } }
+        }
+        part.text(mut v, "about", views.about(m, m.page), part.style(t.muted, 13.0))
+    }
+}
+
+fn banner(m: app.Model, mut v: ui.View<app.Msg>, why: str) {
+    part.callout(m, mut v, "trouble", .Bad, "", why) { mut v =>
+        if m.is_local() && m.status is .Some(_) { part.button(m, mut v, "start", "Start service", part.Button { off: m.is_busy() }, .Act(app.Act { job: .Local("start"), say: "Service started" })) }
+        part.button(m, mut v, "connection", "Connection settings", part.Button {}, .All(connect_form(m)))
+    }
+}
+
+fn loading(m: app.Model, mut v: ui.View<app.Msg>) {
+    v.grid("stats", ui.Box { gap: 12.0 }, [.Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v =>
+        for i in 0..3u64 {
+            v.col_ix(i, ui.Box { gap: 8.0, style: v.style(ui.Style { border: .Some(m.look.border), border_w: 1.0, radius: 10.0, pad: ui.Insets.xy(16.0, 12.0) }) }) { mut v =>
+                part.skeleton(m, mut v, "icon", .Fixed(20.0), 16.0)
+                part.skeleton(m, mut v, "value", .Fixed(44.0), 28.0)
+                part.skeleton(m, mut v, "label", .Fixed(96.0), 12.0)
+            }
+        }
+    }
+    v.describe(0, "Connecting to Agentgate")
+    part.card(m, mut v, "rows") { mut v =>
+        for i in 0..3u64 {
+            part.item(m, mut v, "$i") { mut v =>
+                part.skeleton(m, mut v, "icon", .Fixed(30.0), 30.0)
+                v.col("lines", ui.Box { gap: 7.0 }) { mut v =>
+                    part.skeleton(m, mut v, "title", .Fixed(260.0), 13.0)
+                    part.skeleton(m, mut v, "about", .Fixed(400.0), 11.0)
+                }
+                part.skeleton(m, mut v, "state", .Fixed(72.0), 22.0)
+            }
+        }
+    }
+}
+
+fn welcome(m: app.Model, mut v: ui.View<app.Msg>) {
+    let t = m.look
+    v.col("welcome", ui.Box { gap: 12.0, align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(8.0, 36.0) }) }) { mut v =>
+        v.row("mark", ui.Box { w: .Fixed(56.0), h: .Fixed(56.0), align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(t.fill), radius: 14.0 }) }) { mut v => part.app_mark(m, mut v, 30.0) }
+        part.centered(mut v, "title", "A home for your agent setup", part.style(t.ink, 22.0, ui.FACE_SEMIBOLD), 460.0)
+        part.centered(mut v, "about", "Pool your subscriptions, connect your tools, and keep every machine in sync. The app is a window into Agentgate; the daemon keeps things running.", part.style(t.muted, 14.0), 460.0)
+        part.line(mut v, "features") { mut v =>
+            for (which, words) in [(look.Icon.Users, "Claude, Codex & Cursor"), (look.Icon.Boxes, "Tools per repository"), (look.Icon.Monitor, "Tailscale & relay sync")] {
+                v.row(words, ui.Box { w: .Hug, h: .Fixed(26.0), gap: 6.0, align: .Center, style: v.style(ui.Style { bg: .Some(t.fill), radius: 13.0, pad: ui.Insets.xy(10.0, 0.0) }) }) { mut v =>
+                    part.icon(mut v, "icon", which, 14.0, t.fill_ink)
+                    part.word(mut v, "text", words, part.style(t.fill_ink, 12.0, ui.FACE_MEDIUM))
+                }
+            }
+        }
+        part.line(mut v, "start") { mut v =>
+            let setup = app.Act { job: .Local("install"), say: "Agentgate is running, and your Claude Code and Codex now use it. Add an account to get started." }
+            part.button(m, mut v, "setup", if m.is_busy() { "Starting Agentgate…" } else { "Set up this machine" }, part.Button { kind: .Primary, off: m.is_busy() || !m.is_local() }, .Act(setup))
+            part.button(m, mut v, "connect", "Connect to a daemon", part.Button {}, .All(connect_form(m)))
+        }
+        part.centered(mut v, "cli", "Already using the CLI? Connect to your existing daemon.", part.style(t.muted, 12.0), 460.0)
+    }
+}
+
+// Over the page
+
+/// A dialog: its title, a way out, and what `body` draws, which scrolls when the window is too low for it.
+@inline
+pub fn modal(m: app.Model, mut v: ui.View<app.Msg>, title: str, width: f32, body: (mut ui.View<app.Msg>) -> ()) {
+    let t = m.look
+    let room = std.num.max(200.0, v.vp().h - 150.0)
+    v.stack("modal", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(t.scrim), fade_enter: true }) }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .CloseDialog)
+        v.rect("around", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) })
+        v.on_click(.CloseDialog)
+        v.decorative()
+        v.col("middle", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            let s = v.style(ui.Style { bg: .Some(t.raised), border: .Some(if t.dark { t.border } else { t.field_border }), border_w: 1.0, radius: 14.0, overlay: true, blocks_input: true, shadow_blur: 30.0, shadow_dy: 10.0, shadow_alpha: 0.18, clip_children: true })
+            v.col("panel", ui.Box { w: .Fixed(width), style: s }) { mut v =>
+                v.describe_dialog()
+                v.row("head", ui.Box { gap: 12.0, align: .Center, style: v.style(ui.Style { pad: ui.Insets { left: 20.0, top: 14.0, right: 12.0, bottom: 6.0 } }) }) { mut v =>
+                    part.text(mut v, "title", title, part.style(t.ink, 15.0, ui.FACE_SEMIBOLD))
+                    part.icon_button(m, mut v, "close", "Close dialog", .X, part.Button { kind: .Ghost }, .CloseDialog)
+                }
+                v.scroll("body", ui.Box { h: .Hug, max_h: room, style: v.style(ui.Style { pad: ui.Insets { left: 20.0, top: 4.0, right: 20.0, bottom: 20.0 } }) }) { mut v =>
+                    v.stack("use", ui.Box { style: v.style(ui.Style { opacity: if m.is_busy() { 0.65 } else { 1.0 } }) }) { mut v =>
+                        v.col("fields", ui.Box { gap: 14.0 }) { mut v => body(mut v) }
+                        if m.is_busy() { cover(mut v) }
+                    }
+                }
+            }
+        }
+    }
+}
+/// Where the keyboard goes when a dialog opens on its field `name`: in the one-line input, or in an `area`.
+pub fn field_id(name: str, area: bool) -> ui.Id {
+    let at = ui.key("window").child("modal").child("middle").child("panel").child("body").child("use").child("fields").child(name)
+    if area { at.child("sheet") } else { at.child("box").child("input") }
+}
+pub fn popup_id() -> ui.Id { ui.key("window").child("popup").child("place") }
+/// The end of a dialog's form: its button, which Enter presses too.
+pub fn submit(m: app.Model, mut v: ui.View<app.Msg>, words: str, required: Vec<str>, then: Vec<app.Msg>, which: Option<look.Icon> = .None) {
+    let send = app.Msg.Submit { required: required.clone(), then: then.clone() }
+    v.key(.Enter, ui.Mods {}, send.clone())
+    v.row("submit", ui.Box { justify: .End }) { mut v => part.button(m, mut v, "button", words, part.Button { kind: .Primary, icon: which, trailing: true, off: m.is_busy() }, send.clone()) }
+}
+
+fn dialog(m: app.Model, d: app.Dialog, mut v: ui.View<app.Msg>) {
+    match d {
+        .Connect => connect(m, mut v)
+        .Welcome => where_used(m, mut v)
+        .Help => help(m, mut v)
+        .View(name) => if m.status is .Some(s) { views.dialog(m, s, name, mut v) }
+    }
+}
+fn connect(m: app.Model, mut v: ui.View<app.Msg>) {
+    modal(m, mut v, "Connect to Agentgate", 440.0) { mut v =>
+        part.para(m, mut v, "about", "Connect to this machine or a node on your Tailscale network.")
+        part.field(m, mut v, "connect.url", "Daemon address", "", "http://127.0.0.1:7878")
+        part.secret(m, mut v, "connect.token", "Admin token", "", "Required for remote machines", 398.0)
+        part.prose(m, mut v, "note", "On the remote machine, run `agentgate admin-token`. Your connection is saved locally.", 12.0, 398.0)
+        let token = m.val("connect.token").trim().clone()
+        let url = m.val("connect.url").trim().clone()
+        while url.ends_with("/") { url = url[0..url.len() - 1].clone() }
+        let to = data.Connection { url, token: if token.is_empty() { .None } else { .Some(token) } }
+        submit(m, mut v, "Connect", ["connect.url"], [.Act(app.Act { job: .Connect(to.clone()), then: [.CloseDialog, .Connected(to.clone())] })])
+    }
+}
+fn where_used(m: app.Model, mut v: ui.View<app.Msg>) {
+    let t = m.look
+    let desktop = m.desktop is .Some(d) && d.available
+    let options: Vec<(str, str, str)> = []
+    if desktop { options.push(("desktop", "The Claude Desktop app", "Chat, Cowork or the Code tab in Claude Desktop")) }
+    options.push(("terminal", "Terminal, T3 Code or Codex", "Claude Code or Codex sessions on this or other machines"))
+    if desktop {
+        options.push(("both", "Both", "Start with Claude Desktop; terminal setup is in Settings"))
+    }
+    modal(m, mut v, "Where do you use Claude?", 440.0) { mut v =>
+        part.para(m, mut v, "about", "Agentgate shows you the right setup. Everything stays available later.")
+        v.col("options", ui.Box { gap: 8.0 }) { mut v =>
+            for (id, title, about) in options {
+                v.col(id, ui.Box { gap: 2.0, style: v.style(ui.Style { border: .Some(t.border), hover_border: .Some(t.accent), hover_bg: .Some(t.fill), bg: .Some(t.raised), border_w: 1.0, radius: 10.0, pad: ui.Insets.xy(14.0, 12.0) }) }) { mut v =>
+                    v.on_click(.Onboarded(id.clone()))
+                    part.text(mut v, "title", title, part.style(t.ink, 13.0, ui.FACE_SEMIBOLD))
+                    part.small(m, mut v, "about", about)
+                }
+            }
+        }
+    }
+}
+fn help(m: app.Model, mut v: ui.View<app.Msg>) {
+    let steps: Vec<(str, str)> = [
+        ("Start your daemon", "Use “Set up this machine”, or run agentgate init and agentgate service install."),
+        ("Add your accounts and tools", "Sign in to Claude, Codex or Cursor in Accounts. Choose the groups or repositories that use each MCP server or skill as you add it."),
+        ("Connect your coding tools", "Setting up this machine routes your own Claude Code, Codex and Cursor through Agentgate, so T3 Code needs no settings. Settings → Coding tools undoes it."),
+        ("Using the Claude Desktop app?", "Open Accounts. Pinning a Claude account moves Claude Code and Claude Desktop to it together. The menu bar shares your subscriptions in Desktop's Code tab instead."),
+        ("Share across machines", "Open Machines to pair another machine over Tailscale or the encrypted relay."),
+    ]
+    modal(m, mut v, "Getting started", 480.0) { mut v =>
+        part.para(m, mut v, "about", "Agentgate runs as an independent background service. Install it here or use the CLI on macOS and Linux.")
+        list(m, mut v, "steps", steps)
+        part.para(m, mut v, "note", "Closing this app leaves the service, provider proxies, and MCP servers running.")
+    }
+}
+/// Numbered steps, each with a name and what to do.
+pub fn list(m: app.Model, mut v: ui.View<app.Msg>, key: str, steps: Vec<(str, str)>) {
+    v.col(key, ui.Box { gap: 12.0 }) { mut v =>
+        for i in 0..steps.len() {
+            v.row_ix(i, ui.Box { gap: 8.0 }) { mut v =>
+                v.text_box("n", "${i + 1}.", .Fixed(16.0), .Hug, v.style(part.style(m.look.muted, 13.0)))
+                part.grow(mut v, "step") { mut v =>
+                    part.text(mut v, "title", steps[i].0, part.style(m.look.ink, 13.0, ui.FACE_SEMIBOLD))
+                    part.para(m, mut v, "about", steps[i].1)
+                }
+            }
+        }
+    }
+}
+
+fn question(m: app.Model, q: app.Question, mut v: ui.View<app.Msg>) {
+    let t = m.look
+    v.stack("question", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(t.scrim) }) }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Answer(false))
+        if !q.danger { v.key(.Enter, ui.Mods {}, .Answer(true)) }
+        v.col("middle", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            let s = v.style(ui.Style { bg: .Some(t.raised), border: .Some(if t.dark { t.border } else { t.field_border }), border_w: 1.0, radius: 14.0, overlay: true, blocks_input: true, shadow_blur: 30.0, shadow_dy: 10.0, shadow_alpha: 0.2, pad: ui.Insets.all(20.0) })
+            v.col("panel", ui.Box { w: .Fixed(400.0), gap: 16.0, style: s }) { mut v =>
+                v.describe_dialog()
+                part.text(mut v, "text", q.text, part.style(t.ink, 13.5))
+                v.row("answers", ui.Box { gap: 8.0, justify: .End }) { mut v =>
+                    part.button(m, mut v, "no", "Cancel", part.Button {}, .Answer(false))
+                    part.button(m, mut v, "yes", q.ok, part.Button { kind: if q.danger { .Danger } else { .Primary } }, .Answer(true))
+                }
+            }
+        }
+    }
+}
+
+const ROW: f32 = 30.0
+fn popup(m: app.Model, p: app.Popup, mut v: ui.View<app.Msg>) {
+    let t = m.look
+    let size = v.vp()
+    let marks = p.items.any({ i => i.checked })
+    let widest: f32 = 0.0
+    for i in p.items { widest = std.num.max(widest, v.measure_text(i.label, look.font(13.0))) }
+    let w = std.num.min(size.w - 16.0, std.num.max(widest + 24.0 + 8.0 + (if marks { 22.0 } else { 0.0 }), if marks { p.at.w } else { 160.0 }))
+    let all = p.items.len().to_f32() * ROW + 10.0
+    let below = size.h - (p.at.y + p.at.h) - 12.0
+    let above = p.at.y - 12.0
+    // Under what opened it, or over it where there is more room.
+    let up = all > below && above > below
+    let h = std.num.min(all, if up { above } else { below })
+    let y = if up { p.at.y - h - 4.0 } else { p.at.y + p.at.h + 4.0 }
+    // A row's menu lines up with its button's right edge.
+    let x = std.num.max(8.0, std.num.min(size.w - w - 8.0, if marks { p.at.x } else { p.at.x + p.at.w - w }))
+    v.stack("popup", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true }) }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .ClosePopup)
+        v.rect("around", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) })
+        v.on_click(.ClosePopup)
+        v.decorative()
+        part.put(mut v, "place", x, y, w) { mut v =>
+            let s = v.style(ui.Style { bg: .Some(t.raised), border: .Some(if t.dark { look.stepped(t.border, t.ink, 0.08) } else { t.field_border }), border_w: 1.0, radius: 10.0, pad: ui.Insets.all(4.0), overlay: true, shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.16, clip_children: true })
+            v.scroll("list", ui.Box { h: .Fixed(h), style: s }) { mut v =>
+                for i in 0..p.items.len() {
+                    let it = p.items[i]
+                    let ink = if it.danger { t.danger } else { t.ink }
+                    let lit = if it.danger { t.danger.with_alpha(0.12) } else { t.fill }
+                    let hover = if t.dark && !it.danger { look.stepped(t.raised, t.ink, 0.12) } else { lit }
+                    v.row_ix(i, ui.Box { h: .Fixed(ROW), gap: 8.0, align: .Center, style: v.style(ui.Style { bg: .Some(if p.lit == i.to_i64() { hover } else { t.raised }), hover_bg: .Some(hover), radius: 7.0, pad: ui.Insets.xy(9.0, 0.0) }) }) { mut v =>
+                        v.on_click(.Pick(it.send.clone()))
+                        v.describe(if it.checked { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, it.label)
+                        part.text(mut v, "label", it.label, part.style(ink, 13.0))
+                        if it.checked { part.icon(mut v, "mark", .Check, 14.0, ink) }
+                    }
+                }
+            }
+        }
+        // It has the keyboard while it is open, so what opened it does not hear the keys.
+        v.on_input { move e =>
+            match e.kind {
+                .Key { key, .. } => match key { .Escape => .Send(.ClosePopup), .Down => .Send(.Light(1)), .Up => .Send(.Light(-1)), .Enter | .Space => .Send(.PickLit), .Tab => .Send(.ClosePopup), _ => .Take }
+                _ => .Pass
+            }
+        }
+    }
+}
+
+fn toasts(m: app.Model, mut v: ui.View<app.Msg>) {
+    if m.toasts.is_empty() { return }
+    let t = m.look
+    v.col("toasts", ui.Box { h: .Fill, gap: 8.0, align: .End, justify: .End, style: v.style(ui.Style { overlay: true, blocks_input: false, pad: ui.Insets.all(24.0) }) }) { mut v =>
+        let from: u64 = if m.toasts.len() > 5 { m.toasts.len() - 5 } else { 0 }
+        for i in from..m.toasts.len() {
+            let n = m.toasts[i]
+            let s = v.style(ui.Style { bg: .Some(t.raised), border: .Some(if n.bad { look.soft(t.border, t.danger, 0.35) } else { t.field_border }), border_w: 1.0, radius: 12.0, overlay: true, pad: ui.Insets { left: 14.0, top: 8.0, right: 8.0, bottom: 8.0 }, shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.14, fade_enter: true, fade_exit: true })
+            v.row("${n.id}", ui.Box { w: .Fixed(380.0), gap: 10.0, align: .Center, style: s }) { mut v =>
+                v.describe(0, "${n.text} ${n.detail}")
+                part.icon(mut v, "icon", if n.bad { .TriangleAlert } else { .CircleCheck }, 16.0, if n.bad { t.danger } else { t.success })
+                part.grow(mut v, "text") { mut v =>
+                    part.text(mut v, "title", n.text, part.style(if n.bad { t.danger } else { t.ink }, 13.0, ui.FACE_MEDIUM))
+                    part.small(m, mut v, "about", n.detail)
+                }
+                if !n.action.is_empty() { part.button(m, mut v, "act", n.action, part.Button { kind: .Primary, pending: "update" }, .CloseToast { id: n.id, act: true }) }
+                part.icon_button(m, mut v, "close", "Dismiss", .X, part.Button { kind: .Ghost }, .CloseToast { id: n.id, act: false })
+            }
+        }
+    }
+}
+
+fn tip(m: app.Model, t: app.Tip, mut v: ui.View<app.Msg>) {
+    let size = v.vp()
+    let font = look.font(12.0)
+    let w = std.num.min(320.0, v.measure_text(t.text, font) + 18.0)
+    let x = std.num.max(8.0, std.num.min(size.w - w - 8.0, t.at.x + t.at.w / 2.0 - w / 2.0))
+    let low = t.at.y + t.at.h + 6.0
+    let y = if low + 60.0 > size.h { std.num.max(8.0, t.at.y - 32.0) } else { low }
+    v.stack("tip", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+        part.put(mut v, "place", x, y, w) { mut v =>
+            part.bubble(m, mut v, t.text)
+        }
+        v.decorative()
+    }
+}
+/// How wide a page's groups are now, for what is drawn to fill them.
+pub fn page_width(m: app.Model, v: ui.View<app.Msg>) -> f32 { std.num.max(300.0, std.num.min(widest(m), v.vp().w - SIDEBAR - 12.0 - 48.0)) }
+fn widest(m: app.Model) -> f32 { if m.page is .Machines && !m.machines.health.is_empty() { 1200.0 } else { PAGE } }

@@ -1,0 +1,9 @@
+namespace cli
+
+test "the bars and minutes of status" {
+    let accounts = "[{\"account\":{\"id\":\"a\",\"provider\":\"claude\",\"label\":\"L\",\"enabled\":true,\"pinned\":true},\"active\":true,\"holder\":\"n\",\"expiresAt\":3600000,\"state\":{\"kind\":\"exhausted\",\"until\":7200000},\"windows\":[{\"name\":\"5h\",\"usedPct\":52.4,\"resetsAt\":600000}]}]"
+    let shown = account_lines(std.json.decode(accounts)?, 0)
+    assert shown[2] == "  a  L  [active, pinned, exhausted, resets in 120 min]  holder n, token expires in 60 min"
+    assert shown[3] == "    5h         ██████████░░░░░░░░░░ 52%  resets in 10 min"
+    assert shown[4] == "" && shown[5] == "codex" && shown[6] == "  (no accounts)"
+}

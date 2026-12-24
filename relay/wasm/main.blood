@@ -1,0 +1,26 @@
+/// The module's edge. The shell (worker/shell.js) copies an event and its body in, and gets the outcome through `out`.
+/// Any trap ends the instance: the shell makes a new one, and nothing the step did stays.
+namespace relayw
+
+extern service Shell {
+    /// Runs a statement on the object's database, and says how large its rows are.
+    fn sql(query: [u8], args: [u8]) -> u32 = "relay_sql"
+    fn rows(mut out: [u8]) = "relay_rows"
+    fn out(outcome: [u8], raw: [u8]) = "relay_out"
+}
+
+layer core.Sql.Shell: core.Sql needs { Shell } {
+    fn exec(query: str, args: [u8]) -> Vec<u8> {
+        let rows = Vec.zeroed_u8(Shell.sql(query, args).to_u64())
+        Shell.rows(mut rows)
+        rows
+    }
+}
+
+@export("relay_step")
+pub fn step(event: [u8], body: [u8]) needs { Shell } {
+    provide { core.Sql.Shell } {
+        let (outcome, raw) = core.step(event, body)
+        Shell.out(outcome, raw)
+    }
+}

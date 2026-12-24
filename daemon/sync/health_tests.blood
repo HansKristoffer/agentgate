@@ -1,0 +1,119 @@
+namespace health
+
+test "Docker's own words for its disk use, and none without an answer" {
+    let rows = """
+        {"Active":"9","Reclaimable":"20.15GB (84%)","Size":"23.89GB","TotalCount":"39","Type":"Images"}
+        {"Active":"29","Reclaimable":"143.8GB (63%)","Size":"227.3GB","TotalCount":"4848","Type":"Local Volumes"}
+        {"Active":"0","Reclaimable":"16.48GB","Size":"39.39GB","TotalCount":"304","Type":"Build Cache"}
+        """
+    let d = docker_disk(rows)
+    assert d is .Some(v) && v.images == .Some("23.89GB") && v.volumes_count == .Some(4848.0) && v.volumes_active == .Some(29.0)
+        && v.volumes_reclaimable == .Some("143.8GB (63%)") && v.build_cache_reclaimable == .Some("16.48GB")
+    assert docker_disk("") is .None && docker_disk("not-json") is .None
+}
+
+test "a process is called by its program" {
+    assert program_name("/home/me/.local/share/claude/versions/2.1.0") == "claude"
+    assert program_name("/usr/bin/codex") == "codex" && program_name("-bash") == "bash"
+    assert program_name("postgres: user db host CREATE TYPE") == "postgres" && program_name("/") == "?"
+}
+
+test "an agent is a session's top process" {
+    let list = [
+        Process { pid: 10, parent: 5, program: "claude", ticks: 0.0, memory: 0.0 }, Process { pid: 11, parent: 10, program: "claude", ticks: 0.0, memory: 0.0 },
+        Process { pid: 12, parent: 1, program: "claude", ticks: 0.0, memory: 0.0 }, Process { pid: 13, parent: 11, program: "codex", ticks: 0.0, memory: 0.0 },
+    ]
+    let programs: Map<u64, str> = Map.new()
+    for p in list { programs.insert(p.pid, p.program.clone()) }
+    let all: Vec<Process> = [p.clone() for p in list]
+    assert agents(all, programs, "claude") == 1 && agents(all, programs, "codex") == 1
+}
+
+test "a file system's space and inodes" {
+    let d = disk_of("1000 1073741824 250 400 100\n")
+    assert d.total_gb == 1000.0 && d.free_gb == 250.0 && d.used_gb == 750.0 && d.used_percent == 75.0
+    assert d.inodes_used == .Some(300.0) && d.inodes_used_percent == .Some(75.0)
+    assert disk_of("1 1 1 0 0").inodes_total is .None && disk_of("").used_percent == 0.0
+}
+
+priv fn trees(dir: str) needs { kit.Sys } fails { kit.Error } {
+    assert count_worktrees("$dir/missing") is .None
+    for each in ["agentgate/wt-1", "agentgate/wt-2", "agentgate/.hidden", "hellu/wt-a", "direct-wt"] { files.make_dirs("$dir/trees/$each")? }
+    files.write("$dir/trees/direct-wt/.git", "gitdir: /tmp/fake\n")?
+    files.write("$dir/trees/README.txt", "ignore files")?
+    assert count_worktrees("$dir/trees") == .Some(Worktrees { count: 4, path: "$dir/trees" })
+}
+test "worktrees are counted by repository, and a direct one counts too" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
+        let t = std.r#test.TempDir.with_prefix("ag")?
+        let r = try trees(t.path())
+        std.r#test.TempDir.close(move t)?
+        if r is .Err(e) { fail e }
+    }
+}
+
+/// Runs the jobs that are due, as the daemon does.
+priv fn run_due() needs { ag.All } { while work.Queue.next() is .Some(j) { let _ = try j.run(); work.Queue.done(j) } }
+priv fn samples_while_watched() needs { ag.All, std.sys.Clock.TestControl } fails { kit.Error } {
+    // Unwatched, a tick takes nothing and asks for no other.
+    take_sample()
+    assert work.Queue.next() is .None && Sampler.latest() is .None
+
+    // The first read takes the baseline; the first sample lands one interval later.
+    assert Sampler.watch(kit.now())
+    take_sample()
+    assert Sampler.latest() is .None
+    std.sys.Clock.Test.advance(std.time.millis(5000))
+    run_due()
+    let m = read()?
+    assert m.history.len() == 1 && m.sample_seconds == 5.0 && m.cpus > 0 && m.memory.total_gb > 0.0 && m.disk.total_gb > 0.0 && !m.top_processes.is_empty()
+    assert m.services.t3_code is .None && m.workload.worktrees is .None && m.daemon_lag is .None && m.host == "test"
+    // Another machine on another version reads this.
+    let text = std.json.encode(m)
+    assert text.contains("\"daemon_lag\":null") && text.contains("\"disk\":null") && text.contains("\"per_cpu_1m\":")
+    std.sys.Clock.Test.advance(std.time.millis(5000))
+    run_due()
+    assert read()?.history.len() == 2
+
+    // A minute without a read: the next tick stops sampling and drops what it had.
+    std.sys.Clock.Test.advance(std.time.millis(60_000))
+    run_due()
+    assert Sampler.latest() is .None && work.Queue.next() is .None && Sampler.watch(kit.now())
+}
+test "the machine is sampled only while someone watches" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
+        if !(std.os.target() is .Linux) { return }
+        let c = kit.test_home("/tmp/none")
+        let d = db.open(":memory:")?
+        provide { std.sys.Clock.Test } {
+            provide { home.Home.Of(move c), db.Db.Live(move d), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh } {
+                store.prepare()?
+                store.this_node().put("me")?
+                samples_while_watched()?
+            }
+        }
+    }
+}
+
+test "health reads as one page" {
+    let m = std.json.decode<Machine>("""
+        {"host":"srv","checked_at":"x","uptime_hours":49.6,"cpus":8,"cpu_used_percent":12.5,"load":{"1m":1.5,"5m":2,"15m":0.25,"per_cpu_1m":0.19},"memory":{"total_gb":62.5,"used_gb":31.2,"available_gb":31.3,"used_percent":49.9},"disk":{"total_gb":1800,"used_gb":900,"free_gb":900,"used_percent":50,"inodes_used_percent":3.2},"pressure":{"cpu":0.5,"memory":0,"io":1.25},"disk_io":{"busy_percent":3,"read_mb_s":0.1,"write_mb_s":2},"network":{"interface":"eth0","in_mbit_s":1,"out_mbit_s":0.5},"workload":{"agents":{"claude":2,"codex":1},"runners":{"total":4,"busy":1},"containers":{"running":3,"disk":{"images":null,"images_reclaimable":null,"volumes":"2GB","volumes_count":4,"build_cache":null}},"oom_kills":{"since_boot":1,"last_hour":0}},"services":{"tailscale":true,"docker":false},"daemon_lag":{"worstMs":12,"p99Ms":3},"top_processes":[{"program":"claude","processes":3,"cpu_cores":1.234,"memory_gb":2.5}],"sample_seconds":5,"history":[]}
+        """)?
+    assert m.page() == [
+        "srv: up 50 h, Tailscale up, Docker down",
+        "CPU        13% of 8 cores, load per core 0.19 (1.5 2 0.25)",
+        "Memory     50%, 31 GB of 63 GB",
+        "Disk       50%, 900 GB of 1.80 TB, 900 GB free, inodes 3%",
+        "Pressure   CPU 0.5%, memory 0.0%, I/O 1.3% (last 10 s)",
+        "Disk I/O   3% busy, read 0.1 MB/s, write 2.0 MB/s",
+        "Network    1.0 Mbit/s in, 0.5 Mbit/s out (eth0)",
+        "Agents     3 (Claude Code 2, Codex 1)",
+        "CI runners 1 of 4 busy",
+        "Containers 3 running (4 volumes, 2GB)",
+        "OOM kills  0 in the last hour, 1 since boot",
+        "Agentgate  event loop 12 ms worst, p99 3 ms",
+        "",
+        "Top programs by CPU",
+        "  claude                      3 proc    1.23 cores    2.50 GB",
+    ]
+}

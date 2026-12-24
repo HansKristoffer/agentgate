@@ -1,0 +1,32 @@
+namespace observer
+
+/// Feeds a stream in pieces of `size` bytes.
+priv fn watch(text: str, size: u64) -> Observer {
+    let o = Observer.new()
+    let b = std.bytes.of_str(text)
+    let at: u64 = 0
+    while at < b.len() { let end = std.num.min(at + size, b.len()); o.chunk(b.view_of()[at..end]); at = end }
+    o
+}
+priv fn total(c: llm.Counts) -> str { "${c.input},${c.output},${c.cache_read},${c.cache_write}" }
+
+const CLAUDE: str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":7,\"cache_creation_input_tokens\":3,\"cache_read_input_tokens\":20,\"output_tokens\":1}}}\n\nevent: message_delta\r\ndata: {\"usage\":{\"output_tokens\":42}}\r\n\r\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+test "a Claude stream's usage and end are read, however it is cut" {
+    for size in [1u64, 2u64, 7u64, 64u64, 5000u64] {
+        let o = watch(CLAUDE, size)
+        assert total(o.counts) == "7,42,20,3" && o.ended == .Some(.Completed) && o.responses.is_empty()
+    }
+    assert watch("event: message_start\ndata: {}\n", 9).ended is .None
+}
+test "a Codex stream names its response, and its usage survives an answer of any size" {
+    let huge = std.text.repeat("x", 300_000)
+    let s = "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\"}}\n\ndata: { \"type\" : \"response.completed\",\"response\":{\"output\":\"$huge\",\"usage\":{\"input_tokens\":100,\"input_tokens_details\":{\"cached_tokens\":80},\"output_tokens\": 9}}}\n\n"
+    for size in [1000u64, 70_000u64, 400_000u64] {
+        let o = watch(s, size)
+        assert o.responses == ["resp_1"] && o.ended == .Some(.Completed) && total(o.counts) == "20,9,80,0" && o.held.len() < 100
+    }
+}
+test "a provider's own error ends the stream as one, whatever follows" {
+    assert watch("event: error\ndata: {}\n\nevent: message_stop\ndata: {}\n\n", 10).ended == .Some(.ProviderError)
+    assert watch("data: {\"type\":\"response.failed\"}\n\n", 10).ended == .Some(.ProviderError)
+}

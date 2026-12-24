@@ -1,0 +1,71 @@
+/// Reading what a provider says, whose shape is its own and may change: a field that is missing or something else is none.
+namespace llm
+
+/// A non-empty string field of an upstream payload.
+pub fn text_in(v: std.json.Value, key: str) -> Option<str> {
+    let s = store.str_in(v, key)
+    if s == .Some("") { .None } else { s }
+}
+pub fn number_in(v: std.json.Value, key: str) -> Option<f64> {
+    if v.get_view(key) is .Some(n) { n.as_f64() } else { .None }
+}
+/// A time in milliseconds.
+pub fn time_in(v: std.json.Value, key: str) -> Option<i64> { millis(store.str_in(v, key)?) }
+pub fn millis(rfc3339: str) -> Option<i64> { if (try std.time.parse_rfc3339(rfc3339)) is .Ok(t) { .Some(t.ns / 1_000_000) } else { .None } }
+/// Whether a field is set to something, as JavaScript sees it.
+pub fn is_truthy(v: std.json.Value, key: str) -> bool {
+    match v.get_view(key) { .None | .Some(.Null) | .Some(.Bool(false)) | .Some(.Str("")) => false, .Some(n) => n.as_f64() != .Some(0.0) }
+}
+/// An object field.
+pub fn object_in(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    if v.get_view(key) is .Some(o) { if o is .Object { .. } { .Some(o.to_owned()) } else { .None } } else { .None }
+}
+pub fn list_in(v: std.json.Value, key: str) -> Option<Vec<std.json.Value>> {
+    if v.get_view(key) is .Some(.List(items)) { .Some([items.get(i).clone() for i in 0..items.len()]) } else { .None }
+}
+/// An object with each field's value as `next` has it, every one in its place.
+@inline
+pub fn with_fields(v: std.json.Value, next: (str, std.json.Value) -> std.json.Value from { next }) -> std.json.Value {
+    let out = std.json.object()
+    if v is .Object { keys, values } { for i in 0..keys.len() { out.push(keys.get(i), next(keys.get(i), values.get(i))) } }
+    out.finish()
+}
+
+/// A header as JavaScript's `Number` reads it: a missing one is none, an empty one 0, and what is no number none.
+pub fn number(text: Option<str>) -> Option<f64> {
+    let t = (text ?? return .None).trim()
+    if t.is_empty() { return .Some(0.0) }
+    let n = std.num.parse_f64(t) ?? return .None
+    if n.is_finite() { .Some(n) } else { .None }
+}
+
+/// A time so far off that nothing waits for it (the year 6429). Times from outside are cut to it, so no sum with one can
+/// overflow.
+pub const FAR: i64 = 0x7fff_ffff_ffff
+/// Seconds from outside as milliseconds, or none for zero and less.
+pub fn seconds(s: f64) -> Option<i64> { if s > 0.0 { .Some(std.num.min((s * 1000.0).to_i64(), FAR)) } else { .None } }
+/// A count from outside. No real one comes near the most, and sums of what is left stay in range.
+pub fn count(n: f64) -> i64 { std.num.clamp(n.to_i64(), 0, 1_000_000_000_000) }
+
+/// The part of a JWT that says who it is for, unverified: read only for its expiry and identity hints. Null when it has none.
+pub fn claims(jwt: str) -> std.json.Value {
+    let part = jwt.split(".").get_cloned(1) ?? return .Null
+    std.json.Value.parse_bytes(std.enc.base64_decode_vec_with(part, .Url, .Lenient) ?? return .Null) ?? .Null
+}
+/// Expiry from `expires_in` seconds when the provider sends it, else from the access token's own claim, else an hour.
+pub fn tokens(access: str, refresh: str, expires_in: Option<f64>) -> Tokens needs { std.sys.Clock } {
+    let expires_at = if seconds(expires_in ?? 0.0) is .Some(ms) { kit.now() + ms }
+        else { seconds(number_in(claims(access), "exp") ?? 0.0) ?? kit.now() + 3_600_000 }
+    Tokens { access: access.clone(), refresh: refresh.clone(), expires_at }
+}
+
+/// A provider's read-only JSON endpoint called with a bearer token. A refused answer fails with `refused(status)` and
+/// that status, unread, since its text may echo a token.
+pub fn read_json(req: http.ClientRequest, token: str, refused: str, ms: u64 = 10_000, max_bytes: u64 = 262_144) -> std.json.Value
+    needs { http.Client } fails { kit.Error }
+{
+    let sent = req.clone().with_header("Authorization", "Bearer $token") catch { _ => fail kit.Error.Call { reason: "invalid address", status: 0 } }
+    let r = web.fetch(sent.with_timeout(web.within(ms)).with_max_response_bytes(max_bytes))?
+    if !r.is_ok() { fail kit.Error.Call { reason: std.text.replace(refused, "#", "${r.status}"), status: r.status } }
+    std.json.Value.parse_bytes(r.body) catch { _ => fail unreadable() }
+}

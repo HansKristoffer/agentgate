@@ -1,0 +1,93 @@
+/// Which repository a folder belongs to, asked of Git's own files where that saves starting `git`.
+namespace git
+
+/// The groups of the first match of `pattern`, the whole match first; a group that took no part is empty.
+pub fn captured(pattern: str, text: str) -> Option<Vec<str>> {
+    let m = regex.Matcher.compile(pattern, regex.CompileOptions {}) catch { _ => return .None }
+    let c = m.captures(text)?
+    .Some([c.text(text, i) ?? "" for i in 0..c.len()])
+}
+
+/// `owner/repo` of a remote URL: `scheme://user@host:port/path` or scp-style `user@host:path`, whose last two segments
+/// name the repository.
+pub fn parse_remote(url: str) -> Option<str> {
+    let m = captured(r"^(?i:[a-z+]+://)?(?:[^@/]+@)?[^:/]+(?::\d+)?[:/](.+?)(?i:\.git)?/?$", url.trim())?
+    let path = m[1].clone()
+    while path.starts_with("/") { path = path[1..].clone() }
+    let parts = path.split("/")
+    if parts.len() < 2 { return .None }
+    .Some("${parts[parts.len() - 2]}/${parts[parts.len() - 1]}")
+}
+
+/// A git command's output without the whitespace around it; none when it fails or runs past its deadline.
+pub fn output(cwd: str, args: Vec<str>, timeout_ms: u64 = 5000) -> Option<str> needs { kit.Machine } {
+    let argv: Vec<str> = [proc.which("git") ?? "git"]
+    argv.append_cloned(args)
+    let r = proc.run(argv, proc.Options { timeout_ms, cwd: cwd.clone() }) catch { _ => return .None }
+    if r.ok { .Some(r.out.trim()) } else { .None }
+}
+
+/// A session's project: AGENTGATE_PROJECT, else the origin of its folder, else `*`, for which only the defaults apply.
+pub fn detect_project(cwd: str, env: Map<str, str>) -> str needs { kit.Machine } fails { kit.Error } {
+    if env.lookup("AGENTGATE_PROJECT") is .Some(p) && !p.is_empty() { return p }
+    // Claude Desktop starts MCP servers with a reduced PATH.
+    let git = if std.os.target() is .MacOs { "/usr/bin/git" } else { "git" }
+    for each in (env.lookup("PATH") ?? "").split(":") {
+        let at = std.path.join(each, "git")
+        if !each.is_empty() && proc.which(at) is .Some(_) && !files.is_dir(at) { git = at; break }
+    }
+    let r = proc.run([git, "remote", "get-url", "origin"], proc.Options { timeout_ms: 5000, cwd: cwd.clone(), env: env.entries() }) catch { _ => return "*" }
+    if r.ok { parse_remote(r.out) ?? "*" } else { "*" }
+}
+
+/// A checkout's origin as configured, with no `insteadOf` rewriting, or empty. A main checkout's `.git/config` is read
+/// rather than starting git, since T3 project sync asks for every project every 30 s. A worktree, whose `.git` is a
+/// file, and a folder inside a checkout ask git, which finds the repository above them.
+pub fn origin_of(path: str) -> str needs { kit.Machine } fails { kit.Error } {
+    if files.is_dir("$path/.git") {
+        let m = captured(r#"\[remote "origin"\][^\[]*?\burl\s*=\s*(.+)"#, files.text("$path/.git/config") ?? "")
+        return if m is .Some(g) { g[1].trim() } else { "" }
+    }
+    output(path, ["config", "--get", "remote.origin.url"]) ?? ""
+}
+
+pub struct Found { pub repo: str, pub path: str, pub worktree: bool }
+
+/// The repositories directly inside `dir` whose origin names owner/repo, by path. Fails when `dir` cannot be read.
+pub fn scan_repos(dir: str) -> Vec<Found> needs { kit.Machine } fails { kit.Error } {
+    let out: Vec<Found> = []
+    for e in std.sys.Fs.list(dir) catch { e => fail kit.io(e) } {
+        let path = std.path.join(dir, e.name)
+        if e.name.starts_with(".") || !disk.leads("$path/.git") { continue }
+        if parse_remote(origin_of(path)?) is .Some(repo) { out.push(Found { repo, worktree: !files.is_dir("$path/.git"), path }) }
+    }
+    out.sort_by_key { f => (std.text.lower(f.path), f.path.clone()) }
+    out
+}
+
+/// A repository's worktrees, from `<git dir>/worktrees/<name>/gitdir`, without running git.
+pub fn worktrees(git_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for name in disk.names("$git_dir/worktrees") ?? [] {
+        let at = files.text("$git_dir/worktrees/$name/gitdir") ?? continue
+        let tree = disk.parent(at.trim())
+        if disk.leads(tree) { out.push(tree) }
+    }
+    out
+}
+
+/// Every checkout of the repository `cwd` is in, the main one first, as git lists them; without a bare repository and
+/// worktrees whose folder is gone.
+pub fn checkouts(cwd: str) -> Vec<str> needs { kit.Machine } {
+    let out: Vec<str> = []
+    for block in (output(cwd, ["worktree", "list", "--porcelain"], 10_000) ?? "").split("\n\n") {
+        let path = ""
+        let gone = false
+        for line in block.split("\n") {
+            if line.starts_with("worktree ") { path = line[9..].clone() }
+            if line == "bare" || line.starts_with("prunable") { gone = true }
+        }
+        if !path.is_empty() && !gone && disk.leads(path) { out.push(path) }
+    }
+    out
+}

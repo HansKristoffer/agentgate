@@ -1,0 +1,176 @@
+/// A repository's env files: the list of those kept for every machine, and the editor of one. The editor's text is a
+/// secret: it is dropped as soon as the editor closes, however that happens.
+namespace view.project_files
+
+const GUIDE: str = "https://github.com/HansKristoffer/agentgate#env-files-between-machines"
+/// The sha256 of an empty file: creating with it refuses to replace a file saved in the meantime.
+const EMPTY_SHA256: str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+/// The file being edited; one without a path is new. Its text is in the fields: `env_rows` or TEXT.
+struct Editing { path: str = "", sha256: str, as_text: bool = false, wrong: str = "" }
+pub struct State { project: str = "", editing: Option<Editing> = .None }
+/// No file is being edited, so nothing of one may be left.
+pub fn State.is_closed(s: State) -> bool { s.editing is .None }
+pub enum Msg { Open(str), Edit(str), Read { project: str, path: str }, Create, Cancel, Save, Add, Picked }
+
+const PATH: str = "file.path"
+const MODE: str = "file.mode"
+const TEXT: str = "file.text"
+
+fn send(move msg: Msg) -> app.Msg { .Projects(.Files(msg)) }
+
+/// Drops the text of the file that was open.
+pub fn forget(mut m: app.Model) {
+    env_rows.forget(mut m)
+    let _ = m.form.remove(TEXT)
+    let _ = m.edits.remove(TEXT)
+    m.projects.files.editing = .None
+}
+fn edit_text(mut m: app.Model, path: str, sha256: str, text: str) {
+    forget(mut m)
+    let rows = env_file.parse(text)
+    m.projects.files.editing = .Some(Editing { path: path.clone(), sha256: sha256.clone(), as_text: rows is .None })
+    m.set(PATH, ".env.local")
+    m.set(MODE, if rows is .None { "text" } else { "rows" })
+    if rows is .Some(r) { env_rows.open(mut m, r, false) } else { edit.begin(mut m, TEXT, text) }
+}
+/// Another way of editing was chosen: the text moves over, unless rows can't show it.
+pub fn typed(mut m: app.Model, key: str) {
+    if key != MODE { return }
+    let e = m.projects.files.editing.clone() ?? return
+    let as_text = m.val(MODE) == "text"
+    if as_text == e.as_text { return }
+    if as_text {
+        let text = env_file.serialize(env_rows.now(m))
+        env_rows.forget(mut m)
+        edit.begin(mut m, TEXT, text)
+    } else if env_file.parse(m.val(TEXT)) is .Some(rows) {
+        env_rows.open(mut m, rows, false)
+        let _ = m.form.remove(TEXT)
+        let _ = m.edits.remove(TEXT)
+    } else {
+        m.set(MODE, "text")
+        m.projects.files.editing = .Some(Editing { wrong: "Some lines are not NAME=value, so this file can only be edited as text", ..e })
+        return
+    }
+    m.projects.files.editing = .Some(Editing { as_text, wrong: "", ..e })
+}
+fn save(mut m: app.Model) {
+    let e = m.projects.files.editing.clone() ?? return
+    let path = if e.path.is_empty() { m.val(PATH).trim().clone() } else { e.path.clone() }
+    let taken = [f.path.clone() for f in files_of(m, m.projects.files.project)]
+    let rows: Vec<env_file.Row> = if e.as_text { [] } else { env_rows.now(m) }
+    let wrong = if e.path.is_empty() && !is_safe(path) { "Name the file by its path inside the repository, like .env.local" }
+        else if e.path.is_empty() && taken.contains(path) { "$path is already saved; edit it from the list instead" }
+        else { env_file.problem(rows, false) }
+    m.projects.files.editing = .Some(Editing { wrong: wrong.clone(), ..e.clone() })
+    if !wrong.is_empty() { return }
+    // Untrimmed: an env file's whitespace is its own.
+    let content = if e.as_text { m.val(TEXT) } else { env_file.serialize(rows) }
+    m.act(app.Act {
+        job: work.op("project files set", [work.s("project", m.projects.files.project), work.s("path", path), work.s("content", content), work.s("sha256", e.sha256)])
+        say: if e.path.is_empty() { "$path created for every machine" } else { "Saved for every machine" }, then: [send(.Cancel)]
+    })
+}
+/// A path that stays inside the repository (`safePath` in packages/protocol/skills.ts).
+pub fn is_safe(path: str) -> bool {
+    if path.starts_with("/") || path.len() > 512 { return false }
+    for b in std.bytes.of_str(path) { if b == '\\' || b < 32 { return false } }
+    let parts = path.split("/")
+    parts.len() <= 32 && parts.all({ p => !p.is_empty() && p != "." && p != ".." && p != ".git" && p != ".agentgate-rev" })
+}
+fn files_of(m: app.Model, id: str) -> Vec<data.CheckoutFile> {
+    if m.status is .Some(d) { for p in d.projects { if p.id == id { return p.files.clone() ?? [] } } }
+    []
+}
+
+@derive(std.Json)
+struct Content { content: str, sha256: str }
+
+pub fn update(mut m: app.Model, move msg: Msg) {
+    let project = m.projects.files.project.clone()
+    match msg {
+        .Open(id) => { forget(mut m); m.projects.files.project = id; m.open("files") }
+        .Edit(path) => m.act(app.Act { job: .Get("/projects/files/content?id=${words.encoded(project)}&path=${words.encoded(path)}"), then: [send(.Read { project: project.clone(), path: path.clone() })] })
+        .Read { project: of, path } => {
+            let reply = m.reply.clone()
+            // The dialog may have closed, or be another repository's, by the time the file arrives.
+            if !m.shows("files") || of != project { return }
+            if (try std.json.decode<Content>(reply)) is .Ok(c) { edit_text(mut m, path, c.sha256, c.content) } else { m.wrong("The daemon answered with something this version of the app can't read.") }
+        }
+        .Create => { edit_text(mut m, "", EMPTY_SHA256, ""); m.focus = .Some(shell.field_id(PATH, false)) }
+        .Cancel => forget(mut m)
+        .Save => save(mut m)
+        .Add => {
+            let from = ""
+            if m.status is .Some(d) { for c in d.checkouts { if from.is_empty() && std.text.lower(c.project) == std.text.lower(project) { from = c.path.clone() } } }
+            m.asks.push(.Pick { kind: .File, name: from, then: [send(.Picked)] })
+        }
+        .Picked => {
+            let path = m.reply.clone()
+            m.act(app.Act { job: work.op("project files add", [work.s("project", project), work.v("paths", view.project_form.ids([path]))]), say: "File saved for every machine" })
+        }
+    }
+}
+
+// The dialog
+
+const WIDTH: f32 = 520.0
+const INNER: f32 = 478.0
+
+pub fn dialog(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
+    if m.projects.files.editing is .Some(e) { editor(m, e, mut v) } else { list(m, d, m.projects.files.project, mut v) }
+}
+fn list(m: app.Model, d: data.Status, project: str, mut v: ui.View<app.Msg>) {
+    let local = m.is_local()
+    let files = files_of(m, project)
+    shell.modal(m, mut v, "Env files for $project", WIDTH) { mut v =>
+        part.prose(m, mut v, "about", "Gitignored files like `.env.local` sync to new checkouts and handoffs without replacing local edits. Repositories using buncargo pull through `buncargo files pull` instead.", 13.0, INNER)
+        if local && m.mac { part.para(m, mut v, "hidden", "Env files are hidden in the file picker; press ⌘⇧. to show them.") }
+        if d.file_errors.lookup(project) is .Some(why) { part.wrong(m, mut v, "why", "Not syncing: $why") }
+        part.tall_card(m, mut v, "files", 320.0) { mut v =>
+            for f in files {
+                part.item(m, mut v, f.path) { mut v =>
+                    part.grow(mut v, "about") { mut v =>
+                        part.text(mut v, "path", f.path, part.style(m.look.ink, 12.5, ui.FACE_MONO))
+                        if words.instant(f.updated_at) is .Some(at) { part.small(m, mut v, "saved", "Saved ${words.ago(at, m.now)}") }
+                    }
+                    if local { part.button(m, mut v, "edit", "Edit", part.Button { kind: .Ghost }, send(.Edit(f.path.clone()))) }
+                    part.button(m, mut v, "rm", "Stop syncing", part.Button { kind: .Ghost }, .Act(app.Act { job: work.op("project files rm", [work.s("project", project), work.v("paths", view.project_form.ids([f.path.clone()]))]), say: "Removed from every machine" }))
+                }
+            }
+            if files.is_empty() { part.nothing(m, mut v, "none", .FileKey, "No env files yet", if local { "Create one by entering its variables, or add one from a checkout on this machine." } else { "Create or add one in the app on that machine, or save one with buncargo." }) }
+        }
+        part.line(mut v, "ways") { mut v =>
+            if local {
+                part.button(m, mut v, "create", "Create env file", part.Button { kind: .Primary, icon: .Some(.Plus) }, send(.Create))
+                part.button(m, mut v, "add", "Add from a checkout", part.Button {}, send(.Add))
+            }
+            part.button(m, mut v, "guide", "How it works", part.Button {}, .Browse(GUIDE))
+        }
+    }
+}
+fn editor(m: app.Model, e: Editing, mut v: ui.View<app.Msg>) {
+    let width = part.dialog_width(v, 600.0)
+    let inner = width - 42.0
+    shell.modal(m, mut v, if e.path.is_empty() { "New env file for ${m.projects.files.project}" } else { e.path.clone() }, width) { mut v =>
+        part.para(m, mut v, "about", "Saved for every machine. Checkouts with the previous version, or without the file, get it automatically; local edits are preserved.")
+        if e.path.is_empty() { part.field(m, mut v, PATH, "File", "", ".env.local") }
+        v.row("how", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            part.segmented(m, mut v, MODE, "Edit as", [("rows", "Variables"), ("text", "Text")])
+            v.space()
+            if !e.as_text { env_rows.eye(m, mut v) }
+        }
+        // As many lines as fit above the buttons; the field scrolls by itself.
+        let rows = ((v.vp().h - (if e.path.is_empty() { 440.0 } else { 370.0 })) / 17.0).to_u64()
+        if e.as_text { part.area(m, mut v, TEXT, if e.path.is_empty() { "Contents" } else { e.path.clone() }, "", "NAME=value", std.num.max(6u64, std.num.min(20u64, rows)), inner) }
+        else { env_rows.draw(m, mut v, inner) }
+        part.wrong(m, mut v, "wrong", e.wrong)
+        let title = if e.path.is_empty() { "Create file" } else { "Save" }
+        v.key(.Enter, ui.Mods {}, .Submit { required: [], then: [send(.Save)] })
+        v.row("end", ui.Box { gap: 8.0, justify: .End }) { mut v =>
+            part.button(m, mut v, "cancel", "Cancel", part.Button {}, send(.Cancel))
+            part.button(m, mut v, "save", title, part.Button { kind: .Primary, off: m.is_busy() }, .Submit { required: [], then: [send(.Save)] })
+        }
+    }
+}

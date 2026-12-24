@@ -1,0 +1,193 @@
+/// Records from paired machines: each pull reads a peer's change feed on from where the last one stopped.
+namespace sync
+
+/// How often each peer is asked. A poke brings a pull sooner.
+pub const PULL_INTERVAL: i64 = 15_000
+/// Pages one pull reads; the next one resumes from the committed cursor.
+const PAGES: u64 = 16
+const PULL_NS: u64 = 30_000_000_000
+
+/// What `GET /peer/changes` answers.
+@derive(std.Json)
+priv struct Feed {
+    protocol: u64
+    records: Vec<store.Rec>
+    seq: i64
+    more: bool = false
+    @std.Json(default: true) seen: Map<str, i64>
+}
+
+/// Whether nothing is left after it for someone who read as far as `p`.
+priv fn Feed.completes(f: Feed, p: Peer) -> bool { !f.more && f.seq >= p.cursor }
+priv fn failed(p: Peer, why: str, status: u16 = 0) -> kit.Error { kit.Error.Call { reason: "pull ${p.node}: $why", status } }
+const UNREADABLE: str = "unreadable answer"
+const OUT_OF_ORDER: str = "invalid change-feed sequence"
+
+/// The next page after a peer's cursor, checked: records climb from the cursor to the page's `seq`, and a page that
+/// says more ends on it.
+priv fn read_page(p: Peer, within_ms: u64) -> Feed needs { http.Client } fails { kit.Error } {
+    let req = http.ClientRequest.get("${p.url}/peer/changes?since=${p.cursor}").with_timeout(web.within(within_ms)).with_max_response_bytes(web.MAX_BODY)
+    let r = web.fetch(signed(req, p)?) catch {
+        kit.Error.Call { reason, status } => fail failed(p, reason, status)
+        e => fail e
+    }
+    if !r.is_ok() { fail failed(p, "${r.status}", r.status) }
+    let page = std.json.decode_bytes<Feed>(r.body) catch { std.json.Bad { .. } => fail failed(p, UNREADABLE) }
+    let fits = page.protocol == SYNC_PROTOCOL && page.records.len() <= 100_000 && protocol.is_count(page.seq) && page.seen.len() <= 1000
+    if !fits || page.seen.keys().any({ k => !protocol.is_within(k, 512) }) || page.seen.values().any({ at => at < 0 }) { fail failed(p, UNREADABLE) }
+    let last = p.cursor
+    for rec in page.records {
+        let at = rec.seq ?? -1
+        if at <= last || at > page.seq { fail failed(p, OUT_OF_ORDER) }
+        last = at
+        // Only the envelope here: `merge` reads a record's data once it knows the record wins.
+        if !store.is_retired(rec.kind) { let _ = store.check_envelope(rec) catch { _ => fail failed(p, UNREADABLE) } }
+    }
+    if page.more && (page.records.is_empty() || page.seq != last) { fail failed(p, OUT_OF_ORDER) }
+    page
+}
+
+/// Stores a page and its cursor together, or neither. None when the peer changed since the page was asked for.
+priv fn take_page(p: Peer, page: Feed) -> Option<u64> needs { store.Writes, work.Queue, Memory, std.sys.Stdio } fails { kit.Error } {
+    db.tx({ =>
+        if !(peer(p.node)? is .Some(now) && now.token == p.token && now.url == p.url && now.cursor == p.cursor) { .None } else {
+            let taken: u64 = 0
+            for rec in page.records {
+                // Older nodes still send retired kinds. Their sequence numbers count towards the page's cursor.
+                if store.is_retired(rec.kind) { continue }
+                match (try store.merge(rec)) {
+                    .Ok(took) => if took { taken += 1 }
+                    // Data this version refuses, such as a newer version's larger skill. Stopping here would hold back
+                    // every later record from this peer, credentials included.
+                    .Err(.Unreadable) => { kit.log("pull ${p.node}: skipped ${rec.kind} ${rec.id}, which this version cannot read") }
+                    .Err(e) => fail e
+                }
+            }
+            // A peer that rolled its db back (seq < cursor) is re-read from the start before we call it caught up.
+            let cursor = if page.seq < p.cursor { 0 } else { page.seq }
+            let _ = db.Db.run("update peers set cursor = ?, last_seen = ? where node = ?", [store.int(cursor), store.int(kit.now()), store.text(p.node)])?
+            for (node, at) in page.seen.entries() { heard_of(node, at)? }
+            if page.completes(p) {
+                note_failure(p.node, .None)?
+                note_round()?
+            }
+            .Some(taken)
+        }
+    })?
+}
+
+/// Reads pages until caught up, for a bounded time and number of them.
+priv fn read_pages(asked: Peer) -> Pulled needs { store.Writes, work.Queue, http.Client, Memory, std.sys.Stdio } fails { kit.Error } {
+    let out = Pulled { total: 0, complete: false }
+    let until = std.sys.Clock.now() + PULL_NS
+    for _ in 0..PAGES {
+        let .Some(p) = peer(asked.node)? else { break }
+        if p.token != asked.token || p.url != asked.url { break }
+        let now = std.sys.Clock.now()
+        if now >= until { fail failed(p, "timed out") }
+        let page = read_page(p, std.num.max((until - now) / 1_000_000, 1))?
+        if take_page(p, page)? is .Some(taken) {
+            out.total += taken
+            if page.completes(p) { out.complete = true; break }
+        }
+    }
+    out
+}
+
+/// Pulls from a peer now. A call while that peer's pull runs asks for one more after it, since the poke that caused it
+/// may announce a change the running pull read past, and returns once that one is done too.
+pub fn pull(node: str) -> Pulled needs { store.Writes, work.Queue, http.Client, Memory, std.sys.Stdio } fails { kit.Error } {
+    if Memory.begin(node) is .Some(serial) {
+        loop {
+            if Memory.outcome(node, serial) is .Some(r) { return match r { .Ok(p) => p, .Err(e) => fail e } }
+            if std.tasks.scope_cancelled() { fail kit.Error.Cancelled }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+    }
+    let out = Pulled { total: 0, complete: false }
+    loop {
+        // The row as it is now: the peer may have been re-paired or removed meanwhile.
+        match (try { if peer(node)? is .Some(p) { read_pages(p)? } else { Pulled { total: 0, complete: out.complete } } }) {
+            .Ok(r) => { out = Pulled { total: out.total + r.total, complete: r.complete } }
+            .Err(e) => { Memory.end(node, .Err(e.clone())); fail e.clone() }
+        }
+        if !Memory.again(node, out) { return out }
+    }
+}
+/// `pull`, with a failure kept for status.
+priv fn pull_recorded(node: str) -> Pulled needs { store.Writes, work.Queue, http.Client, Memory, std.sys.Stdio } fails { kit.Error } {
+    pull(node) catch { e => {
+        if !(e is .Cancelled) { note_failure(node, .Some(e.logged()))? }
+        fail e
+    } }
+}
+pub fn pull_outcome(node: str) -> Option<str> needs { store.Writes, work.Queue, http.Client, Memory, std.sys.Stdio } {
+    match (try pull_recorded(node)) { .Ok(p) => if p.complete { .None } else { .Some("Peer pull incomplete") }, .Err(e) => .Some(e.logged()) }
+}
+/// Pulls from every peer at once and returns what went wrong. A partial pull is normal for large stores, but it cannot
+/// clear a waking holder to refresh a token.
+pub fn pull_all() -> Vec<str> needs { store.Writes, work.Queue, http.Client, Memory, std.sys.Stdio, std.tasks.Tasks } fails { kit.Error } {
+    let nodes = [p.node.clone() for p in peers()?]
+    [why.clone() for r in std.tasks.par_map(nodes, { n => pull_outcome(n) }) if r is .Some(why)]
+}
+
+/// Tailscale pulls and the relay, with independent errors. Credential recovery waits for it.
+pub fn sync_all() -> Vec<str> needs { relay.Round, std.tasks.Tasks } fails { kit.Error } {
+    let before = relay.Turns.pulls()
+    let pulled: Result<Vec<str>, kit.Error> = scope {
+        let from_relay = fork { relay.sync(relay.Want { push: false }) }
+        let r = try pull_all()
+        std.tasks.Task.join_ok(move from_relay)
+        r
+    }
+    let errors = pulled?
+    // A busy lease, backoff or a partial read can leave no error and still tell us nothing about newer tokens.
+    if relay.Target.Active.get()? is .Some(m) {
+        if m.pull_error is .Some(e) { errors.push(e.clone()) } else if relay.Turns.pulls() == before { errors.push("Relay pull incomplete") }
+    }
+    errors
+}
+
+/// `sync_all` for someone who waits `ms` at most, as a model request does that another account could serve. The pulls go
+/// on without it: a slow machine's page would otherwise never arrive while requests keep asking. Whether everyone
+/// answered in that time.
+pub fn heard_within(ms: u64) -> bool needs { db.Db, work.Queue, Memory, std.sys.Clock } fails { kit.Error } {
+    if is_alone()? { return true }
+    let ask = Memory.ask_round()
+    work.soon(.SyncAll)
+    let until = std.sys.Clock.now() + ms * 1_000_000
+    loop {
+        if Memory.heard(ask) is .Some(heard) { return heard }
+        if std.sys.Clock.now() >= until || std.tasks.scope_cancelled() { return false }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+pub fn round() needs { relay.Round, std.tasks.Tasks } {
+    let ask = Memory.begin_round()
+    Memory.end_round(ask, (try sync_all()) is .Ok(errors) && errors.is_empty())
+}
+
+// What the daemon runs
+
+/// Every PULL_INTERVAL: starts a pull from each peer that has none running, and waits for none of them, so a peer whose
+/// connection hangs holds back neither the others nor their next round.
+pub fn turn() needs { store.Writes, work.Queue, Memory } fails { kit.Error } {
+    note_turn()?
+    let all = peers()?
+    for p in all { if !Memory.is_pulling(p.node) { work.soon(.SyncPull(p.node.clone())) } }
+    // Completed pulls mark rounds themselves. A node on its own has no one to wait for.
+    if is_alone()? { note_round()? }
+}
+/// No peers and no relay.
+priv fn is_alone() -> bool needs { db.Db } fails { kit.Error } { peers()?.is_empty() && relay.invite()? is .None }
+/// Tells peers and the relay that this node has something new. Returns at once.
+pub fn poke() needs { db.Db, work.Queue } {
+    for p in peers() ?? [] { work.soon(.SyncPoke(p.node.clone())) }
+    work.soon(.RelayPush)
+}
+/// Nudges a peer to pull now. A missed poke costs nothing: the peer pulls on its own timer.
+pub fn send_poke(node: str) needs { db.Db, http.Client } fails { kit.Error } {
+    let .Some(p) = peer(node)? else { return }
+    let req = http.ClientRequest.post("${p.url}/peer/poke").with_timeout(web.within(5000))
+    let _ = web.fetch(signed(req, p)?)?
+}

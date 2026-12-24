@@ -1,6 +1,6 @@
 # Running agentgate
 
-The daemon owns the local SQLite store, subscription pool, MCP gateway and peer sync. Tauri is an optional client of the JSON control API. Every paired machine can continue independently; Tailscale or the encrypted relay carries peer traffic.
+The daemon owns the local SQLite store, subscription pool, MCP gateway and peer sync. The desktop app is an optional client of the JSON control API. Every paired machine can continue independently; Tailscale or the encrypted relay carries peer traffic.
 
 ## Backups and upgrades
 
@@ -16,13 +16,13 @@ During a network partition, separate machines can still compete for a rotating p
 
 ## Thread handoff
 
-Each daemon talks only to the T3 Code server on its own machine, over loopback, and daemons move threads between each other over Tailscale, or through the relay's node channel when they share only a relay group (see [the relay](relay.md#node-channel)). agentgate pins T3's orchestration protocol (`T3_PROTOCOL` in `apps/agentgate/src/handoff/t3.ts`); a T3 Code release that changes it makes handoffs fail with "uses a newer protocol; update agentgate" until agentgate is updated. The T3 bearer token lives 30 days with no refresh token and sits in the node-local `local` table (never synced or exported); re-pair with `agentgate t3 connect` when `agentgate t3` says so. Jobs live in the node-local `handoffs` table and resume after a restart. Their files sit in `~/.config/agentgate/handoffs/<id>` and are deleted when the job ends; an abandoned prepare is cleaned up after 10 minutes, and a worktree it created is kept for reuse. A real check needs two machines with T3 Code: hand a thread over, ask it for something said before, and hand it back.
+Each daemon talks only to the T3 Code server on its own machine, over loopback, and daemons move threads between each other over Tailscale, or through the relay's node channel when they share only a relay group (see [the relay](relay.md#node-channel)). agentgate pins T3's orchestration protocol (`T3_PROTOCOL` in `daemon/handoff/t3.blood`); a T3 Code release that changes it makes handoffs fail with "uses a newer protocol; update agentgate" until agentgate is updated. The T3 bearer token lives 30 days with no refresh token and sits in the node-local `local` table (never synced or exported); re-pair with `agentgate t3 connect` when `agentgate t3` says so. Jobs live in the node-local `handoffs` table and resume after a restart. Their files sit in `~/.config/agentgate/handoffs/<id>` and are deleted when the job ends; an abandoned prepare is cleaned up after 10 minutes, and a worktree it created is kept for reuse. A real check needs two machines with T3 Code: hand a thread over, ask it for something said before, and hand it back.
 
 ## Distribution checks
 
 CI exercises fake upstreams, not provider acceptance. Before relying on a new provider, proxy or service-install change, also check by hand:
 
-- real provider logins and traffic with current Claude Code and Codex clients: quota failover, long streams, cancellation and concurrent sessions (`bun scripts/codex-smoke.ts` runs the installed `codex` against a fake upstream);
+- real provider logins and traffic with current Claude Code and Codex clients: quota failover, long streams, cancellation and concurrent sessions;
 - T3 Code sessions and the native app, including remote management;
 - two physical machines over Tailscale;
 - the installed launchd and systemd services after logout and reboot.

@@ -1,0 +1,8 @@
+namespace edit
+
+test "lines break at spaces, at line ends and in the middle of what is too long" {
+    let text = "one two three\nfour\n\nabcdefghij"
+    assert lines(text, 8) == [(0, 8), (8, 13), (14, 18), (19, 19), (20, 28), (28, 30)]
+    assert lines("", 8) == [(0, 0)] && lines("æøå æøå", 4).len() == 2
+    assert line_of(lines(text, 8), 9) == 1 && letters("æøå", 0, 6) == 3
+}

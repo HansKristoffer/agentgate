@@ -1,0 +1,228 @@
+namespace projects
+
+priv fn group(project: str) -> Vec<str> needs { ag.All, control.All } fails { kit.Error } { if store.get<protocol.Project>("group:$project")? is .Some(g) { g.members ?? [] } else { [] } }
+priv fn mapped(project: str) -> str needs { ag.All, control.All } fails { kit.Error } {
+    let all: Vec<str> = [("$a=$s") for (a, s) in mcp.aliases_for(project)?.entries()]
+    all.sort_by { a, b => a.cmp(b) }
+    std.text.join(all, " ")
+}
+priv fn server(id: str, mode: str = "shared") needs { ag.All, control.All } fails { kit.Error } {
+    let m = store.normalized(.Mcp, id, "{\"id\":\"$id\",\"template\":\"custom\",\"transport\":\"stdio\",\"command\":\"c\",\"mode\":\"$mode\"}")?
+    let _ = store.put(std.json.decode<protocol.Mcp>(m) catch { _ => fail kit.Error.Unreadable })?
+}
+
+priv fn assigns(dir: str) needs { ag.All, control.All } fails { kit.Error } {
+    fixtures.prepare(dir)?
+    server("docs")?
+    assert cli.typed("project group create team Org/App org/site")? == "group:team saved. See members with agentgate project show group:team"
+    assert cli.answered("skills new", "{\"id\":\"lint\",\"skillMd\":\"Lint.\"}")? == "null"
+    assert cli.answered("skills projects", "{\"id\":\"lint\",\"change\":{\"add\":[\"group:team\"],\"remove\":[]}}")? == "{\"projects\":[\"group:team\"]}"
+    let _ = cli.typed("project set group:team docs=docs")?
+    assert mapped("org/app")? == "docs=docs" && mapped("org/api")? == ""
+    let _ = cli.typed("project group add team org/app org/api")?
+    assert group("team")? == ["Org/App", "org/site", "org/api"] && store.has(.Project, "org/api")?
+    assert cli.typed("project show org/api")?.contains("skills           lint") && fixtures.skills_in("org/api")?.is_empty()
+    let _ = cli.typed("project group remove team ORG/API")?
+    assert mapped("org/api")? == ""
+    assert cli.answered("project rm", "{\"id\":\"Org/App\"}")? == "{\"id\":\"Org/App\"}" && group("team")? == ["org/site"]
+    // Leaving a group cannot create a repository or undo a deletion.
+    let before = store.seq()?
+    for repo in ["org/app", "org/unknown"] { assert cli.typed("project set $repo --leave team")?.starts_with("failed: No repository") }
+    assert store.seq()? == before
+    let _ = cli.typed("project rm group:team")?
+    assert mapped("org/site")? == "" && cli.typed("skills projects lint group:team")? == "failed: No project group group:team"
+}
+
+priv fn joins(dir: str) needs { ag.All, control.All } fails { kit.Error } {
+    fixtures.prepare(dir)?
+    server("docs")?
+    let _ = cli.answered("project set", "{\"id\":\"group:one\",\"members\":[],\"mcp\":{\"kb\":\"docs\"}}")?
+    let _ = cli.answered("project set", "{\"id\":\"group:two\",\"members\":[]}")?
+    assert cli.typed("project set Org/App --join one mine=docs")?.starts_with("Org/App saved (revision ")
+    assert mapped("org/app")? == "kb=docs mine=docs"
+    let opened = store.revision(.Project, "Org/App")?
+    let _ = cli.typed("project group add one org/another")?
+    let moved = cli.answered("project set", "{\"id\":\"org/app\",\"revision\":\"$opened\",\"groups\":{\"add\":[\"group:two\"],\"remove\":[\"group:one\"]}}")?
+    assert moved.starts_with("{\"id\":\"Org/App\"") && mapped("org/app")? == "mine=docs" && group("one")? == ["org/another"] && group("two")? == ["Org/App"]
+
+    // All or nothing, and only repositories join.
+    let before = store.seq()?
+    for id in ["*", "@public", "group:other"] { assert cli.answered("project set", "{\"id\":\"$id\",\"groups\":{\"add\":[\"group:one\"],\"remove\":[]}}")?.starts_with("400 ") }
+    for groups in ["{\"add\":[\"group:one\",\"group:gone\"],\"remove\":[]}", "{\"add\":[\"org/other\"],\"remove\":[]}", "{\"add\":[\"group:one\"],\"remove\":[\"group:one\"]}"] {
+        assert cli.answered("project set", "{\"id\":\"org/new\",\"mcp\":{\"docs\":\"docs\"},\"groups\":$groups}")?.starts_with("400 ")
+    }
+    assert store.seq()? == before && !store.has(.Project, "org/new")?
+    for member in ["*", "@public", "group:another", "invalid"] { assert cli.answered("project set", "{\"id\":\"group:x\",\"members\":[\"$member\"]}")?.starts_with("400 ") }
+
+    // Editing needs the revision the form opened, and keeps a member that has not synced without creating it.
+    let g = protocol.Project.new("group:late")
+    g.members = .Some(["Org/Pending"])
+    let _ = store.put(g)?
+    let at = store.revision(.Project, "group:late")?
+    assert cli.answered("project set", "{\"id\":\"group:late\",\"members\":[]}")? == "400 group:late already exists"
+    assert cli.answered("project set", "{\"id\":\"group:late\",\"revision\":\"$at\",\"members\":[\"org/pending\",\"Org/App\"]}")?.starts_with("{")
+    assert group("late")? == ["Org/Pending", "Org/App"] && !store.has(.Project, "Org/Pending")?
+    assert cli.answered("project set", "{\"id\":\"group:late\",\"revision\":\"$at\",\"members\":[\"org/stale\"]}")? == "400 Configuration changed. Reload or reapply your draft."
+    let _ = cli.typed("project rm Org/App")?
+    let now = store.revision(.Project, "group:late")?
+    assert cli.answered("project set", "{\"id\":\"group:late\",\"revision\":\"$now\",\"members\":[\"org/app\"]}")?.contains("no longer available")
+    // A change of nothing writes nothing.
+    let seq = store.seq()?
+    let _ = cli.typed("project group remove late org/other")?
+    assert store.seq()? == seq
+}
+
+/// Makes the connections a call asks for, as the daemon's loop does.
+priv fn connect(stop: Atomic<bool>) needs { ag.All } {
+    while !stop.load(.Acquire) {
+        while work.Queue.next() is .Some(j) { if j is .McpLink(_) { let _ = try j.run() }; work.Queue.done(j) }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+priv fn with_connections(op: str, input: str) -> str needs { ag.All, control.All } {
+    let stop: Atomic<bool> = Atomic.new(false)
+    scope {
+        let loop_ = fork { connect(stop) }
+        let said = cli.answered(op, input) ?? "failed"
+        stop.store(true, .Release)
+        std.tasks.Task.join_ok(move loop_)
+        said
+    }
+}
+
+priv fn maps(dir: str) needs { ag.All, control.All } fails { kit.Error } {
+    fixtures.prepare(dir)?
+    for id in ["a", "b", "c"] { server(id)? }
+    server("local", "perSession")?
+    let _ = cli.answered("project set", "{\"id\":\"owner/repo\",\"mcp\":{\"a\":\"a\",\"b\":\"b\"}}")?
+    let _ = cli.typed("project set owner/repo b= c=c")?
+    assert mapped("owner/repo")? == "a=a c=c"
+    let _ = cli.answered("project set", "{\"id\":\"owner/repo\",\"mcp\":{\"a\":\"a\",\"custom\":\"b\",\"c\":null}}")?
+    assert mapped("owner/repo")? == "a=a custom=b"
+    for (id, map, reason) in [
+        ("owner/repo", "\"x y\":\"a\"", "invalid tool prefix"), ("owner/repo", "\"agentgate\":\"a\"", "reserved"), ("@pub", "\"skills\":\"a\"", "reserved"),
+        ("owner/repo", "\"z\":\"gone\"", "no MCP instance"), ("@pub", "\"l\":\"local\"", "worktree"), ("group:gone", "\"a\":\"a\"", "No project group"),
+    ] { assert cli.answered("project set", "{\"id\":\"$id\",\"mcp\":{$map}}")?.contains(reason) }
+    // A reference still syncing stays; a new one to nothing is refused.
+    let p = protocol.Project.new("org/app")
+    p.mcp.insert("old", "pending")
+    p.skills = ["first"]
+    let _ = store.put(p)?
+    let _ = cli.answered("skills new", "{\"id\":\"second\",\"skillMd\":\"Second\"}")?
+    assert cli.answered("project set", "{\"id\":\"org/app\",\"mcp\":{\"a\":\"a\"},\"skills\":[\"first\",\"second\"]}")?.starts_with("{")
+    assert mapped("org/app")? == "a=a old=pending" && fixtures.skills_in("org/app")? == ["first", "second"]
+    assert cli.answered("project set", "{\"id\":\"org/app\",\"skills\":[\"never\"]}")? == "400 no skill never"
+    assert cli.typed("project defaults org/app off")? == "org/app leaves out the Global defaults"
+    assert cli.typed("project defaults org/app maybe")?.starts_with("2 usage: ") && cli.typed("project set org/app")?.starts_with("2 usage: ")
+    // A server that starts per session has a row without a definition, and one that cannot be reached says so.
+    server("shared")?
+    let _ = cli.answered("project set", "{\"id\":\"org/tools\",\"mcp\":{\"l\":\"local\",\"s\":\"shared\"}}")?
+    assert with_connections("project tools", "{\"id\":\"org/tools\"}") == "[{\"name\":\"l__*\",\"description\":\"Starts inside each session's worktree\"},{\"name\":\"s__*\",\"error\":\"Could not connect; test the server or sign in again\"}]"
+}
+
+priv fn prints(dir: str) needs { ag.All, control.All } fails { kit.Error } {
+    fixtures.prepare(dir)?
+    let d = protocol.Project.new("*")
+    d.mcp.insert("docs", "context7")
+    let _ = store.put(d)?
+    let p = protocol.Project.new("Kanpla/kanpla")
+    p.mcp.insert("posthog", "posthog-kanpla")
+    p.inherit_defaults = false
+    p.skills = ["release-notes"]
+    p.setup_script = .Some("pnpm install")
+    p.files = .Some([
+        protocol.CheckoutFile { path: ".vercel/project.json", data: .Some("c2VjcmV0"), updated_at: "2026-11-01T00:00:00.000Z", deleted: .None }
+        protocol.CheckoutFile { path: "old.env", data: .None, updated_at: "2026-11-03T00:00:00.000Z", deleted: .Some(true) }
+    ])
+    let _ = store.put(p)?
+    let l = store.normalized(.Login, "infisical", "{\"id\":\"infisical\",\"from\":\"a\",\"account\":\"me@example.com\",\"config\":\"{}\",\"keyring\":\"session\",\"repos\":{\"kanpla/kanpla\":\"kanpla-prod\"}}")?
+    let _ = store.put(std.json.decode<protocol.Login>(l) catch { _ => fail kit.Error.Unreadable })?
+    assert cli.typed("project show kanpla/kanpla")? == std.text.join([
+        "defaults         off (global MCP servers)", "posthog          → posthog-kanpla  (missing)", "infisical        kanpla-prod", "setup            pnpm install",
+        "files:", "  .vercel/project.json                   2026-11-01T00:00:00.000Z", "skills           release-notes",
+        "revision ${store.revision(.Project, "Kanpla/kanpla")?}",
+    ], "|")
+    assert cli.typed("project show other/repo")? == "docs             → context7  (missing)" && cli.typed("project show @public")? == ""
+}
+
+priv fn scans(dir: str) needs { ag.All, control.All } fails { kit.Error } {
+    fixtures.prepare(dir)?
+    let at = "$dir/code"
+    fixtures.repo("$at/a", ["$at/a-tree"])?
+    let _ = fixtures.sh("$at/a", ["remote", "add", "origin", "https://github.com/test/repo.git"])?
+    // A checkout is its origin's as configured, wherever this machine's git fetches it from.
+    let _ = fixtures.sh("$at/a", ["config", "url.https://mirror.example/test-.insteadOf", "https://github.com/test/"])?
+    assert fixtures.typed_to_daemon(dir, "project scan code")? == "${cli.pad("test/repo", 40)} $at/a|${cli.pad("test/repo", 40)} $at/a-tree"
+    assert skills.registered_checkouts()?.entries() == [("$at/a", "test/repo")]
+    let _ = fixtures.sh("$at/a", ["config", "--unset", "url.https://mirror.example/test-.insteadOf"])?
+    assert fixtures.typed_to_daemon(dir, "project mirroring test/repo on")? == "Sharing repository skills between Claude and Codex in:|  $at/a"
+    assert skills.is_mirroring("$at/a")? && skills.status()?.checkouts == [skills.CheckoutStatus { path: "$at/a", project: "test/repo", skills: [], mirror: true }]
+    assert fixtures.typed_to_daemon(dir, "project mirroring other/repo on")?.starts_with("failed: No checkout of other/repo on this machine")
+    assert fixtures.typed_to_daemon(dir, "project scan $dir/none")? == "failed: Cannot read the folder $dir/none"
+
+    // Env files, from inside the checkout.
+    disk.make("$at/a/app")?
+    disk.put("$at/a/app/.env", "SECRET=1\n")?
+    assert fixtures.typed_in("$at/a/app", "project files add .env")? == "saved for test/repo on every machine"
+    assert store.get<protocol.Project>("test/repo")? is .Some(p) && p.file_list == .Some(["app/.env"])
+    assert fixtures.typed_in("$at/a/app", "project files add ../../x")? == "failed: ../x is not a plain path inside the checkout"
+    assert fixtures.typed_in("$at/a/app", "project files set .env", " \n")?.contains("are empty, so .env was left as it was")
+    assert fixtures.typed_in("$at/a/app", "project files set .env --if-sha ${kit.sha256_hex("SECRET=1\n")}", "SECRET=2\n")? == "saved for test/repo on every machine; checkouts here: 2 updated"
+    assert fixtures.read("$at/a-tree/app/.env") == "SECRET=2\n"
+    let url = "/api/projects/files/content?id=test/repo&path=app/.env"
+    assert fixtures.asked("GET", url).1.contains("\"content\":\"SECRET=2\\n\"") && fixtures.asked("GET", url, "", .Tailnet).0 == 403
+    assert cli.answered("project files add", "{\"project\":\"test/repo\",\"paths\":[\"app/.env\"]}")? == "400 Name each file by its full path"
+    assert cli.answered("project files add", "{\"project\":\"other/repo\",\"paths\":[\"$at/a/app/.env\"]}")?.contains("in a checkout of test/repo, not other/repo")
+    assert fixtures.typed_in("$at/a/app", "project files rm .env")? == "removed from test/repo on every machine"
+    assert fixtures.read("$at/a/app/.env") == "SECRET=2\n" && checkout.listing("$at/a")?.files.is_empty()
+
+    // A session or `skills prepare` reports a checkout.
+    disk.make("$dir/plain")?
+    assert fixtures.asked("POST", "/api/checkout", "{\"path\":\"$dir/plain\"}") == (200, "{\"checkout\":null,\"errors\":[]}")
+    assert fixtures.asked("POST", "/api/checkout", "{\"path\":\"$at/a-tree\",\"project\":\"test/repo\"}") == (200, "{\"checkout\":\"$at/a\",\"errors\":[]}")
+    assert fixtures.asked("POST", "/api/checkout", "{\"path\":\"x\",\"more\":1}").0 == 400
+}
+
+/// Runs one of the above on a machine of its own.
+priv enum Case { Assigns, Joins, Maps, Prints, Scans }
+priv fn on_a_machine(c: Case) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Error } {
+    let dir = fixtures.temp()?
+    let d = db.open(":memory:")?
+    provide { http.DnsLookup, http.Client.Stub(.empty()) } {
+        provide { home.Home.Of(fixtures.home_in(dir)), db.Db.Live(move d), store.Changes.Live("b"), work.Queue.Live(true), ag.Fresh, control.Live } {
+            fixtures.done(dir, try { match c {
+                .Assigns => assigns(dir)?
+                .Joins => joins(dir)?
+                .Maps => maps(dir)?
+                .Prints => prints(dir)?
+                .Scans => scans(dir)?
+            } })?
+        }
+    }
+}
+test "a group passes its assignments to its members, and only additions create repositories" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_a_machine(.Assigns)? }
+}
+
+test "joining and leaving are all or nothing, and a stale or empty edit changes nothing" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_a_machine(.Joins)? }
+}
+
+test "project set changes only the prefixes it names, and refuses ones that cannot work" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_a_machine(.Maps)? }
+}
+
+test "project show prints everything but secrets" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_a_machine(.Prints)? }
+}
+
+test "a scan registers checkouts, and their env files are saved, edited and dropped from inside one" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_a_machine(.Scans)? }
+}
+
+namespace cli
+test "the tools' summary counts what has a definition and names the large ones" {
+    assert definition_summary([projects.Tool { name: "x", chars: .Some(9_951) }, projects.Tool { name: "y", chars: .Some(100) }]) == [
+        "2 tools, 10 KB of definitions", "Large definitions, which an agent loads in full before calling the tool (offer fewer with mcp tools):", "  ${pad("x", 40)} 10.0 KB",
+    ]
+}

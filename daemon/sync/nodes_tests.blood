@@ -1,0 +1,115 @@
+namespace control
+
+priv fn on_machine(case: str) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Error } {
+    provide { http.DnsLookup, http.Client.Stub(.empty()) } {
+        let c = kit.test_home("/tmp/none")
+        let d = db.open(":memory:")?
+        provide { std.sys.Clock.Test } {
+            provide { home.Home.Of(move c), db.Db.Live(move d), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh } {
+                std.sys.Clock.Test.advance(std.time.millis(1_798_000_000_000))
+                store.prepare()?
+                store.this_node().put("a")?
+                let _ = store.put(node("a", "0.57.2"))?
+                provide { Live } {
+                    match case { "words" => words()?, "pairing" => pairing()?, "leaves" => leaves()?, "reads" => reads()?, "together" => together()?, _ => { assert false } }
+                }
+            }
+        }
+    }
+}
+priv fn node(id: str, version: str) -> protocol.Node {
+    protocol.Node {
+        id: id.clone(), url: .Some("http://$id:7878"), protocol: .None, version: if version.is_empty() { .None } else { .Some(version.clone()) },
+        routing: .None, login_problems: .None, login_checked: .None, t3: .None,
+    }
+}
+
+priv fn words() needs { ag.All, All } fails { kit.Error } {
+    assert cli.typed("nodes always-on a on")? == "a is always on: it takes care of token refreshes while your other machines are away"
+    assert store.get<protocol.Node>("a")? is .Some(n) && n.always_on && n.url is .Some(_)
+    assert cli.typed("nodes always-on b on")? == "failed: No machine named b"
+    for line in [
+        "nodes always-on a", "nodes always-on a maybe", "pair x", "pair --relay --tailnet", "join", "unpair", "unpair a b", "health x", "relay rotate now",
+        "relay leave x", "relay key", "relay key k --clear", "t3 dirs x",
+    ] { assert cli.typed(line)?.starts_with("2 usage: agentgate ") }
+    assert cli.typed("relay leave --wip")? == "2 Unknown option --wip for \"agentgate relay leave\"|usage: agentgate relay leave [--wipe]"
+    assert cli.op_for(["nodes", "update"]) is .None && Nodes.answer("nothing", .Null)? is .None
+    // Unknown fields are refused.
+    for op in Nodes.operations() {
+        assert cli.answered(op.name, "{\"nope\":1}")?.starts_with("400 ")
+        assert op.usage.is_empty() || op.usage.starts_with(op.name)
+    }
+    assert cli.answered("relay key", "{\"key\":\"\"}")?.starts_with("400 key") && cli.answered("pair", "{\"method\":\"post\"}")?.starts_with("400 method")
+    assert cli.typed("relay key k")? == "ok" && relay.service_key()? == .Some("k")
+    assert cli.answered("relay key", "{}")?.starts_with("400 key") && relay.service_key()? == .Some("k")
+    assert cli.answered("relay key", "{\"key\":null}")? == "{\"ok\":true}" && relay.service_key()? is .None
+    assert cli.typed("relay key k")? == "ok" && cli.typed("relay key --clear")? == "ok" && relay.service_key()? is .None
+    // Leaving it out is a mistake, which must not clear the key.
+    assert cli.typed("relay key k")? == "ok" && cli.answered("relay key", "{}")?.starts_with("400 key") && relay.service_key()? == .Some("k")
+    assert cli.typed("relay rotate")? == "failed: This machine does not use a relay"
+    assert cli.typed("relay cleanup --abandon")? == "No cleanup pending."
+    assert cli.typed("relay leave")? == "This machine no longer uses the relay."
+
+    let here = std.sys.Fs.resolve(".") ?? "/"
+    assert cli.typed("t3 dirs --worktrees ~/wt --clones src/../code")? == "worktrees  /tmp/none/wt|clones     ${std.path.join(here, "code")}"
+    // A folder left out keeps its value.
+    assert cli.typed("t3 dirs --clones /x")? == "worktrees  /tmp/none/wt|clones     /x"
+    assert cli.answered("t3 dirs", "{\"clones\":\"here\"}")? == "400 Give here as an absolute folder, or one under ~"
+}
+test "the machines family's words are read strictly and run" { provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_machine("words")? } }
+
+/// What the daemon keeps on its own record while the user marks it always on.
+priv fn count_up() needs { ag.All } {
+    for _ in 0u64..400 { store.edit_me({ mut me => me.protocol = .Some((me.protocol ?? 0) + 1) }) ?? () }
+}
+priv fn switch_over_and_over() needs { Nodes } { for i in 0u64..400 { let _ = try Nodes.always_on("a", i % 2 == 0) } }
+priv fn together() needs { ag.All, Nodes } fails { kit.Error } {
+    let (_, _) = all { count_up(), switch_over_and_over() }
+    assert store.get<protocol.Node>("a")? is .Some(n) && n.protocol == .Some(400)
+}
+test "marking a machine always on keeps what it writes on its record meanwhile" { provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_machine("together")? } }
+
+priv fn pairing() needs { ag.All, All, http.ClientStubCtrl } fails { kit.Error } {
+    let said = cli.typed("pair --tailnet --name mac-mini")?
+    assert said.starts_with("Start Tailscale on the other machine. The code is valid for 10 minutes.||On the other machine run this to install agentgate as mac-mini, join, ")
+    assert said.contains(" AGENTGATE_NAME=mac-mini sh -s -- join http://a:7878 ") && said.contains("run instead:||  agentgate join http://a:7878 ")
+    assert cli.typed_words(["pair", "--tailnet", "--name", "Mac Mini"])? == "failed: Use lowercase letters, digits and dashes for the machine name"
+
+    let code = "amber-anchor-apple-arrow-basil-beacon-birch"
+    http.ClientStubCtrl.on_post("/peer/join", 403, "{\"error\":\"secret text\"}")
+    assert cli.typed("join http://b:7878 $code")? == "failed: http://b:7878 refused to pair (HTTP 403)"
+    http.ClientStubCtrl.clear_routes()
+    assert cli.typed("join http://b:7878 $code")? == "failed: Could not pair with http://b:7878"
+    // An origin only: it cannot be aimed at a daemon's own routes.
+    assert cli.typed("join http://b:7878/api/relay/rotate?x= $code")?.contains("origin")
+    http.ClientStubCtrl.on_post("/peer/join", 200, "{\"node\":\"b\",\"token\":\"${std.text.repeat("t", 64)}\",\"protocol\":5}")
+    http.ClientStubCtrl.on_get("/peer/changes", 200, "{\"protocol\":5,\"records\":[],\"seq\":0}")
+    assert cli.typed("join agentgate join http://b:7878/ $code")? == "paired with b; 0 accounts, 0 MCP instances, 0 projects"
+    assert sync.peer("b")? is .Some(p) && p.url == "http://b:7878"
+}
+test "a machine pairs from the words, and a refusal names only its status" { provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_machine("pairing")? } }
+
+priv fn leaves() needs { ag.All, All } fails { kit.Error } {
+    let _ = db.Db.run("insert into peers values ('b', 'http://b', 't', 0, null)", [])?
+    let _ = store.put(protocol.Project { inherit_defaults: false, ..protocol.Project.new("@grok") })?
+    let old = remote.enable("@grok", .None)?
+    assert cli.typed("unpair nobody")? == "failed: No machine named nobody"
+    let said = cli.typed("unpair b")?
+    assert said.starts_with("@grok has a new URL; update it in Grok: ") && said.ends_with(" (agentgate remote show @grok)|ok") && !said.contains(old.url)
+    assert sync.peers()?.is_empty()
+}
+test "a machine that leaves takes no endpoint's URL with it" { provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_machine("leaves")? } }
+
+priv fn reads() needs { ag.All, All } fails { kit.Error } {
+    let _ = db.Db.run("insert into peers values ('b', 'http://b', 't', 7, 1798000000000), ('new', 'http://new', 't', 0, null)", [])?
+    let _ = store.put(node("b", "0.40.0"))?
+    let _ = store.put(node("old", ""))?
+    assert cli.typed("nodes")?.split("|") == [
+        "b                tailscale http://b  cursor 7  last seen 2026-12-23T04:26:40.000Z", "new              tailscale http://new  cursor 0  last seen never",
+        "b runs agentgate 0.40.0; update it with agentgate update b", "old runs an older agentgate; update it with agentgate update old",
+    ]
+    assert cli.typed("relay")? == "This machine does not use a relay. Connect one with `agentgate pair --relay`."
+    relay.Target.Active.put(relay.Membership { invite: relay.make_invite(relay.DEFAULT_URL)?, pull_error: .Some("The relay returned 503") })?
+    assert cli.typed("relay status")?.split("|") == ["relay       ${relay.DEFAULT_URL} (hosted)", "generation  -", "cursor      0", "uploaded    0 of 3", "state       reconciling", "download    The relay returned 503"]
+}
+test "`nodes` and `relay` print what there is" { provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_machine("reads")? } }

@@ -1,0 +1,131 @@
+/// `agentgate status`: accounts and their quota, what needs attention, nodes, relay, T3 Code and this machine's tools.
+namespace cli
+
+fn rounded(n: f64) -> i64 { std.f64.floor(n + 0.5).to_i64() }
+fn bar(pct: f64) -> str {
+    let n = rounded(std.num.min(100.0, pct) / 5.0).to_u64()
+    "${std.text.repeat("█", n)}${std.text.repeat("░", 20 - n)} ${rounded(pct)}%"
+}
+fn minutes(at: Option<i64>, now: i64) -> str {
+    let t = at ?? 0
+    if t == 0 { "?" } else { "${std.num.max(0i64, rounded((t - now).to_f64() / 60_000.0))} min" }
+}
+/// Disabled is left to the account's own flag, which prints beside a login problem too.
+fn state_flag(s: pool.AccountState, now: i64) -> str {
+    match s {
+        .NeedsLogin => "NEEDS LOGIN"
+        .WaitingForHolder(holder) => "waiting for $holder to refresh"
+        .RefreshFailed => "REFRESH FAILED"
+        .Refreshing => "token expired, refreshes on the next request"
+        .Exhausted(until) => "exhausted, resets in ${minutes(until, now)}"
+        .Cooling { until, reason } => "backing off (${std.text.trim_matches(std.json.encode(reason), "\"")}) for ${minutes(.Some(until), now)}"
+        .Disabled | .Ready => ""
+    }
+}
+
+pub fn account_lines(accounts: Vec<attention.Account>, now: i64) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in protocol.PROVIDERS {
+        out.push("")
+        out.push(p.id())
+        let any = false
+        for a in accounts {
+            if a.account.provider != p.id() { continue }
+            any = true
+            let state = a.standing()
+            let flags: Vec<str> = [
+                if a.active { "active" } else { "" }, if a.account.pinned { "pinned" } else { "" }, if a.account.enabled { "" } else { "disabled" },
+                state_flag(state, now),
+            ]
+            flags.retain({ f => !f.is_empty() })
+            let shown = if flags.is_empty() { "" } else { "  [${std.text.join(flags, ", ")}]" }
+            out.push("  ${a.account.id}  ${a.account.label}$shown  holder ${a.holder ?? "-"}, token expires in ${minutes(a.expires_at, now)}")
+            for w in a.windows { out.push("    ${pad(w.name, 10)} ${bar(w.used_pct)}  resets in ${minutes(w.resets_at, now)}") }
+            if a.windows.is_empty() && state != .NeedsLogin { out.push("    no quota data yet (or unrecognised quota headers)") }
+        }
+        if !any { out.push("  (no accounts)") }
+    }
+    out
+}
+
+fn node_lines() -> Vec<str> needs { db.Db, std.sys.Clock } fails { kit.Error } {
+    let me = store.node_id()?
+    let out: Vec<str> = ["", "nodes"]
+    for n in status.nodes()? {
+        let id = n.record.id.clone()
+        let state = if id == me { "" } else {
+            let when = if n.last_seen == 0 { "never" } else { "${rounded((kit.now() - n.last_seen).to_f64() / 1000.0)}s ago" }
+            let cursor = if sync.peer(id)? is .Some(p) { "${p.cursor}" } else { "-" }
+            "last seen $when, cursor $cursor${if n.sync_error.is_some() { ", sync failed" } else { "" }}"
+        }
+        out.push("  $id${if id == me { " (this node)" } else { "" }}${if n.record.always_on { " always-on" } else { "" }}  ${n.record.url ?? ""}  $state")
+    }
+    out
+}
+
+fn relay_lines(r: relay.Status) -> Vec<str> {
+    let state = ""
+    if r.hosted { state.push(" (hosted)") }
+    if r.reconciling { state.push(", reconciling") }
+    if r.rotating { state.push(", rotating") }
+    if r.cleanup_pending { state.push(", cleanup pending") }
+    let out: Vec<str> = ["", "relay ${r.url}$state"]
+    if r.push_error is .Some(e) { out.push("  upload: $e") }
+    if r.pull_error is .Some(e) { out.push("  download: $e") }
+    out
+}
+
+fn t3_line(t: t3.NodeState) -> str {
+    let .Some(url) = t.url else { return "not connected (agentgate t3 connect)" }
+    if !t.connected { "token expired, pair again" } else if t.repair == .Some(true) { "$url, pair again soon" } else { url.clone() }
+}
+
+/// The time of day as JavaScript's `toLocaleTimeString` writes it: `2:05:09 PM`.
+fn time_of_day(ms: i64) -> str needs { std.sys.Clock } {
+    let at = std.time.Timestamp { ns: ms * 1_000_000 }
+    let t = std.time.local(at) ?? std.time.utc(at)
+    let hour = t.time.hour.to_u64()
+    "${if hour % 12 == 0 { 12u64 } else { hour % 12 }}${std.time.format_civil(t, ":%M:%S")} ${if hour < 12 { "AM" } else { "PM" }}"
+}
+
+fn tool_lines() -> Vec<str> needs { home.Home, db.Db, std.sys.Fs, std.sys.Clock } fails { kit.Error } {
+    let t = setup.tools_state()
+    let uses = [if on { "uses agentgate" } else { "does not use agentgate" } for on in [t.claude, t.codex]]
+    let out: Vec<str> = ["", "Claude Code ${uses[0]}, MCP servers ${if t.mcp { "on" } else { "off" }}", "Codex ${uses[1]}"]
+    for (name, servers) in [("Cursor", t.cursor_mcp), ("Antigravity", t.antigravity_mcp)] {
+        if servers is .Some(on) { out.push("$name MCP servers ${if on { "on" } else { "off" }}") }
+    }
+    if !t.claude || !t.codex { out.push("  to route them: agentgate setup --primary") }
+    let restored = setup.restored_at().get()? ?? 0
+    if t.mcp && restored > kit.now() - 86_400_000 {
+        out.push("  agentgate put its MCP server back in Claude Code at ${time_of_day(restored)}; to remove it for good: agentgate setup --mcp off")
+    }
+    out
+}
+
+/// Some state (cooldowns, skill links, file sync) only the running daemon knows; without it, accounts are read here. Never
+/// `status.read`, which is the daemon's own: it checks this machine's Claude Code login, which would end a sign-in the
+/// daemon has under way.
+pub fn show_status()
+    needs { home.Home, db.Db, http.Client, cooldown.Timers, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { kit.Error }
+{
+    let answer = try web.fetch(http.ClientRequest.get("${home.local_url()}/api/status").with_timeout(web.within(5000)))
+    let up = answer is .Ok(r) && r.is_ok()
+    let told: Option<attention.Status> = if answer is .Ok(r) && r.is_ok() { (try std.json.decode_bytes<attention.Status>(r.body)).ok() } else { .None }
+    if told is .Some(s) && s.api_version != protocol.API_VERSION { told = .None }
+
+    let accounts = if told is .Some(s) { s.accounts.clone() } else {
+        std.json.decode<Vec<attention.Account>>(std.json.encode(status.accounts()?)) catch { _ => fail kit.Error.Internal("accounts read back in another shape") }
+    }
+    let out = account_lines(accounts, kit.now())
+    if told is .Some(s) { out.append_move(attention.lines(s)) }
+    out.append_move(node_lines()?)
+    if relay.status()? is .Some(r) { out.append_move(relay_lines(r)) }
+    out.push("")
+    out.push("T3 Code: ${t3_line(t3.state()?)}")
+    out.append_move(tool_lines()?)
+    out.push("")
+    out.push("daemon: ${if up { "running at ${home.local_url()}" } else { "not running (agentgate service start)" }}")
+    if told is .Some(s) && s.daemon is .Some(d) && d.lag is .Some(l) { out.push("Event loop: worst ${l.worst_ms} ms, p99 ${l.p99_ms} ms in the last minute") }
+    print(out)
+}

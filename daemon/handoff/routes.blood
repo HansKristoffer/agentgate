@@ -1,0 +1,165 @@
+/// What is asked over HTTP: by the app, and by paired machines. `/peer/handoff/*`, `/peer/threads` and the other routes
+/// every paired node reaches, over Tailscale and the relay, are called behind the peer token check, which leaves the
+/// machine that asks in `Request.peer`. Every step is keyed by the handoff id, so a retried request is safe.
+namespace handoff
+
+/// Threads and handoffs, read. Connecting, handing off and cancelling are control operations (t3.blood).
+pub fn app_route(mut x: web.Exchange) -> bool needs { store.Writes, t3.Reach, Memory, std.tasks.Tasks } fails { kit.Error } {
+    if x.req.method != "GET" { return false }
+    if x.req.path == "/api/threads" { x.json(200, std.json.encode(all_nodes()?)); return true }
+    if x.req.path == "/api/handoffs" { x.json(200, std.json.encode(views()?)); return true }
+    let .Some(p) = web.matches("/api/handoffs/:id", x.req.path) else { return false }
+    match try job(p[0], x.req.param("node")) {
+        .Ok(.Some(v)) => x.json(200, std.json.encode(v))
+        .Ok(.None) => x.error(404, "No such handoff")
+        // What another machine answered is explained, whatever its status.
+        .Err(e) => if e.shown() is .Some(why) { x.error(400, why) } else { fail e }
+    }
+    true
+}
+
+// Paired machines
+
+/// Decompressed size of everything one handoff may bring: session transcripts plus the code bundle.
+const MAX_TOTAL: u64 = 1024 * 1024 * 1024
+
+/// The JSON body as its own struct.
+fn body<T: std.Json>(r: web.Request) -> T fails { kit.Error } {
+    if (r.header("content-type") ?? "").split(";")[0].trim() != "application/json" { fail kit.Error.Status { status: 415, message: "Send application/json" } }
+    js.input<T>(std.json.Value.parse_bytes(r.body) catch { _ => fail kit.Error.Status { status: 400, message: "Invalid JSON" } })?
+}
+fn uuid_of(s: str) -> str fails { kit.Error } {
+    protocol.need(s.len() == 36 && (try std.Uuid.parse(s)) is .Ok(_), "id", "is not a handoff id")?
+    s.clone()
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+struct Switch { on: bool }
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct PairAsk { @std.Json(omit_empty: true) pub tailscale: Option<bool> }
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+struct HandoffAsk { thread_id: str, to: str }
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Begun { handoff_id: str }
+@derive(std.Json)
+struct Size { size: u64 }
+
+const OK: str = "{\"ok\":true}"
+fn missing() -> kit.Error { kit.Error.Status { status: 404, message: "no such handoff" } }
+
+/// Answers a peer route (`/peer/handoff/...`). False for a path it does not have.
+pub fn route(mut x: web.Exchange) -> bool needs { All, logins.Machine, std.sys.Stdio } fails { kit.Error } {
+    match try answer(x.req) {
+        .Ok(.None) => return false
+        .Ok(.Some(text)) => x.json(200, text)
+        // Input that does not fit is not explained to a peer, and what we worded ourselves is a refusal: 409.
+        .Err(.Invalid { .. }) => x.error(400, "invalid handoff request")
+        .Err(.User(m)) => x.error(409, m)
+        .Err(.Call { reason, .. }) => x.error(409, reason)
+        .Err(.Status { status, message }) => x.error(status, message)
+        .Err(e) => fail e
+    }
+    true
+}
+
+/// The JSON a peer gets, or none for a path that is not here.
+fn answer(r: web.Request) -> Option<str> needs { All, logins.Machine, std.sys.Stdio } fails { kit.Error } {
+    let path = std.text.strip_prefix(r.path, "/peer") ?? r.path.clone()
+    .Some(match "${r.method} $path" {
+        "GET /threads" => std.json.encode(local_view()?)
+        "POST /handoff/request" => {
+            let ask = body<HandoffAsk>(r)?
+            for s in [ask.thread_id.clone(), ask.to.clone()] { protocol.need(!s.is_empty() && s.len() <= 512, "threadId", "must have 1 to 512 characters")? }
+            // Resolve again with this node's view: it drives the handoff, so it must reach the target itself.
+            std.json.encode(Begun { handoff_id: handoff.source.start(ask.thread_id, resolve_target(store.node_id()?, ask.to)?)? })
+        }
+        // Set up from another machine: it forwards the pairing link created in this machine's T3 Code, or asks for one.
+        "POST /t3/connect" => std.json.encode(t3.connect_with(body<t3.Connect>(r)?)?)
+        "POST /t3/pairing-link" => std.json.encode(t3.create_pairing_link(body<PairAsk>(r)?.tailscale ?? false)?)
+        "POST /t3/disconnect" => { t3.disconnect()?; OK }
+        // Not handoffs, but these are the routes every paired node reaches.
+        "POST /update" => std.json.encode(update.update_here()?)
+        "POST /setup/primary" => std.json.encode(update.route_node(store.node_id()?, body<Switch>(r)?.on)?)
+        _ => {
+            if web.matches("/handoff/:id", path) is .Some(p) { return about(r, p[0], "")? }
+            if web.matches("/handoff/:id/:what", path) is .Some(p) { return about(r, p[0], p[1])? }
+            return .None
+        }
+    })
+}
+
+/// The routes of one handoff. Unknown ids answer 404.
+fn about(r: web.Request, raw: str, what: str) -> Option<str> needs { store.Writes, t3.Reach, work.Queue, Memory } fails { kit.Error } {
+    let asked = "${r.method} $what"
+    match asked { "GET job" | "POST cancel" | "POST prepare" | "POST start" | "PUT files" | "GET " | "DELETE " => (), _ => return .None }
+    let id = uuid_of(raw)?
+    match asked {
+        "GET job" => return .Some(std.json.encode((handoff.source.Job.load(id)? ?? fail missing()).view()?))
+        "POST cancel" => return .Some(std.json.encode(handoff.source.cancel(id)?))
+        "POST prepare" => {
+            let p = body<Prepare>(r)?
+            p.check()?
+            handoff.destination.prepare(id, r.peer, p)?
+            return .Some(OK)
+        }
+        "POST start" => {
+            handoff.destination.start(id, r.peer, body<Manifest>(r)?.check()?)?
+            // Started, the job takes no more files.
+            Memory.set_received(id, .None)
+            return .Some(OK)
+        }
+        _ => ()
+    }
+    // A destination job answers only the node that started it.
+    let j = handoff.destination.Job.load(id)? ?? fail missing()
+    if j.asked.source != r.peer { fail missing() }
+    .Some(match asked {
+        "PUT files" => std.json.encode(Size { size: take_chunk(r, id, MAX_TOTAL)? })
+        "GET " => std.json.encode(j.report())
+        _ => {
+            Memory.set_received(id, .None)
+            handoff.destination.abort(id)?
+            OK
+        }
+    })
+}
+
+/// Writes one chunk of a file and returns the file's size with it. `max` is what the whole handoff may hold.
+fn take_chunk(r: web.Request, id: str, max: u64) -> u64 needs { store.Writes, home.Home, Memory, std.sys.Fs } fails { kit.Error } {
+    let path = r.param("path") ?? ""
+    if !handoff.session.is_safe_relative(path) || part_of(path) is .None { fail kit.Error.Status { status: 400, message: "invalid path" } }
+    let offset = std.num.parse_u64(r.param("offset") ?? "none") ?? fail kit.Error.Status { status: 400, message: "invalid offset" }
+    let chunk = std.compress.gzip.decompress(r.body, channel.CHUNK) catch { _ => fail protocol.bad("body", "is not a chunk") }
+    let folder = "${dir_of(id)}/files"
+    let file = "$folder/$path"
+    // Together with the look at the step, so concurrent chunks of one job keep its byte count right, and none is written
+    // once the job goes on.
+    db.tx({ =>
+        let j = handoff.destination.Job.load(id)? ?? fail missing()
+        if j.step > .Prepared { fail kit.Error.Status { status: 409, message: "the handoff no longer takes files" } }
+        files.make_dirs(std.path.parent(file) ?? folder)?
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(file), .ReadWriteCreate, 0x180) catch { e => fail kit.io(e) }
+        defer std.sys.Fs.close_quiet(move fd)
+        let size = std.sys.Fs.size(fd) catch { e => fail kit.io(e) }
+        if offset > size { fail kit.Error.Status { status: 409, message: "offset past the end of the file" } }
+        // A write that failed halfway, as on a full disk, leaves more on disk than was counted.
+        let total = std.u64.saturating_sub(Memory.received(id) ?? size_on_disk(folder), size) + offset
+        // A retry restarts a file: cut it back to this chunk's offset before writing.
+        std.sys.Fs.truncate(fd, offset) catch { e => fail kit.io(e) }
+        Memory.set_received(id, .Some(total))
+        if total + chunk.len() > max { fail kit.Error.Status { status: 413, message: "the handoff is larger than 1 GiB" } }
+        let _ = std.sys.Fs.write_at(fd, offset, chunk) catch { e => fail kit.io(e) }
+        Memory.set_received(id, .Some(total + chunk.len()))
+        touch(.Destination, id)?
+    })?
+    offset + chunk.len()
+}
+fn size_on_disk(folder: str) -> u64 needs { std.sys.Fs } {
+    let total: u64 = 0
+    for f in handoff.session.files_under(folder) { if (try std.sys.Fs.stat("$folder/$f")) is .Ok(s) { total += s.len } }
+    total
+}

@@ -1,0 +1,44 @@
+/// `/peer/*`: what paired machines ask of this one, on the tailnet listener.
+namespace sync
+
+/// The peer whose token a request carries.
+priv fn caller(r: web.Request) -> Option<Peer> needs { db.Db } fails { kit.Error } {
+    let given = r.header("authorization") ?? return .None
+    let token = std.text.strip_prefix(given, "Bearer ") ?? given
+    if token.is_empty() { .None } else { peers()?.find({ p => is_same(p.token, token) }) }
+}
+
+/// Answers `/peer/*` for a machine that shows its peer token: this module's own routes, then handoffs and health.
+/// False for a path none of them has.
+pub fn route(mut x: web.Exchange) -> bool
+    needs { handoff.All, store.Changes, health.Sampler, logins.Machine, std.sys.Stdio } fails { kit.Error }
+{
+    if !x.req.path.starts_with("/peer/") { return false }
+    let asked = "${x.req.method} ${x.req.path}"
+    if asked == "POST /peer/join" { x.json(200, std.json.encode(accept(x.req.body)?)); return true }
+    let from = (caller(x.req)? ?? fail refusal(401, "unauthorized")).node
+    x.req.peer = from.clone()
+    match asked {
+        "GET /peer/changes" => {
+            let since = x.req.param("since") ?? ""
+            let cursor = if since.is_empty() { 0 } else { std.text.parse_i64(since) ?? -1 }
+            if cursor < 0 { fail refusal(400, "invalid cursor") }
+            let page = store.change_page(cursor)?
+            x.json(200, std.json.encode(Feed { protocol: SYNC_PROTOCOL, records: page.records, seq: page.seq, more: page.more, seen: heartbeats()? }))
+        }
+        "GET /peer/topics" => {
+            let seconds = std.text.parse_u64(x.req.param("wait") ?? "0") ?? 0
+            store.Changes.wait(x.req.param("after") ?? "", std.num.min(seconds, TOPICS_WAIT / 1000) * 1000, true)
+            x.json(200, std.json.encode(store.Changes.snapshot(true)))
+        }
+        "POST /peer/poke" => { work.soon(.SyncPoked(from)); x.json(200, "{\"ok\":true}") }
+        _ => return handoff.route(mut x)? || health.route(mut x)?
+    }
+    true
+}
+/// Answers with what an error may say, or logs it and says only that the request failed.
+pub fn answer_error(mut x: web.Exchange, e: kit.Error) needs { web.Sockets, std.sys.Stdio } {
+    if e.shown() is .Some(m) { x.error(e.status(), m); return }
+    kit.log("request failed: ${x.req.method} ${x.req.path}: ${e.logged()}")
+    x.error(500, "request failed")
+}

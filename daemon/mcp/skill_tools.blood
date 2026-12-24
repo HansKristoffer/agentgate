@@ -1,0 +1,88 @@
+/// Skills for clients that can't install them (Grok), as two tools on a virtual project's endpoint: list them, then read
+/// SKILL.md and the files it references.
+namespace skill_tools
+
+pub const ALIAS: str = "skills"
+pub const INSTRUCTIONS: str = "This server has skills: instructions for specific tasks. Call skills__list, then skills__read a relevant skill's SKILL.md and follow it. Read the files it references with skills__read."
+/// Skills per page, and characters of each description.
+const PAGE: u64 = 100
+const DESCRIPTION: u64 = 1024
+/// Characters per read.
+const CHUNK: u64 = 131_072
+const LISTED_FILES: u64 = 500
+
+fn schema(properties: str, required: str = "") -> std.json.Value {
+    std.json.Value.parse("{\"type\":\"object\",$required\"properties\":{$properties}}") ?? .Null
+}
+pub fn tools() -> Vec<mcp.Tool> {
+    [
+        mcp.Tool {
+            name: "list", description: .Some("List the skills available to you, with what each one is for."), annotations: .None,
+            input_schema: schema("\"cursor\":{\"type\":\"string\",\"description\":\"nextCursor from the previous page\"}"),
+        },
+        mcp.Tool {
+            name: "read", description: .Some("Read a file of a skill. Start with SKILL.md; it lists the skill's other files."), annotations: .None,
+            input_schema: schema("\"id\":{\"type\":\"string\",\"description\":\"Skill id from list\"},\"path\":{\"type\":\"string\",\"description\":\"File inside the skill, default SKILL.md\"},\"offset\":{\"type\":\"number\",\"description\":\"nextOffset from a previous read of a long file\"}", "\"required\":[\"id\"],"),
+        },
+    ]
+}
+
+@derive(std.Json)
+priv struct Line { id: str, description: str }
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Page { skills: Vec<Line>, @std.Json(omit_empty: true) next_cursor: Option<str> }
+
+/// Skill ids a project may read right now; read on every call, so an unassigned skill stops working mid-session.
+fn assigned(project: str) -> Vec<str> needs { db.Db } fails { kit.Error } {
+    let p = store.get<protocol.Project>(project)?
+    let ids = store.skills_of(p, store.groups_of(project)?)
+    // A virtual project's endpoint is public: only what it names itself, never the global defaults.
+    let inherits = p is .Some(v) && v.inherit_defaults && !protocol.is_virtual(project)
+    if inherits && store.get<protocol.Project>("*")? is .Some(d) { ids.append_cloned(d.skills) }
+    let out = [id.clone() for id in protocol.unique(ids) if store.has(.Skill, id)?]
+    out.sort()
+    out
+}
+
+/// A count an agent passed, as text or a number: whole and not negative. Cut to where JavaScript's whole numbers end, as
+/// anyone on a public endpoint may pass it and it is added to.
+fn count(args: std.json.Value, key: str) -> Option<u64> {
+    let .Some(v) = args.get_view(key) else { return .Some(0) }
+    if v.is_null() { return .Some(0) }
+    let n: Option<u64> = if v is .Str(s) { try std.num.parse_u64(s) } else { v.as_u64() }
+    .Some(std.num.min(n?, 0x1f_ffff_ffff_ffff))
+}
+pub fn call(project: str, tool: str, args: std.json.Value) -> std.json.Value needs { db.Db, skills.Memory } fails { kit.Error } {
+    let ids = assigned(project)?
+    if tool == "list" {
+        let .Some(start) = count(args, "cursor") else { return mcp.tool_fail("invalid cursor") }
+        let about: Map<str, str> = Map.new()
+        for s in skills.summaries()? { about.insert(s.id.clone(), s.description.clone()) }
+        let page = ids.slice(std.num.min(start, ids.len()), std.num.min(start + PAGE, ids.len()))
+        return mcp.tool_text(std.json.encode(Page {
+            skills: [Line { id: id.clone(), description: protocol.first_units(about.lookup(id) ?? "", DESCRIPTION) } for id in page],
+            next_cursor: if start + PAGE < ids.len() { .Some("${start + PAGE}") } else { .None },
+        }))
+    }
+    if tool != "read" { return mcp.tool_fail("unknown tool $tool") }
+    let id = store.str_in(args, "id") ?? ""
+    let path = store.str_in(args, "path") ?? "SKILL.md"
+    if !ids.contains(id) { return mcp.tool_fail("no skill $id") }
+    if !protocol.is_safe_path(path) { return mcp.tool_fail("invalid path") }
+    let .Some(offset) = count(args, "offset") else { return mcp.tool_fail("invalid offset") }
+    let .Some(skill) = store.get<protocol.Skill>(id)? else { return mcp.tool_fail("no skill $id") }
+    let .Some(at) = skill.files.find_index({ f => f.path == path }) else { return mcp.tool_fail("$id has no file $path") }
+    let bytes: Vec<u8> = std.enc.base64_decode_vec(skill.files[at].data, .Standard) ?? []
+    let whole = std.text.from_utf8_slice(bytes) catch { _ => return mcp.tool_fail("$path is a binary file and can't be read as text") }
+    let rest = whole[protocol.first_units(whole, offset).len()..].clone()
+    let out = protocol.first_units(rest, CHUNK)
+    if out.len() < rest.len() { out.push("\n\n[truncated: call skills__read again with offset ${offset + CHUNK}]") }
+    // The first read of SKILL.md lists the skill's other files, so an agent can ask for them by name.
+    if path == "SKILL.md" && offset == 0 && skill.files.len() > 1 {
+        let files: Vec<str> = [f.path.clone() for f in skill.files if f.path != "SKILL.md"]
+        let more = if files.len() > LISTED_FILES { "\n… and ${files.len() - LISTED_FILES} more" } else { "" }
+        out.push("\n\n---\nFiles in this skill (read with skills__read):\n${std.text.join(files.slice(0, std.num.min(files.len(), LISTED_FILES)), "\n")}$more")
+    }
+    mcp.tool_text(out)
+}

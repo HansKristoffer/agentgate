@@ -1,0 +1,56 @@
+/// Every server's instructions as one text, for the agent that loads it with each session.
+namespace instructions
+
+/// Claude Code keeps the first 4,096 characters of a server's instructions and drops the rest. The budget stays under
+/// that, so the merged text, with its headings and cut notes, still fits.
+pub const BUDGET: u64 = 4000
+/// How many characters Claude Code keeps instead, when `setup` or the user said so.
+pub const LIMIT_VAR: str = "CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH"
+/// The budget for a client that keeps `limit` characters: as much under it as the default is under Claude Code's own.
+pub fn budget(limit: Option<str>) -> u64 {
+    let n: u64 = std.num.parse_u64((limit ?? "").trim()) ?? 0
+    if n >= 1000 { std.num.min(n, 65_536) - 96 } else { BUDGET }
+}
+
+const CUT: str = "\n[… agentgate cut the rest to fit the instructions limit]"
+
+pub struct Part { pub alias: str, pub text: str }
+pub struct Merged { pub text: str, pub trimmed: Vec<str> }
+
+/// Each part under its prefix, within `budget`. Each gets an equal share, and a short one leaves the rest of its share to
+/// the others, so a long one loses its tail rather than every later server losing all.
+pub fn merge(given: Vec<Part>, budget: u64) -> Merged {
+    let parts: Vec<Part> = []
+    let heads: u64 = 0
+    for p in given {
+        let t = p.text.trim()
+        if t.is_empty() { continue }
+        // The 2 are the blank line between parts.
+        heads += protocol.units(head(p.alias)) + 2
+        parts.push(Part { alias: p.alias.clone(), text: t.clone() })
+    }
+    let left = std.u64.saturating_sub(budget, heads)
+    let order: Vec<u64> = [i for i in 0..parts.len()]
+    order.sort_by { a, b => protocol.units(parts[a].text).cmp(protocol.units(parts[b].text)) }
+    let trimmed: Vec<str> = []
+    for k in 0..order.len() {
+        let i = order[k]
+        let share = left / (order.len() - k)
+        if protocol.units(parts[i].text) > share {
+            parts[i].text = cut(parts[i].text, share)
+            trimmed.push(parts[i].alias.clone())
+        }
+        left = std.u64.saturating_sub(left, protocol.units(parts[i].text))
+    }
+    Merged { text: std.text.join([head(p.alias).concat(p.text) for p in parts], "\n\n"), trimmed }
+}
+fn head(alias: str) -> str { if alias.is_empty() { "" } else { "## $alias\n" } }
+fn cut(whole: str, share: u64) -> str {
+    let room = std.u64.saturating_sub(share, protocol.units(CUT))
+    if room == 0 { return "" }
+    let kept = protocol.first_units(whole, room)
+    // At the last line break in the second half of the room, so the text does not end mid-line.
+    let line = kept.rfind("\n") ?? 0
+    if protocol.units(kept[0..line].clone()) > room / 2 { kept = kept[0..line].clone() }
+    "${std.text.trim_end(kept)}$CUT"
+}

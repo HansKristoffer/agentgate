@@ -1,0 +1,240 @@
+/// What the app does away from the window: calls to the daemon and to this machine's own CLI. Each `Job` is plain data
+/// that a worker thread runs to a reply or to a reason the user can read.
+namespace work
+
+/// One control operation, by the CLI words that name it, with its input as JSON text.
+@derive(Eq)
+pub struct Op { pub name: str, pub input: str }
+
+@derive(Eq)
+pub enum Job {
+    Get(str)
+    Send { method: str, path: str, body: str }
+    Op(Op)
+    /// One operation after another. Each after the first gets the field `carry` from the reply before it, such as the
+    /// `revision` that lets the daemon refuse a change made meanwhile. The reply is the last one's.
+    Chain { ops: Vec<Op>, carry: str }
+    /// Asks again until the reply has the field `has`.
+    Until { op: Op, has: str }
+    /// Several reads at once, as one line of JSON each.
+    Lines(Vec<str>)
+    /// Checks another daemon answers, and keeps it as the one to connect to.
+    Connect(data.Connection)
+    Browse(str)
+    /// Reads JSON from another service beside a daemon, such as the Factory's, without the daemon's token.
+    Peek(str)
+    /// Nothing for this many milliseconds, such as until the user stops typing.
+    Pause(i64)
+    /// A command of this machine's own CLI (`local.action`).
+    Local(str)
+    Export { path: str, secrets: bool }
+    Restore(str)
+    /// A file dialog of the Linux desktop. macOS shows its own on the main thread.
+    Dialog { kind: native.Pick, name: str }
+    /// Downloads, checks and installs the update, then starts it.
+    Update(updater.Offer)
+}
+
+/// One field of an operation's input.
+pub fn s(key: str, value: str) -> (str, std.json.Value) { (key.clone(), .Str(value.clone())) }
+pub fn b(key: str, value: bool) -> (str, std.json.Value) { (key.clone(), .Bool(value)) }
+pub fn v(key: str, move value: std.json.Value) -> (str, std.json.Value) { (key.clone(), move value) }
+/// A field only when it has text.
+pub fn maybe(mut fields: Vec<(str, std.json.Value)>, key: str, value: str) { if !value.is_empty() { fields.push(s(key, value)) } }
+pub fn object(move fields: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let o = std.json.object()
+    for (k, x) in fields { o.push(k, x.clone()) }
+    o.finish()
+}
+pub fn input(name: str, move fields: Vec<(str, std.json.Value)>) -> Op { Op { name: name.clone(), input: object(move fields).encode() } }
+/// `work.op("nodes update", [work.s("node", id)])`
+pub fn op(name: str, move fields: Vec<(str, std.json.Value)>) -> Job { .Op(input(name, move fields)) }
+
+/// A reply's field, for a view that needs one or two of them.
+pub fn text_of(reply: str, key: str) -> str {
+    let v = std.json.Value.parse(reply) ?? return ""
+    if v.get_view(key) is .Some(x) { x.as_str() ?? "" } else { "" }
+}
+
+/// Everything a job may use. `local.Machine` is what the app read about this machine when it started.
+pub bundle Sys = {
+    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Random, http.Client, std.tasks.Tasks, local.Machine,
+    std.os.Libc, std.sys.ProcSys,
+}
+
+/// A failure, in words for the user.
+@derive(Eq, Show)
+pub struct Failed { pub why: str }
+pub fn failed(why: str) -> Failed { Failed { why: why.clone() } }
+
+/// How long a request may take: `/changes` holds it open for up to `wait` seconds, so it gets that plus 10.
+fn deadline(path: str) -> http.ClientTimeout {
+    let ms: u64 = if path.starts_with("/changes") { 35_000 } else { 120_000 }
+    http.ClientTimeout { connect_ms: 10_000, headers_ms: ms, total_ms: ms, idle_ms: ms }
+}
+
+/// One request to the daemon's control API, and its JSON answer. Follows no redirect, so the token goes nowhere else.
+pub fn call(c: data.Connection, method: str, path: str, body: str) -> str needs { http.Client } fails { Failed } {
+    let url = local.endpoint(c.url, path)?
+    let way = match method { "GET" => http.Method.Get, "POST" => http.Method.Post, "PUT" => http.Method.Put, "PATCH" => http.Method.Patch, "DELETE" => http.Method.Delete, _ => fail failed("Unsupported method") }
+    let req = http.ClientRequest.new(way, url).with_timeout(deadline(path)).with_max_response_bytes(64 * 1024 * 1024)
+    if c.token is .Some(t) && !t.is_empty() { req = req.with_bearer(t) catch { _ => fail failed("The admin token has characters a header can't hold.") } }
+    if !body.is_empty() { req = req.with_json_body(body) }
+    let r = http.Client.execute(req) catch { _ => fail failed("Cannot reach the daemon. Start its service and check the connection address.") }
+    let answer = std.json.Value.parse_bytes(r.body) catch { _ => fail failed("The daemon did not return JSON. Check the address and Agentgate version.") }
+    if !r.is_ok() {
+        fail failed(if answer.get_view("error") is .Some(e) { e.as_str() ?? "The daemon rejected the request" } else { "The daemon rejected the request" })
+    }
+    std.text.from_utf8_lossy(r.body)
+}
+/// One read from the Factory's service, at an address `view.factory.origin` made.
+fn peek(url: str) -> str needs { http.Client } fails { Failed } {
+    let at = std.url.parse(url) catch { _ => fail failed("Invalid Factory address") }
+    let from = at.origin()
+    let req = http.ClientRequest.new(.Get, url).with_timeout(http.ClientTimeout { connect_ms: 5_000, headers_ms: 5_000, total_ms: 5_000, idle_ms: 5_000 }).with_max_response_bytes(16 * 1024 * 1024)
+    let r = http.Client.execute(req) catch { _ => fail failed("Factory is not reachable at $from") }
+    if !r.is_ok() { fail failed("Factory answered ${r.status} at $from") }
+    let _ = std.json.Value.parse_bytes(r.body) catch { _ => fail failed("Factory at $from did not return JSON") }
+    std.text.from_utf8_lossy(r.body)
+}
+/// Reads the status to see that the daemon is one this app can talk to.
+pub fn check_status(text: str) -> data.Status fails { Failed } {
+    let version = if (try std.json.Value.parse(text)) is .Ok(v) && v.get_view("apiVersion") is .Some(n) { n.as_i64() ?? 0 } else { 0i64 }
+    if version != data.API_VERSION { fail failed("This daemon uses a different API version. Update Agentgate on both machines.") }
+    std.json.decode<data.Status>(text) catch { _ => fail failed("The daemon returned incompatible status data. Update Agentgate on both machines.") }
+}
+
+fn run_op(c: data.Connection, o: Op) -> str needs { http.Client } fails { Failed } { call(c, "POST", "/ops/${words.encoded(o.name)}", o.input)? }
+
+/// The op's input with `carry` set to what the reply before it had.
+fn carried(o: Op, carry: str, reply: str) -> Op {
+    let before = std.json.Value.parse(reply) ?? return o.clone()
+    let .Some(value) = before.get_view(carry) else { return o.clone() }
+    let out = std.json.object()
+    if (try std.json.Value.parse(o.input)) is .Ok(.Object { keys, values }) { for i in 0..keys.len() { if keys.get(i) != carry { out.push(keys.get(i), values.get(i).clone()) } } }
+    out.push(carry, value.to_owned())
+    Op { name: o.name.clone(), input: out.finish().encode() }
+}
+
+pub fn run(c: data.Connection, job: Job) -> str needs { Sys } fails { Failed } {
+    match job {
+        .Get(path) => call(c, "GET", path, "")?
+        .Send { method, path, body } => call(c, method, path, body)?
+        .Op(o) => run_op(c, o)?
+        .Chain { ops, carry } => {
+            let reply = ""
+            for o in ops { reply = run_op(c, if reply.is_empty() { o.clone() } else { carried(o, carry, reply) })? }
+            reply
+        }
+        .Until { op: o, has } => {
+            loop {
+                let reply = run_op(c, o)?
+                if (try std.json.Value.parse(reply)) is .Ok(v) && v.get_view(has) is .Some(_) { return reply }
+                if std.tasks.scope_cancelled() { fail failed("Stopped") }
+            }
+        }
+        .Lines(paths) => {
+            let got = std.tasks.par_map(paths, { p => try call(c, "GET", p, "") })
+            let out: Vec<str> = []
+            for r in got { match r { .Ok(text) => out.push(text.clone()), .Err(e) => fail e.clone() } }
+            std.text.join(out, "\n")
+        }
+        .Connect(to) => {
+            let _ = check_status(call(to, "GET", "/status", "")?)?
+            local.save_connection(to)?
+            ""
+        }
+        .Pause(ms) => { std.tasks.sleep(std.time.millis(ms)) ?? (); "" }
+        .Peek(url) => peek(url)?
+        .Browse(url) => { local.browse(url)?; "" }
+        .Local(name) => local.action(c, name)?
+        .Export { path, secrets } => {
+            let text = call(c, "GET", "/backup?secrets=$secrets", "")?
+            local.private_write(path, local.pretty(text))?
+            ""
+        }
+        .Restore(path) => {
+            let text = local.read(path)?
+            let whole = std.json.Value.parse(text) catch { _ => fail failed("Choose a valid Agentgate JSON backup") }
+            let body = whole.encode()
+            if body.len() > 16 * 1024 * 1024 { fail failed("This backup exceeds the app's 16 MiB restore limit. Use agentgate import-backup <backup-file> on the daemon's machine.") }
+            call(c, "POST", "/backup", body)?
+        }
+        .Dialog { kind, name } => local.dialog(kind, name)?
+        .Update(offer) => { updater.install(offer)?; "" }
+    }
+}
+
+fn changes(c: data.Connection, after: str) -> data.Changes needs { http.Client } fails { Failed } {
+    std.json.decode<data.Changes>(call(c, "GET", "/changes?wait=25$after", "")?) catch { _ => fail failed("unreadable") }
+}
+/// Follows the daemon's changes until the app connects to another one (`latest` moves on), so that reads hear of them at once. `heard` gets the
+/// topics that moved. A daemon without the route answers 404, and the reads' own intervals are all there is.
+pub fn follow(target: std.sync.Channel<(data.Connection, u64)>, latest: std.sync.Atomic<u64>, out: std.sync.Channel<Event>) needs { Sys, Wake } {
+    let (c, generation) = target.recv() catch { _ => return }
+    let last: Option<data.Changes> = .None
+    let wait: u64 = 0
+    while !std.tasks.scope_cancelled() && latest.load(.Acquire) == generation {
+        let after = if last is .Some(l) { "&after=${words.encoded(l.token)}" } else { "" }
+        let got = try changes(c, after)
+        if got is .Ok(next) {
+            let topics = if last is .Some(l) { feed.moved(l, next) } else if wait > 0 { [t for t in data.TOPICS] } else { [] }
+            if !topics.is_empty() { post(out, .Changed { generation, topics }) }
+            last = .Some(next.clone())
+            wait = 0
+            // A burst of changes, such as a sync, refreshes at most twice a second.
+            std.tasks.sleep(std.time.millis(500)) ?? ()
+        } else {
+            // Then starts over with a first answer, so a read that failed recovers even on a quiet daemon.
+            last = .None
+            wait = if wait == 0 { 1000 } else { std.num.min(30_000u64, wait * 2) }
+            std.tasks.sleep(std.time.millis(wait.to_i64())) ?? ()
+        }
+    }
+}
+
+// Between the window and the workers
+
+/// What a worker is asked to do. `id` comes back with the answer.
+pub struct Task { pub kind: Kind, pub generation: u64, pub connection: data.Connection, pub job: Job }
+@derive(Eq)
+pub enum Kind { Read(str), Act(u64) }
+/// What the workers tell the window.
+pub enum Event {
+    Done { kind: Kind, generation: u64, result: Result<str, str> }
+    Changed { generation: u64, topics: Vec<data.Topic> }
+    Offer(updater.Offer)
+}
+
+/// Ends the window's wait for input, from any thread, once `aim` said which window.
+pub shareable service Wake {
+    fn wake()
+    fn aim(host: u64)
+}
+/// The one call of the window's host that any thread may make.
+shareable extern service Post { fn post_event(host: u64, kind: u64, mods: u64, a: i64, b: i64) -> u64 = "blood_ui_post_event" }
+/// An event the window does nothing with; it only wakes up for it.
+const NUDGE: u64 = 0x4003
+pub layer Wake.Window: Wake needs { Post } {
+    let host: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0)
+    fn wake() { let to = host.with { h => h.load(.Acquire) }; if to != 0 { let _ = Post.post_event(to, NUDGE, 0, 0, 0) } }
+    fn aim(to: u64) { host.with { h => h.store(to, .Release) } }
+}
+/// Nobody waits.
+pub layer Wake.None: Wake {
+    fn wake() {}
+    fn aim(_host: u64) {}
+}
+
+pub fn post(out: std.sync.Channel<Event>, move e: Event) needs { Wake } {
+    let _ = out.send(move e)
+    Wake.wake()
+}
+
+/// One worker: runs tasks until the app quits.
+pub fn serve(tasks: std.sync.Channel<Task>, out: std.sync.Channel<Event>) needs { Sys, Wake } {
+    while (try tasks.recv()) is .Ok(t) {
+        let result: Result<str, str> = match try run(t.connection, t.job) { .Ok(reply) => .Ok(reply.clone()), .Err(e) => .Err(e.why.clone()) }
+        post(out, .Done { kind: t.kind.clone(), generation: t.generation, result })
+    }
+}

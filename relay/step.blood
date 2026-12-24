@@ -1,0 +1,232 @@
+/// The relay on Cloudflare: a Worker in front of four kinds of Durable Object. Each thing that happens to one of them (a
+/// request, a frame, an alarm, a timer) is one step: the shell (worker/shell.js) hands over the event with the object's
+/// state, the step reads and writes the object's database, and answers with the new state, what to do outside, and how
+/// to go on.
+///
+/// Nothing is kept here between steps. The shell stores a step's state and carries out its effects only when it
+/// finished, and runs it in one transaction, so a step that traps never happened. Whatever has to wait (another object,
+/// a body, a node's answer) ends the step, and the shell runs the same event again with `then` set.
+namespace core
+
+@derive(std.Json, Default)
+pub struct Headers {
+    pub authorization: Option<str> = .None
+    pub upgrade: Option<str> = .None
+    @std.Json(rename: "content-type") pub content_type: Option<str> = .None
+    @std.Json(rename: "content-length") pub content_length: Option<str> = .None
+    @std.Json(rename: "mcp-protocol-version") pub mcp_version: Option<str> = .None
+    @std.Json(rename: "x-relay-key") pub relay_key: Option<str> = .None
+    @std.Json(rename: "cf-connecting-ip") pub ip: Option<str> = .None
+    // What the Worker tells an object about a request it passed on. Never taken from the caller, except the node's name
+    // on /e/:key/connect.
+    @std.Json(rename: "x-agentgate-op") pub op: Option<str> = .None
+    @std.Json(rename: "x-agentgate-key") pub key: Option<str> = .None
+    @std.Json(rename: "x-agentgate-group") pub group: Option<str> = .None
+    @std.Json(rename: "x-agentgate-auth") pub auth: Option<str> = .None
+    @std.Json(rename: "x-agentgate-ip") pub ip_hash: Option<str> = .None
+    @std.Json(rename: "x-agentgate-node") pub node: Option<str> = .None
+}
+
+/// A request to a group, as the Worker passes it on. The names are those of the relay before this one: during a deploy
+/// the Worker and an object can be of different versions.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct GroupRequest { pub op: str, pub group_id: str, pub auth_hash: str, pub ip_hash: str, pub query: str = "" }
+
+@derive(std.Json, Copy)
+@std.Json(rename_all: "camelCase")
+pub struct Caps { pub max: f64, pub per_ip_per_day: f64 }
+
+/// An open socket. `id` is the shell's number for it while the object is in memory.
+@derive(std.Json)
+pub struct Socket { pub id: u64, pub node: str = "", pub since: i64 = -1 }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Event {
+    /// "app" for the Worker itself, otherwise "group", "admission", "endpoint" or "channel".
+    pub object: str
+    pub kind: str
+    pub now: i64
+    /// 48 bytes, new for each step.
+    pub random: Vec<u8>
+    @std.Json(default: true) pub settings: Settings
+    @std.Json(default: true) pub state: State
+    /// Where the event goes on, and what the thing it waited for answered. Empty at first.
+    pub then: str = ""
+    pub answer: Option<std.json.Value> = .None
+    /// The body was larger than the step asked for.
+    pub over: bool = false
+
+    pub method: str = ""
+    pub url: str = ""
+    @std.Json(default: true) pub headers: Headers
+    pub request: Option<GroupRequest> = .None
+    pub sockets: Vec<Socket> = []
+    /// Admission.
+    pub id: str = ""
+    pub ip: str = ""
+    pub limits: Option<Caps> = .None
+    /// A frame: its socket, its length in UTF-16 units, and whether it is text. Its text is the body.
+    pub socket: u64 = 0
+    pub units: u64 = 0
+    pub text: bool = false
+    /// A forwarded call.
+    pub call: str = ""
+}
+
+/// What an object remembers while it is in memory. All of it may be gone at the next event.
+@derive(std.Json, Default)
+pub struct State {
+    @std.Json(default: true) pub requests: Window
+    @std.Json(default: true) pub failures: Window
+    @std.Json(default: true) pub bytes: Window
+    /// Group: every table exists.
+    pub ready: bool = false
+    /// Channel: the group's token hash, once the group confirmed it.
+    pub auth: Option<str> = .None
+    /// Endpoint: frames per socket.
+    pub frames: Vec<Frames> = []
+    pub pending: Vec<Pending> = []
+}
+@derive(std.Json, Copy)
+pub struct Frames { pub socket: u64, pub window: Window }
+/// A forwarded call waiting for its answer.
+@derive(std.Json)
+pub struct Pending { pub id: str, pub socket: u64 }
+
+/// A one-minute budget of requests, or of bytes with `amount`. A refused amount is not counted.
+@derive(std.Json, Default, Copy)
+pub struct Window { start: i64 = 0, used: f64 = 0.0 }
+/// Seconds until the window resets when `amount` would go over `limit`; otherwise none.
+pub fn Window.hit(mut w: Window, limit: f64, now: i64, amount: u64) -> Option<i64> {
+    if now - w.start >= 60_000 {
+        w.start = now
+        w.used = 0.0
+    }
+    if w.used + amount.to_f64() > limit { return .Some(std.num.max((w.start + 60_000 - now + 999) / 1000, 1)) }
+    w.used += amount.to_f64()
+    .None
+}
+
+@derive(std.Json)
+pub struct Reply {
+    pub status: u16
+    pub headers: Vec<Vec<str>>
+    pub body: str = ""
+    /// The body is the step's bytes instead.
+    pub raw: bool = false
+}
+pub fn Reply.with(move r: Reply, name: str, value: str) -> Reply {
+    r.headers.push([name.clone(), value.clone()])
+    move r
+}
+/// Without `cache-control`, which some answers never had.
+pub fn Reply.plain(move r: Reply) -> Reply {
+    r.headers.truncate(1)
+    move r
+}
+pub fn Reply.retry(move r: Reply, seconds: i64) -> Reply { r.with("retry-after", "$seconds") }
+
+/// A JSON answer the relay itself gives; never cached.
+pub fn json(status: u16, move body: str) -> Reply {
+    Reply { status, headers: [["content-type", "application/json"], ["cache-control", "no-store"]], body }
+}
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Fault {
+    pub error: str
+    @std.Json(omit_empty: true) pub code: Option<str> = .None
+    @std.Json(omit_empty: true) pub reset_required: Option<bool> = .None
+    @std.Json(omit_empty: true) pub generation: Option<str> = .None
+}
+pub fn fault(status: u16, error: str, code: str) -> Reply {
+    json(status, std.json.encode(Fault { error: error.clone(), code: if code.is_empty() { .None } else { .Some(code.clone()) } }))
+}
+@derive(std.Json)
+priv struct RpcFault { code: i64, message: str }
+@derive(std.Json)
+priv struct Rpc { jsonrpc: str = "2.0", error: RpcFault, id: Option<str> = .None }
+/// The JSON-RPC error body the relay answers an MCP request with when no MCP server handled it.
+pub fn rpc_fault(status: u16, message: str) -> Reply {
+    json(status, std.json.encode(Rpc { error: RpcFault { code: -32000, message: message.clone() } }))
+}
+
+/// What the shell does once the step is over, in order.
+@derive(std.Json)
+@std.Json(tag: "kind", rename_all: "snake_case")
+pub enum Effect {
+    Alarm { at: i64 }
+    /// Deletes the object's whole storage and its alarm.
+    Wipe
+    /// Sends `text`, or the step's bytes. When that fails, `call` fails.
+    Send { socket: u64, text: str, raw: bool, call: str }
+    Close { socket: u64, code: u16, reason: str }
+    /// Answers a call that waits.
+    Settle { call: str, reply: Reply }
+}
+/// How an event goes on.
+@derive(std.Json)
+@std.Json(tag: "kind", rename_all: "snake_case")
+pub enum Next {
+    Done
+    Reply { reply: Reply }
+    /// The Worker: ask the address limiter, then pass the request to an object, as a request of its own when it has
+    /// `headers`, otherwise as a call to the group with a body of at most `max` bytes.
+    Pass {
+        object: str
+        name: str
+        limit: str
+        limited: Reply
+        @std.Json(omit_empty: true) headers: Option<Vec<Vec<str>>>
+        @std.Json(omit_empty: true) request: Option<GroupRequest>
+        @std.Json(omit_empty: true) max: Option<u64>
+        @std.Json(omit_empty: true) over: Option<Reply>
+    }
+    /// Run the event again with its body.
+    Read { max: u64, then: str }
+    /// Call `op` of another object with `args`, and run the event again with the answer. With `hold`, no other request
+    /// or alarm of this object runs until this one is over.
+    Ask { object: str, name: str, op: str, args: Vec<std.json.Value>, then: str, hold: bool }
+    /// Run the event again after the effects.
+    Again { then: str }
+    /// The answer comes with a `Settle` for `call`, or with a "timeout" event for it.
+    Wait { call: str, ms: u64 }
+    /// Accept the WebSocket.
+    Accept { node: str, since: i64 }
+    /// A value for the object that asked.
+    Value { value: std.json.Value }
+}
+
+/// One step under way.
+pub struct Step { pub e: Event, pub state: State, pub effects: Vec<Effect>, pub raw: std.bytes.Bytes }
+pub fn Step.then(x: Step, name: str) -> bool { x.e.then == name }
+pub fn Step.alarm(mut x: Step, at: i64) { x.effects.push(.Alarm(at)) }
+pub fn Step.close(mut x: Step, socket: u64, code: u16, reason: str) { x.effects.push(.Close { socket, code, reason: reason.clone() }) }
+/// The step's random bytes `[from, from + 16)`: 0 for a map's key, 16 for an id.
+pub fn Step.random(x: Step, from: u64) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0..16 { out[i] = x.e.random.get(from + i) ?? 0 }
+    out
+}
+
+@derive(std.Json)
+priv struct Outcome { state: State, effects: Vec<Effect>, next: Next }
+
+/// Runs one step. The first part of the answer is JSON for the shell, the second the bytes it may refer to. An event the
+/// shell never sends has no answer, which fails in the shell as a trap does: the step is undone, its caller gets a 500.
+pub fn step(event: [u8], body: [u8]) -> (str, std.bytes.Bytes) needs { Sql } {
+    let e = std.json.decode_bytes<Event>(event) catch { std.json.Bad { .. } => return ("", std.bytes.Bytes.new()) }
+    let state = std.mem.replace(mut e.state, State.default())
+    let x = Step { e, state, effects: [], raw: std.bytes.Bytes.new() }
+    let next = match x.e.object {
+        "app" => worker.step(x)
+        "group" => group.step(mut x, body)
+        "admission" => admission.step(x)
+        "endpoint" => endpoint.step(mut x, body)
+        "channel" => node_channel.step(mut x, body)
+        _ => return ("", std.bytes.Bytes.new())
+    }
+    let Step { state, effects, raw, .. } = move x
+    (std.json.encode(Outcome { state, effects, next }), raw)
+}

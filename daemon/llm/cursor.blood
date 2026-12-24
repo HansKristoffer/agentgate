@@ -1,0 +1,137 @@
+/// Cursor: its CLI's and IDE's own service with a Cursor plan. Quota is a read of the billing cycle, not reply headers.
+namespace cursor
+
+// Undocumented upstream details from the Cursor CLI and IDE bundles, kept in one place.
+const API: str = "https://api2.cursor.sh"
+const WEBSITE: str = "https://cursor.com"
+const CLIENT_ID: str = "KbZUR41cY7W6zRSdpSUJ7I7mLYBKOCmB"
+const POLL_MS: i64 = 2000
+
+/// A Connect unary call in Cursor's JSON encoding. `method` is the service method, such as
+/// `agent.v1.AgentService/GetUsableModels`.
+fn connect(method: str, access: str, body: str = "{}", ms: u64 = 10_000, max_bytes: u64 = 262_144) -> std.json.Value
+    needs { http.Client } fails { kit.Error }
+{
+    let headers = web.headers([("Content-Type", "application/json"), ("connect-protocol-version", "1"), ("x-cursor-client-type", "cli")])
+    let req = http.ClientRequest { method: .Post, url: "$API/$method", headers, body: .Text(body.clone()) }
+    let (_, name) = kit.split_once(method, "/") ?? ("", method.clone())
+    llm.read_json(req, access, "Cursor $name failed (#)", ms, max_bytes)?
+}
+priv fn dashboard(method: str, access: str) -> std.json.Value needs { http.Client } fails { kit.Error } {
+    connect("aiserver.v1.DashboardService/$method", access)?
+}
+
+/// Agent runs and the model-status probe spend a subscription. Other paths keep a caller's own login.
+pub fn is_pooled(path: str) -> bool {
+    path.split("?")[0] is "/agent.v1.AgentService/Run" | "/agent.v1.AgentService/RunSSE" | "/agent.v1.AgentService/RunPoll"
+        | "/aiserver.v1.AiService/TestModelStatus"
+}
+pub fn prepare(mut out: provider.Prepared, path: str) fails { kit.Error } {
+    out.url = "$API$path"
+    if !out.headers.contains("connect-protocol-version") { provider.set(mut out.headers, "connect-protocol-version", "1")? }
+    if !out.headers.contains("x-cursor-client-type") { provider.set(mut out.headers, "x-cursor-client-type", "cli")? }
+}
+
+/// Plan usage for the billing cycle. Cursor splits it into auto and API pools; the total is what the account has left.
+pub fn parse_quota(answer: std.json.Value) -> Option<llm.Observation> {
+    let used = std.f64.clamp(llm.number_in(llm.object_in(answer, "planUsage")?, "totalPercentUsed")?, 0.0, 100.0)
+    let reset = llm.number_in(answer, "billingCycleEnd") ?? llm.number(store.str_in(answer, "billingCycleEnd")) ?? 0.0
+    let resets_at: Option<i64> = if reset > 0.0 { .Some(std.num.min(reset.to_i64(), llm.FAR)) } else { .None }
+    llm.Observation.of([protocol.QuotaWindow { name: "month", used_pct: used, resets_at, scope: .Some(.Account) }])
+}
+pub fn fetch_quota(c: protocol.Credential) -> Option<llm.Observation> needs { http.Client } fails { kit.Error } {
+    parse_quota(dashboard("GetCurrentPeriodUsage", c.access_token)?)
+}
+/// Model ids from `GetUsableModels`. Display-only rows are skipped.
+pub fn parse_models(answer: std.json.Value) -> Vec<str> fails { kit.Error } {
+    let .Some(list) = llm.list_in(answer, "models") else { fail kit.user("Unrecognized model response") }
+    [llm.text_in(m, "modelId") ?? continue for m in list]
+}
+pub fn discover_models(c: protocol.Credential) -> Vec<str> needs { http.Client } fails { kit.Error } {
+    parse_models(connect("agent.v1.AgentService/GetUsableModels", c.access_token)?)?
+}
+
+pub fn refresh(token: str) -> llm.Tokens needs { http.Client, std.sys.Clock } fails { kit.Error } {
+    let o = std.json.object()
+    o.push("grant_type", .Str("refresh_token"))
+    o.push("client_id", .Str(CLIENT_ID))
+    o.push("refresh_token", .Str(token.clone()))
+    let r = web.fetch(credentials.token_call("$API/oauth/token", o.finish().encode()))?
+    let said = std.json.Value.parse_bytes(r.body) ?? .Null
+    if said.get_view("shouldLogout") is .Some(.Bool(true)) { fail credentials.invalid_grant() }
+    let access = llm.text_in(said, "access_token") ?? ""
+    if !r.is_ok() || access.is_empty() { fail kit.Error.Call { reason: "Cursor token endpoint returned ${r.status}", status: r.status } }
+    // The IDE keeps the new access token as its refresh token too.
+    llm.tokens(access, access, .None)
+}
+
+// Signing in
+
+/// `uuid` names this attempt when polling. Cursor has no login hint.
+pub fn authorize_url(challenge: str, uuid: str) -> str {
+    let q = web.query([("challenge", challenge.clone()), ("uuid", uuid.clone()), ("mode", "login"), ("redirectTarget", "cli")])
+    "$WEBSITE/loginDeepControl?$q"
+}
+/// Waits up to `ms` for the browser sign-in started at `authorize_url`. None when it is not finished yet; poll again.
+pub fn finish(uuid: str, verifier: str, label: Option<str>, ms: i64 = 90_000) -> Option<str>
+    needs { store.Writes, http.Client, cooldown.Timers, routing.Sessions } fails { kit.Error }
+{
+    let until = kit.now() + ms
+    while kit.now() < until {
+        let ask = http.ClientRequest {
+            method: .Get, url: "$API/auth/poll?${web.query([("uuid", uuid.clone()), ("verifier", verifier.clone())])}",
+            headers: web.headers([("x-cursor-client-type", "cli")]), timeout: web.within(10_000), max_response_bytes: 65_536,
+        }
+        let r = web.fetch(ask)?
+        if r.is_ok() {
+            let said = std.json.Value.parse_bytes(r.body) ?? .Null
+            return .Some(save(llm.text_in(said, "accessToken") ?? fail unread(), llm.text_in(said, "refreshToken") ?? fail unread(), label)?)
+        }
+        // 404 means not signed in yet; Cursor's CLI retries server errors the same way.
+        if r.status != 404 && r.status < 500 { fail kit.user("Cursor sign-in failed (${r.status})") }
+        std.sys.Clock.sleep(std.time.millis(std.num.clamp(until - kit.now(), 0, POLL_MS)))
+        if std.tasks.scope_cancelled() { fail kit.Error.Cancelled }
+    }
+    .None
+}
+priv fn unread() -> kit.Error { kit.Error.Call { reason: "unreadable response", status: 0 } }
+
+priv fn save(access: str, refresh: str, label: Option<str>) -> str
+    needs { store.Writes, http.Client, cooldown.Timers, routing.Sessions } fails { kit.Error }
+{
+    // Identity and plan only label the account: without them the login still saves, and the subject comes from the token.
+    let me = dashboard("GetMe", access) ?? .Null
+    let plan = llm.object_in(dashboard("GetPlanInfo", access) ?? .Null, "planInfo") ?? .Null
+    let subject = llm.text_in(me, "authId") ?? llm.text_in(llm.claims(access), "sub") ?? fail kit.user("Cursor login did not identify the account")
+    // The same subject always gets the same id, so signing in again updates the account.
+    let id = "cursor-${kit.sha256_hex(subject)[..8]}"
+    let who = sign_in.Who { label: label.clone(), email: llm.text_in(me, "email"), plan: llm.text_in(plan, "planName") }
+    sign_in.save(.Cursor, id, who, llm.tokens(access, refresh, .None))?
+}
+
+/// Who the Cursor CLI is signed in as on this machine. Reads only its settings file, never the Keychain or tokens.
+pub fn detect(file: str) -> Option<provider.Detected> needs { std.sys.Fs } {
+    let settings = files.json<std.json.Value>(file)?
+    .Some(provider.Detected { email: llm.text_in(llm.object_in(settings, "authInfo")?, "email")?, plan: .None })
+}
+/// Takes over a Cursor CLI login kept in a file (`auth.json`: Linux, or `AGENT_CLI_CREDENTIAL_STORE=file`).
+pub fn import_from(dir: str, label: Option<str>) -> str
+    needs { store.Writes, http.Client, cooldown.Timers, routing.Sessions, std.sys.Fs } fails { kit.Error }
+{
+    let file = std.path.join(dir, "auth.json")
+    if !files.exists(file) {
+        fail kit.user("no auth.json in $dir (on macOS the Cursor CLI keeps its login in the Keychain; use agentgate login cursor)")
+    }
+    let said = files.json<std.json.Value>(file) ?? .Null
+    let none = kit.user("$file has no Cursor login")
+    save(llm.text_in(said, "accessToken") ?? fail none, llm.text_in(said, "refreshToken") ?? fail none, label)?
+}
+/// Prints the sign-in page and waits for it. Works on a headless server too.
+pub fn login(label: Option<str>) -> str
+    needs { store.Writes, http.Client, cooldown.Timers, routing.Sessions, std.sys.Random, std.sys.Stdio } fails { kit.Error }
+{
+    let p = sign_in.pkce()
+    let uuid = kit.uuid()
+    cli.say("Open this page to sign in to Cursor:\n\n  ${authorize_url(p.challenge, uuid)}\n")
+    finish(uuid, p.verifier, label, 300_000)? ?? fail kit.user("Cursor sign-in timed out; start again")
+}

@@ -1,0 +1,83 @@
+/// Daemon-to-daemon calls: over Tailscale with the peer token, or sealed through the relay.
+namespace handoff
+
+/// How this node reaches another: a direct Tailscale peer, else through the relay, when both are in its group.
+pub enum Way { Tailnet(sync.Peer), Relay }
+pub fn way_to(node: str) -> Option<Way> needs { db.Db } fails { kit.Error } {
+    let peers = sync.peers()?
+    if peers.find_index({ p => p.node == node }) is .Some(i) { return .Some(.Tailnet(peers[i].clone())) }
+    if relay.invite()?.is_some() && relay.via(node)?.contains(.Relay) { .Some(.Relay) } else { .None }
+}
+
+const MAX_ANSWER: u64 = 16 * 1024 * 1024
+struct Answer { status: u16, body: Vec<u8> }
+
+/// One deadline for the headers and the body.
+fn over_tailnet(p: sync.Peer, method: str, path: str, kind: str, body: Vec<u8>, timeout_ms: u64) -> Answer
+    needs { http.Client } fails { kit.Error }
+{
+    let req = http.ClientRequest.get("${p.url}/peer$path")
+    req.method = match method { "GET" => .Get, "PUT" => .Put, "DELETE" => .Delete, _ => .Post }
+    if !body.is_empty() || !kind.is_empty() { req.body = .Bytes { data: body.clone() } }
+    req.headers.set("Authorization", "Bearer ${p.token}") ?? ()
+    if !kind.is_empty() { req.headers.set("Content-Type", kind) ?? () }
+    let opened = http.Client.open(req.with_timeout(web.within(timeout_ms))) catch { _ => {
+        if std.tasks.scope_cancelled() { fail kit.Error.Cancelled }
+        fail kit.user("${p.node} is not reachable")
+    } }
+    let (status, _headers, from) = http.OpenedResponse.into_parts(move opened)
+    let got = try read_whole(mut from, p.node)
+    http.BodyHandle.close_quiet(move from)
+    match got { .Ok(b) => Answer { status, body: b }, .Err(e) => fail e }
+}
+/// An answer cut off by the deadline or too large is worded here, so the caller sees which machine failed.
+fn read_whole(mut from: http.BodyHandle, node: str) -> Vec<u8> needs { http.Client } fails { kit.Error } {
+    let out: Vec<u8> = []
+    loop {
+        let c = http.Client.read_body(mut from, 65_536) catch { _ => {
+            if std.tasks.scope_cancelled() { fail kit.Error.Cancelled }
+            fail kit.user("$node did not finish answering in time")
+        } }
+        out.append_copy(c.data)
+        if out.len() > MAX_ANSWER { fail kit.user("$node answered too much") }
+        if c.done { return out }
+    }
+}
+
+/// Calls `path`, a route under `/peer`, on another node. A refusal fails `Status` with the peer's status and message, and
+/// nothing else does: whatever else went wrong, the peer may have done what was asked.
+pub fn peer_send(node: str, method: str, path: str, kind: str, body: Vec<u8>, timeout_ms: u64) -> std.json.Value
+    needs { home.Home, db.Db, http.Client, std.sys.Clock, std.sys.Random } fails { kit.Error }
+{
+    let answer = match way_to(node)? {
+        .Some(.Tailnet(p)) => over_tailnet(p, method, path, kind, body, timeout_ms)?
+        .Some(.Relay) => {
+            let r = channel.call(node, method, path, body, timeout_ms) catch { e => if e is .Cancelled { fail e } else { fail kit.user(e.shown() ?? "$node is not reachable") } }
+            Answer { status: r.status, body: r.body }
+        }
+        .None => fail kit.user("$node is not paired with ${store.node_id()?} over Tailscale or a relay")
+    }
+    // A non-JSON answer (a proxy error page) is reported by its status.
+    let data = std.json.Value.parse_bytes(answer.body) ?? std.json.object().finish()
+    if answer.status < 200 || answer.status > 299 { fail kit.Error.Status { status: answer.status, message: store.str_in(data, "error") ?? "$node answered ${answer.status}" } }
+    data
+}
+/// Calls a peer route on another node, over Tailscale or the relay: `peer_call("b", "POST", "/update", .None, 30_000)`.
+/// Fails with the peer's status and message.
+pub fn peer_call(node: str, method: str, path: str, body: Option<str>, timeout_ms: u64) -> std.json.Value
+    needs { home.Home, db.Db, http.Client, std.sys.Clock, std.sys.Random } fails { kit.Error }
+{
+    peer_send(node, method, path, if body.is_some() { "application/json" } else { "" }, std.bytes.of_str(body ?? ""), timeout_ms)?
+}
+/// The same, with an answer of a known shape: a machine on another version that answers in another fails with a message
+/// naming it.
+pub fn peer_ask<T: std.Json>(node: str, method: str, path: str, body: Option<str>, timeout_ms: u64) -> T
+    needs { home.Home, db.Db, http.Client, std.sys.Clock, std.sys.Random } fails { kit.Error }
+{
+    let v = peer_call(node, method, path, body, timeout_ms)?
+    std.json.decode<T>(v.encode()) catch { b =>
+        fail kit.user("$node answered ${path.split("?")[0]} in a form ${store.node_id()?} cannot read (${b.path() ?? "the answer"}: expected ${b.expected}); update agentgate on both machines")
+    }
+}
+/// The refusal's status, or 0 when it is not certain that the peer refused.
+pub fn refusal(e: kit.Error) -> u16 { if e is .Status { status, .. } { status } else { 0 } }

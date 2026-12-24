@@ -1,0 +1,108 @@
+/// What this area's tests share: a temporary home with real git and a store in memory.
+namespace fixtures
+
+/// A home in `dir`, whose git takes no configuration of this machine's.
+pub fn home_in(dir: str) -> home.Config needs { std.sys.Env } {
+    let c = kit.test_home(dir)
+    c.dir = "$dir/home"
+    c.dev = false
+    c.env.insert("GIT_CONFIG_GLOBAL", "$dir/gitconfig")
+    c.env.insert("GIT_CONFIG_NOSYSTEM", "1")
+    c.env.insert("TMPDIR", dir.clone())
+    c.env.insert("PATH", "$dir/bin:${c.env.lookup("PATH") ?? ""}")
+    c
+}
+/// A new folder for one test, which `done` removes.
+pub fn temp() -> str needs { std.sys.Fs, std.sys.Random } fails { kit.Error } {
+    let at = "/tmp/agentgate-test-${kit.uuid()}"
+    disk.make(at)?
+    disk.real(at)?
+}
+/// Ends a test: removes its folder, then passes on what went wrong in it.
+pub fn done(dir: str, r: Result<(), kit.Error>) needs { std.sys.Fs } fails { kit.Error } {
+    disk.remove_all(dir)?
+    if r is .Err(e) { fail e.clone() }
+}
+pub fn prepare(dir: str) needs { ag.All } fails { kit.Error } {
+    store.prepare()?
+    store.set_local("node", "a")?
+    disk.put("$dir/gitconfig", "[user]\n\tname = a\n\temail = a@b\n[init]\n\tdefaultBranch = main\n[uploadpack]\n\tallowFilter = true\n")?
+}
+
+pub fn sh(cwd: str, args: Vec<str>) -> str needs { ag.All } fails { kit.Error } {
+    let argv: Vec<str> = ["git"]
+    argv.append_cloned(args)
+    let r = proc.run(argv, proc.Options { timeout_ms: 20_000, cwd: cwd.clone() })?
+    if !r.ok { fail kit.Error.Internal("git ${args[0]}: ${r.err}") }
+    r.out.trim()
+}
+/// A repository with one commit, and `trees` as worktrees of it.
+pub fn repo(at: str, trees: Vec<str>) needs { ag.All } fails { kit.Error } {
+    disk.make(at)?
+    let _ = sh(at, ["init", "-q"])?
+    let _ = sh(at, ["commit", "-q", "--allow-empty", "-m", "init"])?
+    for t in trees { let _ = sh(at, ["worktree", "add", "-q", t.clone()])? }
+}
+
+pub fn md(name: str, text: str = "Do it.") -> str { "---\nname: $name\ndescription: $name helps.\n---\n$text\n" }
+pub fn b64(text: str) -> str { std.enc.base64_str(text, .Standard) }
+pub fn skill(id: str, text: str = "Do it.") -> skill_import.Fetched {
+    skill_import.Fetched {
+        id: id.clone(), description: "$id helps.",
+        files: [
+            protocol.SkillFile { path: "SKILL.md", data: b64(md(id, text)), executable: .None }
+            protocol.SkillFile { path: "scripts/run.sh", data: b64("echo hi"), executable: .Some(true) }
+        ],
+    }
+}
+pub fn install(source: str, ids: Vec<str>, text: str = "Do it.") needs { ag.All } fails { kit.Error } {
+    let _ = skills.install(source, [skill(id, text) for id in ids], .None, [])?
+}
+/// Where a skill is used, replacing what was.
+pub fn use_in(id: str, projects: Vec<str>) needs { ag.All } fails { kit.Error } {
+    skills.change_projects(id, ops.ProjectChange { projects: .Some(projects.clone()), add: .None, remove: .None })?
+}
+/// A folder holding one skill.
+pub fn folder(at: str, name: str, text: str = "Do it.") needs { ag.All } fails { kit.Error } {
+    disk.make(at)?
+    disk.put("$at/SKILL.md", md(name, text))?
+}
+pub fn read(path: str) -> str needs { ag.All } { files.text(path) ?? "" }
+/// The error's text, or empty when it went well.
+pub fn refusal(r: Result<(), kit.Error>) -> str { if r is .Err(e) { e.shown() ?? e.logged() } else { "" } }
+pub fn text_of(id: str) -> str needs { ag.All } fails { kit.Error } { if store.get<protocol.Skill>(id)? is .Some(k) { skill_import.skill_md(k.files) } else { "" } }
+pub fn skills_in(project: str) -> Vec<str> needs { ag.All } fails { kit.Error } { if store.get<protocol.Project>(project)? is .Some(p) { p.skills.clone() } else { [] } }
+/// Runs what was asked for in the background, whatever its delay, until nothing is.
+pub fn work() needs { ag.All } fails { kit.Error } {
+    for _ in 0..20 {
+        let .Some(j) = work.Queue.next() else { return }
+        match j { .SyncCheckouts(_) | .FillCheckout(_) | .LinkSkills(_) | .SyncSkillRepos | .UpdateSkills | .LookAtWorktree { .. } => { let _ = try j.run() }, _ => () }
+        work.Queue.done(j)
+    }
+}
+
+/// Asks this area's routes in this process, and answers a failure as the daemon does.
+pub fn asked(method: str, target: str, body: str = "", from: web.Listener = .Loopback) -> (u16, str) needs { ag.All } {
+    let x = web.call(method, target, body, from)
+    let r = try { let _ = skills.route(mut x)? || projects.route(mut x)? }
+    if r is .Err(e) { x.error(e.status(), e.shown() ?? "request failed") }
+    web.reply_of(move x)
+}
+/// This process as if it ran in `dir`.
+layer std.sys.Fs.Within(dir: str): std.sys.Fs needs { std.sys.Fs } {
+    fn resolve(path: str) -> str fails { std.sys.IoError } { if path == "." { dir.clone() } else { std.sys.Fs.resolve(path)? } }
+    ..
+}
+/// `agentgate <line>` typed in `dir`.
+pub fn typed_in(dir: str, line: str, input: str = "") -> str needs { ag.All, control.All } fails { kit.Error } {
+    provide { std.sys.Fs.Within(dir) } { cli.typed(line, input)? }
+}
+/// The same while a daemon runs, which this process stands in for: its operations answer directly.
+pub fn typed_to_daemon(dir: str, line: str, input: str = "") -> str needs { ag.All, control.All } fails { kit.Error } {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.CaptureControl.feed_text(input)
+        let code = provide { std.sys.Fs.Within(dir), ops.Wire.Daemon } { cli.run_argv(line.split(" ")) catch { e => return "failed: ${e.shown() ?? e.logged()}" } }
+        let said = std.text.replace((std.sys.Stdio.CaptureControl.stdout_text() ?? "?").trim_end(), "\n", "|")
+        if code == 0 { said } else { "$code $said" }
+    }
+}

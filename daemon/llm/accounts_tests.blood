@@ -1,0 +1,220 @@
+/// Accounts at the terminal and in the app.
+namespace accounts
+
+priv bundle Lab = { llm.fake.Lab, control.All }
+priv fn field(json: str, key: str) -> str { store.str_in(std.json.Value.parse(json) ?? .Null, key) ?? "" }
+priv fn get(id: str) -> protocol.Account needs { db.Db } fails { kit.Error } { store.get<protocol.Account>(id)? ?? fail kit.not_found(id) }
+
+/// Accounts are edited by words and by the app alike.
+priv fn edits() needs { Lab } fails { kit.Error } {
+    llm.fake.add("work", .Claude)?
+    llm.fake.add("home", .Claude)?
+    assert cli.typed("accounts rename work Work laptop")? == "work is now called Work laptop"
+    assert cli.typed("accounts priority work -1.5")? == "work has priority -1.5" && cli.typed("accounts priority work 10")? == "work has priority 10"
+    assert cli.typed("accounts priority work high")? == "2 The priority is a number, such as 10, not high|usage: agentgate accounts priority <id> <n>"
+    assert cli.typed("accounts disable work")? == "work is disabled" && !get("work")?.enabled
+    assert cli.typed("accounts enable work")? == "work is enabled" && get("work")?.enabled
+    assert cli.typed("accounts pin work")? == "work is pinned" && cli.typed("accounts pin home")? == "home is pinned"
+    // One pinned account per provider.
+    assert !get("work")?.is_pinned() && get("home")?.is_pinned()
+    assert cli.typed("accounts unpin home")? == "home is no longer pinned"
+    assert cli.typed("accounts rm missing")? == "failed: No account missing" && cli.answered("accounts rm", "{\"id\":\"missing\"}")? == "400 No account missing"
+    for (line, usage) in [("accounts rm", "rm <id>"), ("accounts rename work", "rename <id> <name>"), ("accounts pin a b", "pin <id>")] {
+        assert cli.typed(line)? == "2 usage: agentgate accounts $usage"
+    }
+    // An edit based on what someone else changed since is refused.
+    let seen = store.revision(.Account, "work")?
+    let saved = cli.answered("accounts rename", "{\"id\":\"work\",\"label\":\" New \",\"revision\":\"$seen\"}")?
+    assert field(saved, "label") == "New" && field(saved, "revision") == store.revision(.Account, "work")?
+    assert cli.answered("accounts rename", "{\"id\":\"work\",\"label\":\"Again\",\"revision\":\"$seen\"}")?.starts_with("409 Configuration changed")
+    assert cli.answered("accounts rename", "{\"id\":\"work\",\"label\":\" \"}")?.starts_with("400 label") && cli.answered("accounts pin", "{\"id\":\"work\",\"more\":1}")?.starts_with("400 more")
+    assert cli.answered("accounts policy", "{\"id\":\"work\",\"policy\":{\"retryLimit\":11}}")?.starts_with("400 retryLimit")
+    assert cli.answered("accounts policy", "{\"id\":\"work\",\"policy\":{\"retryLimit\":2,\"allowModels\":[\"opus\"]}}")?.contains("\"allowModels\":[\"opus\"]")
+    assert cli.answered("accounts nonsense", "{}")? == "no such operation"
+}
+
+/// A policy is read from a file.
+priv fn policy_file() needs { Lab } fails { kit.Error } {
+    llm.fake.add("work", .Claude)?
+    let dir = "/tmp/agentgate-policy-${kit.uuid()}"
+    files.write("$dir/p.json", "{\"excludeModels\":[\"opus\"]}")?
+    files.write("$dir/odd.json", "{\"excludeModels\":\"opus\"}")?
+    assert cli.typed("accounts policy work --file $dir/p.json")? == "Policy saved; synchronizes to paired machines"
+    assert get("work")?.policy is .Some(p) && p.exclude_models == .Some(["opus"])
+    assert cli.typed("accounts policy work --file=$dir/none.json")?.starts_with("2 Couldn't read $dir/none.json as JSON|usage: ")
+    assert cli.typed("accounts policy work --file $dir/odd.json")?.starts_with("failed: policy.excludeModels: expected ")
+    assert cli.typed("accounts policy work")? == "2 usage: agentgate accounts policy <id> --file policy.json"
+    std.sys.Fs.remove_tree(dir) ?? ()
+}
+
+/// An account can be benched for a while, and keeps the windows it last saw.
+priv fn exhaust() needs { Lab } fails { kit.Error } {
+    llm.fake.add("a", .Claude)?
+    quota.record("a", llm.fake.windows([("5h", 40.0, 0)]), .None, .Poll)?
+    assert cli.typed("accounts exhaust a 30")? == "a counts as exhausted for 30 minutes"
+    assert store.get<protocol.Usage>("a")? is .Some(u) && u.status == .Exhausted && u.exhausted_until == .Some(kit.now() + 1_800_000) && u.source == .Some(.Manual) && u.windows[0].used_pct == 40.0
+    assert cli.typed("accounts exhaust a 0")?.starts_with("failed: minutes") && cli.typed("accounts exhaust a x")?.starts_with("2 usage: ")
+}
+
+/// Deleting an account leaves no state about it.
+priv fn removal() needs { Lab } fails { kit.Error } {
+    llm.fake.add("work", .Claude)?
+    // The keys as every version has them: a renamed one would stay behind.
+    for key in ["refreshError:credential:", "refused:credential:", "rotated:credential:", "models:", "modelError:", "quotaHealth:"] { store.set_local("${key}work", "{}")? }
+    let _ = routing.active(.Claude).set(.Some("work"))?
+    cooldown.start("work", .Rate, kit.now() + 60_000)?
+    assert cli.typed("accounts rm work")? == "work deleted"
+    assert db.Db.query("select key from local where key like '%work%' or key like 'active:%'", [])?.is_empty()
+    assert cooldown.list("work").is_empty() && !store.has(.Credential, "work")?
+}
+
+priv fn start(input: str) -> str needs { Lab } fails { kit.Error } { cli.answered("accounts login start", input)? }
+priv fn finish(state: str, code: str = "") -> str needs { Lab } fails { kit.Error } {
+    cli.answered("accounts login finish", if code.is_empty() { "{\"state\":\"$state\"}" } else { "{\"state\":\"$state\",\"code\":\"$code\"}" })?
+}
+/// A browser sign-in is started, finished once, or forgotten.
+priv fn browser() needs { Lab } fails { kit.Error } {
+    let started = start("{\"provider\":\"codex\",\"email\":\"me@x.com\"}")?
+    let state = field(started, "state")
+    assert state.len() == 43 && field(started, "url").contains("&state=$state&") && field(started, "provider") == "codex"
+    assert start("{\"provider\":\"codex\",\"email\":\"nobody\"}")?.starts_with("400 email")
+    http.ClientStubCtrl.on_post("/oauth/token", 200, "{\"access_token\":\"a\",\"refresh_token\":\"r\",\"account_id\":\"abcd1234\"}")
+    assert finish(state)? == "400 Paste the code shown after signing in"
+    // An attempt is used once.
+    assert finish(state, "http://localhost/?code=c&state=$state")? == "400 That login expired; start again"
+    let next = field(start("{\"provider\":\"codex\",\"label\":\"Work\"}")?, "state")
+    assert finish(next, "http://localhost/?code=c&state=$next")? == "{\"id\":\"codex-abcd1234\"}"
+    assert get("codex-abcd1234")?.label == "Work"
+    // What the provider refused is said in our words.
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.on_post("/oauth/token", 400, "{\"error\":\"invalid_grant\",\"secret\":\"s\"}")
+    let bad = field(start("{\"provider\":\"codex\"}")?, "state")
+    assert finish(bad, "http://localhost/?code=c&state=$bad")? == "400 the code is no longer valid; start again"
+    // Cursor is asked until it knows, by an id of its own.
+    let polled = field(start("{\"provider\":\"cursor\"}")?, "state")
+    http.ClientStubCtrl.on_get("/auth/poll", 404, "")
+    assert polled.len() == 36 && finish(polled)? == "{\"pending\":true}"
+    assert cli.answered("accounts login cancel", "{\"state\":\"$polled\"}")? == "null" && finish(polled)?.contains("expired")
+    // Half an hour is long enough to sign in.
+    let old = field(start("{\"provider\":\"claude\"}")?, "state")
+    llm.fake.pass(1_800_001)
+    assert finish(old, "c#$old")?.contains("expired")
+}
+
+/// A login made elsewhere is taken up.
+priv fn signed_in() needs { Lab } fails { kit.Error } {
+    llm.fake.add("a", .Codex)?
+    cooldown.start("a", .Login, kit.now() + 3_600_000)?
+    assert cli.answered("accounts signed-in", "{\"id\":\"a\"}")? == "null" && cooldown.list("a").is_empty()
+    let dir = "/tmp/agentgate-import-${kit.uuid()}"
+    files.write("$dir/auth.json", "{\"tokens\":{\"access_token\":\"a\",\"refresh_token\":\"r\",\"account_id\":\"abcd1234\"}}")?
+    assert cli.typed("import codex --from $dir/./ --label Work")?.starts_with("imported codex-abcd1234||WARNING: agentgate now owns this login. Stop using $dir directly")
+    assert get("codex-abcd1234")?.label == "Work"
+    let usage = "usage: agentgate import claude|codex|cursor --from <dir> [--label work]"
+    assert cli.typed("import codex")? == "2 --from <dir> is required|$usage" && cli.typed("import gemini --from x")? == "2 $usage"
+    assert cli.typed("import claude --from $dir")? == "failed: no Claude login found in $dir"
+    std.sys.Fs.remove_tree(dir) ?? ()
+}
+
+priv fn call(method: str, target: str, body: str = "") -> str needs { Lab } fails { kit.Error } {
+    let x = web.call(method, target, body)
+    let r = try llm.api.route(mut x)
+    if r is .Err(e) { x.error(e.status(), e.shown() ?? "request failed") } else if r is .Ok(false) { x.text(404, "none") }
+    let (status, text) = web.reply_of(move x)
+    "$status $text"
+}
+/// The control API answers with diagnostics and checks.
+priv fn api() needs { Lab } fails { kit.Error } {
+    llm.fake.add("a", .Claude)?
+    let t = telemetry.begin(.Claude, [])
+    t.finish(.Success, .None, .Eof)
+    assert call("GET", "/api/requests?limit=1&provider=claude&outcome=success")?.starts_with("200 {\"requests\":[{\"id\":\"${t.request.id}\"")
+    assert call("GET", "/api/requests?limit=0")? == "400 {\"error\":\"limit: must be 1 to 100\"}" && call("GET", "/api/requests?outcome=odd")?.starts_with("400") && call("GET", "/api/requests?nope=1")?.starts_with("400")
+    assert call("GET", "/api/requests/${t.request.id}")?.starts_with("200 {\"request\":") && call("GET", "/api/requests/x")? == "404 {\"error\":\"No such request\"}"
+    assert call("GET", "/api/proxy/tokens?since=0")? == "200 []" && call("GET", "/api/proxy/tokens/hours")? == "200 []"
+    assert call("GET", "/api/proxy/route?provider=claude&model=opus")?.contains("\"account\":\"a\"") && call("GET", "/api/proxy/route")?.starts_with("400")
+    assert call("GET", "/api/accounts")? == "404 none"
+
+    llm.fake.on("tok-a", "/api/oauth/usage", 500, [], "")
+    llm.fake.on("tok-a", "/v1/models", 200, [], "{\"data\":[{\"id\":\"opus\"},{\"id\":\"opus\"}]}")
+    llm.fake.on("tok-a", "/v1/messages", 200, [("content-type", "text/event-stream")], "data: {\"type\":\"error\"}\n\n")
+    // Each check says for itself how it went; an error inside a 200 is one.
+    let v = call("POST", "/api/accounts/a/verify", "{\"probe\":true,\"model\":\"opus\"}")?
+    for part in ["\"credential\":{\"status\":\"ok\"", "\"quota\":{\"status\":\"failed\",\"message\":\"Check failed: usage request failed (500)\"}", "\"models\":{\"status\":\"ok\"", "\"probe\":{\"status\":\"failed\""] { assert v.contains(part) }
+    assert routing.models("a").get()? is .Some(m) && m.models == ["opus"]
+    assert call("POST", "/api/accounts/a/verify", "{\"probe\":true}")? == "400 {\"error\":\"Choose a model for the quota-consuming probe\"}"
+    assert call("POST", "/api/accounts/b/verify")? == "404 {\"error\":\"No such account\"}"
+    assert call("POST", "/api/accounts/batch", "{\"ids\":[\"a\",\"b\",\"a\"],\"action\":\"reset-cooldown\"}")? == "200 [{\"id\":\"a\",\"ok\":true,\"result\":{\"reset\":true}},{\"id\":\"b\",\"ok\":false,\"error\":\"Operation failed: unexpected error\"}]"
+    assert call("POST", "/api/accounts/batch", "{\"ids\":[\"a\"],\"action\":\"models\"}")? == "200 [{\"id\":\"a\",\"ok\":true,\"result\":[\"opus\"]}]"
+    assert call("POST", "/api/accounts/batch", "{\"ids\":[\"a\"],\"action\":\"verify\"}")?.contains("\"ok\":false,\"result\":{\"accountId\":\"a\"")
+    assert call("POST", "/api/accounts/batch", "{\"ids\":[],\"action\":\"models\"}")?.starts_with("400") && call("POST", "/api/accounts/batch", "{\"ids\":[\"a\"],\"action\":\"dance\"}")?.starts_with("400")
+    // A probe that is answered counts.
+    http.ClientStubCtrl.clear_routes()
+    llm.fake.on("tok-a", "/v1/messages", 200, [("content-type", "text/event-stream")], "event: message_stop\ndata: {}\n\n")
+    assert call("POST", "/api/accounts/a/verify", "{\"probe\":true,\"model\":\"opus\"}")?.contains("\"probe\":{\"status\":\"ok\"")
+}
+
+/// An account whose login cannot be used now says so itself. Its models were never asked for, so none of that failed.
+priv fn no_token() needs { Lab } fails { kit.Error } {
+    llm.fake.add("a", .Claude)?
+    let c = llm.fake.login("a", "n1")
+    c.expires_at = kit.now() - 1
+    let _ = store.put(c)?
+    http.ClientStubCtrl.on_post("/v1/oauth/token", 500, "{}")
+    assert call("POST", "/api/accounts/batch", "{\"ids\":[\"a\"],\"action\":\"models\"}")?.contains("\"ok\":false")
+    assert credentials.refresh_failure(.Credential, "a")? is .Some(_) && checks.model_error("a").get()? is .None
+}
+
+/// The CLI's own commands ask the daemon.
+priv fn commands_run() needs { Lab } fails { kit.Error } {
+    llm.fake.add("a", .Claude)?
+    assert cli.typed("accounts")? == "a                        claude  a  priority 0"
+    http.ClientStubCtrl.on_get("/api/proxy/route", 200, "{\"account\":\"a\"}")
+    assert cli.typed("proxy route claude --model opus")? == "{|  \"account\": \"a\"|}"
+    assert asked()[0].ends_with("/api/proxy/route?provider=claude&model=opus")
+    assert cli.typed("proxy route")?.starts_with("failed: proxy route claude|codex|cursor") && cli.typed("tokens 1y")? == "failed: tokens [today|7d|30d|all]"
+    http.ClientStubCtrl.on_get("/api/requests", 200, "{\"requests\":[{\"id\":\"r1\"}],\"cursorReset\":false}")
+    http.ClientStubCtrl.on_get("/api/requests/r1", 200, "{\"request\":{}}")
+    http.ClientStubCtrl.clear_requests()
+    assert cli.typed("requests export --outcome failed")? == "{\"request\":{}}"
+    assert asked()[0].ends_with("?outcome=failed&limit=100") && asked()[1].ends_with("/api/requests/r1")
+    http.ClientStubCtrl.on_get("/api/proxy/tokens", 200, "[]")
+    for (word, since) in [("all", 0i64), ("today", kit.now() - 12 * 3_600_000), ("7d", kit.now() - 7 * 86_400_000)] {
+        http.ClientStubCtrl.clear_requests()
+        assert cli.typed("tokens $word")? == "[]" && asked()[0].ends_with("/api/proxy/tokens?since=$since")
+    }
+}
+priv fn asked() -> Vec<str> needs { http.ClientStubCtrl } { [r.url.clone() for r in http.ClientStubCtrl.requests()] }
+
+/// Runs scenario `n`; false when there is none.
+priv fn scenario(n: u64) -> bool needs { Lab } fails { kit.Error } {
+    llm.fake.begin()?
+    match n {
+        0 => edits()?
+        1 => policy_file()?
+        2 => exhaust()?
+        3 => removal()?
+        4 => browser()?
+        5 => signed_in()?
+        6 => api()?
+        7 => commands_run()?
+        8 => no_token()?
+        _ => return false
+    }
+    true
+}
+// Every scenario has a daemon of its own. They share one test because each test compiles all it reaches again.
+test "accounts are managed" {
+    let n: u64 = 0
+    let more = true
+    while more {
+        provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()), llm.fake.ByToken } {
+            let c = kit.test_home("/tmp/none")
+            let d = db.open(":memory:")?
+            provide { std.sys.Clock.Test, home.Home.Of(move c), db.Db.Live(move d), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh, control.Live } {
+                more = scenario(n)?
+            }
+        }
+        n += 1
+    }
+}

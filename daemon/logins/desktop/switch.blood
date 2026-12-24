@@ -1,0 +1,172 @@
+/// Switching Claude Desktop between logins: quit it, replace its cookies and tokens, open it again.
+namespace desktop
+
+/// The folder of the one backup taken before the first change.
+fn backup() -> store.Note { store.Note.at("desktop:backup") }
+/// Desktop's cookies and config.json are being replaced: they may belong to two accounts until this is cleared.
+@derive(Eq, std.Json)
+priv struct Switching { target: Option<str> }
+fn switching() -> store.Slot<Switching> { store.Slot.at("desktop:switching") }
+const LEASE: str = "desktop:switch"
+const LEASE_MS: i64 = 120_000
+
+/// Switches Desktop to a saved login. The login it leaves is saved first, so switching back always works.
+pub fn use(uuid: str) needs { home.Home, db.Db, App, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { kit.Error } {
+    // Checked before quitting Desktop.
+    check_usable(uuid)?
+    change(.Use(uuid.clone()))?
+    say(uuid, "switched Claude Desktop to ${name_of(uuid)}")
+}
+
+/// What a change does once Desktop is closed.
+priv enum Change { Use { uuid: str }, Add { expected: Option<str> }, Gateway { on: bool } }
+/// Makes a change with Desktop quit, then reopens it. One at a time, across the CLI and the daemon.
+fn change(c: Change) needs { home.Home, db.Db, App, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { kit.Error } {
+    home.live_only("Changing Claude Desktop")?
+    if !App.installed() { fail kit.user("Claude Desktop is not installed on this Mac") }
+    let owner = kit.uuid()
+    if !store.acquire_lease(LEASE, owner, LEASE_MS)? { fail kit.user("Another Claude Desktop change is in progress") }
+    // Whole, even when the daemon stops meanwhile, which would leave Desktop closed.
+    let r = kit.to_the_end({ => try changed(c, owner) })
+    // Does nothing once another process has it.
+    store.release_lease(LEASE, owner)?
+    if r is .Err(e) { fail e }
+}
+fn changed(c: Change, owner: str) needs { home.Home, db.Db, App, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { kit.Error } {
+    if App.running() { App.quit()? }
+    let r = try closed(c, owner)
+    // Reopen even after a failure, so Desktop is never left closed; but not once another process owns it.
+    if store.acquire_lease(LEASE, owner, LEASE_MS)? { App.open() }
+    if r is .Err(e) { fail e }
+}
+fn closed(c: Change, owner: str) needs { home.Home, db.Db, App, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { kit.Error } {
+    backup_once()?
+    // A large first backup can outlast the lease; never change Desktop after another process took it over.
+    if !store.acquire_lease(LEASE, owner, LEASE_MS)? { fail kit.user("Another Claude Desktop change started meanwhile; nothing was changed") }
+    // Undo a gateway change and finish a login switch that a crash left halfway, before anything reads Desktop's files.
+    restore_gateway()?
+    if switching().get()? is .Some(j) {
+        // The login being left was saved before the crash; if the target can't go back in (e.g. after a Desktop update),
+        // sign out on this Mac. If that fails too, the record stays, so nothing saves Desktop's mixed login until a later
+        // switch finishes.
+        if (try switch_login(j.target)) is .Err(_) { switch_login(.None)? }
+    }
+    make(c)?
+}
+
+fn make(c: Change) needs { home.Home, db.Db, App, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { kit.Error } {
+    match c {
+        .Use(uuid) => {
+            let now = save_outgoing()?
+            // Already on this account (e.g. leaving pool mode): its login on disk is the newest; restoring the saved copy
+            // would put back old tokens.
+            if !(now is .Some(l) && l.account_uuid == uuid) {
+                check_usable(uuid)?
+                switch_login(.Some(uuid.clone()))?
+            }
+            set_gateway(false)?
+            current().put(uuid)?
+            clear_add()?
+        }
+        .Add(expected) => {
+            let previous = save_outgoing()?
+            switch_login(.None)?
+            set_gateway(false)?
+            current().clear()?
+            clear_add()?
+            let _ = pending().put(Pending { since: kit.now(), expected: expected.clone(), previous: if previous is .Some(p) { .Some(p.account_uuid.clone()) } else { .None } })?
+        }
+        .Gateway(on) => set_gateway(on)?
+    }
+}
+
+/// Whether another change holds the switch lock. Saving a login goes through here, in one transaction with the save, so
+/// a change that starts now waits for it instead of failing.
+fn is_changing() -> bool needs { db.Db, std.sys.Clock, std.sys.Random } fails { kit.Error } {
+    let owner = kit.uuid()
+    let free = store.acquire_lease(LEASE, owner, LEASE_MS)?
+    store.release_lease(LEASE, owner)?
+    !free
+}
+
+/// Saves the login Desktop is about to leave. Refuses when Desktop has one that cannot be saved, instead of erasing it.
+fn save_outgoing() -> Option<Saved> needs { home.Home, db.Db, App, std.sys.Fs, std.sys.Clock } fails { kit.Error } {
+    let now = read_login()?
+    if now is .Some(l) { let _ = save(l)? }
+    else if is_unreadable()? {
+        fail kit.user("Claude Desktop has a sign-in Agentgate can't read yet, so nothing was changed. If you just signed in, wait half a minute and try again.")
+    }
+    now
+}
+/// Fails unless the saved login can go into this Desktop now.
+fn check_usable(uuid: str) needs { home.Home, db.Db, App, std.sys.Fs, std.sys.Clock } fails { kit.Error } {
+    let .Some(l) = saved(uuid).get()? else { fail kit.user("No saved Claude Desktop login for that account; connect it first") }
+    if l.is_expired() { fail kit.user("That saved login has expired; connect the account again") }
+    if incompatible(l, read_jar()?.schema, App.version()) is .Some(problem) { fail kit.user(problem) }
+}
+
+/// Replaces Desktop's login, recording the switch first so a crash between the cookie and config writes can be finished
+/// later.
+fn switch_login(target: Option<str>) needs { home.Home, db.Db, App, std.sys.Fs } fails { kit.Error } {
+    // Already set: an earlier switch left Desktop mixed, and only a switch that finishes makes it whole again.
+    let was_mixed = switching().get()? is .Some(_)
+    let _ = switching().put(Switching { target: target.clone() })?
+    let l: Option<Saved> = if target is .Some(t) { saved(t).get()? } else { .None }
+    match (try write_login(l)) {
+        .Ok(.New) => switching().clear()?
+        .Ok(.Mixed(why)) => fail why.clone()
+        .Ok(.Old(why)) | .Err(why) => {
+            if !was_mixed { switching().clear()? }
+            fail why.clone()
+        }
+    }
+}
+
+/// What a write left Desktop with: the new login, the old one, or, when the old cookies could not go back either, a mix of
+/// two accounts.
+priv enum Written { New, Old(kit.Error), Mixed(kit.Error) }
+/// Replaces Desktop's cookies and token keys; none signs it out on this Mac only. Desktop must not be running. Cookies
+/// and tokens must always belong to the same account, so a failed config write puts the old cookies back.
+fn write_login(l: Option<Saved>) -> Written needs { home.Home, App, std.sys.Fs } fails { kit.Error } {
+    if App.running() { fail kit.user("Claude Desktop is still running") }
+    // A broken config.json stops the switch before anything changes.
+    let config = read_json(config_file())?
+    let version = App.version()
+    let d = open_cookies(true)?
+    defer bsqlite.Database.close(move d)
+    let jar = read_from(mut d)?
+    if l is .Some(s) && incompatible(s, jar.schema, version) is .Some(problem) { fail kit.user(problem) }
+    replace(mut d, if l is .Some(s) { s.cookies.clone() } else { [] })?
+    let next = store.without(config, [TOKEN_KEYS[0].clone(), TOKEN_KEYS[1].clone(), ACCOUNT_KEY])
+    if l is .Some(s) { for (k, v) in foreign.members(s.config) { next = foreign.with(next, k, .Some(v.clone())) } }
+    match (try write_json(config_file(), next)) {
+        .Ok(_) => .New
+        .Err(why) => if (try replace(mut d, jar.cookies)) is .Ok(_) { .Old(why.clone()) } else { .Mixed(why.clone()) }
+    }
+}
+
+/// One copy of everything this module touches, taken before its first change.
+fn backup_once() needs { home.Home, db.Db, std.sys.Fs, std.sys.Clock } fails { kit.Error } {
+    if backup().get()? is .Some(_) { return }
+    let dir = "${backups()}/${kit.iso(kit.now()).replace(":", "-").replace(".", "-")}"
+    files.make_dirs(dir)?
+    copy_cookies(dir)?
+    if files.exists(config_file()) { let _ = std.sys.Fs.copy_file(config_file(), "$dir/config.json") catch { e => fail kit.io(e) } }
+    if files.is_dir(data_3p("")) { copy_tree(data_3p(""), "$dir/Claude-3p")? }
+    backup().put(dir)?
+}
+fn copy_tree(from: str, to: str) needs { std.sys.Fs } fails { kit.Error } {
+    files.make_dirs(to)?
+    for e in std.sys.Fs.list(from) catch { e => fail kit.io(e) } {
+        let (a, b) = (std.path.join(from, e.name), std.path.join(to, e.name))
+        try {
+            match std.sys.Fs.lstat(a)?.kind {
+                .Dir => copy_tree(a, b)?
+                .Symlink => std.sys.Fs.symlink(std.sys.Fs.read_link(a)?, b)?
+                .File => { let _ = std.sys.Fs.copy_file(a, b)? }
+                // A socket of a Desktop that did not quit cleanly holds nothing to keep.
+                _ => ()
+            }
+        } catch { std.sys.IoError { path, kind } => fail kit.Error.Io { path, why: "$kind" }, x => fail x }
+    }
+}

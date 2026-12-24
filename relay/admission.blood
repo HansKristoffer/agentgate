@@ -1,0 +1,55 @@
+/// One global object: caps the number of live groups and new groups per source address. Remote endpoints keep their own
+/// caps in the same table, under `e:`-prefixed ids.
+namespace admission
+
+/// A refusal as the relay before this one sent it between objects.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Refused { pub status: u16, pub body: core.Fault, @std.Json(omit_empty: true) pub retry_after: Option<i64> }
+pub fn Refused.reply(r: Refused) -> core.Reply {
+    let out = core.json(r.status, std.json.encode(r.body))
+    if r.retry_after is .Some(s) { out.retry(s) } else { out }
+}
+
+pub fn step(x: core.Step) -> core.Next needs { core.Sql } {
+    core.run("create table if not exists groups (id text primary key, created_at integer not null)", core.args())
+    core.run("create table if not exists ip_day (ip text not null, day integer not null, count integer not null, primary key (ip, day))", core.args())
+    let id = x.e.id
+    let answer = match x.e.kind {
+        "reserve" => if reserve(x, id) is .Some(r) { std.json.Value.parse(std.json.encode(r)) ?? .Null } else { std.json.Value.Null }
+        "release" => {
+            core.run("delete from groups where id = ?", core.args().text(id))
+            std.json.Value.Null
+        }
+        _ => std.json.Value.from_i64(count("select count(*) from groups where id not like 'e:%'"))
+    }
+    .Value(answer)
+}
+fn count(q: str) -> i64 needs { core.Sql } {
+    let r = core.query(q, core.args())
+    r.num()
+}
+fn refused(status: u16, error: str, code: str, retry_after: Option<i64>) -> Option<Refused> {
+    .Some(Refused { status, body: core.Fault { error: error.clone(), code: .Some(code.clone()) }, retry_after })
+}
+
+fn reserve(x: core.Step, id: str) -> Option<Refused> needs { core.Sql } {
+    if !core.query("select 1 from groups where id = ?", core.args().text(id)).is_empty() { return .None }
+    if x.e.settings.is_closed() { return refused(503, "this relay is not accepting new groups", "disabled", .None) }
+    let endpoint = id.starts_with("e:")
+    let caps = if x.e.limits is .Some(l) { l.clone() } else { x.e.settings.groups() }
+    let day = x.e.now / 86_400_000
+    // Drops counts from before yesterday, so the table does not grow with every day the relay runs.
+    core.run("delete from ip_day where day < ?", core.args().num(day - 1))
+    let ip = if endpoint { "e:${x.e.ip}" } else { x.e.ip.clone() }
+    let rows = core.query("select count from ip_day where ip = ? and day = ?", core.args().text(ip).num(day))
+    let used = if rows.is_empty() { 0 } else { rows.num() }
+    if used.to_f64() >= caps.per_ip_per_day {
+        return refused(429, "too many new ${if endpoint { "endpoints" } else { "groups" }} from this address today", "rate", .Some(3600))
+    }
+    let live = count(if endpoint { "select count(*) from groups where id like 'e:%'" } else { "select count(*) from groups where id not like 'e:%'" })
+    if live.to_f64() >= caps.max { return refused(507, "this relay is full", "full", .None) }
+    core.run("insert into groups values (?, ?)", core.args().text(id).num(x.e.now))
+    core.run("insert or replace into ip_day values (?, ?, ?)", core.args().text(ip).num(day).num(used + 1))
+    .None
+}

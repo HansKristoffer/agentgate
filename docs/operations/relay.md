@@ -1,6 +1,6 @@
 # The relay
 
-The relay (`apps/relay`) is a Cloudflare Worker with one SQLite-backed Durable Object per group. It is a mailbox: each machine uploads the latest encrypted version of each record it holds, and downloads everyone else's entries since a cursor. The sync design and its constraints are in [internals/relay.md](../internals/relay.md).
+The relay (`relay/`) is a Cloudflare Worker (Blood compiled to WebAssembly with a thin JavaScript shell in `relay/worker/shell.js`) with one SQLite-backed Durable Object per group. It is a mailbox: each machine uploads the latest encrypted version of each record it holds, and downloads everyone else's entries since a cursor. The sync design and its constraints are in [internals/relay.md](../internals/relay.md).
 
 ## Trust model
 
@@ -30,11 +30,11 @@ On every daemon start, on `join`, after a group reset and on `agentgate relay re
 `agentgate pair --relay` uses the hosted relay at `https://agentgate-relay.hanskristoffer.dk` unless `--relay-url` or `AGENTGATE_RELAY_URL` names another one. The invite carries the relay URL, so joining machines need no setting. To run your own:
 
 ```sh
-bun run --filter @agentgate/relay deploy   # wrangler; needs a Cloudflare account
+bun run deploy:relay   # builds dist/relay.wasm and runs wrangler deploy; needs a Cloudflare account
 agentgate pair --relay --relay-url https://agentgate-relay.<account>.workers.dev
 ```
 
-Settings are `[vars]` in `apps/relay/wrangler.toml`:
+Settings are `[vars]` in `relay/wrangler.toml`:
 
 | Variable                          | Default   | Meaning                                                               |
 | --------------------------------- | --------- | --------------------------------------------------------------------- |
@@ -52,7 +52,7 @@ Settings are `[vars]` in `apps/relay/wrangler.toml`:
 - **Restricting a self-hosted relay:** `wrangler secret put RELAY_KEY` makes every request carry that key. Configure it on each machine with `AGENTGATE_RELAY_KEY`, or with `agentgate relay key <value>` (stored locally, never synced or shown). It is not part of the invite.
 - Plain-HTTP relays are refused unless `AGENTGATE_RELAY_ALLOW_HTTP=1` is set, which is meant for local development (`wrangler dev`).
 
-`bun run --filter @agentgate/relay test:workers` runs the relay against real Durable Objects in workerd. The Bun tests cover the same logic on bun:sqlite.
+`bun scripts/test.ts relay relay-shell` runs the Blood unit tests and the `relay/worker/shell.test.ts` trap-safety and fuzz suite against `dist/relay.wasm` on `bun:sqlite`.
 
 ## Remote MCP endpoints
 
@@ -63,7 +63,7 @@ Virtual projects (`@name`) can have a public endpoint at `<relay>/mcp/<key>` for
 - **Unpairing a machine** gives every endpoint a new URL and secret (the removed machine knows the current ones), and endpoints it served move to this machine. Update the URLs in Grok afterwards. `relay rotate` does not change endpoints.
 - **Every machine must run a version that understands endpoints** before one can be enabled; older daemons would drop the endpoint when they edit the project.
 - One machine serves each endpoint (always-on machines by default). Its MCP servers must work on that machine; servers that start per worktree are not offered.
-- Limits: 256 KiB per request, 4 MiB per response, 4 requests in flight per endpoint (a fifth gets `503` with `Retry-After: 1`), 10 minutes per request, no JSON-RPC batches. The limits are `REMOTE_LIMITS` in `packages/protocol/src/remote.ts`, which the relay and the serving machine both enforce, so changing one means deploying both. An endpoint is deleted after `RELAY_RETENTION_DAYS` with neither a request nor a connected machine.
+- Limits: 256 KiB per request, 4 MiB per response, 4 requests in flight per endpoint (a fifth gets `503` with `Retry-After: 1`), 10 minutes per request, no JSON-RPC batches. Both `daemon/sync/remote.blood` and `relay/endpoint.blood` enforce these limits, so changing one means deploying both. An endpoint is deleted after `RELAY_RETENTION_DAYS` with neither a request nor a connected machine.
 
 | Variable                             | Default | Meaning                                  |
 | ------------------------------------ | ------- | ---------------------------------------- |

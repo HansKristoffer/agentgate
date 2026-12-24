@@ -1,0 +1,69 @@
+/// What `agentgate mcp` is started with.
+namespace shim
+
+pub const SECOND: u64 = 1000000000
+const MILLI: u64 = 1000000
+
+pub struct Settings {
+    pub port: u16,
+    /// Where we run, for the daemon: the members `"cwd":…,"env":{…}` of a JSON object. It starts the session's own
+    /// servers there, as if we had, and finds the project.
+    pub place: std.bytes.Bytes,
+    /// Making the link fails after this, so a hung daemon costs the session its tools and not its start.
+    pub handshake_ns: u64,
+    /// How often a lost daemon is looked for.
+    pub reconnect_ns: u64,
+}
+
+/// A timing only tests set, which run with `AGENTGATE_DEV=1`.
+fn timing(name: str, other: u64) -> u64 needs { std.sys.Env } {
+    if std.sys.Env.var("AGENTGATE_DEV") != Option.Some("1") { return other }
+    let ms = std.num.parse_u64(std.sys.Env.var(name) ?? "") ?? 0
+    if ms == 0 || ms > 3600000 { other } else { ms * MILLI }
+}
+
+/// `cwd` and the variables that are text, which is all JSON can hold.
+pub fn describe(cwd: str, vars: [std.sys.EnvEntryBytes]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("\"cwd\":")
+    std.json.push_str(mut out, cwd)
+    out.push_str(",\"env\":{")
+    let any = false
+    for v in vars {
+        let name = std.text.from_utf8_slice(v.key) ?? continue
+        let value = std.text.from_utf8_slice(v.value) ?? continue
+        if any { out.push_byte(',') }
+        any = true
+        std.json.push_str(mut out, name)
+        out.push_byte(':')
+        std.json.push_str(mut out, value)
+    }
+    out.push_byte('}')
+    out
+}
+
+pub fn read_settings(port: u16) -> Settings needs { std.sys.FsSys, std.sys.Env } {
+    Settings {
+        port,
+        place: describe(std.sys.cwd() ?? "/", std.sys.Env.vars_bytes()),
+        handshake_ns: timing("AGENTGATE_MCP_HANDSHAKE_MS", 5 * SECOND),
+        reconnect_ns: timing("AGENTGATE_MCP_RECONNECT_MS", 5 * SECOND),
+    }
+}
+
+/// `agentgate mcp`, for the daemon on `port`. Returns the exit status once the coding tool is gone. `main` calls this
+/// before anything else: no store, no threads and no HTTP client, which is what keeps it small.
+pub fn main_loop(port: u16) -> u8
+    needs { web.Sockets, std.sys.FsSys, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Signals, std.os.Libc }
+{
+    try {
+        run(read_settings(port))?
+        0
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("agentgate: mcp stopped: ${kind.message()} ${path}")
+            1
+        },
+        std.NotFound { .. } => 1,
+    }
+}

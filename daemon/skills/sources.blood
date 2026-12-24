@@ -1,0 +1,324 @@
+/// Skills from outside: a folder, any source the skills CLI knows, a public GitHub repository, and the skills.sh
+/// search. What arrives is read as data, checked, and never run.
+namespace skill_import
+
+const SKILLS_CLI_VERSION: str = "1.7.0"
+const MAX_PACK: u64 = 24 * 1024 * 1024
+const TOO_LARGE: str = "skill exceeds 3.75 MiB of encoded data (about 2.8 MiB of files)"
+
+@derive(Eq, std.Json)
+pub struct Fetched {
+    pub id: str
+    pub description: str
+    pub files: Vec<protocol.SkillFile>
+    @std.Json(omit_empty: true) pub selector: Option<str> = .None
+    @std.Json(omit_empty: true) pub hash: Option<str> = .None
+    /// The skills.sh audit, e.g. `{ gen: "low", socket: "0 alerts", details: url }`.
+    @std.Json(omit_empty: true) pub security: Option<Map<str, str>> = .None
+}
+/// The skill to keep of it, which follows `source` from then on.
+pub fn Fetched.from(f: Fetched, source: str) -> protocol.Skill {
+    protocol.Skill {
+        description: f.description.clone(), source: .Some(source.clone()), selector: f.selector.clone(), hash: f.hash.clone(), ..skills.of_files(f.id, f.files)
+    }
+}
+
+/// A folder's name as a skill id.
+fn skill_id(name: str) -> str {
+    let out: str = ""
+    let gap = false
+    for b in std.bytes.of_str(std.text.lower(name)) {
+        if protocol.is_lower(b) || protocol.is_digit(b) || b == '.' || b == '_' || b == '-' {
+            if gap { out.push("-") }
+            gap = false
+            out.push_byte(b)
+        } else { gap = true }
+    }
+    if gap { out.push("-") }
+    while !out.is_empty() && !protocol.is_lower(out.byte(0)) && !protocol.is_digit(out.byte(0)) { out = out[1..].clone() }
+    if out.len() > 128 { out[0..128].clone() } else { out }
+}
+
+/// Whether a plain YAML scalar is text, and not a number, a boolean or null.
+fn yaml_text(d: yaml.Doc, at: yaml.NodeId) -> Option<str> {
+    let id = d.resolve(at)?
+    if !(d.kind(id) is .Scalar) { return .None }
+    if d.scalar_style(id) is .Plain && (d.is_null(id) || d.as_bool(id) is .Some(_) || d.as_f64(id) is .Some(_)) { return .None }
+    d.as_str(id)
+}
+
+/// The description in SKILL.md's frontmatter. Loose on import; with the skill's name, as when writing Markdown by hand,
+/// it says what is wrong instead.
+pub fn description(text: str, expected: Option<str> = .None) -> str fails { kit.Error } {
+    let m = git.captured(r"^---\r?\n((?s:.*?))\r?\n---(?:\r?\n|\z)", text)
+    let .Some(found) = m else {
+        if expected is .Some(_) && text.starts_with("---") { fail kit.user("SKILL.md has unterminated frontmatter") }
+        return ""
+    }
+    let d = yaml.parse(found[1]) catch {
+        e => if expected is .Some(_) { fail kit.user("Invalid SKILL.md frontmatter: ${e.kind} on line ${e.line}") } else { return "" }
+    }
+    let root = d.root_id() ?? return ""
+    if expected is .Some(name) && d.get(root, "name") is .Some(at) && (yaml_text(d, at) ?? "\0") != name {
+        fail kit.user("Invalid SKILL.md frontmatter: Frontmatter name must be $name")
+    }
+    let at = d.get(root, "description") ?? return ""
+    protocol.first_units((yaml_text(d, at) ?? "").trim(), 8192)
+}
+
+/// The text of a skill's SKILL.md.
+pub fn skill_md(files: Vec<protocol.SkillFile>) -> str {
+    for f in files {
+        if f.path == "SKILL.md" { return std.text.from_utf8_lossy(std.enc.base64_decode_vec(f.data, .Standard) ?? []) }
+    }
+    ""
+}
+
+/// The skill in a folder, named after it. Symlinks and special files are refused: they cannot be synced, and a link
+/// could reach outside the folder.
+pub fn read_skill(dir: str) -> Fetched needs { std.sys.Fs } fails { kit.Error } {
+    let out: Vec<protocol.SkillFile> = []
+    let bytes: u64 = 0
+    walk(dir, "", 0, mut out, mut bytes)?
+    let kept = skills.of_files("import", out).check()?
+    Fetched { id: skill_id(disk.name(dir)), description: description(skill_md(kept.files))?, files: kept.files }
+}
+fn walk(dir: str, rel: str, depth: u64, mut out: Vec<protocol.SkillFile>, mut bytes: u64) needs { std.sys.Fs } fails { kit.Error } {
+    if depth > 32 { fail kit.user("skill directory nesting exceeds 32 levels") }
+    let found = std.sys.Fs.list_lossless(std.path.join(dir, rel)) catch { e => fail kit.io(e) }
+    if found.invalid.len() > 0 { fail kit.user("unsupported skill entry in ${if rel.is_empty() { "." } else { rel }}: a name that is not UTF-8") }
+    for e in found.entries {
+        if e.name == ".git" || e.name == protocol.SKILL_MARKER { continue }
+        let path = if rel.is_empty() { e.name.clone() } else { "$rel/${e.name}" }
+        if e.kind is .Dir { walk(dir, path, depth + 1, mut out, mut bytes)?; continue }
+        if !(e.kind is .File) { fail kit.user("unsupported skill entry $path: symlinks and special files cannot be synced") }
+        if out.len() >= protocol.MAX_SKILL_FILES { fail kit.user("skill has too many files") }
+        let disk_path = std.path.join(dir, path)
+        let changed = kit.user("skill file changed while reading: $path")
+        let s = disk.entry(disk_path)? ?? fail changed
+        if !(s.kind is .File) { fail changed }
+        bytes += (s.len + 2) / 3 * 4
+        if bytes > protocol.MAX_SKILL { fail kit.user(TOO_LARGE) }
+        // Refuses a link put in the file's place since.
+        let data = std.sys.Fs.read_regular_bounded_nofollow(disk_path, protocol.MAX_SKILL) catch { _ => fail changed }
+        out.push(protocol.SkillFile { path, data: std.enc.base64_str(data, .Standard), executable: if s.mode & 0x49 != 0 { .Some(true) } else { .None } })
+    }
+}
+
+/// Everything one source holds, checked before any of it is kept.
+pub fn validated(fetched: Vec<Fetched>) -> Vec<Fetched> fails { kit.Error } {
+    if fetched.is_empty() || fetched.len() > 100 { fail kit.user("a source must contain between 1 and 100 skills") }
+    let ids: Set<str> = Set.new()
+    let bytes: u64 = 0
+    let out: Vec<Fetched> = []
+    for f in fetched {
+        let kept = protocol.Skill { source: .None, ..f.from("") }.check()?
+        if !ids.insert(f.id.clone()) { fail kit.user("duplicate skill name in source: ${f.id}") }
+        bytes += std.json.encode(f).len()
+        if bytes > MAX_PACK { fail kit.user("skill pack exceeds 24 MiB of encoded data; select individual skills") }
+        out.push(Fetched { files: kept.files, ..f.clone() })
+    }
+    out
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "lowercase")
+enum Outcome { Installed, Skipped, Failed }
+@derive(std.Json)
+struct Row { status: Outcome, name: Option<str>, path: Option<str>, hash: Option<str>, security: Option<Map<str, str>> }
+
+fn skill_rows(out: str) -> Vec<Row> fails { kit.Error } {
+    if (try std.json.Value.parse(out)) is .Err(_) { fail kit.user("skills CLI $SKILLS_CLI_VERSION returned invalid JSON") }
+    let incompatible = kit.user("skills CLI $SKILLS_CLI_VERSION returned incompatible JSON")
+    let rows = std.json.decode<Vec<Row>>(out) catch { _ => fail incompatible }
+    if rows.len() > 100 || rows.any({ r => (r.name ?? "").len() > 256 }) { fail incompatible }
+    if rows.any({ r => r.status is .Installed && (r.path ?? "").is_empty() }) { fail kit.user("skills CLI omitted an installed skill path") }
+    rows
+}
+
+/// The skills CLI, and git for skill repositories.
+fn run(argv: Vec<str>, cwd: str, timeout_ms: u64) -> proc.Result needs { kit.Machine } fails { kit.Error } {
+    let r = proc.run(argv, proc.Options {
+        timeout_ms, cwd: cwd.clone(), max_output: 1024 * 1024, env: [("DISABLE_TELEMETRY", "1"), ("GIT_TERMINAL_PROMPT", "0")],
+    }) catch {
+        kit.Error.Io { why, .. } => fail kit.user(if why.contains("limit") { "skills CLI output exceeds its limit" } else { "${argv[0]} could not be started" }),
+        e => fail e,
+    }
+    if r.timed_out { fail kit.Error.Call { reason: "timed out", status: 0 } }
+    r
+}
+/// What a failed command said, fit to show.
+fn said(r: proc.Result) -> str {
+    let e = proc.output_line(r.err, 1000, 4)
+    if !e.is_empty() { return e }
+    let o = proc.output_line(r.out, 1000, 4)
+    if !o.is_empty() { return o }
+    if r.code is .Some(c) { "exit $c" } else { "exit null" }
+}
+
+/// Runs `npx skills add` in a scratch folder and reads what it wrote there.
+pub fn fetch_skills(source: str, selector: str = "*") -> Vec<Fetched> needs { kit.Machine, std.sys.Random } fails { kit.Error } {
+    let runner: Vec<str> = if proc.which("npx") is .Some(x) { [x, "-y"] } else if proc.which("bunx") is .Some(x) { [x] }
+        else { fail kit.user("adding skills needs Node (npx) or Bun (bunx) on the daemon's machine") }
+    if source.starts_with("-") { fail kit.user("a skill source cannot start with a dash") }
+    let dir = disk.scratch("agentgate-skills-")?
+    defer { disk.remove_all(dir) ?? () }
+    runner.append_cloned(["skills@$SKILLS_CLI_VERSION", "add", home.expand(source), "--skill", selector.clone(), "--agent", "codex", "--copy", "-y", "--json"])
+    let r = run(runner, dir, 100_000)?
+    if !r.ok { fail kit.user("skills add failed: ${said(r)}") }
+    let out: Vec<Fetched> = []
+    for row in skill_rows(r.out)? {
+        if !(row.status is .Installed) { continue }
+        let path = disk.real(std.path.join(dir, row.path ?? ""))?
+        if !path.starts_with("$dir/") { fail kit.user("the skills CLI wrote outside its scratch folder") }
+        out.push(Fetched {
+            hash: row.hash.clone(), security: row.security.clone(),
+            selector: if row.name is .Some(_) { row.name.clone() } else if selector == "*" { .None } else { .Some(selector.clone()) },
+            ..read_skill(path)?
+        })
+    }
+    validated(out)?
+}
+
+/// `owner/repo`, `github.com/owner/repo` or its URL, as one lowercase https URL. No other hosts, no credentials.
+pub fn repo_url(input: str) -> str fails { kit.Error } {
+    let m = git.captured(r"^(?i:(?:(?:https?://)?(?:www\.)?github\.com/)?([a-z0-9-]+)/([a-z0-9._-]+?)(?:\.git)?/?)$", input.trim())
+    let .Some(g) = m else { fail kit.user("Enter a public GitHub repository, like https://github.com/owner/repo") }
+    if protocol.all(g[2], 512, { b => b == '.' }) { fail kit.user("Enter a public GitHub repository, like https://github.com/owner/repo") }
+    std.text.lower("https://github.com/${g[1]}/${g[2]}")
+}
+
+/// Where a repository keeps skills. The first readable copy wins when several folders contain the same one.
+pub const REPO_SKILL_DIRS: [str; 3] = [".claude/skills", ".agents/skills", "skills"]
+
+/// What a repository held at `commit`.
+pub struct RepoFetch {
+    pub commit: str
+    pub skills: Vec<Fetched>
+    pub skipped: Vec<str>
+    /// Present in the repository but not usable in this revision: their last working copies stay.
+    pub unreadable: Vec<str> = []
+}
+
+/// The skills in a clone at `root`. Skips symlinked mirrors, and reports unreadable skills without failing the rest.
+pub fn read_repo_skills(root: str, commit: str = "") -> RepoFetch needs { std.sys.Fs } fails { kit.Error } {
+    let out = RepoFetch { commit: commit.clone(), skills: [], skipped: [] }
+    let inside = "${disk.real(root)?}/"
+    for folder in REPO_SKILL_DIRS {
+        let dir = std.path.join(root, folder)
+        // `.claude/skills` is often a link to `.agents/skills`; one leaving the repository is ignored.
+        let real = disk.real(dir) catch { _ => continue }
+        if !real.starts_with(inside) { continue }
+        for e in std.sys.Fs.list(dir) ?? [] {
+            let id = skill_id(e.name)
+            if !(e.kind is .Dir) || !disk.leads("$dir/${e.name}/SKILL.md") || out.skills.any({ k => k.id == id }) { continue }
+            match (try read_skill("$dir/${e.name}")) {
+                .Ok(skill) => out.skills.push(skill.clone()),
+                .Err(x) => { out.unreadable.push(id); out.skipped.push("${e.name}: ${skills.why(x)}") },
+            }
+        }
+    }
+    if out.skills.is_empty() {
+        fail kit.user(if out.skipped.is_empty() { "no skills in .claude/skills/, .agents/skills/ or skills/" } else { "no usable skills: ${std.text.join(out.skipped, "; ")}" })
+    }
+    out.skills = validated(out.skills)?
+    out
+}
+
+pub fn fetch_repo(url: str) -> RepoFetch needs { kit.Machine, std.sys.Random } fails { kit.Error } {
+    fetch_repo_since(url, .None)? ?? fail kit.Error.Internal("a full fetch returned nothing")
+}
+/// A shallow, sparse clone of only the skill folders, or none when HEAD is still `since`. Credential helpers are off,
+/// so only public repositories work.
+pub fn fetch_repo_since(url: str, since: Option<str>) -> Option<RepoFetch> needs { kit.Machine, std.sys.Random } fails { kit.Error } {
+    let from = repo_url(url)?
+    let bin = proc.which("git") ?? fail kit.user("syncing skill repositories needs git on the daemon's machine")
+    let dir = disk.scratch("agentgate-repo-")?
+    defer { disk.remove_all(dir) ?? () }
+    // One deadline for all of it.
+    let until = std.sys.Clock.now() + 120_000_000_000
+    // Cheap, and the clearest failure for a missing or private repository.
+    let head = clone_step(bin, dir, until, from, ["ls-remote", "--", from.clone(), "HEAD"])?
+    if since is .Some(s) && s == (head.split("\t").get_cloned(0) ?? "").trim() { return .None }
+    let _ = clone_step(bin, dir, until, from, ["clone", "--quiet", "--depth", "1", "--filter=blob:none", "--sparse", "--", from.clone(), "repo"])?
+    let repo = "$dir/repo"
+    let set: Vec<str> = ["sparse-checkout", "set", "--no-cone"]
+    for folder in REPO_SKILL_DIRS { set.push("/$folder/") }
+    let _ = clone_step(bin, repo, until, from, set)?
+    let commit = clone_step(bin, repo, until, from, ["rev-parse", "HEAD"])?
+    .Some(read_repo_skills(repo, commit)?)
+}
+fn clone_step(bin: str, cwd: str, until: u64, url: str, args: Vec<str>) -> str needs { kit.Machine } fails { kit.Error } {
+    let now = std.sys.Clock.now()
+    let argv: Vec<str> = [bin.clone(), "-c", "credential.helper="]
+    argv.append_cloned(args)
+    let r = run(argv, cwd, if until > now { (until - now) / 1_000_000 } else { 0 })?
+    if r.ok { return r.out.trim() }
+    if args[0] != "ls-remote" { fail kit.user("git ${args[0]} failed: ${said(proc.Result { out: "", ..r })}") }
+    let detail = if r.err.trim().is_empty() { "" } else { " (${proc.output_line(r.err, 1000, 4)})" }
+    fail kit.user("$url was not found or is not public$detail")
+}
+
+@derive(Eq, std.Json)
+pub struct Hit { pub source: str, pub skill: str, pub installs: u64 }
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Listed { source: str, skill_id: str, installs: u64 = 0 }
+@derive(std.Json)
+struct Search { skills: Vec<Listed> }
+
+pub fn search(query: str) -> Vec<Hit> needs { http.Client } fails { kit.Error } {
+    let q: str = ""
+    std.enc.push_percent(mut q, query, .Component)
+    let req = http.ClientRequest.get("https://skills.sh/api/search?q=$q&limit=30").with_timeout(web.within(10_000)).with_max_response_bytes(1024 * 1024)
+    let found = web.fetch_json<Search>(req) catch { e =>
+        if e.refused() != 0 { fail kit.user("skills.sh search failed (${e.refused()})") } else { fail e }
+    }
+    [Hit { source: s.source.clone(), skill: s.skill_id.clone(), installs: s.installs } for s in found.skills]
+}
+
+/// What a source held when it was previewed, so an install takes exactly the reviewed files.
+pub struct Preview { pub token: str, pub source: str, pub selector: str, pub at: i64, pub bytes: u64, pub skills: Vec<Fetched> }
+
+const PREVIEW_MS: i64 = 600_000
+const PREVIEW_BYTES: u64 = 64 * 1024 * 1024
+
+/// Fetches a source. A preview of the same one is used again until it expires, at most two fetches run at once, and
+/// what is kept is bounded in bytes.
+pub fn preview(source: str, selector: str = "*") -> Preview needs { kit.Machine, skills.Memory, std.sys.Random } fails { kit.Error } {
+    let now = kit.now()
+    let hit = skills.memory { mut k => k.previews.find({ p => now - p.at < PREVIEW_MS && p.source == source && p.selector == selector }) }
+    if hit is .Some(p) { return p.clone() }
+    if skills.memory({ mut k => k.importing >= 2 || { k.importing += 1; false } }) {
+        fail kit.Error.Conflict("Two skill imports are already running. Try again shortly.")
+    }
+    let fetched = try fetch_skills(source, selector)
+    skills.memory { mut k => k.importing -= 1 }
+    match fetched { .Ok(f) => hold(source, selector, f)?, .Err(e) => fail e }
+}
+/// Keeps what was fetched, and drops the oldest previews until it fits.
+fn hold(source: str, selector: str, fetched: Vec<Fetched>, limit: u64 = PREVIEW_BYTES) -> Preview
+    needs { skills.Memory, std.sys.Clock, std.sys.Random } fails { kit.Error }
+{
+    let checked = validated(fetched)?
+    let p = Preview {
+        token: kit.uuid(), source: source.clone(), selector: selector.clone(), at: kit.now(), bytes: std.json.encode(checked).len(), skills: checked,
+    }
+    if p.bytes > limit { fail kit.user("skill preview exceeds the cache limit; select individual skills") }
+    skills.memory { mut k =>
+        k.previews.retain({ x => p.at - x.at < PREVIEW_MS })
+        let total = p.bytes
+        for x in k.previews { total += x.bytes }
+        let drop: u64 = 0
+        while drop < k.previews.len() && (k.previews.len() - drop >= 16 || total > limit) { total -= k.previews[drop].bytes; drop += 1 }
+        k.previews.drop_front(drop)
+        k.previews.push(p.clone())
+    }
+    p
+}
+pub fn previewed(token: str) -> Preview needs { skills.Memory, std.sys.Clock } fails { kit.Error } {
+    let now = kit.now()
+    let found = skills.memory { mut k => k.previews.find({ p => p.token == token && now - p.at < PREVIEW_MS }) }
+    let .Some(p) = found else { fail kit.Error.Conflict("This preview expired or was evicted. Preview the source again before installing.") }
+    p.clone()
+}

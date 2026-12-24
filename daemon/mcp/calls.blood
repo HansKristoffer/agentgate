@@ -1,0 +1,212 @@
+/// A tool call: whose tool the name is, the call itself, which is sent once whatever happens to it, and what its client
+/// is told of it.
+namespace mcp
+
+/// The `_meta` key that names the client calling through agentgate, such as Claude Code, for the server's history.
+const CALLER_META_KEY: str = "dev.agentgate/client"
+/// The name `agentgate mcp` had toward the daemon up to 0.57: a caller through it is named by it, never as it.
+const SHIM_CLIENT_NAME: str = "agentgate-shim"
+const KEEP_ALIVE_NS: u64 = 15_000_000_000
+/// How often a running call looks whether its client is still there.
+const LOOK_NS: u64 = 250_000_000
+
+/// Why a call has no tool to go to, and which prefix said so, if one did.
+priv struct Unrouted { alias: Option<str>, failure: link.Failure }
+/// Which tool `name` stands for. Its prefix tells the source, so only that one is listed; a name cut to its length keeps
+/// its prefix, and only a prefix that holds `__` falls through to the full listing.
+priv fn Turn.look_up(mut t: Turn, name: str) -> Option<Route> needs { link.All } fails { Unrouted } {
+    let at = name.find("__") ?? 0
+    if at > 0 {
+        let alias = name[0..at].clone()
+        let under = t.list_only(alias) catch { f => fail Unrouted { alias: .Some(alias), failure: f } }
+        for o in under ?? [] {
+            if o.name != name { continue }
+            if t.who is .Session(s) { Sessions.add_route(s.id, name, o.route) }
+            return .Some(o.route.clone())
+        }
+    }
+    // A kept list can miss a tool a server added without saying so; ask again once before giving up.
+    for fresh in [false, true] {
+        let all = t.list(fresh) catch { e => fail Unrouted { alias: .None, failure: link.Failure.of(e) } }
+        for o in all { if o.name == name { return .Some(o.route.clone()) } }
+    }
+    .None
+}
+priv fn Turn.route(mut t: Turn, name: str) -> Option<Route> needs { link.All } fails { Unrouted } {
+    let id = match t.who { .Session(s) => s.id.clone(), .Endpoint(_) => return t.look_up(name)? }
+    // Parallel first calls share one listing: whoever comes second finds the route the first one left.
+    loop {
+        if Sessions.route(id, name) is .Some(r) { return .Some(r) }
+        if Sessions.begin_listing(id) { break }
+        if std.tasks.scope_cancelled() { return .None }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    defer Sessions.end_listing(id)
+    t.look_up(name)?
+}
+
+/// What servers are told of the client that said `initialize`, given its `clientInfo`.
+pub fn caller_of(info: str) -> str {
+    let name = rpc.member(info, "name")
+    if name.is_empty() || rpc.as_text(name) == SHIM_CLIENT_NAME { return "" }
+    rpc.with_members("", [], [("name", name), ("version", rpc.member(info, "version")), ("title", rpc.member(info, "title"))])
+}
+/// A request's `_meta` with the calling client named under `CALLER_META_KEY`, so the server behind agentgate can tell
+/// Claude Code from Codex. A name already there, which an `agentgate mcp` up to 0.57 set, stays. `progress` is our token
+/// for the call's progress.
+priv fn meta_for(caller: str, meta: str, progress: Option<u64>) -> str {
+    let add: Vec<(str, str)> = []
+    if !caller.is_empty() && rpc.member(meta, CALLER_META_KEY).is_empty() { add.push((CALLER_META_KEY, caller.clone())) }
+    if progress is .Some(id) { add.push(("progressToken", "$id")) }
+    if add.is_empty() { meta.clone() } else { rpc.with_members(meta, [], add) }
+}
+
+/// Whether nobody waits for the request any more: its client left or cancelled it, or the daemon is stopping.
+priv fn Turn.is_given_up(t: Turn, request: str, mut x: web.Exchange) -> bool needs { Sessions, std.sys.Net } {
+    !x.alive() || std.tasks.scope_cancelled() || (t.who is .Session(s) && Sessions.is_cancelled(s.id, request))
+}
+/// Tells a session something before its answer. An endpoint's client gets the answer and nothing else.
+priv fn Turn.say(t: Turn, mut x: web.Exchange, text: str) needs { web.Sockets } { if t.who is .Session(s) { say(mut x, s.id, text) ?? () } }
+
+/// A call of agentgate's own tools.
+priv fn call_ours(project: str, from: Source, tool: str, params: str) -> link.Event needs { handoff.All, skills.Memory } {
+    let args = std.json.Value.parse(rpc.member(params, "arguments")) ?? std.json.object().finish()
+    match (try { if from is .Skills { skill_tools.call(project, tool, args)? } else { handoff.call_tool(tool, args)? } }) {
+        .Ok(v) => .Answer(v.encode())
+        .Err(e) => .Failed(.Broken(e.shown() ?? "the tool failed"))
+    }
+}
+/// The call as a server gets it: `params` under the tool's own name, with the defaults the user set for it.
+priv fn Turn.sent_params(t: Turn, to: Server, tool: str, params: str, progress: Option<u64>) -> str {
+    let arguments = rpc.member(params, "arguments")
+    if (to.inst.tool_options ?? Map.new()).get_view(tool) is .Some(o) && o.defaults is .Some(d) {
+        // What the agent passes wins over the defaults.
+        arguments = rpc.with_members(std.json.encode(d), [], rpc.members(arguments))
+    }
+    let caller = if t.who is .Session(s) { s.caller.clone() } else { "" }
+    rpc.with_members(params, ["_meta"], [
+        ("name", rpc.quote(tool)), ("arguments", arguments), ("_meta", meta_for(caller, rpc.member(params, "_meta"), progress)),
+    ])
+}
+
+/// Runs one tool call and returns its result. It is sent once, whatever happens to it. `x` hears of its progress; when
+/// its client leaves or cancels, so does the call.
+priv fn Turn.forward(t: Turn, to: Source, tool: str, request: str, params: str, mut x: web.Exchange) -> str
+    needs { handoff.All, link.All, skills.Memory } fails { link.Failure }
+{
+    if t.is_given_up(request, mut x) { fail link.Failure.Cancelled }
+    let events: std.sync.Channel<link.Event> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move events)
+    let token = rpc.raw_at(params, ["_meta", "progressToken"])
+    let id: u64 = 0
+    let body = ""
+    if to is .Server(v) {
+        id = link.Links.expect(v.client.n, events.sink()) ?? fail link.Failure.Closed
+        body = rpc.request("$id", "tools/call", t.sent_params(v, tool, params, if token.is_empty() { .None } else { .Some(id) }))
+    }
+    let project = t.project()
+    let start = std.sys.Clock.now()
+    let last_word = start
+    let written = start
+    let got: Result<str, link.Failure> = scope {
+        let asking = fork { if to is .Server(v) { v.client.dispatch(id, body) } else { let _ = events.send(call_ours(project, to, tool, params)) } }
+        let out: Result<str, link.Failure> = loop {
+            match events.recv_timeout(LOOK_NS) {
+                .Ok(.Answer(r)) => break .Ok(r)
+                .Ok(.Failed(f)) => break .Err(f)
+                .Err(.Closed) => break .Err(.Closed)
+                .Ok(.Progress(p)) => {
+                    last_word = std.sys.Clock.now()
+                    if !token.is_empty() {
+                        written = last_word
+                        t.say(mut x, sse(rpc.notification("notifications/progress", rpc.with_members(p, [], [("progressToken", token.clone())]))))
+                    }
+                }
+                .Err(.Timeout) => ()
+            }
+            let now = std.sys.Clock.now()
+            if now - last_word > link.CALL_IDLE_MS * 1_000_000 || now - start > link.CALL_MS * 1_000_000 { break .Err(.TimedOut) }
+            if now - written > KEEP_ALIVE_NS { written = now; t.say(mut x, ": keepalive\n\n") }
+            if t.is_given_up(request, mut x) { break .Err(.Cancelled) }
+        }
+        std.tasks.scope_token().cancel()
+        std.tasks.Task.join_ok(move asking)
+        out
+    }
+    if to is .Server(v) {
+        link.Links.forget(v.client.n, id)
+        if got is .Err(.TimedOut) { v.client.give_up(id, "Request timed out") } else if got is .Err(.Cancelled) { v.client.give_up(id, "cancelled") }
+    }
+    match got { .Ok(r) => r, .Err(f) => fail f }
+}
+/// The settings the store has now for a call to a shared server. Fails when they no longer allow it: a change notice is
+/// not a permission check.
+priv fn Turn.allowed(t: Turn, to: Server, tool: str) -> str needs { db.Db } fails { kit.Error } {
+    let id = to.inst.id.clone()
+    if aliases_for(t.project())?.lookup(to.alias) != .Some(id.clone()) { fail kit.user("project mapping changed; list tools again") }
+    let .Some(now) = store.get<protocol.Mcp>(id)? else { fail kit.user("MCP server removed") }
+    if now.mode != .Shared { fail kit.user("MCP server removed") }
+    if now.tools is .Some(only) && !only.contains(tool) { fail kit.user("tool no longer offered") }
+    binding(id)? ?? ""
+}
+/// Runs one tool call over a connection it keeps open.
+priv fn Turn.invoke(t: Turn, to: Source, tool: str, request: str, params: str, mut x: web.Exchange) -> str
+    needs { handoff.All, link.All, skills.Memory } fails { link.Failure }
+{
+    if to is .Server(v) && v.inst.mode == .Shared {
+        let config = if v.checked_gen != 0u64 && db.Db.cache_gen() == v.checked_gen {
+            v.config.clone()
+        } else {
+            t.allowed(v, tool) catch { e => fail link.Failure.of(e) }
+        }
+        if !link.Links.begin_call(v.client.n, config, kit.now()) { fail link.Failure.Broken("MCP configuration changed. List tools again.") }
+        defer link.Links.end_call(v.client.n, kit.now())
+        return t.forward(to, tool, request, params, mut x)?
+    }
+    t.forward(to, tool, request, params, mut x)?
+}
+
+/// What a client is told of a server's failure. On a public endpoint only which server failed: a connect error carries
+/// the server's stderr and local details, and its own error text is the server's to share. The log has the rest.
+priv fn Turn.told(mut t: Turn, alias: str, f: link.Failure) -> rpc.Outcome needs { home.Home, db.Db, std.sys.Stdio } {
+    if t.who is .Session(_) { return .Error(f.error()) }
+    t.missing.push(alias.clone())
+    if !(f is .Resting(_)) {
+        let id = (aliases_for(t.project()) ?? Map.new()).lookup(alias) ?? ""
+        t.note_failure(alias, store.get<protocol.Mcp>(id) ?? .None, f)
+    }
+    .Error(rpc.error_of(rpc.INTERNAL_ERROR, "$alias failed"))
+}
+
+/// Answers `tools/call`, or returns none when its client gave up on it.
+pub fn Turn.call(mut t: Turn, request: str, params: str, mut x: web.Exchange) -> Option<rpc.Outcome>
+    needs { handoff.All, link.All, skills.Memory }
+{
+    let session: Option<str> = if t.who is .Session(s) { .Some(s.id.clone()) } else { .None }
+    if session is .Some(id) { Sessions.begin_call(id, kit.now()) }
+    defer { if session is .Some(id) { Sessions.end_call(id, request, kit.now()) } }
+    let name = rpc.text_at(params, ["name"])
+    if name.is_empty() { return .Some(.Error(rpc.error_of(rpc.INVALID_PARAMS, "Invalid params: a tool call needs a name"))) }
+    let r = match (try t.route(name)) {
+        .Err(u) => return .Some(if u.alias is .Some(alias) { t.told(alias, u.failure) } else { .Error(u.failure.error()) })
+        .Ok(.None) => return .Some(.Result(rpc.unavailable(name)))
+        .Ok(.Some(r)) => r.clone()
+    }
+    let started = std.sys.Clock.now()
+    let got: Result<Option<results.Capped>, link.Failure> = try {
+        let to = t.source(r.alias)?
+        if to is .Some(src) && src.offers(r.tool) {
+            let max = if src is .Server(v) { results.limit_for(v.inst, r.tool) } else { 0 }
+            .Some(results.cap(t.invoke(src, r.tool, request, params, mut x)?, max))
+        } else { .None }
+    }
+    // Never the arguments or the result.
+    let size = if got is .Ok(.Some(c)) { "${c.chars} chars${if c.cut_to is .Some(n) { ", cut to $n" } else { "" }}" } else { "0 chars, failed" }
+    event(r.alias, "${r.tool} ${(std.sys.Clock.now() - started + 500_000) / 1_000_000} ms, $size")
+    match got {
+        .Ok(.Some(c)) => .Some(.Result(c.result.clone()))
+        .Ok(.None) => .Some(.Result(rpc.unavailable(name)))
+        .Err(.Cancelled) => .None
+        .Err(f) => .Some(t.told(r.alias, f))
+    }
+}

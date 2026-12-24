@@ -1,0 +1,116 @@
+/// Words typed at the CLI, and what reads them.
+namespace ops
+
+/// Words that do not fit: prints `message`, if any, and the usage.
+pub fn usage(message: str = "") -> kit.Error { kit.Error.Usage(message.clone()) }
+
+/// One option a command takes: `--name value`, `--name=value`, or a bare `--name` for a switch.
+pub struct Flag { pub name: str, pub takes_value: bool = true, pub short: str = "" }
+@derive(Eq)
+pub struct Words {
+    pub args: Vec<str>
+    priv given: Vec<(str, str)>
+}
+/// Its value; the last one given wins.
+pub fn Words.value(w: Words, name: str) -> Option<str> { let all = w.values(name); if all.is_empty() { .None } else { all.get_cloned(all.len() - 1) } }
+/// Every value of an option given more than once.
+pub fn Words.values(w: Words, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for (k, v) in w.given { if k == name { out.push(v.clone()) } }
+    out
+}
+pub fn Words.has(w: Words, name: str) -> bool { !w.values(name).is_empty() }
+
+/// Reads words strictly: an unknown or malformed option fails with what is wrong, so a misspelt flag is never ignored
+/// (`export --no-secret` once exported secrets). `command` names it in the message; after `--`, all are arguments.
+pub fn words(given: Vec<str>, flags: Vec<Flag>, command: str) -> Words fails { kit.Error } {
+    let place = if command.is_empty() { "\"agentgate\"" } else { "\"agentgate $command\"" }
+    let out = Words { args: [], given: [] }
+    let i: u64 = 0
+    while i < given.len() {
+        let word = given[i].clone()
+        i += 1
+        if word == "--" {
+            while i < given.len() { out.args.push(given[i].clone()); i += 1 }
+            break
+        }
+        if !word.starts_with("-") || word == "-" { out.args.push(word); continue }
+        let (raw, inline): (str, Option<str>) = if kit.split_once(word, "=") is .Some(p) { (p.0, .Some(p.1)) } else { (word.clone(), .None) }
+        let found: Option<Flag> = .None
+        for f in flags { if raw == "--${f.name}" || (!f.short.is_empty() && raw == "-${f.short}") { found = .Some(f.clone()) } }
+        let .Some(flag) = found else { fail usage("Unknown option $raw for $place") }
+        if !flag.takes_value {
+            if inline.is_some() { fail usage("$raw takes no value for $place") }
+            out.given.push((flag.name.clone(), ""))
+        } else if inline is .Some(v) {
+            out.given.push((flag.name.clone(), v))
+        } else {
+            if i >= given.len() || given[i].starts_with("-") { fail usage("$raw needs a value for $place") }
+            out.given.push((flag.name.clone(), given[i].clone()))
+            i += 1
+        }
+    }
+    out
+}
+
+/// The word `on` or `off`; any other prints the usage.
+pub fn on_off(word: Option<str>) -> bool fails { kit.Error } {
+    if word == .Some("on") { true } else if word == .Some("off") { false } else { fail usage() }
+}
+
+/// The projects a server or skill is used in: the whole set, or only what changed.
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct ProjectChange {
+    @std.Json(omit_empty: true) pub projects: Option<Vec<str>>
+    @std.Json(omit_empty: true) pub add: Option<Vec<str>>
+    @std.Json(omit_empty: true) pub remove: Option<Vec<str>>
+}
+pub fn ProjectChange.check(c: ProjectChange) fails { kit.Error } {
+    let whole = c.projects.is_some() && c.add.is_none() && c.remove.is_none()
+    let part = c.projects.is_none() && c.add.is_some() && c.remove.is_some()
+    protocol.need(whole || part, "", "Send projects, or add and remove")?
+    for list in [c.projects.clone() ?? [], c.add.clone() ?? [], c.remove.clone() ?? []] {
+        protocol.need(list.len() <= 5000, "projects", "at most 5000 projects")?
+        for p in list { protocol.need(protocol.is_assignment_id(p), "projects", "$p is not a project")? }
+    }
+}
+/// The three `projects` commands accept either the full list or just the changes, like the app.
+pub fn project_words(args: Vec<str>, command: str) -> (str, ProjectChange) fails { kit.Error } {
+    let w = words(args, [Flag { name: "add" }, Flag { name: "remove" }], command)?
+    if w.args.is_empty() { fail usage() }
+    let rest = w.args.slice(1, w.args.len())
+    if !w.has("add") && !w.has("remove") { return (w.args[0].clone(), ProjectChange { projects: .Some(rest), add: .None, remove: .None }) }
+    if !rest.is_empty() { fail usage("Use --add and --remove without a replacement project list") }
+    let add = w.values("add")
+    let remove = w.values("remove")
+    for p in remove { if add.any({ a => std.text.lower(a) == std.text.lower(p) }) { fail usage("Cannot add and remove the same project") } }
+    (w.args[0].clone(), ProjectChange { projects: .None, add: .Some(add), remove: .Some(remove) })
+}
+
+/// Commands that are not operations: a read that prints, a terminal sign-in, a wait. A family's `commands` table lists
+/// them, and its `command(name, words)` runs one in the CLI's own process.
+pub struct Command {
+    pub name: str
+    /// Its lines in `agentgate help`: usage, then what it does.
+    pub help: Vec<(str, str)>
+    pub flags: Vec<Flag> = []
+    /// It works without `agentgate init`, or checks for itself.
+    pub bare: bool = false
+    /// The words it takes first, when it has sub-commands: any other prints the help.
+    pub subs: Vec<str> = []
+}
+
+/// The entry with the longest name the words start with, so `remote enable X` is `remote enable` and not `remote`.
+pub fn longest(names: Vec<str>, given: Vec<str>) -> Option<u64> {
+    let best: Option<u64> = .None
+    let length: u64 = 0
+    for i in 0..names.len() {
+        let parts = names[i].split(" ")
+        if parts.len() <= length || parts.len() > given.len() { continue }
+        let fits = true
+        for p in 0..parts.len() { if parts[p] != given[p] { fits = false } }
+        if fits { best = .Some(i); length = parts.len() }
+    }
+    best
+}

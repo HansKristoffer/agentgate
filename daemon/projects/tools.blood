@@ -1,0 +1,36 @@
+/// The tools a project's sessions see.
+namespace projects
+
+/// `chars` is the size of its definition.
+@derive(Eq, std.Json)
+pub struct Tool {
+    pub name: str
+    @std.Json(omit_empty: true) pub description: Option<str> = .None
+    @std.Json(omit_empty: true) pub chars: Option<u64> = .None
+    @std.Json(omit_empty: true) pub error: Option<str> = .None
+}
+
+/// Through the daemon's shared connections, so a preview reuses what sessions already opened.
+pub fn tools_of(id: str) -> Vec<Tool> needs { link.All, web.Sockets, stdio.Spawner } fails { kit.Error } {
+    let out: Vec<Tool> = []
+    for (alias, server) in mcp.aliases_for(id)?.entries() {
+        let every = "${alias}__*"
+        let inst = store.get<protocol.Mcp>(server)?
+        if inst is .Some(i) && i.mode is .PerSession {
+            out.push(Tool { name: every, description: .Some("Starts inside each session's worktree") })
+            continue
+        }
+        let listed: Option<Vec<link.Listed>> = if inst is .Some(i) { (try mcp.tool_list(i)).ok() } else { .None }
+        if std.tasks.scope_cancelled() { fail kit.Error.Cancelled }
+        let .Some(tools) = listed else {
+            out.push(Tool { name: every, error: .Some("Could not connect; test the server or sign in again") })
+            continue
+        }
+        let offered: Option<Vec<str>> = if inst is .Some(i) { i.tools.clone() } else { .None }
+        for t in tools {
+            if offered is .Some(only) && !only.contains(t.name) { continue }
+            out.push(Tool { name: mcp.tool_name(alias, t.name), description: t.description.clone(), chars: .Some(t.chars) })
+        }
+    }
+    out
+}

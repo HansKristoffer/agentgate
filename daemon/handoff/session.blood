@@ -1,0 +1,380 @@
+/// Native session files of a provider: where they live, and how to place them under another checkout. T3 Code's session
+/// import reads Claude Code and Codex homes (and Pi's, which handoffs do not move); it cannot import Antigravity
+/// sessions, so those threads stay where they are.
+namespace handoff.session
+
+/// T3 Code's provider drivers whose sessions a handoff moves.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub enum Driver { ClaudeAgent, Codex }
+pub const DRIVERS: [Driver; 2] = [Driver.ClaudeAgent, Driver.Codex]
+pub fn Driver.id(d: Driver) -> str { match d { .ClaudeAgent => "claudeAgent", .Codex => "codex" } }
+pub fn Driver.from_id(s: str) -> Option<Driver> { for d in DRIVERS { if d.id() == s { return .Some(d) } }; .None }
+
+/// The node protocol that takes Codex sessions in a handoff (`store.NODE_PROTOCOL`).
+pub const CODEX_PROTOCOL: u64 = 17
+
+/// Why a thread on a driver that is not a `Driver` cannot be handed off.
+pub fn unmovable(driver: str) -> str {
+    if driver == "antigravity" { "Antigravity threads cannot be handed off yet: T3 Code cannot import Antigravity sessions" }
+    else { "only Claude Code and Codex threads can be handed off" }
+}
+
+/// Session ids become file names; anything else could escape the provider's folders.
+pub fn is_safe_id(s: str) -> bool { protocol.all(s, 200, { b => protocol.is_alnum(b) || b == '_' || b == '-' }) }
+
+/// A relative path with plain segments: no absolute paths, `..`, empty segments or backslashes.
+pub fn is_safe_relative(path: str) -> bool {
+    if path.is_empty() || protocol.units(path) > 1024 || path.contains("\\") || path.contains("\0") { return false }
+    for part in path.split("/") { if part.is_empty() || part == "." || part == ".." { return false } }
+    true
+}
+
+/// Files relative to `root`, the session's transcript first.
+@derive(Eq)
+pub struct Located { pub root: str, pub files: Vec<str> }
+
+/// Where placed files go. With `import_cwd`, T3 Code is about to import the session from that checkout (the project's
+/// main one), so it must find the transcript there too.
+pub struct Placing { pub cwd: str, pub old_paths: Vec<str>, pub import_cwd: Option<str> }
+
+/// The session's files in `home`, or none when it is not there. Fails for a session that cannot move.
+pub fn locate(d: Driver, home: str, id: str, cwd: str) -> Option<Located> needs { std.sys.Fs } fails { kit.Error } {
+    match d { .ClaudeAgent => locate_claude(home, id, cwd), .Codex => locate_codex(home, id)? }
+}
+/// Copies received files (relative to `from`) so the session resumes in `to.cwd`, rewriting recorded paths.
+pub fn place(d: Driver, home: str, id: str, from: str, files: Vec<str>, to: Placing)
+    needs { std.sys.Fs, std.sys.Random } fails { kit.Error }
+{
+    match d { .ClaudeAgent => place_claude(home, id, from, files, to)?, .Codex => place_codex(home, id, from, files, to)? }
+}
+/// After T3 imported it from `import_cwd`: leaves the session only as it resumes in `cwd`.
+pub fn after_import(d: Driver, home: str, id: str, cwd: str, import_cwd: str) needs { std.sys.Fs, std.sys.Random } fails { kit.Error } {
+    if cwd == import_cwd || !is_safe_id(id) { return }
+    if d == .Codex {
+        // The one rollout is the session: once imported, its cwds move on to the checkout it resumes in, which Codex
+        // falls back to when T3 resumes it without one.
+        let rollout = find_rollout(home, id) ?? return
+        if rollout.ends_with(".zst") { return }
+        let path = "$home/sessions/$rollout"
+        place_file(path, path, [import_cwd.clone()], cwd)?
+        return
+    }
+    // The copy under the main checkout goes: left behind, a later import there could pick up the stale transcript.
+    let root = "$home/projects/${claude_project_key(real_path(import_cwd))}"
+    std.sys.Fs.remove_tree("$root/$id.jsonl") catch { e => fail kit.io(e) }
+    std.sys.Fs.remove_tree("$root/$id") catch { e => fail kit.io(e) }
+    // Fails while other sessions still live under this key.
+    std.sys.Fs.remove(root) ?? ()
+}
+/// Whether a received relative path belongs to the session.
+pub fn accepts(d: Driver, id: str, file: str) -> bool {
+    if !is_safe_id(id) || !is_safe_relative(file) { return false }
+    match d {
+        .ClaudeAgent => file == "$id.jsonl" || file.starts_with("$id/")
+        .Codex => {
+            let parts = file.split("/")
+            parts.len() == 4 && is_digits(parts[0], 4) && is_digits(parts[1], 2) && is_digits(parts[2], 2) && is_rollout(parts[3], id, false)
+        }
+    }
+}
+fn is_digits(s: str, len: u64) -> bool { s.len() == len && protocol.all(s, len, { b => protocol.is_digit(b) }) }
+
+// Shared
+
+/// The CLI resolves its cwd before deriving the key (macOS reports /tmp as /private/tmp). A checkout that is gone was
+/// recorded under the path itself.
+pub fn real_path(path: str) -> str needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) is .Err(_) { return path.clone() }
+    std.sys.Fs.resolve(path) ?? path.clone()
+}
+/// A plain file, not a link to one.
+pub fn is_file(path: str) -> bool needs { std.sys.Fs } { if (try std.sys.Fs.stat(path)) is .Ok(s) { s.kind is .File } else { false } }
+/// The names in a folder, sorted; none for one that cannot be read.
+pub fn names(dir: str) -> Vec<str> needs { std.sys.Fs } { [e.name.clone() for e in std.sys.Fs.list(dir) ?? []] }
+
+/// The plain files under `dir`, relative to it, sorted.
+pub fn files_under(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let folders: Vec<str> = [""]
+    while (try folders.pop()) is .Ok(at) {
+        for e in std.sys.Fs.list("$dir/$at") ?? [] {
+            let path = "$at${e.name}"
+            if e.kind is .Dir { folders.push("$path/") } else if is_file("$dir/$path") { out.push(path) }
+        }
+    }
+    out.sort()
+    out
+}
+
+const CHUNK: u64 = 1_048_576
+
+/// Calls `each` with every line of a file, without its break, and whether it is the last: what follows the last break,
+/// often nothing. A transcript can be hundreds of megabytes, so it is read a piece at a time. Like JavaScript's
+/// decoder, a byte order mark at the start is dropped and bytes that are not UTF-8 become U+FFFD.
+@inline
+pub fn each_line(path: str, each: (str, bool) -> () from { each } fails E) needs { std.sys.Fs } fails { kit.Error, E } {
+    let fd = std.sys.Fs.open(path, .Read) catch { e => fail kit.io(e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let start: u64 = 0
+    // How much of `buf` is known to hold no line break.
+    let seen: u64 = 0
+    let ended = false
+    loop {
+        let end = std.bytes.find_byte(buf.view_of(), seen, buf.len(), '\n')
+        let last = end == buf.len()
+        if last && !ended {
+            buf.consume(start)
+            seen = buf.len()
+            start = 0
+            let n = std.sys.Fs.read_at(fd, at, CHUNK, mut buf) catch { e => fail kit.io(e) }
+            if at == 0 && std.bytes.starts_with(buf.view_of(), b"\xef\xbb\xbf") { buf.consume(3) }
+            at += n
+            ended = n == 0
+            continue
+        }
+        each(std.text.from_utf8_lossy(buf.view_of()[start..end]), last)?
+        if last { break }
+        start = end + 1
+        seen = start
+    }
+}
+
+/// Replaces `"cwd": "<old>"` values without encoding the record again: other fields keep their exact bytes, and tool
+/// inputs that mention a path are left alone. Escaped occurrences inside other strings do not match.
+pub fn rewrite_cwd(text: str, old_paths: Vec<str>, to: str) -> str {
+    let out = text.clone()
+    for from in protocol.unique(old_paths) {
+        if from != to { out = replace_cwd(out, std.json.encode<str>(from), std.json.encode<str>(to)) }
+    }
+    out
+}
+fn skip_space(s: str, from: u64) -> u64 { std.text.skip_bytes(s, from, { b => b == ' ' || (b >= 9 && b <= 13) }) }
+fn replace_cwd(text: str, old: str, new: str) -> str {
+    let out: str = ""
+    let done: u64 = 0
+    let at: u64 = 0
+    while (try text.find_from("\"cwd\"", at)) is .Ok(key) {
+        at = key + 1
+        if key > 0 && text.byte(key - 1) == '\\' { continue }
+        let colon = skip_space(text, key + 5)
+        if colon >= text.len() || text.byte(colon) != ':' { continue }
+        let value = skip_space(text, colon + 1)
+        if !std.text.matches_at(text, value, old) { continue }
+        out.push(text[done..value])
+        out.push(new)
+        done = value + old.len()
+        at = done
+    }
+    if done == 0 { return text.clone() }
+    out.push(text[done..])
+    out
+}
+
+/// Writes `from` to the new file `out`: a transcript with its recorded cwds rewritten, any other file as it is.
+fn copy_to(out: std.os.Fd, from: str, transcript: bool, old_paths: Vec<str>, cwd: str) needs { std.sys.Fs } fails { kit.Error } {
+    if transcript {
+        let ready = std.bytes.Bytes.new()
+        each_line(from, { line, last =>
+            ready.push_str(rewrite_cwd(line, old_paths, cwd))
+            if !last { ready.push_byte('\n') }
+            if ready.len() >= CHUNK || last {
+                std.sys.Fs.write_all(out, ready.view_of()) catch { e => fail kit.io(e) }
+                ready.clear()
+            }
+        })?
+        return
+    }
+    let fd = std.sys.Fs.open(from, .Read) catch { e => fail kit.io(e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.new()
+    let at: u64 = 0
+    loop {
+        buf.clear()
+        let n = std.sys.Fs.read_at(fd, at, CHUNK, mut buf) catch { e => fail kit.io(e) }
+        if n == 0 { break }
+        std.sys.Fs.write_all(out, buf.view_of()) catch { e => fail kit.io(e) }
+        at += n
+    }
+}
+/// Copies `from` to `target` through a temporary file that is renamed into place, so a symlink at `target` is replaced
+/// rather than followed.
+pub fn place_file(from: str, target: str, old_paths: Vec<str>, cwd: str) needs { std.sys.Fs, std.sys.Random } fails { kit.Error } {
+    let temp = "$target.${kit.uuid()}.tmp"
+    let out = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .CreateNew, 0x180) catch { e => fail kit.io(e) }
+    errdefer { std.sys.Fs.remove(temp) ?? () }
+    let wrote = try copy_to(out, from, target.ends_with(".jsonl"), old_paths, cwd)
+    let synced = try std.sys.Fs.sync(out, .Stable)
+    std.sys.Fs.close(move out) catch { e => fail kit.io(e) }
+    if wrote is .Err(e) { fail e }
+    if synced is .Err(e) { fail kit.io(e) }
+    std.sys.Fs.rename(temp, target) catch { e => fail kit.io(e) }
+}
+/// A copy of `from` with the same bytes, for a folder that is agentgate's own.
+pub fn copy_plain(from: str, to: str) needs { std.sys.Fs, std.sys.Random } fails { kit.Error } {
+    files.make_dirs(std.path.parent(to) ?? "")?
+    let bytes = "$to.part"
+    place_file(from, bytes, [], "")?
+    std.sys.Fs.rename(bytes, to) catch { e => fail kit.io(e) }
+}
+
+/// Creates `dir` under `root` without passing through a symlink, so placed files stay inside the provider's home.
+fn safe_dir(root: str, dir: str) needs { std.sys.Fs } fails { kit.Error } {
+    if dir == root { return }
+    let rest = std.text.strip_prefix(dir, "$root/") ?? fail kit.user("session path escapes the provider's home")
+    let at = root.clone()
+    for part in rest.split("/") {
+        if part.is_empty() { continue }
+        if part == ".." { fail kit.user("session path escapes the provider's home") }
+        at = "$at/$part"
+        if (try std.sys.Fs.stat(at)) is .Ok(s) {
+            if !(s.kind is .Dir) { fail kit.user("$at is not a directory") }
+        } else {
+            // Missing: created here, never through a link.
+            std.sys.Fs.create_dir_mode(at, 0x1c0) catch { e => fail kit.io(e) }
+        }
+    }
+}
+
+// Claude Code
+
+/// The directory name Claude Code keeps a cwd's sessions under (`<home>/projects/<key>`). Mirrors the SDK:
+/// non-alphanumerics become `-`, and long paths are cut and suffixed with a hash so they stay unique.
+pub fn claude_project_key(cwd: str) -> str {
+    let key: str = ""
+    let hash: u32 = 0
+    let units: Vec<u16> = []
+    std.utf16.utf8_to_utf16_into(cwd, mut units)
+    for u in units {
+        if u < 128 && protocol.is_alnum(u.to_u8()) { key.push_byte(u.to_u8()) } else { key.push("-") }
+        hash = hash.wrapping_mul(31).wrapping_add(u.to_u32())
+    }
+    if key.len() <= 200 { return key }
+    let signed = hash.to_i32().to_i64()
+    "${key[0..200]}-${base36(if signed < 0 { (- signed).to_u64() } else { signed.to_u64() })}"
+}
+fn base36(n: u64) -> str {
+    let digits: Vec<u8> = []
+    let left = n
+    while left > 0 || digits.is_empty() {
+        digits.push(std.bytes.of_str("0123456789abcdefghijklmnopqrstuvwxyz")[left % 36])
+        left /= 36
+    }
+    digits.reverse()
+    std.text.from_utf8_lossy(digits)
+}
+
+fn locate_claude(home: str, id: str, cwd: str) -> Option<Located> needs { std.sys.Fs } {
+    if !is_safe_id(id) { return .None }
+    // The session may have started in another directory of this home.
+    let keys: Vec<str> = [claude_project_key(real_path(cwd)), claude_project_key(cwd)]
+    keys.append_cloned(names("$home/projects"))
+    for key in keys {
+        let root = "$home/projects/$key"
+        if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str("$root/$id.jsonl"))) is .Err(_) { continue }
+        let found: Vec<str> = ["$id.jsonl"]
+        for f in files_under("$root/$id") { found.push("$id/$f") }
+        return .Some(Located { root, files: found })
+    }
+    .None
+}
+
+fn place_claude(home: str, id: str, from: str, which: Vec<str>, to: Placing) needs { std.sys.Fs, std.sys.Random } fails { kit.Error } {
+    // Claude resumes from the key of the checkout the thread runs in. T3 imports only a top-level transcript, so
+    // subagent and tool-result files are never duplicated under the main checkout.
+    place_under(home, id, from, which, to.cwd, to.old_paths)?
+    if to.import_cwd is .Some(main) { if main != to.cwd { place_under(home, id, from, which.filter({ f => f == "$id.jsonl" }), main, to.old_paths)? } }
+}
+fn place_under(home: str, id: str, from: str, which: Vec<str>, dir: str, old_paths: Vec<str>)
+    needs { std.sys.Fs, std.sys.Random } fails { kit.Error }
+{
+    let root = "$home/projects/${claude_project_key(real_path(dir))}"
+    files.make_dirs(home)?
+    safe_dir(home, root)?
+    for file in which {
+        if !accepts(.ClaudeAgent, id, file) { fail kit.user("unexpected session file $file") }
+        let target = "$root/$file"
+        safe_dir(home, std.path.parent(target) ?? root)?
+        place_file("$from/$file", target, old_paths, dir)?
+    }
+}
+
+// Codex keeps one append-only rollout per session, `sessions/YYYY/MM/DD/rollout-<time>-<id>.jsonl`, with the cwd in its
+// `session_meta` and `turn_context` records, and finds it by id wherever it sits under `sessions/` (no index needed;
+// `thread/resume` takes the cwd from T3 Code). Compressed (`.jsonl.zst`) rollouts and forks, which read the start of
+// another rollout (`history_base` in `session_meta`), are refused.
+
+fn is_rollout(name: str, id: str, compressed: bool) -> bool {
+    let plain = if compressed { std.text.strip_suffix(name, ".zst") ?? name.clone() } else { name.clone() }
+    let stem = std.text.strip_suffix(plain, "-$id.jsonl") ?? return false
+    let time = std.text.strip_prefix(stem, "rollout-") ?? return false
+    protocol.all(time, time.len(), { b => protocol.is_alnum(b) || b == '_' || b == '-' })
+}
+
+/// The session's rollout relative to `<home>/sessions`, newest days first.
+fn find_rollout(home: str, id: str) -> Option<str> needs { std.sys.Fs } {
+    if !is_safe_id(id) { return .None }
+    let sessions = "$home/sessions"
+    for year in days(sessions) { for month in days("$sessions/$year") { for day in days("$sessions/$year/$month") {
+        let at = "$year/$month/$day"
+        // Sorted, so the plain one comes before its .zst.
+        for name in names("$sessions/$at") {
+            if !is_rollout(name, id, true) { continue }
+            if is_file("$sessions/$at/$name") { return .Some("$at/$name") }
+            break
+        }
+    } } }
+    .None
+}
+/// The two- and four-digit folders in `dir`, last first.
+fn days(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out = names(dir).filter({ n => is_digits(n, 2) || is_digits(n, 4) })
+    out.reverse()
+    out
+}
+
+@derive(std.Json)
+priv struct MetaPayload { history_base: Option<std.json.Value> }
+@derive(std.Json)
+priv struct Meta { payload: Option<MetaPayload> }
+
+/// Whether the rollout's first record, `session_meta`, names another it starts from. It carries Codex's instructions
+/// and can be large. One Codex did not write first says nothing: Codex itself decides what to make of it.
+fn is_fork(path: str) -> bool needs { std.sys.Fs } fails { kit.Error } {
+    let fd = std.sys.Fs.open(path, .Read) catch { e => fail kit.io(e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let head = std.bytes.Bytes.new()
+    let end: u64 = 0
+    loop {
+        let n = std.sys.Fs.read_at(fd, head.len(), 262_144, mut head) catch { e => fail kit.io(e) }
+        end = std.bytes.find_byte(head.view_of(), end, head.len(), '\n')
+        if n == 0 || end < head.len() || head.len() >= 8 * CHUNK { break }
+    }
+    let meta = (try std.json.decode_bytes<Meta>(head.view_of()[0..end])).ok()
+    if meta is .Some(m) { if m.payload is .Some(p) { return p.history_base is .Some(b) && !b.is_null() } }
+    false
+}
+
+fn locate_codex(home: str, id: str) -> Option<Located> needs { std.sys.Fs } fails { kit.Error } {
+    let rollout = find_rollout(home, id) ?? return .None
+    if rollout.ends_with(".zst") { fail kit.user("its Codex session is compressed, which a handoff cannot move yet") }
+    let root = "$home/sessions"
+    if is_fork("$root/$rollout")? { fail kit.user("it is a fork of another Codex session, which a handoff cannot move yet") }
+    .Some(Located { root, files: [rollout] })
+}
+
+fn place_codex(home: str, id: str, from: str, which: Vec<str>, to: Placing) needs { std.sys.Fs, std.sys.Random } fails { kit.Error } {
+    if which.len() != 1 || !accepts(.Codex, id, which[0]) { fail kit.user("unexpected session files ${std.text.join(which, ",")}") }
+    // One rollout per id: a copy elsewhere would leave Codex two to choose from, so an earlier one is replaced in place,
+    // and an earlier compressed one makes way for this one.
+    let earlier = find_rollout(home, id)
+    let compressed = earlier is .Some(e) && e.ends_with(".zst")
+    let target = "$home/sessions/${if compressed { which[0].clone() } else { earlier.clone() ?? which[0].clone() }}"
+    files.make_dirs(home)?
+    safe_dir(home, std.path.parent(target) ?? home)?
+    // T3 imports a rollout into the project its recorded cwd belongs to (older builds only the main checkout).
+    place_file("$from/${which[0]}", target, to.old_paths, to.import_cwd ?? to.cwd)?
+    if compressed { std.sys.Fs.remove("$home/sessions/${earlier ?? ""}") ?? () }
+}

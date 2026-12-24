@@ -1,0 +1,51 @@
+/// The operator's settings: `[vars]` in wrangler.toml, and the `RELAY_KEY` secret.
+namespace core
+
+@derive(std.Json, Default)
+@std.Json(rename_all: "SCREAMING_SNAKE_CASE")
+pub struct Settings {
+    relay_key: Option<str> = .None
+    relay_max_groups: Option<str> = .None
+    relay_group_max_bytes: Option<str> = .None
+    relay_retention_days: Option<str> = .None
+    relay_groups_per_ip_per_day: Option<str> = .None
+    relay_group_requests_per_minute: Option<str> = .None
+    relay_failed_auth_per_minute: Option<str> = .None
+    relay_disable_new_groups: Option<str> = .None
+    relay_max_endpoints: Option<str> = .None
+    relay_endpoints_per_ip_per_day: Option<str> = .None
+    relay_endpoint_requests_per_minute: Option<str> = .None
+    relay_channel_requests_per_minute: Option<str> = .None
+    relay_channel_mib_per_minute: Option<str> = .None
+}
+
+/// A number as JavaScript's `Number` reads decimal text; none for anything else.
+pub fn number(s: str) -> Option<f64> {
+    let t = s.trim()
+    if t.is_empty() { return .Some(0.0) }
+    let digits: [u8] = t
+    for b in digits { if !(b >= '0' && b <= '9' || b == '.' || b == '-' || b == '+' || b == 'e' || b == 'E') { return .None } }
+    (try std.num.parse_f64(t)).ok()
+}
+/// A setting that is missing, not a number or not above zero has its default.
+priv fn positive(value: Option<str>, fallback: f64) -> f64 {
+    if value is .Some(v) && number(v) is .Some(n) && n > 0.0 && n.is_finite() { n } else { fallback }
+}
+
+pub fn Settings.key(s: Settings) -> str { s.relay_key.clone() ?? "" }
+pub fn Settings.groups(s: Settings) -> Caps {
+    Caps { max: positive(s.relay_max_groups, 1000.0), per_ip_per_day: positive(s.relay_groups_per_ip_per_day, 5.0) }
+}
+pub fn Settings.endpoints(s: Settings) -> Caps {
+    Caps { max: positive(s.relay_max_endpoints, 5000.0), per_ip_per_day: positive(s.relay_endpoints_per_ip_per_day, 20.0) }
+}
+/// Every machine stores its own copy of each record, so a few large skills on a few machines take tens of MiB.
+pub fn Settings.group_bytes(s: Settings) -> f64 { positive(s.relay_group_max_bytes, 134_217_728.0) }
+/// In milliseconds, and at most some thirty thousand years.
+pub fn Settings.retention(s: Settings) -> i64 { std.num.min(positive(s.relay_retention_days, 180.0) * 86_400_000.0, 1.0e15).to_i64() }
+pub fn Settings.group_requests(s: Settings) -> f64 { positive(s.relay_group_requests_per_minute, 600.0) }
+pub fn Settings.failed_auth(s: Settings) -> f64 { positive(s.relay_failed_auth_per_minute, 20.0) }
+pub fn Settings.is_closed(s: Settings) -> bool { (s.relay_disable_new_groups ?? "") is "1" | "true" }
+pub fn Settings.endpoint_requests(s: Settings) -> f64 { positive(s.relay_endpoint_requests_per_minute, 600.0) }
+pub fn Settings.channel_requests(s: Settings) -> f64 { positive(s.relay_channel_requests_per_minute, 1200.0) }
+pub fn Settings.channel_bytes(s: Settings) -> f64 { positive(s.relay_channel_mib_per_minute, 256.0) * 1_048_576.0 }

@@ -1,0 +1,348 @@
+/// The code that travels with a thread: local commits plus a snapshot commit of uncommitted, untracked and ignored
+/// files, as a git bundle sent between daemons. Nothing is pushed to `origin`; the source's branch, index and files stay
+/// as they are until the destination confirms it took the code.
+namespace handoff.code
+
+/// `plain_tree` is the snapshot without its ignored files, what the source compares before stashing.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Snapshot { pub sha: str, pub uncommitted: bool, @std.Json(omit_empty: true) pub plain_tree: Option<str> }
+
+/// A fetch or clone can stall on a dead remote or an SSH agent waiting for approval; past the deadline git and its
+/// helpers are killed, and the step fails instead of holding the handoff.
+const GIT_TIMEOUT: u64 = 600_000
+
+struct Git {
+    env: Vec<(str, str)> = []
+    input: str = ""
+    /// A clone, fetch or bundle, which a daemon that stops must not wait for: git and its helpers are killed early.
+    /// Never for a step that rewrites the checkout, such as a restore or a stash.
+    stops: bool = false
+}
+// A throwaway commit; a fixed identity keeps it from failing where git has none configured.
+fn identity() -> Vec<(str, str)> {
+    [("GIT_AUTHOR_NAME", "agentgate"), ("GIT_AUTHOR_EMAIL", "agentgate@localhost"),
+     ("GIT_COMMITTER_NAME", "agentgate"), ("GIT_COMMITTER_EMAIL", "agentgate@localhost")]
+}
+fn literal() -> (str, str) { ("GIT_LITERAL_PATHSPECS", "1") }
+
+fn spawn(cwd: str, args: Vec<str>, o: Git) -> Result<proc.Result, kit.Error> needs { kit.Machine } {
+    let argv: Vec<str> = ["git"]
+    argv.append_cloned(args)
+    // Never wait on a credential prompt nobody can answer.
+    let env: Vec<(str, str)> = [("GIT_TERMINAL_PROMPT", "0")]
+    env.append_cloned(o.env)
+    try proc.run(argv, proc.Options { timeout_ms: GIT_TIMEOUT, cwd: cwd.clone(), env, input: o.input.clone() })
+}
+fn until_stopping() needs { work.Queue, std.tasks.Tasks } {
+    while !work.Queue.is_stopping() && (try std.tasks.sleep(std.time.millis(100))) is .Ok(_) {}
+}
+fn spawn_into(cwd: str, args: Vec<str>, o: Git, out: Mutex<Result<proc.Result, kit.Error>>) needs { kit.Machine } {
+    let r = spawn(cwd, args, o)
+    out.with { mut v => v = r.clone() }
+}
+/// The answer goes through `out`: Blood 0.0.21 cannot build a `race` of these values with optimizations.
+fn until_done(cwd: str, args: Vec<str>, o: Git) -> Result<proc.Result, kit.Error> needs { kit.Machine, work.Queue, std.tasks.Tasks } {
+    let out: Mutex<Result<proc.Result, kit.Error>> = Mutex.new(.Err(kit.Error.Cancelled))
+    race { spawn_into(cwd, args, o, out), until_stopping() }
+    Mutex.into_inner(move out)
+}
+fn run(cwd: str, args: Vec<str>, o: Git = Git {}) -> proc.Result needs { kit.Machine, work.Queue, std.tasks.Tasks } fails { kit.Error } {
+    if o.stops { until_done(cwd, args, o)? } else { spawn(cwd, args, o)? }
+}
+
+fn output(cwd: str, args: Vec<str>, o: Git) -> str needs { kit.Machine, work.Queue, std.tasks.Tasks } fails { kit.Error } {
+    let r = run(cwd, args, o)?
+    if r.timed_out { fail kit.user("git ${args[0]} did not finish in time") }
+    if !r.ok {
+        let why = proc.output_line(r.err)
+        fail kit.user("git ${args[0]} failed: ${if why.is_empty() { "unknown error" } else { why }}")
+    }
+    r.out
+}
+pub fn git(cwd: str, args: Vec<str>, o: Git = Git {}) -> str
+    needs { kit.Machine, work.Queue, std.tasks.Tasks } fails { kit.Error } { output(cwd, args, o)?.trim() }
+/// The paths a command prints with `-z`, as they are: the first may start with a space.
+fn paths(cwd: str, args: Vec<str>, o: Git) -> Vec<str>
+    needs { kit.Machine, work.Queue, std.tasks.Tasks } fails { kit.Error } { pieces(output(cwd, args, o)?, "\0") }
+fn maybe(cwd: str, args: Vec<str>) -> Option<str> needs { kit.Machine, work.Queue, std.tasks.Tasks } fails { kit.Error } {
+    let r = run(cwd, args)?
+    if r.ok { .Some(r.out.trim()) } else { .None }
+}
+fn works(cwd: str, args: Vec<str>) -> bool needs { kit.Machine, work.Queue, std.tasks.Tasks } fails { kit.Error } { run(cwd, args)?.ok }
+
+/// The checkout `cwd` is in. A T3 Code project can be one folder of a repository, but its code moves as a whole: git
+/// prints paths from the top, and a pathspec or an ignored file listing covers only the folder it runs in.
+pub fn checkout_top(cwd: str) -> str
+    needs { kit.Machine, work.Queue, std.tasks.Tasks } fails { kit.Error } { git(cwd, ["rev-parse", "--show-toplevel"])? }
+
+fn has_commit(cwd: str, sha: str) -> bool
+    needs { kit.Machine, work.Queue, std.tasks.Tasks } fails { kit.Error } { works(cwd, ["cat-file", "-e", "$sha^{commit}"])? }
+fn ref_of(id: str) -> str { "refs/agentgate/handoff/$id" }
+fn pieces(text: str, sep: str) -> Vec<str> { text.split(sep).filter({ p => !p.is_empty() }) }
+
+/// Where the source's code stands. `base_sha` is the newest commit of HEAD already on origin: the destination builds
+/// its worktree from it before the bundle arrives, and it is the bundle's only prerequisite.
+@derive(Eq)
+pub struct Standing { pub head_sha: str, pub branch: Option<str>, pub remote_url: str, pub base_sha: Option<str> }
+pub fn describe(cwd: str) -> Standing needs { kit.Machine, work.Queue, std.tasks.Tasks } fails { kit.Error } {
+    let head_sha = git(cwd, ["rev-parse", "HEAD"])?
+    let branch = git(cwd, ["rev-parse", "--abbrev-ref", "HEAD"])?
+    let origin = git.origin_of(cwd)?
+    if origin.is_empty() { fail kit.user("the repository has no origin remote, so the other machine cannot find or clone it") }
+    let unpushed = pieces(git(cwd, ["rev-list", "--reverse", "HEAD", "--not", "--remotes=origin"])?, "\n")
+    let base_sha: Option<str> = if unpushed.is_empty() { .Some(head_sha.clone()) } else { maybe(cwd, ["rev-parse", "--verify", "${unpushed[0]}^"])? }
+    Standing { head_sha, branch: if branch == "HEAD" { .None } else { .Some(branch) }, remote_url: without_credentials(origin), base_sha }
+}
+
+/// The URL travels to the other machine, which clones with its own git credentials: a token in an HTTPS origin's user
+/// part stays here. An SSH URL's user (`git@`) is no secret, and the other machine needs it.
+pub fn without_credentials(url: str) -> str {
+    let scheme = std.text.lower(url)
+    if !scheme.starts_with("https://") && !scheme.starts_with("http://") { return url.clone() }
+    let u = std.url.parse(url) ?? return url.clone()
+    if u.userinfo.is_empty() { return u.text }
+    std.text.replace(u.text, "://${u.userinfo}@", "://")
+}
+
+/// Ignored folders that setup, a build or local dev state makes again, often large or built for one platform: they
+/// stay behind. A fixed list by folder name until a project needs one sent or another skipped.
+const REBUILT: [str; 34] = [
+    "node_modules", ".venv", "venv", "__pycache__", "target", "dist", "build", ".build", ".next", ".nuxt", ".turbo",
+    ".cache", ".gradle", "Pods", "DerivedData", ".agentgate", ".t3", ".expo", ".wrangler", ".svelte-kit", ".astro",
+    ".output", ".vite", ".parcel-cache", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox", ".angular", ".nx",
+    ".pnpm-store", "coverage", "playwright-report", "test-results",
+]
+fn is_rebuilt(path: str) -> bool {
+    for part in path.split("/") { for r in REBUILT { if part == r { return true } } }
+    false
+}
+
+/// A private folder for one git index, removed after `body`, so the real index stays as it is.
+@inline
+fn with_scratch<T>(body: str -> T from { body } fails E) -> T needs { home.Home, std.sys.Fs, std.sys.Random } fails { kit.Error, E } {
+    let dir = std.path.join(home.env("TMPDIR") ?? "/tmp", "agentgate-index-${kit.uuid()}")
+    std.sys.Fs.create_dir_mode(dir, 0x1c0) catch { e => fail kit.io(e) }
+    defer { std.sys.Fs.remove_tree(dir) ?? () }
+    body(dir)?
+}
+
+/// The trees of everything in the checkout: uncommitted and untracked files as `git add --all` sees them (`plain`), and
+/// with ignored files outside `REBUILT` folders and `skip` added (`full`).
+struct Trees { plain: str, full: str }
+fn worktree_trees(cwd: str, with_ignored: bool, skip: Vec<str>) -> Trees
+    needs { kit.Machine, work.Queue, std.sys.Random, std.tasks.Tasks } fails { kit.Error }
+{
+    with_scratch({ dir =>
+        let index: Vec<(str, str)> = [("GIT_INDEX_FILE", "$dir/index")]
+        // Starting from a copy of the real index skips rehashing every file. A fresh clone has none yet.
+        let real = git(cwd, ["rev-parse", "--git-path", "index"])?
+        let from = if real.starts_with("/") { real } else { std.path.join(cwd, real) }
+        if (try handoff.session.copy_plain(from, "$dir/index")) is .Err(_) { let _ = git(cwd, ["read-tree", "HEAD"], Git { env: index.clone() })? }
+        let _ = git(cwd, ["add", "--all"], Git { env: index.clone() })?
+        let plain = git(cwd, ["write-tree"], Git { env: index.clone() })?
+        if !with_ignored { return Trees { plain: plain.clone(), full: plain } }
+
+        let ignored = paths(cwd, ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"], Git { env: index.clone() })?
+            // One name Git does not find makes it add none, so a name that is not UTF-8, and was changed by reading it, stays.
+            .filter({ p => !is_rebuilt(p) && !p.contains("\u{fffd}") })
+        let exact = index.clone()
+        exact.push(literal())
+        if !ignored.is_empty() {
+            files.write("$dir/ignored", std.text.join(ignored, "\0"))?
+            // Best effort: an ignored file git cannot add (a socket, unreadable) stays behind rather than failing the handoff.
+            let _ = run(cwd, ["add", "--force", "--ignore-errors", "--pathspec-from-file=$dir/ignored", "--pathspec-file-nul"], Git { env: exact.clone() })?
+        }
+        if !skip.is_empty() {
+            let rm: Vec<str> = ["rm", "--cached", "--quiet", "--ignore-unmatch", "--"]
+            rm.append_cloned(skip)
+            let _ = git(cwd, rm, Git { env: exact })?
+        }
+        Trees { plain, full: git(cwd, ["write-tree"], Git { env: index })? }
+    })?
+}
+
+/// `skip` names ignored files that travel another way, such as the file store's env files.
+pub fn snapshot(cwd: str, id: str, head_sha: str, skip: Vec<str> = []) -> Snapshot
+    needs { kit.Machine, work.Queue, std.sys.Random, std.tasks.Tasks } fails { kit.Error }
+{
+    let top = checkout_top(cwd)?
+    let trees = worktree_trees(top, true, skip)?
+    if trees.full == git(top, ["rev-parse", "$head_sha^{tree}"])? { return Snapshot { sha: head_sha.clone(), uncommitted: false, plain_tree: .None } }
+    let sha = git(top, ["commit-tree", trees.full.clone(), "-p", head_sha.clone(), "-m", "agentgate handoff $id"], Git { env: identity() })?
+    Snapshot { sha, uncommitted: true, plain_tree: .Some(trees.plain) }
+}
+
+/// Writes the commits origin lacks to `out`. False when origin already has everything.
+pub fn create_bundle(cwd: str, id: str, sha: str, out: str) -> bool needs { kit.Machine, work.Queue, std.tasks.Tasks } fails { kit.Error } {
+    if git(cwd, ["rev-list", "--count", sha.clone(), "--not", "--remotes=origin"])? == "0" { return false }
+    let _ = git(cwd, ["update-ref", ref_of(id), sha.clone()])?
+    let made = try git(cwd, ["bundle", "create", out.clone(), ref_of(id), "--not", "--remotes=origin"], Git { stops: true })
+    drop_ref(cwd, id)?
+    if made is .Err(e) { fail e }
+    true
+}
+
+/// Fetches a received bundle. False when its prerequisites are missing even after fetching origin.
+pub fn fetch_bundle(cwd: str, bundle: str, id: str) -> bool needs { kit.Machine, work.Queue, std.tasks.Tasks } fails { kit.Error } {
+    if !works(cwd, ["bundle", "verify", bundle.clone()])? {
+        let _ = run(cwd, ["fetch", "origin"], Git { stops: true })?
+        if !works(cwd, ["bundle", "verify", bundle.clone()])? { return false }
+    }
+    let _ = git(cwd, ["fetch", bundle.clone(), "${ref_of(id)}:${ref_of(id)}"], Git { stops: true })?
+    true
+}
+/// The fetched ref keeps the snapshot commit alive until the code is applied.
+pub fn drop_ref(cwd: str, id: str)
+    needs { kit.Machine, work.Queue, std.tasks.Tasks } fails { kit.Error } { let _ = run(cwd, ["update-ref", "-d", ref_of(id)])? }
+
+/// Makes `sha` present, fetching origin only when it is missing: the common round trip needs no network.
+pub fn ensure_commit(cwd: str, sha: str) -> bool needs { kit.Machine, work.Queue, std.tasks.Tasks } fails { kit.Error } {
+    if has_commit(cwd, sha)? { return true }
+    let _ = run(cwd, ["fetch", "origin"], Git { stops: true })?
+    has_commit(cwd, sha)?
+}
+
+/// Files here that restoring `sha` would overwrite with content git has no copy of, such as this machine's own `.env`.
+/// A copy this machine sent away earlier is already in its objects, so the stale copy a thread comes back to is not
+/// listed.
+fn unsaved(cwd: str, sha: str) -> Vec<str> needs { kit.Machine, work.Queue, std.sys.Random, std.tasks.Tasks } fails { kit.Error } {
+    with_scratch({ dir =>
+        let env: Vec<(str, str)> = [("GIT_INDEX_FILE", "$dir/index")]
+        let _ = git(cwd, ["read-tree", sha.clone()], Git { env: env.clone() })?
+        // A name with a newline cannot be one line of hash-object's input, so such a file is left out.
+        let changed: Vec<str> = []
+        for p in paths(cwd, ["diff", "--name-only", "-z"], Git { env })? {
+            if !p.contains("\n") && handoff.session.is_file(std.path.join(cwd, p)) { changed.push(p.clone()) }
+        }
+        if changed.is_empty() { return changed }
+        let blobs = git(cwd, ["hash-object", "--stdin-paths"], Git { input: "${std.text.join(changed, "\n")}\n" })?
+        let known = git(cwd, ["cat-file", "--batch-check"], Git { input: "$blobs\n" })?.split("\n")
+        let out: Vec<str> = []
+        for i in 0..changed.len() { if known.get_view(i) is .Some(k) && k.ends_with(" missing") { out.push(changed[i].clone()) } }
+        out
+    })?
+}
+
+/// What came of moving a checkout onto the source's code.
+@derive(Eq)
+pub enum Moved {
+    /// It stayed as it was, and why.
+    Kept(str)
+    /// It has the code. `replaced` lists files of this machine's own that were parked in a stash because the snapshot
+    /// brings other versions of them; `restore` is the checkout `restore()` is still to run in, if any.
+    Took { replaced: Vec<str> = [], restore: Option<str> = .None }
+}
+
+/// Moves the destination's checkout onto the source's code, only when that loses nothing: clean, on the same branch, at
+/// or behind `head_sha` (or still at `sent_head`, the commit this worktree sent away before the other machine rebased or
+/// amended it). After a crash in `restore` the caller passes `resumed`, so the changes the interrupted restore left are
+/// not taken for this machine's own.
+pub fn move_to_source(cwd: str, branch: Option<str>, head_sha: str, snap: Snapshot, resumed: bool = false, sent_head: Option<str> = .None) -> Moved
+    needs { kit.Machine, work.Queue, std.sys.Random, std.tasks.Tasks } fails { kit.Error }
+{
+    let top = checkout_top(cwd)?
+    if !resumed && !git(top, ["status", "--porcelain"])?.is_empty() { return .Kept("it has uncommitted changes") }
+    let current = git(top, ["rev-parse", "--abbrev-ref", "HEAD"])?
+    if current != (branch.clone() ?? "HEAD") {
+        return .Kept("it is on ${if current == "HEAD" { "a detached HEAD" } else { current }}, not ${branch.clone() ?? "a detached HEAD"}")
+    }
+    let head = git(top, ["rev-parse", "HEAD"])?
+    if head != head_sha {
+        let sent = sent_head == .Some(head.clone())
+        let args: Vec<str> = if works(top, ["merge-base", "--is-ancestor", head, head_sha.clone()])? {
+            ["merge", "--ff-only", head_sha.clone()]
+        } else if sent { ["reset", "--hard", head_sha.clone()] } else { return .Kept("it has commits the source does not") }
+        let _ = git(top, if branch.is_some() { args } else { ["checkout", "--detach", head_sha.clone()] })?
+    }
+    if !snap.uncommitted { return .Took {} }
+    let replaced = unsaved(top, snap.sha)?
+    if !replaced.is_empty() {
+        let args: Vec<str> = ["stash", "push", "--all", "--message", "agentgate: replaced by handoff ${snap.sha[0..12]}", "--"]
+        args.append_cloned(replaced)
+        let env = identity()
+        env.push(literal())
+        let _ = git(top, args, Git { env })?
+    }
+    .Took { replaced, restore: .Some(top) }
+}
+/// Writes a snapshot's uncommitted and ignored files (deletions included) as uncommitted changes. Safe to run again. In
+/// the checkout's top: parking its files can remove the folder the thread runs in until this brings it back.
+pub fn restore(top: str, sha: str) needs { kit.Machine, work.Queue, std.tasks.Tasks } fails { kit.Error } {
+    let _ = git(top, ["restore", "--source=$sha", "--worktree", "--", "."])?
+}
+
+/// Parks the uncommitted files the destination now holds, so this worktree is clean for the return trip. Only when it
+/// still is exactly what was sent, so nothing that exists only here moves.
+pub fn stash_if_unchanged(cwd: str, snap: Snapshot, message: str) -> bool
+    needs { kit.Machine, work.Queue, std.sys.Random, std.tasks.Tasks } fails { kit.Error }
+{
+    if !snap.uncommitted { return false }
+    let top = checkout_top(cwd)?
+    if maybe(top, ["rev-parse", "HEAD"])? != maybe(top, ["rev-parse", "${snap.sha}^"])? { return false }
+    // Ignored files are not stashed, so only the rest must be unchanged: a log written since does not matter.
+    let sent = snap.plain_tree.clone() ?? git(top, ["rev-parse", "${snap.sha}^{tree}"])?
+    if worktree_trees(top, false, [])?.plain != sent { return false }
+    run(top, ["stash", "push", "--include-untracked", "--message", message.clone()], Git { env: identity() })?.ok
+}
+
+/// Drops the stash a handoff left, once the code came back and supersedes it. Stashes are shared by every worktree of a
+/// repository, so it is found by its unique message.
+pub fn drop_stash(cwd: str, message: str) needs { kit.Machine, work.Queue, std.tasks.Tasks } fails { kit.Error } {
+    for line in (maybe(cwd, ["stash", "list", "--format=%gd%x00%gs"])? ?? "").split("\n") {
+        let (name, subject) = kit.split_once(line, "\0") ?? continue
+        if name.is_empty() || !subject.ends_with(message) { continue }
+        let _ = run(cwd, ["stash", "drop", name])?
+        return
+    }
+}
+
+@derive(Eq)
+pub struct Tree { pub path: str, pub branch: Option<str> }
+/// `git worktree list --porcelain`; the main checkout comes first. A bare repository and worktrees whose folder is gone
+/// (prunable) are left out.
+pub fn worktrees(cwd: str) -> Vec<Tree> needs { kit.Machine, work.Queue, std.tasks.Tasks } fails { kit.Error } {
+    let out: Vec<Tree> = []
+    for block in git(cwd, ["worktree", "list", "--porcelain"])?.split("\n\n") {
+        let tree = Tree { path: "", branch: .None }
+        let gone = false
+        for line in block.split("\n") {
+            if line.starts_with("worktree ") && tree.path.is_empty() { tree.path = line[9..].clone() }
+            if line.starts_with("branch ") { tree.branch = .Some(std.text.strip_prefix(line[7..].clone(), "refs/heads/") ?? line[7..].clone()) }
+            if line == "bare" || line.starts_with("prunable") { gone = true }
+        }
+        if !gone && !tree.path.is_empty() && files.exists(tree.path) { out.push(tree) }
+    }
+    out
+}
+
+pub fn add_worktree(main: str, path: str, branch: Option<str>, start: str)
+    needs { kit.Machine, work.Queue, std.tasks.Tasks } fails { kit.Error }
+{
+    let args: Vec<str> = ["worktree", "add"]
+    match branch {
+        .None => args.append_cloned(["--detach", path.clone(), start.clone()]),
+        .Some(b) => if works(main, ["show-ref", "--verify", "--quiet", "refs/heads/$b"])? { args.append_cloned([path.clone(), b.clone()]) }
+            else { args.append_cloned([path.clone(), "-b", b.clone(), start.clone()]) },
+    }
+    let _ = git(main, args)?
+}
+
+const MANIFESTS: [str; 11] = [
+    "package.json", "bun.lock", "bun.lockb", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "Cargo.lock", "uv.lock",
+    "poetry.lock", "go.sum", "Gemfile.lock",
+]
+/// Whether dependency manifests or lockfiles differ between two commits, so setup should run again.
+pub fn manifests_changed(cwd: str, from: str, to: str) -> bool needs { kit.Machine, work.Queue, std.tasks.Tasks } fails { kit.Error } {
+    if from == to { return false }
+    for path in (maybe(cwd, ["diff", "--name-only", from.clone(), to.clone()])? ?? "").split("\n") {
+        let name = handoff.base_name(path)
+        for m in MANIFESTS { if name == m { return true } }
+        if name.starts_with("requirements") && name.ends_with(".txt") { return true }
+    }
+    false
+}
+
+/// Clones with this node's own git credentials.
+pub fn clone(folder: str, remote: str, to: str)
+    needs { kit.Machine, work.Queue, std.tasks.Tasks } fails { kit.Error } { let _ = git(folder, ["clone", remote.clone(), to.clone()], Git { stops: true })? }

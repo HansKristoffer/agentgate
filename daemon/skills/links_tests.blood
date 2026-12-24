@@ -1,0 +1,490 @@
+namespace skill_links
+
+priv fn all_session(dir: str) -> Vec<Place> {
+    [Place { on: true, skills: .Some(.Linked("$dir/claude-skills")) }, Place { on: false, skills: .Some(.Linked("$dir/own-claude-skills")) }]
+}
+priv fn pass_in(dir: str) needs { ag.All } fails { kit.Error } { sync_to(all_session(dir))? }
+/// Registers without the pass over the real places.
+priv fn known(path: str, project: str) -> str needs { ag.All } fails { kit.Error } { skills.remember(path, .Some(project.clone()))? ?? "" }
+/// A skill folder that is a copy of its own, not a link into the store.
+priv fn is_copy(at: str) -> bool needs { ag.All } fails { kit.Error } { disk.is_own_dir(at) && disk.real("$at/SKILL.md")? == "$at/SKILL.md" }
+priv fn status(cwd: str) -> str needs { ag.All } fails { kit.Error } { fixtures.sh(cwd, ["status", "--porcelain", "--untracked-files=normal"])? }
+
+priv fn follows(dir: str) needs { ag.All } fails { kit.Error } {
+    fixtures.prepare(dir)?
+    fixtures.repo("$dir/repo", ["$dir/wt1"])?
+    let root = "$dir/home/skills"
+    fixtures.install("owner/pack", ["alpha", "beta"])?
+    fixtures.use_in("alpha", ["owner/repo"])?
+    fixtures.use_in("beta", ["*"])?
+    // Something the user put there themselves, under a name we want.
+    disk.make("$dir/repo/.agents/skills/alpha")?
+    assert known("$dir/wt1", "owner/repo")? == "$dir/repo"
+    pass_in(dir)?
+
+    assert fixtures.read("$root/alpha/SKILL.md").contains("alpha helps")
+    assert disk.entry("$root/alpha/scripts/run.sh")? is .Some(s) && s.mode & 0x49 != 0
+    assert disk.target("$dir/claude-skills/beta") == .Some("$root/beta")
+    assert !disk.leads("$dir/own-claude-skills")
+    assert disk.target("$dir/repo/.claude/skills/alpha") == .Some("$root/alpha")
+    // A foreign folder is kept, and reported.
+    assert disk.names("$dir/repo/.agents/skills/alpha") == .Some([])
+    assert conflicts()? == ["$dir/repo/.agents/skills/alpha"]
+    assert is_copy("$dir/wt1/.agents/skills/alpha")?
+    // Claude falls back to the main checkout from a worktree without .claude/skills: one is not made.
+    assert !disk.leads("$dir/wt1/.claude")
+    // Already in every session.
+    assert !disk.leads("$dir/repo/.claude/skills/beta")
+    assert fixtures.read("$dir/repo/.git/info/exclude").contains("/.agents/skills/alpha")
+    assert status("$dir/wt1")? == ""
+
+    fixtures.install("owner/pack", ["alpha"], "Changed.")?
+    pass_in(dir)?
+    assert fixtures.read("$root/alpha/SKILL.md").contains("Changed.")
+    assert fixtures.read("$dir/wt1/.agents/skills/alpha/SKILL.md").contains("Changed.")
+    assert disk.leads("$root/alpha/scripts/run.sh")
+
+    fixtures.use_in("alpha", [])?
+    pass_in(dir)?
+    assert !disk.leads("$dir/repo/.claude/skills/alpha") && !disk.leads("$dir/wt1/.agents/skills/alpha")
+    assert disk.leads("$dir/repo/.agents/skills/alpha")
+    skills.delete("beta")?
+    pass_in(dir)?
+    assert !disk.leads("$root/beta") && disk.entry("$dir/claude-skills/beta")? is .None
+    assert fixtures.skills_in("*")?.is_empty()
+
+    // A checkout that is gone is forgotten.
+    disk.remove_all("$dir/repo")?
+    pass_in(dir)?
+    assert skills.registered_checkouts()?.is_empty()
+}
+
+/// A clash on another file system than the backups is copied there, all of it or not at all.
+priv fn settles_across(dir: str, far: str) needs { ag.All } fails { kit.Error } {
+    fixtures.prepare(dir)?
+    fixtures.install("owner/pack", ["alpha"])?
+    fixtures.use_in("alpha", ["*"])?
+    let mine = "$far/alpha"
+    let to: Vec<Place> = [Place { on: true, skills: .Some(.Linked(far.clone())) }]
+    fixtures.folder(mine, "alpha", "Mine.")?
+    disk.link("SKILL.md", "$mine/link")?
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("$mine/scripts-")
+    raw.push_byte(0xe9)
+    let odd = std.path.OsPath.from_bytes(raw)
+    std.sys.Fs.write_os(odd, [1u8]) catch { e => fail kit.io(e) }
+    sync_to(to)?
+    assert conflicts()? == [mine.clone()]
+    assert fixtures.refusal(try { let _ = resolve_in(to, mine, .Agentgate)? }).contains("not UTF-8")
+    assert (std.sys.Fs.exists_os(odd) ?? false) && fixtures.read("$mine/SKILL.md").contains("Mine.") && disk.names("$dir/home/skill-backups") == .Some([])
+
+    std.sys.Fs.remove_os(odd) catch { e => fail kit.io(e) }
+    let backup = resolve_in(to, mine, .Agentgate)? ?? ""
+    assert fixtures.read("$backup/SKILL.md").contains("Mine.") && disk.target("$backup/link") == .Some("SKILL.md")
+    assert disk.target(mine) == .Some("$dir/home/skills/alpha")
+}
+
+priv fn settles(dir: str) needs { ag.All } fails { kit.Error } {
+    fixtures.prepare(dir)?
+    fixtures.repo("$dir/repo", [])?
+    let root = "$dir/home/skills"
+    fixtures.install("owner/pack", ["alpha", "beta"])?
+    fixtures.use_in("alpha", ["*"])?
+    fixtures.use_in("beta", ["owner/repo"])?
+    // The user's own copy of alpha, and a beta the repository commits.
+    let mine = "$dir/claude-skills/alpha"
+    let tracked = "$dir/repo/.agents/skills/beta"
+    fixtures.folder(mine, "alpha", "Mine.")?
+    fixtures.folder(tracked, "beta")?
+    let _ = fixtures.sh("$dir/repo", ["add", ".agents"])?
+    let _ = known("$dir/repo", "owner/repo")?
+    pass_in(dir)?
+    assert conflicts()? == [mine.clone(), tracked.clone()]
+    assert fixtures.refusal(try { let _ = resolve_in(all_session(dir), "$dir/claude-skills/other", .Keep)? }).contains("not a skill that clashes")
+
+    // Keep: nothing moves, and it is reported as kept instead of as a clash.
+    assert resolve_in(all_session(dir), mine, .Keep)? is .None
+    assert conflicts()? == [tracked.clone()] && kept()? == [mine.clone()]
+    assert fixtures.read("$mine/SKILL.md").contains("Mine.")
+
+    // Changing one's mind: the kept copy moves to a backup and ours is linked.
+    let backup = resolve_in(all_session(dir), mine, .Agentgate)? ?? ""
+    assert disk.target(mine) == .Some("$root/alpha")
+    assert fixtures.read("$backup/SKILL.md").contains("Mine.") && backup.starts_with("$dir/home/skill-backups/")
+    assert kept()?.is_empty()
+
+    // A folder the repository tracks is never moved.
+    assert fixtures.refusal(try { let _ = resolve_in(all_session(dir), tracked, .Agentgate)? }).contains("part of its repository")
+    assert disk.leads("$tracked/SKILL.md")
+
+    // A kept folder that is removed is forgotten, and ours is placed there.
+    let _ = resolve_in(all_session(dir), tracked, .Keep)?
+    assert kept()? == [tracked.clone()]
+    disk.remove_all(tracked)?
+    pass_in(dir)?
+    assert kept()?.is_empty() && is_copy(tracked)?
+    assert fixtures.read("$tracked/SKILL.md").contains("beta helps")
+}
+
+priv fn leaves_idle(dir: str) needs { ag.All } fails { kit.Error } {
+    fixtures.prepare(dir)?
+    fixtures.repo("$dir/repo", ["$dir/wt1"])?
+    fixtures.install("owner/pack", ["alpha"])?
+    let folder = "$dir/wt1/.agents/skills"
+    fixtures.folder("$folder/own", "own")?
+    let old = std.sys.FileTime.At { value: std.time.Timestamp { ns: 1_700_000_000_000_000_000 } }
+    std.sys.Fs.set_times(folder, old, old) catch { e => fail kit.io(e) }
+    let _ = known("$dir/repo", "owner/repo")?
+    pass_in(dir)?
+    // A link of ours that appears is taken out, as nothing is assigned here, once the folder shows a change.
+    disk.link("$dir/home/skills/alpha", "$folder/alpha")?
+    std.sys.Fs.set_times(folder, old, old) catch { e => fail kit.io(e) }
+    pass_in(dir)?
+    assert disk.leads("$folder/alpha")
+    std.sys.Fs.set_times(folder, .Now, .Now) catch { e => fail kit.io(e) }
+    pass_in(dir)?
+    assert disk.names(folder) == .Some(["own"])
+
+    fixtures.use_in("alpha", ["owner/repo"])?
+    pass_in(dir)?
+    assert disk.leads("$folder/alpha/SKILL.md")
+    fixtures.use_in("alpha", [])?
+    pass_in(dir)?
+    assert disk.names(folder) == .Some(["own"])
+}
+
+priv fn mirrors(dir: str) needs { ag.All } fails { kit.Error } {
+    fixtures.prepare(dir)?
+    let repo = "$dir/repo"
+    fixtures.repo(repo, [])?
+    fixtures.folder("$repo/.claude/skills/claude-only", "claude-only")?
+    fixtures.folder("$repo/.agents/skills/codex-only", "codex-only")?
+    // Like a repository that commits its skill folders: this beats .git/info/exclude.
+    disk.put("$repo/.gitignore", ".claude/*\n!.claude/skills/\n!.claude/skills/**\n.agents/*\n!.agents/skills/\n!.agents/skills/**\n")?
+    let _ = fixtures.sh(repo, ["add", "-A"])?
+    let _ = fixtures.sh(repo, ["commit", "-q", "-m", "skills"])?
+    let _ = fixtures.sh(repo, ["worktree", "add", "-q", "$dir/wt1"])?
+    fixtures.install("owner/pack", ["alpha"])?
+    fixtures.use_in("alpha", ["owner/repo"])?
+    let _ = known(repo, "owner/repo")?
+    let _ = skills.mirroring(repo).put(true)?
+    pass_in(dir)?
+    for tree in [repo.clone(), "$dir/wt1"] {
+        assert disk.target("$tree/.agents/skills/claude-only") == .Some("../../.claude/skills/claude-only")
+        assert disk.target("$tree/.claude/skills/codex-only") == .Some("../../.agents/skills/codex-only")
+        // The worktree now has its own .claude/skills, so it gets the project's links too.
+        assert disk.target("$tree/.claude/skills/alpha") == .Some("$dir/home/skills/alpha")
+        // Mirrors are relative and meant to be committed; the links into this machine's store never show.
+        assert status(tree)? == "?? .agents/skills/claude-only\n?? .claude/skills/codex-only"
+    }
+    assert skills.repo_skills(repo) == ["claude-only", "codex-only"]
+
+    // A committed mirror belongs to the repository, even with its source gone.
+    let _ = fixtures.sh(repo, ["add", "-A"])?
+    let _ = fixtures.sh(repo, ["commit", "-q", "-m", "mirrors"])?
+    let _ = fixtures.sh(repo, ["rm", "-rq", ".claude/skills/claude-only"])?
+    // One of ours that is not committed goes with its source, and a user's own stays.
+    fixtures.folder("$repo/.claude/skills/native", "native")?
+    disk.link("../../.claude/skills/foreign", "$repo/.agents/skills/foreign")?
+    pass_in(dir)?
+    assert disk.target("$repo/.agents/skills/claude-only") is .Some(_)
+    assert disk.target("$repo/.agents/skills/native") is .Some(_)
+    disk.remove_all("$repo/.claude/skills/native")?
+    pass_in(dir)?
+    assert disk.entry("$repo/.agents/skills/native")? is .None
+    assert disk.target("$repo/.agents/skills/foreign") == .Some("../../.claude/skills/foreign")
+
+    fixtures.use_in("alpha", [])?
+    pass_in(dir)?
+    assert !disk.leads("$repo/.claude/skills/.gitignore")
+    assert !fixtures.read("$repo/.git/info/exclude").contains("alpha")
+
+    // Nothing changed: nothing is written.
+    let before = store.locals("skill")?
+    pass_in(dir)?
+    assert store.locals("skill")? == before
+}
+
+/// Renaming a half-made folder into the place of `alpha` fails, as on a full disk.
+layer std.sys.Fs.Faulty: std.sys.Fs needs { std.sys.Fs } {
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        if from.ends_with(".tmp") && from.contains("/alpha.") && std.sys.Fs.exists("${disk.parent(disk.parent(to))}/fail")? { fail std.sys.io(.Denied, to) }
+        std.sys.Fs.rename(from, to)?
+    }
+    ..
+}
+priv fn repairs(dir: str) needs { ag.All } fails { kit.Error } {
+    fixtures.prepare(dir)?
+    let root = "$dir/home/skills"
+    skills.write_md("alpha", "original", .Any)?
+    sync_to([])?
+    disk.put("$dir/home/fail", "")?
+    skills.write_md("alpha", "updated", .Any)?
+    skills.write_md("beta", "healthy", .Any)?
+    sync_to([])?
+    assert fixtures.read("$root/alpha/SKILL.md") == "original" && fixtures.read("$root/beta/SKILL.md") == "healthy"
+    assert health()?.errors.len() == 1 && health()?.succeeded_at is .Some(_)
+    disk.unlink("$dir/home/fail")?
+    sync_to([])?
+    assert fixtures.read("$root/alpha/SKILL.md") == "updated" && health()?.errors.is_empty()
+    assert disk.names(root) == .Some(["alpha", "beta"])
+
+    // A copy an interrupted swap left behind is rebuilt and removed.
+    let old = "$root/beta.${kit.uuid()}.old"
+    disk.rename("$root/beta", old)?
+    sync_to([])?
+    assert fixtures.read("$root/beta/SKILL.md") == "healthy" && !disk.leads(old)
+    // A missing or changed file is repaired, and a user's folder stays.
+    disk.unlink("$root/beta/SKILL.md")?
+    disk.make("$root/foreign")?
+    disk.put("$root/foreign/keep", "owned by user")?
+    sync_to([])?
+    assert fixtures.read("$root/beta/SKILL.md") == "healthy"
+    disk.put("$root/beta/SKILL.md", "changed")?
+    sync_to([])?
+    assert fixtures.read("$root/beta/SKILL.md") == "healthy" && disk.leads("$root/foreign/keep")
+}
+
+priv fn copies(dir: str) needs { ag.All } fails { kit.Error } {
+    fixtures.prepare(dir)?
+    let repo = "$dir/repo"
+    let root = "$dir/home/skills"
+    fixtures.repo(repo, ["$dir/wt1"])?
+    fixtures.install("owner/pack", ["alpha", "retired"])?
+    fixtures.use_in("alpha", ["owner/repo"])?
+    // Links from earlier versions, still assigned and not, and a foreign one.
+    fixtures.folder("$dir/external", "external")?
+    disk.make("$repo/.agents/skills")?
+    for (name, to) in [("alpha", "$root/alpha"), ("retired", "$root/retired"), ("external", "$dir/external")] { disk.link(to, "$repo/.agents/skills/$name")? }
+    let _ = known(repo, "owner/repo")?
+    pass_in(dir)?
+    assert is_copy("$repo/.agents/skills/alpha")? && is_copy("$dir/wt1/.agents/skills/alpha")?
+    assert disk.entry("$repo/.agents/skills/retired")? is .None
+    assert disk.target("$repo/.agents/skills/external") == .Some("$dir/external")
+    assert status(repo)? == "?? .agents/" && conflicts()?.is_empty()
+    assert fixtures.sh(repo, ["status", "--porcelain", "--untracked-files=all"])? == "?? .agents/skills/external"
+
+    // A copy under another name is the user's: never deleted, and mirrored like any skill of the repository.
+    disk.copy("$repo/.agents/skills/alpha", "$repo/.agents/skills/personal")?
+    disk.put("$repo/.agents/skills/personal/SKILL.md", fixtures.md("personal", "Mine."))?
+    assert skills.repo_skills(repo) == ["external", "personal"]
+    let _ = skills.mirroring(repo).put(true)?
+    pass_in(dir)?
+    assert disk.target("$repo/.claude/skills/personal") == .Some("../../.agents/skills/personal")
+    assert disk.target("$repo/.claude/skills/alpha") == .Some("$root/alpha")
+
+    // A repository that links one skill folder to the other shares the copies without a clash.
+    for (alias, real) in [(".claude", ".agents"), (".agents", ".claude")] {
+        let shared = "$dir/shared$alias"
+        fixtures.repo(shared, [])?
+        disk.make("$shared/$real/skills")?
+        disk.make("$shared/$alias")?
+        disk.link("../$real/skills", "$shared/$alias/skills")?
+        disk.link("$root/alpha", "$shared/$real/skills/alpha")?
+        let _ = known(shared, "owner/repo")?
+        pass_in(dir)?
+        assert conflicts()?.is_empty() && is_copy("$shared/$real/skills/alpha")?
+        assert fixtures.read("$shared/.claude/skills/alpha/SKILL.md").contains("alpha helps")
+    }
+    fixtures.use_in("alpha", [])?
+    pass_in(dir)?
+    assert !disk.leads("$repo/.agents/skills/alpha") && !disk.leads("$dir/wt1/.agents/skills/alpha")
+    assert fixtures.read("$repo/.agents/skills/personal/SKILL.md").contains("Mine.")
+}
+
+priv fn failing_checkout(dir: str) needs { ag.All } fails { kit.Error } {
+    fixtures.prepare(dir)?
+    fixtures.repo("$dir/repo", [])?
+    fixtures.repo("$dir/other", [])?
+    fixtures.install("owner/pack", ["x"])?
+    fixtures.use_in("x", ["owner/repo"])?
+    disk.make("$dir/repo/.claude")?
+    disk.put("$dir/repo/.claude/skills", "blocked")?
+    let _ = known("$dir/repo", "owner/repo")?
+    let _ = known("$dir/other", "Owner/Repo")?
+    pass_in(dir)?
+    assert is_copy("$dir/other/.agents/skills/x")?
+    let h = health()?
+    assert h.errors.len() == 1 && h.errors[0].path == "$dir/repo/.claude/skills"
+    // The same error again is not written again.
+    pass_in(dir)?
+    assert health()? == h
+}
+
+priv fn groups(dir: str) needs { ag.All } fails { kit.Error } {
+    fixtures.prepare(dir)?
+    fixtures.repo("$dir/repo", ["$dir/wt1"])?
+    let g = protocol.Project.new("group:team")
+    g.members = .Some([])
+    let _ = store.put(g)?
+    fixtures.install("owner/pack", ["alpha", "beta"])?
+    fixtures.use_in("alpha", ["group:team"])?
+    let _ = known("$dir/repo", "Org/App")?
+    pass_in(dir)?
+    let main = "$dir/repo/.claude/skills"
+    assert !disk.leads("$main/alpha")
+    g = store.get<protocol.Project>("group:team")? ?? g.clone()
+    g.members = .Some(["org/app"])
+    let _ = store.put(g)?
+    fixtures.use_in("beta", ["group:team", "org/app"])?
+    pass_in(dir)?
+    assert disk.leads("$main/alpha") && is_copy("$dir/wt1/.agents/skills/alpha")?
+    store.del(.Project, "group:team")?
+    pass_in(dir)?
+    assert !disk.leads("$main/alpha") && !disk.leads("$dir/wt1/.agents/skills/alpha") && disk.leads("$main/beta")
+}
+
+priv fn antigravity(dir: str) needs { ag.All } fails { kit.Error } {
+    fixtures.prepare(dir)?
+    let own = "$dir/gemini/config"
+    let instance = "$dir/providers/one/config"
+    let shared = "$own/skills"
+    let places = { let p: Vec<Place> = antigravity_places(own, [instance.clone()]); p }
+    fixtures.folder("$shared/mine", "mine", "My own skill")?
+    disk.make(instance)?
+    disk.link(shared, "$instance/skills")?
+    disk.link("$dir/home/skills/alpha", "$shared/alpha")?
+    fixtures.install("owner/pack", ["alpha", "beta", "mine"])?
+    for id in ["alpha", "mine"] { fixtures.use_in(id, ["*"])? }
+    skills.set_agents_md("Shared.\n", .None)?
+    let routed = "{\"mcpServers\":{\"agentgate\":{\"command\":\"x\",\"env\":{\"AGENTGATE_HOME\":\"$dir/home\"}}}}"
+    sync_to(antigravity_places(own, [instance.clone()]))?
+    // Not routed: only what an earlier version left is taken back.
+    assert places.len() == 3 && !places[0].on && disk.names(shared) == .Some(["mine"])
+    assert disk.entry("$own/AGENTS.md")? is .None
+
+    // T3 can be the only routed client on a machine where the standalone CLI hasn't run.
+    disk.put("$instance/mcp_config.json", routed)?
+    sync_to(antigravity_places(own, [instance.clone()]))?
+    assert is_copy("$shared/alpha")? && conflicts()? == ["$shared/mine"]
+    assert disk.target("$instance/AGENTS.md") == .Some("$dir/home/AGENTS.md") && disk.entry("$own/AGENTS.md")? is .None
+    assert disk.target("$instance/skills") == .Some(shared.clone())
+
+    disk.unlink("$instance/mcp_config.json")?
+    sync_to(antigravity_places(own, [instance.clone()]))?
+    assert disk.names(shared) == .Some(["mine"]) && fixtures.read("$shared/mine/SKILL.md").contains("My own skill")
+    assert disk.entry("$instance/AGENTS.md")? is .None && disk.target("$instance/skills") == .Some(shared.clone())
+}
+
+priv fn instructions(dir: str) needs { ag.All } fails { kit.Error } {
+    fixtures.prepare(dir)?
+    let file = "$dir/home/AGENTS.md"
+    let claude = "$dir/home/claude/CLAUDE.md"
+    let codex = "$dir/own-codex/AGENTS.md"
+    let places = { let p: Vec<Place> = [tool("$dir/home/claude", true, "CLAUDE.md"), tool("$dir/own-codex", false, "AGENTS.md")]; p }
+    sync_to(places)?
+    // Nothing stored yet: an empty file to find and edit, and no links, so the tools' own setup is untouched.
+    assert files.text(file) == .Some("") && disk.entry(claude)? is .None
+    skills.set_agents_md("Use bun.\n", .None)?
+    sync_to(places)?
+    assert fixtures.read(file) == "Use bun.\n" && disk.target(claude) == .Some(file.clone()) && disk.entry(codex)? is .None
+    places[1].on = true
+    sync_to(places)?
+    assert disk.target(codex) == .Some(file.clone())
+    places[1].on = false
+    sync_to(places)?
+    assert disk.entry(codex)? is .None
+
+    // A save in an editor goes to the store: a new file renamed over the old one.
+    disk.put("$file.swp", "Edited here.\n")?
+    disk.rename("$file.swp", file)?
+    sync_to(places)?
+    assert skills.agents_md()? == "Edited here.\n"
+    // Another machine's change arrives: the file here was not edited since, so the store's text wins.
+    let opened = store.revision(.Project, "*")?
+    skills.set_agents_md("From the laptop.\n", .None)?
+    sync_to(places)?
+    assert fixtures.read(file) == "From the laptop.\n" && skills.agents_md()? == "From the laptop.\n"
+    // A save from an editor opened before that is refused.
+    assert (try skills.set_agents_md("Three.\n", .Some(opened))) is .Err(.Conflict(_))
+
+    skills.set_agents_md("", .None)?
+    sync_to(places)?
+    assert store.get<protocol.Project>("*")? is .Some(p) && p.agents_md is .None
+    assert files.text(file) == .Some("") && disk.entry(claude)? is .None
+
+    // A CLAUDE.md the user wrote is a clash, never replaced until they choose Agentgate's.
+    disk.put(claude, "My own.\n")?
+    skills.set_agents_md("Shared.\n", .None)?
+    sync_to(places)?
+    assert conflicts()? == [claude.clone()] && fixtures.read(claude) == "My own.\n"
+    let backup = resolve_in(places, claude, .Agentgate)? ?? ""
+    assert fixtures.read(backup) == "My own.\n" && disk.target(claude) == .Some(file) && conflicts()?.is_empty()
+}
+
+/// Runs one of the above on a machine of its own.
+priv enum Case { Follows, Settles, LeavesIdle, Mirrors, Copies, FailingCheckout, Groups, Antigravity, Instructions }
+priv fn on_a_machine(c: Case) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Error } {
+    let dir = fixtures.temp()?
+    let d = db.open(":memory:")?
+    provide { http.DnsLookup, http.Client.Stub(.empty()) } {
+        provide { home.Home.Of(fixtures.home_in(dir)), db.Db.Live(move d), store.Changes.Live("b"), work.Queue.Live(true), ag.Fresh } {
+            fixtures.done(dir, try { match c {
+                .Follows => follows(dir)?
+                .Settles => settles(dir)?
+                .LeavesIdle => leaves_idle(dir)?
+                .Mirrors => mirrors(dir)?
+                .Copies => copies(dir)?
+                .FailingCheckout => failing_checkout(dir)?
+                .Groups => groups(dir)?
+                .Antigravity => antigravity(dir)?
+                .Instructions => instructions(dir)?
+            } })?
+        }
+    }
+}
+test "links follow project assignments, never touch foreign entries, and reach worktrees" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_a_machine(.Follows)? }
+}
+
+test "a clash is settled by keeping what is there or by moving it to a backup and linking ours" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_a_machine(.Settles)? }
+}
+
+test "a worktree without our skills is left alone until its folders change, and still gets one assigned later" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_a_machine(.LeavesIdle)? }
+}
+
+test "mirroring reaches worktrees, keeps committed links, and a pass that changes nothing writes nothing" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_a_machine(.Mirrors)? }
+}
+
+test "a failed publication restores the old copy, and leftovers and changed files are repaired" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()), std.sys.Fs.Faulty } {
+        let dir = fixtures.temp()?
+        let d = db.open(":memory:")?
+        provide { home.Home.Of(fixtures.home_in(dir)), db.Db.Live(move d), store.Changes.Live("b"), work.Queue.Live(true), ag.Fresh } { fixtures.done(dir, try repairs(dir))? }
+    }
+}
+
+test "copies are local to the workspace, replace old links, and work with linked skill folders" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_a_machine(.Copies)? }
+}
+
+test "a failing checkout does not block another, and the same error is written once" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_a_machine(.FailingCheckout)? }
+}
+
+test "group skills follow membership into a checkout and its worktrees" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_a_machine(.Groups)? }
+}
+
+test "Antigravity gets managed copies while it is routed, and nothing of the user's is touched" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_a_machine(.Antigravity)? }
+}
+
+test "the global AGENTS.md follows the store and the editor, and never replaces a file of the user's" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_a_machine(.Instructions)? }
+}
+
+test "a clash on another file system moves to a backup whole, or not at all" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
+        // A second file system any machine of ours has; elsewhere this only checks a plain move.
+        let far = if files.is_dir("/dev/shm") { "/dev/shm/agentgate-test-${kit.uuid()}" } else { "/tmp/agentgate-test-${kit.uuid()}" }
+        let dir = fixtures.temp()?
+        let d = db.open(":memory:")?
+        let r = provide { home.Home.Of(fixtures.home_in(dir)), db.Db.Live(move d), store.Changes.Live("b"), work.Queue.Live(true), ag.Fresh } { try settles_across(dir, far) }
+        disk.remove_all(far)?
+        fixtures.done(dir, r)?
+    }
+}

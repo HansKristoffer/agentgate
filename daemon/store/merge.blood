@@ -1,0 +1,163 @@
+/// How records reach other machines and come back: the change feed and last-writer-wins.
+namespace store
+
+/// Record kinds the software factory wrote before it was removed. The relay and older backups may still carry them.
+pub fn is_retired(kind: str) -> bool { kind == "secret" || kind == "factoryFolder" }
+
+/// A group's id travels only in the envelope. Older readers require an id in the data, so they skip the group instead
+/// of forwarding it without its members.
+fn travelling(move r: Rec) -> Rec {
+    if r.deleted == 0 && r.kind == "project" && protocol.is_group(r.id) {
+        if (try std.json.Value.parse(r.data)) is .Ok(v) { r.data = without(v, ["id"]).encode() }
+    }
+    r
+}
+/// An object without some of its keys.
+pub fn without(v: std.json.Value, keys: Vec<str>) -> std.json.Value {
+    let out = std.json.object()
+    if v is .Object { keys: names, values } {
+        for i in 0..names.len() { if !keys.contains(names.get(i)) { out.push(names.get(i), values.get(i)) } }
+    }
+    out.finish()
+}
+
+pub struct Page { pub records: Vec<Rec>, pub seq: i64, pub more: bool }
+
+/// Records newer than `since`, secrets and tombstones included, read in one snapshot. The cursor acknowledges only
+/// records in this page, which is bounded by bytes and by count.
+pub fn change_page(since: i64, max_bytes: u64 = 8_388_608, max_records: u64 = 0xffff_ffff) -> Page needs { db.Db } fails { kit.Error } {
+    db.tx({ =>
+        let high = seq()?
+        let out = Page { records: [], seq: high, more: false }
+        let at = since
+        let bytes: u64 = 0
+        // A few at a time: one skill can be megabytes, and a page usually ends long before the feed does.
+        while !out.more {
+            let r = db.Db.query("select $COLUMNS from records where seq > ? and seq <= ? order by seq limit 64", [int(at), int(high)])?
+            if r.is_empty() { break }
+            for i in 0..r.len() {
+                let row = travelling(rec_at(r, i))
+                at = row.seq ?? at
+                let size = std.json.encode<Rec>(row).len() + 1
+                if out.records.len() == max_records || bytes + size > max_bytes {
+                    if out.records.is_empty() { fail kit.Error.Db("one record exceeds the sync page limit") }
+                    out.more = true
+                    out.seq = out.records[out.records.len() - 1].seq ?? since
+                    break
+                }
+                bytes += size
+                out.records.push(row)
+            }
+        }
+        out
+    })?
+}
+
+/// Which of two copies wins: the one with more edits, then the later one, then that of the higher node name. Not time
+/// first. Two different records never have one version.
+@derive(Eq, Ord)
+pub struct Version { rev: i64, updated_at: i64, node: str }
+pub fn Rec.version(r: Rec) -> Version { Version { rev: r.rev, updated_at: r.updated_at, node: r.node.clone() } }
+
+/// The envelope's own rules, checked before anything is read from it.
+fn check_envelope(r: Rec) -> Kind fails { kit.Error } {
+    let kind = Kind.from_id(r.kind) ?? fail kit.Error.Unreadable
+    let ok = !r.id.is_empty() && protocol.is_within(r.id, 512) && !r.node.is_empty() && protocol.is_within(r.node, 512) && protocol.is_count(r.rev)
+        && protocol.is_count(r.updated_at) && (r.deleted == 0 || r.deleted == 1) && r.data.len() <= protocol.MAX_RECORD
+    if !ok { fail kit.Error.Unreadable }
+    kind
+}
+
+fn normal<T: Record + std.Json>(id: str, data: str) -> str fails { kit.Error } {
+    let v = parse<T>(id, data) ?? fail kit.Error.Unreadable
+    let kept = Record.checked<T>(v) catch { _ => fail kit.Error.Unreadable }
+    if Record.key<T>(kept) != id || id.is_empty() || !protocol.is_within(id, 512) { fail kit.Error.Unreadable }
+    std.json.encode<T>(kept)
+}
+/// `data` as this node would store it: checked, with only the fields it knows.
+pub fn normalized(kind: Kind, id: str, data: str) -> str fails { kit.Error } {
+    if kind == .Project && protocol.is_group(id) {
+        let members = if (try std.json.Value.parse(data)) is .Ok(v) { v.get_view("members") is .Some(.List(_)) } else { false }
+        if !members { fail kit.Error.Unreadable }
+    }
+    match kind {
+        .Account => normal<protocol.Account>(id, data)?, .Credential => normal<protocol.Credential>(id, data)?,
+        .McpCredential => normal<protocol.McpCredential>(id, data)?, .RefreshRequest => normal<protocol.RefreshRequest>(id, data)?,
+        .Usage => normal<protocol.Usage>(id, data)?, .Mcp => normal<protocol.Mcp>(id, data)?, .Skill => normal<protocol.Skill>(id, data)?,
+        .Project => normal<protocol.Project>(id, data)?, .Node => normal<protocol.Node>(id, data)?,
+        .Setting => normal<protocol.Settings>(id, data)?, .Login => normal<protocol.Login>(id, data)?,
+        .Tokens => {
+            let kept = normal<protocol.Tokens>(id, data)?
+            if decoded<protocol.Tokens>(kept) is .Some(t) && !id.starts_with("${t.node}:") { fail kit.Error.Unreadable }
+            kept
+        },
+        .ShellVar => normal<protocol.ShellVar>(id, data)?,
+    }
+}
+
+/// What came of an incoming record.
+@derive(Copy, Eq)
+enum Merged { Took, Older, Defended }
+
+/// Takes `incoming` if it is newer than what is here. Its data is read only when it wins, so a full read that mostly
+/// sees versions this node has does not check data it discards; an unreadable record that would win fails.
+pub fn merge(incoming: Rec) -> bool needs { Writes, std.sys.Stdio } fails { kit.Error } {
+    let kind = check_envelope(incoming)?
+    let done = db.tx({ => merge_newer(kind, incoming)? })?
+    // Defending a rotated credential also writes a revision that peers need to pull at once.
+    if done != .Older { Watcher.changed(kind.topic()) }
+    done == .Took
+}
+fn merge_newer(kind: Kind, incoming: Rec) -> Merged needs { db.Db, std.sys.Clock, std.sys.Stdio } fails { kit.Error } {
+    let r = db.Db.query("select rev, updated_at, node from records where kind = ? and id = ?", [text(incoming.kind), text(incoming.id)])?
+    let here = !r.is_empty()
+    if here && incoming.version() <= (Version { rev: int_at(r, 0, 0), updated_at: int_at(r, 0, 1), node: str_at(r, 0, 2) }) { return .Older }
+    let data = if incoming.deleted == 1 { "{}" } else { normalized(kind, incoming.id, incoming.data)? }
+    let next = Rec { data, ..incoming.clone() }
+    if here && rec(kind, incoming.id)? is .Some(ours) && is_stale_rotation(kind, next, ours)? {
+        // A copy carrying a refresh token this node already rotated away from (a peer that slept through the rotation,
+        // then took over or marked the login dead) would wipe the only working tokens everywhere. Keep ours, above that
+        // copy's revision, so it wins on every peer.
+        save(Rec { rev: std.num.max(incoming.rev, ours.rev) + 1, node: node_id()?, updated_at: kit.now(), ..ours.clone() })?
+        let source = match kind { .Credential => "oauth", .Login => incoming.id.clone(), _ => "mcp" }
+        kit.log("$source ${incoming.id}: kept newer tokens over ${incoming.node}'s copy")
+        return .Defended
+    }
+    save(next)?
+    .Took
+}
+
+/// What the three kinds of login say of their tokens, wherever each keeps it.
+@derive(std.Json)
+priv struct Granted { @std.Json(omit_empty: true) refresh_token: Option<str> }
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Rotating {
+    @std.Json(omit_empty: true) refresh_token: Option<str>
+    /// An MCP server's own answer.
+    @std.Json(omit_empty: true) tokens: Option<Granted>
+    @std.Json(omit_empty: true) needs_login: Option<bool>
+}
+/// The hash of its refresh token, if it has one.
+fn Rotating.hash(r: Rotating) -> Option<str> {
+    let granted: Option<str> = if r.tokens is .Some(t) { t.refresh_token.clone() } else { r.refresh_token.clone() }
+    if granted is .Some(token) && !token.is_empty() { .Some(kit.sha256_hex(token)) } else { .None }
+}
+
+/// Hashes of the refresh tokens this node rotated away from, oldest first, by the record's kind and id.
+pub fn rotated_away(kind: Kind, id: str) -> Slot<Vec<str>> { Slot.at("rotated:${kind.id()}:$id") }
+
+/// Whether `incoming` carries a refresh token this node rotated away from while its own copy holds newer, working
+/// tokens. A new login has a token this node never rotated, so it always wins.
+fn is_stale_rotation(kind: Kind, incoming: Rec, ours: Rec) -> bool needs { db.Db } fails { kit.Error } {
+    if !(kind is .Credential | .McpCredential | .Login) || incoming.deleted == 1 || ours.deleted == 1 { return false }
+    let here = decoded<Rotating>(ours.data) ?? return false
+    let mine = here.hash() ?? return false
+    let theirs = (decoded<Rotating>(incoming.data) ?? return false).hash() ?? return false
+    if theirs == mine || here.needs_login == .Some(true) { return false }
+    let gone = rotated_away(kind, incoming.id).get()? ?? []
+    gone.contains(theirs) && !gone.contains(mine)
+}
+
+/// A string field of an object.
+pub fn str_in(v: std.json.Value, key: str) -> Option<str> { if v.get_view(key) is .Some(.Str(s)) { .Some(s.clone()) } else { .None } }

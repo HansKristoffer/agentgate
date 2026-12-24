@@ -1,73 +1,90 @@
-import { API_VERSION } from "../packages/protocol/src/index.ts";
-import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readlinkSync, realpathSync, rmSync } from "node:fs";
+// Drives a built binary the way a machine would, in a home folder of its own: version, init, setup, exports, the daemon
+// and its control API, an MCP session through `agentgate mcp`, skills in a checkout, and a clean stop.
+//   bun scripts/smoke.ts <binary> [emulator and its arguments ...]
+// scripts/check.ts runs it once for every machine a binary is for.
+import {
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readlinkSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-const binary = resolve(Bun.argv[2] ?? "dist/agentgate");
-const home = mkdtempSync(join(tmpdir(), "agentgate-smoke-"));
-let daemon: ReturnType<typeof Bun.spawn> | undefined;
+import { freePort } from "./port.ts";
 
-// Runs one CLI command against the throwaway home and fails on any non-zero exit.
-function runCli(args: string[]) {
-  const child = Bun.spawnSync([binary, ...args], {
-    env: { ...process.env, AGENTGATE_HOME: home, AGENTGATE_PORT: "19878" },
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  if (child.exitCode !== 0) throw new Error(`${args.join(" ")}: ${child.stderr}`);
+const binary = resolve(process.argv[2] ?? "dist/agentgate");
+const [emulator, ...options] = process.argv.slice(3);
+const command = emulator ? [Bun.which(emulator)!, ...options, binary] : [binary];
+const root = join(import.meta.dir, "..");
+const { version } = await Bun.file(join(root, "package.json")).json();
+const apiVersion = Number(
+  /API_VERSION: u64 = (\d+)/.exec(readFileSync(join(root, "daemon/protocol/ids.blood"), "utf8"))![1],
+);
+
+const home = realpathSync(mkdtempSync(join(tmpdir(), "agentgate-smoke-")));
+const store = join(home, "store");
+const port = String(freePort());
+const url = `http://127.0.0.1:${port}`;
+// Nothing of this machine's: no logins, no service, no checkout of its own.
+const env = { HOME: home, PATH: "/usr/bin:/bin", AGENTGATE_HOME: store, AGENTGATE_PORT: port };
+// An emulated machine is slower.
+const patience = command.length > 1 ? 10 : 1;
+
+function must(ok: unknown, what: string): asserts ok {
+  if (!ok) throw new Error(what);
+}
+/** One CLI command, which must succeed. */
+function cli(...args: string[]) {
+  const child = Bun.spawnSync([...command, ...args], { env, cwd: home, timeout: 30_000 * patience });
+  must(
+    child.exitCode === 0,
+    `agentgate ${args.join(" ")} ended with ${child.exitCode ?? child.signalCode}: ${child.stderr}`,
+  );
+  return child.stdout.toString();
 }
 
+let daemon: Bun.Subprocess<"ignore", "ignore", "pipe"> | undefined;
 try {
-  for (const args of [["--help"], ["init", "--name", "smoke"], ["setup"], ["export", "--no-secrets"]]) {
-    runCli(args);
-  }
+  for (const flag of ["version", "--version"]) must(cli(flag) === `${version}\n`, `the binary is not ${version}`);
+  cli("--help");
+  cli("init", "--name", "smoke");
+  cli("setup");
+  must(JSON.parse(cli("export", "--no-secrets")), "no export");
+  const codex = Bun.TOML.parse(readFileSync(join(store, "codex/config.toml"), "utf8")) as any;
+  const shim = codex.mcp_servers.agentgate;
+  must(
+    realpathSync(shim.command) === realpathSync(binary) && shim.env.AGENTGATE_PORT === port,
+    "setup named another program or port",
+  );
 
-  const config = Bun.TOML.parse(await Bun.file(join(home, "codex", "config.toml")).text()) as {
-    mcp_servers: {
-      agentgate: {
-        command: string;
-        args: string[];
-        env: { AGENTGATE_HOME: string; AGENTGATE_PORT: string };
-      };
-    };
-  };
-  const shim = config.mcp_servers.agentgate;
-  if (realpathSync(shim.command) !== realpathSync(binary) || shim.env.AGENTGATE_PORT !== "19878") {
-    throw new Error("compiled shim command/config mismatch");
-  }
+  daemon = Bun.spawn([...command, "serve"], { env, cwd: home, stdin: "ignore", stdout: "ignore", stderr: "pipe" });
+  const status = async (): Promise<any> =>
+    (await fetch(`${url}/api/status`, { signal: AbortSignal.timeout(2000 * patience) })).json();
+  let up: any;
+  for (let i = 0; i < 100 * patience && !up && daemon.exitCode === null; i++)
+    up = await status().catch(() => Bun.sleep(50));
+  must(
+    up,
+    `the daemon did not start: ${daemon.exitCode === null ? "no answer" : await new Response(daemon.stderr).text()}`,
+  );
+  must(
+    up.node === "smoke" && up.apiVersion === apiVersion && up.daemon.version === version,
+    "the daemon's status is not this release's",
+  );
+  must(cli("status").includes("smoke"), "status does not name the node");
 
-  daemon = Bun.spawn([binary, "serve"], {
-    env: { ...process.env, AGENTGATE_HOME: home, AGENTGATE_PORT: "19878" },
-    stdout: "ignore",
-    stderr: "pipe",
-  });
-  let ready = false;
-  for (let attempt = 0; attempt < 100; attempt++) {
-    try {
-      const response = await fetch("http://127.0.0.1:19878/api/status", {
-        signal: AbortSignal.timeout(500),
-      });
-      const status = (await response.json()) as {
-        node: string;
-        apiVersion: number;
-        html?: string;
-      };
-      if (!response.ok || status.node !== "smoke" || status.apiVersion !== API_VERSION || status.html !== undefined)
-        throw new Error("invalid native status");
-      ready = true;
-      break;
-    } catch {
-      await Bun.sleep(50);
-    }
-  }
-  if (!ready) throw new Error("compiled daemon did not become ready");
-  // The binary carries `agentgate mcp` as a program of its own, which it puts in the home and becomes.
-  const mcp = Bun.spawn([binary, "mcp"], {
-    env: { ...process.env, AGENTGATE_HOME: home, AGENTGATE_PORT: "19878", AGENTGATE_PROJECT: "*" },
+  const mcp = Bun.spawn([...command, "mcp"], {
+    env: { ...env, AGENTGATE_PROJECT: "*" },
+    cwd: home,
     stdin: "pipe",
     stdout: "pipe",
     stderr: "inherit",
   });
-  const giveUp = setTimeout(() => mcp.kill(), 20_000);
+  const giveUp = setTimeout(() => mcp.kill(), 20_000 * patience);
   for (const message of [
     {
       id: 1,
@@ -87,77 +104,69 @@ try {
   await mcp.stdin.end();
   const left = await mcp.exited;
   clearTimeout(giveUp);
-  const programs = readdirSync(join(home, "bin")).filter((name) => name.startsWith("agentgate-mcp-"));
-  if (left !== 0 || !said.includes('"agentgate__agents_md_read"') || programs.length !== 1)
-    throw new Error(`compiled agentgate mcp failed (exit ${left}, programs ${programs}): ${said.slice(0, 500)}`);
+  must(
+    left === 0 && said.includes('"agentgate__agents_md_read"'),
+    `agentgate mcp failed (exit ${left}): ${said.slice(0, 500)}`,
+  );
 
-  const proxyPatch = join(home, "proxy-settings.json");
-  await Bun.write(proxyPatch, JSON.stringify({ strategy: "round-robin", sessionAffinity: true, retryLimit: 0 }));
-  for (const args of [
-    ["proxy", "capabilities"],
-    ["proxy", "route", "claude", "--model", "claude-sonnet-4-5"],
-    ["requests", "--outcome", "failed"],
-    ["requests", "export"],
-    ["settings", "set", "--file", proxyPatch],
-    ["settings", "show"],
-  ]) {
-    runCli(args);
-  }
-
-  const configured = (await (await fetch("http://127.0.0.1:19878/api/status")).json()) as {
-    settings: { strategy: string; sessionAffinity: boolean; retryLimit: number; threshold: number };
-  };
-  const { settings } = configured;
-  if (
-    settings.strategy !== "round-robin" ||
-    !settings.sessionAffinity ||
-    settings.retryLimit !== 0 ||
-    settings.threshold !== 98
-  ) {
-    throw new Error("compiled proxy configuration patch changed omitted settings");
-  }
-
-  if ((await fetch("http://127.0.0.1:19878/")).status !== 404) throw new Error("web UI is still present");
-
-  const browserOrigin = await fetch("http://127.0.0.1:19878/api/status", {
-    headers: { origin: "https://example.com" },
-  });
-  if (browserOrigin.status !== 403) throw new Error("browser control API access allowed");
+  const patch = join(home, "settings.json");
+  writeFileSync(patch, JSON.stringify({ strategy: "round-robin", sessionAffinity: true, retryLimit: 0 }));
+  cli("proxy", "capabilities");
+  cli("proxy", "route", "claude", "--model", "claude-sonnet-4-5");
+  cli("requests", "--outcome", "failed");
+  cli("requests", "export");
+  cli("settings", "set", "--file", patch);
+  cli("settings", "show");
+  const { settings } = await status();
+  must(
+    settings.strategy === "round-robin" &&
+      settings.sessionAffinity &&
+      settings.retryLimit === 0 &&
+      settings.threshold === 98,
+    "a settings patch changed what it left out",
+  );
+  must((await fetch(`${url}/`)).status === 404, "something answers at /");
+  must(
+    (await fetch(`${url}/api/status`, { headers: { origin: "https://example.com" } })).status === 403,
+    "a web page may use the control API",
+  );
 
   const checkout = join(home, "checkout");
   mkdirSync(checkout);
-  const gitInit = Bun.spawnSync(["git", "init", checkout], { stdout: "pipe", stderr: "pipe" });
-  if (gitInit.exitCode !== 0) throw new Error("could not initialize smoke checkout");
-
-  const markdown = join(home, "SKILL.md");
-  await Bun.write(
-    markdown,
-    "---\nname: smoke-skill\ndescription: Compiled CLI skill smoke test.\n---\n\nUse this skill for the smoke test.\n",
-  );
-  for (const args of [
-    ["skills", "new", "smoke-skill", "--file", markdown],
-    ["skills", "projects", "smoke-skill", "smoke/repo"],
-    ["skills", "prepare", checkout, "--project", "smoke/repo"],
-  ]) {
-    runCli(args);
-  }
-
+  must(Bun.spawnSync(["git", "init", checkout], { env }).exitCode === 0, "git init failed");
+  const skill = join(home, "SKILL.md");
+  writeFileSync(skill, "---\nname: smoke-skill\ndescription: Smoke test.\n---\n\nUse this skill for the smoke test.\n");
+  cli("skills", "new", "smoke-skill", "--file", skill);
+  cli("skills", "projects", "smoke-skill", "smoke/repo");
+  cli("skills", "prepare", checkout, "--project", "smoke/repo");
   for (const folder of [".agents", ".claude"]) {
-    const skillDir = join(checkout, folder, "skills", "smoke-skill");
-    const kindOk = folder === ".agents" ? lstatSync(skillDir).isDirectory() : Boolean(readlinkSync(skillDir));
-    const readable = (await Bun.file(join(skillDir, "SKILL.md")).text()).includes("Compiled CLI skill smoke test.");
-    if (!kindOk || !readable) throw new Error(`compiled skills prepare did not publish ${folder} skill`);
+    const at = join(checkout, folder, "skills/smoke-skill");
+    must(folder === ".agents" ? lstatSync(at).isDirectory() : readlinkSync(at), `${folder} has no skill`);
+    must(
+      readFileSync(join(at, "SKILL.md"), "utf8").includes("Use this skill for the smoke test."),
+      `${folder} has another skill`,
+    );
   }
 
   daemon.kill("SIGTERM");
-  await daemon.exited;
+  const late = setTimeout(() => daemon?.kill("SIGKILL"), 15_000 * patience);
+  const code = await daemon.exited;
+  clearTimeout(late);
+  must(code === 0, `the daemon did not stop cleanly: ${code}: ${await new Response(daemon.stderr).text()}`);
   daemon = undefined;
   console.log(
-    "compiled CLI smoke passed (init, setup, exports, shim config, headless daemon, mcp session, native API, skill creation/assignment/preparation, no web UI)",
+    `smoke passed: agentgate ${version}${
+      command.length > 1
+        ? ` on ${command
+            .slice(0, -1)
+            .map((w) => w.split("/").pop())
+            .join(" ")}`
+        : ""
+    }`,
   );
 } finally {
   if (daemon) {
-    daemon.kill();
+    daemon.kill("SIGKILL");
     await daemon.exited;
   }
   rmSync(home, { recursive: true, force: true });

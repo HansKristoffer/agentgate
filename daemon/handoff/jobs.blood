@@ -1,0 +1,197 @@
+/// Handoff jobs: one row per job and side in the node-local `handoffs` table, resumed after a restart from the step they
+/// reached. The source drives; the destination answers peer requests. `source.Job` and `destination.Job` say what a row
+/// means, and each has its machine: the steps, what each leaves for the next, and the loop that runs them.
+///
+/// One loop runs per job at a time; asked for while it runs, it looks again afterwards. It is the only writer of the
+/// job's row after creation, except that an abort, a cancel or the tick may fail it. So whoever fails a job looks at its
+/// step and writes in one transaction, and no write brings a failed job back.
+namespace handoff
+
+/// Which end of a handoff this node is.
+@derive(Copy, Eq, Show, std.Name, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Side { Source, Destination }
+
+// As the app and other machines see a job
+
+/// How long one step took on one node.
+@derive(Eq, std.Json)
+pub struct Timing { pub step: str, pub node: str, pub ms: i64 }
+/// Records how long a step took, for finding the next thing to make faster.
+pub fn took(step: str, t: std.time.Timer) -> Timing needs { db.Db, std.sys.Clock } fails { kit.Error } {
+    Timing { step: step.clone(), node: store.node_id()?, ms: t.elapsed_ms().to_i64() }
+}
+
+@derive(Copy, Eq, Show, std.Name, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Status {
+    Running
+    /// Success for the user: the thread runs on `to`; the source still archives and stashes.
+    Imported
+    Done
+    Failed
+}
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct View {
+    pub id: str
+    pub role: Side
+    /// The node the job runs on.
+    pub node: str
+    pub from: str
+    pub to: str
+    pub thread: str
+    @std.Json(omit_empty: true) pub title: Option<str>
+    /// Another version may have steps this one does not.
+    pub step: str
+    pub status: Status
+    @std.Json(omit_empty: true) pub dest_thread_id: Option<str>
+    pub warnings: Vec<str>
+    @std.Json(omit_empty: true) pub error: Option<str>
+    /// Step durations on both sides, in the order they ran.
+    pub timings: Vec<Timing>
+    pub created_at: i64
+    pub updated_at: i64
+}
+
+// Rows
+
+/// A job as it is kept. The TypeScript version reads and writes the same rows: the names of the steps, and `state`, one
+/// flat JSON object that the steps fill in, stay as they are.
+pub struct Row {
+    pub side: Side
+    pub id: str
+    pub thread: str
+    pub target: str
+    pub step: str
+    pub state: str
+    pub error: Option<str> = .None
+    pub created_at: i64 = 0
+    pub updated_at: i64 = 0
+}
+const COLUMNS: str = "role, id, thread, target, step, state, error, created_at, updated_at"
+/// `rest` is what follows `from handoffs`.
+fn rows(rest: str, params: Vec<bsqlite.OwnedVal> = []) -> Vec<Row> needs { db.Db } fails { kit.Error } {
+    let r = db.Db.query("select $COLUMNS from handoffs $rest", params)?
+    [Row {
+        side: if store.str_at(r, i, 0) == Side.Source.name() { .Source } else { .Destination }, id: store.str_at(r, i, 1), thread: store.str_at(r, i, 2),
+        target: store.str_at(r, i, 3), step: store.str_at(r, i, 4), state: store.str_at(r, i, 5), error: store.opt_at(r, i, 6),
+        created_at: store.int_at(r, i, 7), updated_at: store.int_at(r, i, 8),
+    } for i in 0..r.len()]
+}
+pub fn row(side: Side, id: str) -> Option<Row> needs { db.Db } fails { kit.Error } {
+    rows("where role = ? and id = ?", [store.text(side.name()), store.text(id)])?.get_cloned(0)
+}
+
+// Jobs are shown with the threads, so every write the user can see marks them changed; `touch` does not.
+
+/// Keeps a new job, unless there already is one by its id on its side.
+pub fn Row.add(r: Row) needs { store.Writes } fails { kit.Error } {
+    let now = store.int(kit.now())
+    let made = db.Db.run("insert or ignore into handoffs ($COLUMNS) values (?, ?, ?, ?, ?, ?, null, ?, ?)",
+        [store.text(r.side.name()), store.text(r.id), store.text(r.thread), store.text(r.target), store.text(r.step), store.text(r.state), now.clone(), now])?
+    if made > 0 { store.Watcher.changed(.Threads) }
+}
+/// False when the job had failed already, which nothing undoes. So only one caller acts on its failure.
+pub fn Row.save(mut r: Row) -> bool needs { store.Writes } fails { kit.Error } {
+    r.updated_at = kit.now()
+    let saved = db.Db.run("update handoffs set thread = ?, step = ?, state = ?, error = ?, updated_at = ? where role = ? and id = ? and step != 'failed'",
+        [store.text(r.thread), store.text(r.step), store.text(r.state), store.nullable(r.error), store.int(r.updated_at), store.text(r.side.name()), store.text(r.id)])? > 0
+    if saved { store.Watcher.changed(.Threads) }
+    saved
+}
+/// Rewrites what a job that failed has noted, which `save` leaves alone.
+pub fn Row.amend(r: Row) needs { db.Db, store.Watcher } fails { kit.Error } {
+    let _ = db.Db.run("update handoffs set state = ? where role = ? and id = ?", [store.text(r.state), store.text(r.side.name()), store.text(r.id)])?
+    store.Watcher.changed(.Threads)
+}
+/// Fails a row this version cannot continue: at a step it does not know, or without what the steps before must have left,
+/// as another version may write. It would otherwise wait for a step loop that cannot run it.
+pub fn Row.refuse(mut r: Row, why: kit.Error) needs { store.Writes, home.Home, std.sys.Fs } fails { kit.Error } {
+    r.error = .Some("${r.step} on ${store.node_id()?}: another version of agentgate wrote this handoff, and this one cannot continue it (${why.logged()})")
+    r.step = "failed"
+    if r.save()? { drop_files(r.id) }
+}
+/// Marks activity without taking the step loop's place as the writer (a received chunk keeps a slow upload alive).
+pub fn touch(side: Side, id: str) needs { db.Db, std.sys.Clock } fails { kit.Error } {
+    let _ = db.Db.run("update handoffs set updated_at = ? where role = ? and id = ?", [store.int(kit.now()), store.text(side.name()), store.text(id)])?
+}
+
+/// Some of a row's state, as the struct a step leaves. When it is `needed`, fails with the field that is missing or does
+/// not fit; else none unless it is all there.
+pub fn read_part<T: std.Json>(state: str, needed: bool) -> Option<T> fails { kit.Error } {
+    let read = try std.json.decode<T>(state)
+    if needed && read is .Err(b) { fail kit.user("${b.path() ?? "state"}: ${if b.found is .Missing { "missing" } else { "expected ${b.expected}" }}") }
+    read.ok()
+}
+/// The state of several such structs.
+pub fn joined(parts: Vec<str>) -> str { "{${std.text.join([p[1..p.len() - 1].clone() for p in parts], ",")}}" }
+/// What an earlier step left. Reading the row made sure of it (`Job.of`).
+pub fn left<T: std.Clone>(v: Option<T>) -> T fails { kit.Error } {
+    if v is .Some(x) { x.clone() } else { fail kit.Error.Internal("a handoff step ran without what the one before it leaves") }
+}
+
+// Listings
+
+fn view_of(r: Row) -> View needs { store.Writes, home.Home, std.sys.Fs } fails { kit.Error } {
+    match r.side { .Source => handoff.source.Job.of(r)?.view()?, .Destination => handoff.destination.Job.of(r)?.view()? }
+}
+/// The newest jobs as they are shown.
+pub fn views() -> Vec<View>
+    needs { store.Writes, home.Home, std.sys.Fs } fails { kit.Error } { [view_of(r)? for r in rows("order by created_at desc limit 200")?] }
+/// Those this node drives, without the ones that finished before `since`: a finished row can hold thousands of file
+/// entries, which a frequent listing should not parse.
+pub fn driven(since: i64) -> Vec<View> needs { store.Writes, home.Home, std.sys.Fs } fails { kit.Error } {
+    [view_of(r)? for r in rows("where role = 'source' and (step not in ('done', 'failed') or updated_at > ?) order by created_at desc limit 200", [store.int(since)])?]
+}
+/// Whether a handoff of `thread` from this node is under way: before `finish`, which only archives it here.
+pub fn is_handing_off(thread: str) -> bool needs { db.Db } fails { kit.Error } {
+    !db.Db.query("select 1 from handoffs where role = 'source' and thread = ? and step not in ('finish', 'done', 'failed')", [store.text(thread)])?.is_empty()
+}
+
+// What the daemon runs
+
+pub fn drive(side: Side, id: str) needs { work.Queue } { work.soon(.Handoff { side, id: id.clone() }) }
+/// Runs a job's steps for as long as they go on.
+pub fn run(side: Side, id: str) needs { All, skills.All } {
+    guarded(side.name(), try { match side { .Source => handoff.source.run(id)?, .Destination => handoff.destination.run(id)? } })
+}
+/// Work whose failure only the log hears.
+pub fn guarded(what: str, r: Result<(), kit.Error>) needs { work.Queue, std.sys.Stdio } {
+    if r is .Err(e) && !is_stopped(e) { kit.log("handoff $what: ${e.logged()}") }
+}
+/// The daemon is stopping: a step is cut short, and runs again on the next start.
+pub fn is_stopped(e: kit.Error) -> bool needs { work.Queue } { e is .Cancelled || is_stopping() }
+pub fn is_stopping() -> bool needs { work.Queue } { work.Queue.is_stopping() || std.tasks.scope_cancelled() }
+/// Waits `ms`, or less when the daemon stops.
+pub fn pause(ms: u64) needs { work.Queue, std.sys.Clock } {
+    let until = std.sys.Clock.now() + ms * 1_000_000
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= until || is_stopping() { return }
+        std.sys.Clock.sleep(std.time.nanos(std.num.min(until - now, 100_000_000)))
+    }
+}
+
+/// Finished jobs stay this long, for the thread views and a look back at what happened.
+const KEEP_FINISHED: i64 = 30 * 86_400_000
+/// A prepare whose manifest never arrives is given up after this.
+const ABANDONED: i64 = 600_000
+
+/// Every 5 s: resumes unfinished jobs after a restart, and gives up on prepares whose source never started.
+pub fn tick() needs { store.Writes, home.Home, work.Queue, Memory, std.sys.Fs, std.sys.Stdio } {
+    try {
+        for r in rows("where step not in ('done', 'failed')")? {
+            let goes_on = match r.side {
+                .Source => !Memory.is_starting(r.id) && handoff.source.Job.of(r)?.step != .Failed
+                .Destination => handoff.destination.Job.of(r)?.step != .Failed && !handoff.destination.gave_up(r.id, ABANDONED)?
+            }
+            if goes_on { drive(r.side, r.id) }
+        }
+    } catch { e => kit.log("handoffs: ${e.logged()}") }
+}
+/// Every hour.
+pub fn trim() needs { db.Db, std.sys.Clock, std.sys.Stdio } {
+    try { let _ = db.Db.run("delete from handoffs where step in ('done', 'failed') and updated_at < ?", [store.int(kit.now() - KEEP_FINISHED)])? }
+    catch { e => kit.log("handoffs: ${e.logged()}") }
+}

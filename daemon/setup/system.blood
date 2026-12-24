@@ -1,0 +1,179 @@
+/// The settings, and the commands that install, run and back up agentgate.
+namespace control
+
+/// The settings as they were saved, and the revision that names them.
+@derive(std.Json)
+pub struct SavedSettings { @std.Json(flatten: true) pub settings: protocol.Settings, pub revision: str }
+
+@derive(ops.Family)
+pub shareable service System {
+    // A command of the CLI's own reads the patch from a file: `settings set --file`.
+    /// revision-safe partial settings edit
+    @ops.op(usage: "settings set", app: true)
+    fn set(revision: Option<str>, patch: Map<str, std.json.Value>) -> SavedSettings fails { kit.Error }
+}
+
+pub layer System.Live: System needs { store.Writes } {
+    fn set(revision: Option<str>, patch: Map<str, std.json.Value>) -> SavedSettings fails { kit.Error } {
+        // A patch of one setting may leave out the revision: it writes only that key, so it cannot undo another change. A
+        // patch of several is a draft of the whole form and needs it.
+        if revision is .Some(r) { protocol.need(r.len() == 64, "revision", "is not a revision")? } else if patch.len() != 1 { fail kit.conflict() }
+        db.tx({ =>
+            if revision is .Some(r) { store.check_revision(.Setting, "settings", r)? }
+            let settings = store.put(patched(store.settings()?, patch)?)?
+            SavedSettings { settings, revision: store.revision(.Setting, "settings")? }
+        })?
+    }
+}
+fn patched(s: protocol.Settings, patch: Map<str, std.json.Value>) -> protocol.Settings fails { kit.Error } {
+    let fields = std.json.decode<Map<str, std.json.Value>>(std.json.encode(s)) catch { _ => fail kit.Error.Internal("settings are not an object") }
+    for (key, value) in patch.entries() {
+        protocol.need(fields.contains(key), "patch.$key", "is not a setting")?
+        fields.insert(key.clone(), value.clone())
+    }
+    let next = std.json.decode<protocol.Settings>(std.json.encode(fields)) catch { b => fail protocol.bad("patch.${b.path() ?? ""}", "expected ${b.expected}") }
+    next.check() catch { kit.Error.Invalid { path, message } => fail protocol.bad("patch.$path", message), e => fail e }
+    next
+}
+
+// At the terminal
+
+namespace ops.system
+
+pub fn commands() -> Vec<ops.Command> {
+    [
+        ops.Command {
+            name: "init", bare: true, help: [("init [--always-on] [--name srv]", "create the store, name this node")],
+            flags: [ops.Flag { name: "name" }, ops.Flag { name: "always-on", takes_value: false }],
+        },
+        ops.Command { name: "serve", help: [("serve", "run the daemon in the foreground")] },
+        ops.Command { name: "status", help: [("status", "quota bars, active accounts, nodes")] },
+        ops.Command { name: "settings", help: [("settings show | set --file patch.json", "revision-safe partial settings edit")], flags: [ops.Flag { name: "file" }] },
+        ops.Command {
+            name: "setup", bare: true,
+            help: [
+                ("setup --primary [off] [--node <node>]", "route your normal ~/.claude and ~/.codex (and Cursor's and Antigravity's MCP) through agentgate, here or on a paired node; the first service install does this for you"),
+                ("setup --mcp [off]", "only agentgate's MCP servers, in Claude Code, Claude Desktop's Code tab, Cursor and Antigravity"),
+                ("setup", "separate Claude/Codex folders for T3 Code instead, and print their T3 settings"),
+            ],
+            flags: [ops.Flag { name: "primary", takes_value: false }, ops.Flag { name: "mcp", takes_value: false }, ops.Flag { name: "node" }],
+        },
+        ops.Command {
+            name: "service", bare: true, help: [("service install [--no-routing] | start | restart | stop | logs", "the first install also routes your own tools")],
+            flags: [ops.Flag { name: "no-routing", takes_value: false }],
+        },
+        ops.Command { name: "update", bare: true, help: [("update [node]", "install the latest release and restart the service, here or on a paired node")] },
+        ops.Command {
+            name: "export", bare: true, help: [("export [--no-secrets] > backup.json", "a backup of this store, with secrets unless --no-secrets")],
+            flags: [ops.Flag { name: "no-secrets", takes_value: false }],
+        },
+        ops.Command { name: "import-backup", bare: true, help: [("import-backup backup.json", "restore a backup into this store; logins that work here stay")] },
+        ops.Command { name: "admin-token", help: [("admin-token", "print the token for native app control over the tailnet")] },
+    ]
+}
+
+/// Runs one in the CLI's own process and returns its exit status. `serve` is `daemon.serve`, which `main` calls.
+pub fn command(name: str, w: ops.Words) -> u8
+    needs { kit.Machine, store.Writes, http.Client, control.Nodes, control.System, cooldown.Timers, logins.Machine, std.sys.Random, std.sys.Stdio } fails { kit.Error }
+{
+    let sub = w.args.get_cloned(0)
+    match name {
+        "init" => init(w.value("name"), w.has("always-on"))?
+        "status" => cli.show_status()?
+        "settings" => match sub {
+            .None | .Some("show") => print_json(store.settings()?)
+            .Some("set") => {
+                let content = file_json(w.value("file") ?? fail kit.user("--file patch.json is required"))?.encode()
+                let patch = std.json.decode<Map<str, std.json.Value>>(content) catch { _ => fail protocol.bad("patch", "expected an object") }
+                print_json(control.System.set(.Some(store.revision(.Setting, "settings")?), patch)?)
+            }
+            _ => fail kit.user("settings show | settings set --file patch.json")
+        }
+        "setup" => {
+            let on = sub != .Some("off")
+            if w.has("primary") && w.value("node") is .Some(node) {
+                cli.initialized()?
+                cli.say(control.Nodes.route(node, on)?.message)
+            } else { cli.say(if w.has("primary") { setup.route_here(on)? } else if w.has("mcp") { setup.mcp_here(on)? } else { setup.setup_here()? }) }
+        }
+        "service" => {
+            let action = service.Action.from(sub ?? "") ?? {
+                home.live_only("agentgate service ${sub ?? ""}")?
+                fail kit.user("service install|start|restart|stop|logs")
+            }
+            let code = action.take()?
+            if action == .Install && code == 0 { if setup.route_by_default(!w.has("no-routing"))? is .Some(routed) { cli.say(routed) } }
+            return code
+        }
+        "update" => return if sub is .Some(node) { update_node(node)? } else { update_here()? }
+        "export" => print_json(store.export_backup(!w.has("no-secrets"))?)
+        "import-backup" => {
+            let path = sub ?? fail kit.user("import-backup <file>")
+            let content = file_json(path)?.encode()
+            let backup = std.json.decode<store.Backup>(content) catch { b => fail kit.user("$path is not a backup: ${b.path() ?? ""} expected ${b.expected}") }
+            let r = store.import_backup(backup)?
+            cli.say("restored ${r.restored} records${if r.kept > 0 { "; left ${r.kept} that are current here, such as working logins" } else { "" }}")
+        }
+        "admin-token" => cli.say(daemon.admin_token().get()? ?? "")
+        _ => fail kit.Error.Internal("no command $name")
+    }
+    0
+}
+
+/// As JavaScript prints it, whose numbers have no `.0`.
+fn print_json<T: std.Json>(value: T) needs { std.sys.Stdio } { cli.say(js.pretty(js.parse(std.json.encode<T>(value)) ?? .Null)) }
+fn file_json(path: str) -> std.json.Value needs { std.sys.Fs } fails { kit.Error } {
+    let text = files.text(path) ?? fail kit.user("Couldn't read $path")
+    js.parse(text) catch { _ => fail kit.user("$path is not valid JSON") }
+}
+
+fn init(given: Option<str>, always_on: bool) needs { kit.Machine, store.Writes, std.sys.Random, std.sys.Stdio } fails { kit.Error } {
+    let old = store.this_node().get()?
+    let name = given ?? (old.clone() ?? std.text.lower(home.Home.config().hostname.split(".")[0]))
+    if old is .Some(o) && o != name {
+        let tied = !sync.peers()?.is_empty() || relay.invite()?.is_some() || !store.list<protocol.Credential>()?.is_empty() || !store.list<protocol.McpCredential>()?.is_empty()
+        if tied { fail kit.user("cannot rename a paired node, relay member or credential holder; keep its existing name") }
+        store.del(.Node, o)?
+    }
+    store.this_node().put(name)?
+    if old.is_none() { setup.route_on_install()? }
+    if daemon.admin_token().get()?.is_none() { daemon.admin_token().put(std.text.replace(kit.uuid(), "-", ""))? }
+    let ts = tailnet.find()
+    let previous = store.get<protocol.Node>(name)?
+    let url: Option<str> = if ts is .Some(t) { .Some(t.url.clone()) } else if previous is .Some(p) { p.url.clone() } else { .None }
+    let _ = store.put(protocol.Node {
+        id: name.clone(), url, always_on: always_on || (previous is .Some(p) && p.always_on), protocol: .Some(store.NODE_PROTOCOL),
+        version: .None, routing: .None, login_problems: .None, login_checked: .None, t3: .None,
+    })?
+    cli.say("node $name${if always_on { " (always on)" } else { "" }}, store ${std.path.join(home.dir(), "agentgate.db")}")
+    cli.say(if ts is .Some(t) { "tailnet: ${t.url}" } else { "Tailscale not found; the daemon will keep looking for it. Without Tailscale, connect machines with `agentgate pair --relay`." })
+}
+
+fn update_node(node: str) -> u8 needs { db.Db, control.Nodes, std.sys.Clock, std.sys.Stdio } fails { kit.Error } {
+    cli.initialized()?
+    let r = control.Nodes.update(node)?
+    let .Some(version) = r.version else { cli.say("$node is up to date"); return 0 }
+    if !r.restarting { cli.say("$node installed agentgate $version; restart agentgate there to use it"); return 0 }
+    cli.say("$node installed agentgate $version and is restarting")
+    cli.say(if update.wait_for_version(node, version)? { "$node runs agentgate $version" } else { "$node is still restarting; check with agentgate nodes" })
+    0
+}
+
+fn update_here() -> u8 needs { kit.Machine, db.Db, http.Client, std.sys.Random, std.sys.Stdio } fails { kit.Error } {
+    let u = update.update_self()?
+    cli.say(if u.version is .Some(v) { "installed agentgate $v at ${u.target}" } else { "agentgate is up to date" })
+    // A global npm or bun install that PATH finds first would keep running the old CLI.
+    let latest = u.version.clone() ?? update.VERSION
+    if update.copy_at(proc.which("agentgate") ?? "") is .Some(copy) && copy.version != .Some(latest.clone()) {
+        let command = copy.install(latest)
+        cli.say("${copy.path} is agentgate ${copy.version ?? "(unknown)"}; running ${std.text.join(command, " ")}")
+        if (proc.hand_over(command, 0, false) ?? .None) != .Some(0) { cli.say("that failed; run it yourself: ${std.text.join(command, " ")}") }
+    }
+    let .Some(version) = u.version else { return 0 }
+    if !u.restart { cli.say("restart agentgate to use it"); return 0 }
+    let code = service.Action.Restart.take()?
+    if code == 0 && store.is_initialized()? {
+        cli.say(if update.wait_for_version(store.node_id()?, version)? { "this node runs agentgate $version" } else { "agentgate is still restarting; check with agentgate nodes" })
+    }
+    code
+}

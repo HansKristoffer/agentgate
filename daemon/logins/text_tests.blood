@@ -1,0 +1,10 @@
+namespace logins
+
+test "lists keep the order JavaScript's localeCompare gives them" {
+    assert by_locale("ab", "Ab") is .Less && by_locale("aB", "Ab") is .Less && by_locale("Ab", "aa") is .Greater
+    assert by_locale("a_b", "a-b") is .Less && by_locale("a/b", "a1") is .Less && by_locale("a9", "ab") is .Less
+}
+test "an email address and a site are told from other text" {
+    assert is_email("a.b+c@x-y.example.com") && !is_email("a@b") && !is_email("a..b@c.dk")
+    assert origin("https://eu.infisical.com/api") == .Some("https://eu.infisical.com") && origin("nope") is .None
+}

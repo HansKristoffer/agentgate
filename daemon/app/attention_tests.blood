@@ -1,0 +1,35 @@
+namespace attention
+
+priv fn status(fields: str) -> Status fails { std.json.Bad } { std.json.decode<Status>("{\"node\":\"laptop\",$fields}")? }
+priv fn titles(fields: str) -> Vec<str> fails { std.json.Bad } { [p.title.clone() for p in problems(status(fields)?)] }
+priv fn account(id: str, more: str) -> str { "{\"account\":{\"id\":\"$id\",\"provider\":\"claude\",\"label\":\"$id\",\"enabled\":true}$more}" }
+
+test "what the user must fix is listed, and what clears on its own is left out" {
+    let accounts = std.text.join([
+        account("signed-out", ",\"needsLogin\":true"), account("expired-here", ",\"expired\":true"),
+        // Another machine holds this login and refreshes it, a reached limit resets, and this machine refreshes its own.
+        account("other-holder", ",\"expired\":true,\"waitingFor\":\"server\""), account("full", ",\"exhausted\":true"),
+        account("mine", ",\"expired\":true,\"state\":{\"kind\":\"refreshing\"}"),
+        // A kind from a newer daemon reads as absent, so the flags decide.
+        account("newer", ",\"expired\":true,\"state\":{\"kind\":\"hibernating\"}"),
+        "{\"account\":{\"id\":\"off\",\"label\":\"off\",\"enabled\":false},\"needsLogin\":true}",
+    ], ",")
+    assert titles("\"accounts\":[$accounts]")? == ["Sign in to signed-out again", "Sign in to expired-here again", "Sign in to newer again"]
+    let nodes = "{\"id\":\"laptop\",\"online\":true,\"version\":\"1.2.0\"},{\"id\":\"server\",\"online\":true,\"version\":\"1.1.0\",\"update\":{\"state\":\"failed\",\"error\":\"disk full\",\"since\":1}},{\"id\":\"asleep\",\"online\":false,\"version\":\"1.2.0\",\"syncError\":\"x\"}"
+    assert titles("\"nodes\":[$nodes]")? == ["1 machine on an older version", "Update failed on server"]
+    // So does a state of an update or of Claude Code's login that this version does not know: the rest is still listed.
+    let newer = "\"localClaudeLogin\":{\"state\":\"locked\"},\"nodes\":[{\"id\":\"laptop\",\"online\":true,\"syncError\":\"x\",\"update\":{\"state\":\"paused\",\"since\":1}}]"
+    assert titles(newer)? == ["laptop isn't syncing"]
+}
+
+test "machines that skip project groups are named only when a group exists" {
+    let nodes = "\"nodes\":[{\"id\":\"laptop\",\"protocol\":19,\"version\":\"0.56.4\"},{\"id\":\"server\",\"protocol\":18,\"version\":\"0.55.0\"},{\"id\":\"another\",\"protocol\":19,\"version\":\"0.56.0\"}]"
+    assert titles(nodes)? == ["2 machines on an older version"]
+    let found = problems(status("$nodes,\"projects\":[{\"id\":\"group:work\"}]")?)
+    assert found.len() == 1 && found[0].detail.contains("on server after you update") && found[0].detail.contains("Also on an older version · another")
+}
+
+test "the block has one line per problem, and nothing when all is well" {
+    assert lines(status("\"accounts\":[${account("work", ",\"refreshError\":\"invalid_grant\"")}]")?) == ["", "needs attention", "  work couldn't refresh its login: invalid_grant"]
+    assert lines(status("\"accounts\":[${account("work", "")}],\"localClaudeLogin\":{\"state\":\"signing-in\"}")?).is_empty()
+}

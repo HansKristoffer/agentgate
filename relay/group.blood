@@ -1,0 +1,363 @@
+/// A relay group: an upsert-only mailbox of sealed entries. The relay never decrypts anything.
+namespace group
+
+const PROTOCOL: i64 = 1
+/// Machines per group.
+const NODES: i64 = 64
+/// Entries per page.
+const PULL_ENTRIES: u64 = 1000
+/// A blob is stored in rows of at most this many characters: its first part in `entries`, the rest in `parts`. Durable
+/// Object SQLite refuses a value much over 2 MB (workerd 2026-10). One part is exactly a blob of the legacy limit, so an
+/// entry with parts is one an older daemon cannot take.
+const PART: u64 = (core.LEGACY_BLOB_BYTES * 4 + 2) / 3
+/// Room left for the response envelope and the seen map (64 nodes of at most 512 escaped characters).
+const PAGE_BUDGET: u64 = core.MESSAGE_BYTES - 512 * 1024
+/// Entries of at most this size come with the page's first query. A page's larger ones are read one at a time, so a page
+/// never has more in memory than it holds.
+const INLINE: u64 = 4096
+/// A create that stopped between storing its record and admission is deleted by its alarm after this.
+const PENDING_MS: i64 = 600_000
+const DAY_MS: i64 = 86_400_000
+
+struct Meta {
+    group: str
+    auth: str
+    generation: str
+    head: i64
+    bytes: i64
+    last_active: i64
+    alarm_at: i64
+    deleting: bool
+    admitted: bool
+}
+
+/// Tables exist only once a create starts: requests for unknown groups never write storage.
+fn init() needs { core.Sql } {
+    core.run("create table if not exists meta (k text primary key, v)", core.args())
+    core.run("create table if not exists entries (node text not null, key text not null, seq integer not null, pusher_seq integer not null, blob text not null, size integer not null, primary key (node, key))", core.args())
+    core.run("create index if not exists entries_seq on entries(seq)", core.args())
+    core.run("create table if not exists parts (node text not null, key text not null, idx integer not null, data text not null, primary key (node, key, idx))", core.args())
+    core.run("create table if not exists nodes (node text primary key, last_seen integer not null)", core.args())
+}
+fn meta() -> Option<Meta> needs { core.Sql } {
+    if core.query("select 1 from sqlite_master where type = 'table' and name = 'meta'", core.args()).is_empty() { return .None }
+    let rows = core.query("select k, v from meta", core.args())
+    if rows.is_empty() { return .None }
+    let m = Meta { group: "", auth: "", generation: "", head: 0, bytes: 0, last_active: 0, alarm_at: 0, deleting: false, admitted: false }
+    for _ in 0..rows.len() {
+        match rows.text() {
+            "groupId" => m.group = rows.text()
+            "authHash" => m.auth = rows.text()
+            "generation" => m.generation = rows.text()
+            "head" => m.head = rows.num()
+            "bytes" => m.bytes = rows.num()
+            "lastActive" => m.last_active = rows.num()
+            "alarmAt" => m.alarm_at = rows.num()
+            "deleting" => m.deleting = rows.num() != 0
+            "admitted" => m.admitted = rows.num() != 0
+            _ => { let _ = rows.text() }
+        }
+    }
+    .Some(m)
+}
+const SET: str = "insert or replace into meta values (?, ?)"
+fn set(k: str, v: i64) needs { core.Sql } { core.run(SET, core.args().text(k).num(v)) }
+fn set_text(k: str, v: str) needs { core.Sql } { core.run(SET, core.args().text(k).text(v)) }
+
+pub fn step(mut x: core.Step, body: [u8]) -> core.Next needs { core.Sql } {
+    if x.e.kind == "alarm" { return alarm(mut x) }
+    let .Some(r) = x.e.request.clone() else { return no_group() }
+    let fixed = core.repaired(body)
+    let text = core.either(fixed, body)
+    // What is not JSON at all is refused before it counts as a request.
+    let create: Option<()> = if r.op == "create" { try core.check_create(text) } else { .None }
+    let push: Option<core.Push> = if r.op == "push" { try core.parse_push(text) } else { .None }
+    if (r.op == "create" && create is .None || r.op == "push" && push is .None) && !core.is_json(text) {
+        return .Reply(core.fault(400, "invalid JSON", "shape").plain())
+    }
+
+    let now = x.e.now
+    if x.e.then.is_empty() && x.state.requests.hit(x.e.settings.group_requests(), now, 1) is .Some(s) {
+        return .Reply(core.fault(429, "too many requests for this group", "").retry(s))
+    }
+    if x.then("deleted") {
+        x.effects.push(.Wipe)
+        return .Reply(core.json(200, "{\"ok\":true}"))
+    }
+    // The delete under way is finished first. The request then finds no group.
+    if x.then("cleared") {
+        x.effects.push(.Wipe)
+        return .Again("wiped")
+    }
+    let m = meta()
+    if m is .Some(_) && !x.state.ready {
+        init() // a group created before a table was added gets it here
+        x.state.ready = true
+    }
+    if m is .Some(v) && v.deleting { return destroy(mut x, v.group, "cleared") }
+
+    if r.op == "create" { return create_group(mut x, r, m, create is .Some(_)) }
+    let .Some(m) = m else { return no_group() }
+    if !m.admitted { return no_group() }
+    if !core.is_same(m.auth, r.auth_hash) { return unauthorized(mut x) }
+    if r.op == "delete" { return destroy(mut x, m.group, "deleted") }
+    let reply = match r.op {
+        "push" => push_entries(x, m, push, text)
+        "changes" => changes(mut x, m, r.query)
+        _ => core.json(200, "{\"protocol\":1,\"generation\":\"${m.generation}\",\"nodes\":${std.json.encode(nodes())}}")
+    }
+    if reply.status < 400 { touch(mut x, m.alarm_at) }
+    .Reply(reply)
+}
+fn no_group() -> core.Next { .Reply(core.fault(404, "no such group", "missing")) }
+fn unauthorized(mut x: core.Step) -> core.Next {
+    let limited = x.state.failures.hit(x.e.settings.failed_auth(), x.e.now, 1)
+    .Reply(if limited is .Some(s) { core.fault(429, "too many failed attempts", "").retry(s) } else { core.fault(401, "unauthorized", "") })
+}
+
+fn create_group(mut x: core.Step, r: core.GroupRequest, m: Option<Meta>, valid: bool) -> core.Next needs { core.Sql } {
+    if !valid { return .Reply(core.fault(400, "unsupported relay protocol", "protocol")) }
+    if m is .Some(v) && !core.is_same(v.auth, r.auth_hash) { return unauthorized(mut x) }
+    let now = x.e.now
+    if x.then("reserved") {
+        if x.e.answer is .Some(a) && !a.is_null() {
+            x.effects.push(.Wipe)
+            let refused = std.json.decode<admission.Refused>(a.encode()) catch { std.json.Bad { .. } => return .Reply(core.fault(500, "relay error", "")) }
+            return .Reply(refused.reply())
+        }
+        let .Some(v) = m else { return no_group() }
+        set("admitted", 1)
+        touch(mut x, 0)
+        return state_of(v)
+    }
+    if m is .Some(v) && v.admitted {
+        touch(mut x, v.alarm_at)
+        return state_of(v)
+    }
+    // Record first, with an alarm, then reserve: a crash at any point leaves storage the alarm deletes, releasing a slot
+    // the reservation may already hold. A retry resumes the record.
+    init()
+    set_text("groupId", r.group_id)
+    set_text("authHash", r.auth_hash)
+    set_text("generation", if m is .Some(v) { v.generation.clone() } else { std.enc.hex_str(x.random(16)) })
+    set("head", 0)
+    set("bytes", 0)
+    set("lastActive", now)
+    set("alarmAt", now + PENDING_MS)
+    set("deleting", 0)
+    set("admitted", 0)
+    x.alarm(now + PENDING_MS)
+    .Ask { object: "ADMISSION", name: "global", op: "reserve", args: [.Str(r.group_id.clone()), .Str(r.ip_hash.clone())], then: "reserved", hold: true }
+}
+fn state_of(m: Meta) -> core.Next {
+    .Reply(core.json(200, "{\"protocol\":1,\"generation\":\"${m.generation}\",\"headSeq\":${m.head},\"blobBytes\":${core.BLOB_BYTES}}"))
+}
+
+/// Retention restarts on every authenticated request; the alarm is only moved once a day.
+fn touch(mut x: core.Step, alarm_at: i64) needs { core.Sql } {
+    set("lastActive", x.e.now)
+    let due = x.e.now + x.e.settings.retention()
+    if due - alarm_at > DAY_MS || alarm_at == 0 {
+        x.alarm(due)
+        set("alarmAt", due)
+    }
+}
+fn alarm(mut x: core.Step) -> core.Next needs { core.Sql } {
+    if x.then("expired") {
+        x.effects.push(.Wipe)
+        return .Done
+    }
+    let .Some(m) = meta() else { return .Done }
+    let until = m.last_active + if m.admitted { x.e.settings.retention() } else { PENDING_MS }
+    if m.deleting || x.e.now >= until { return destroy(mut x, m.group, "expired") }
+    x.alarm(until)
+    set("alarmAt", until)
+    .Done
+}
+/// Data first, then the admission slot, then the remaining metadata. A failed release is retried by the alarm.
+fn destroy(mut x: core.Step, group: str, then: str) -> core.Next needs { core.Sql } {
+    init()
+    core.run("delete from entries", core.args())
+    core.run("delete from parts", core.args())
+    core.run("delete from nodes", core.args())
+    set("deleting", 1)
+    set("bytes", 0)
+    x.alarm(x.e.now + 60_000)
+    .Ask { object: "ADMISSION", name: "global", op: "release", args: [.Str(group.clone())], then: then.clone(), hold: true }
+}
+
+fn reset(m: Meta, error: str) -> core.Reply {
+    core.json(409, std.json.encode(core.Fault { error: error.clone(), code: .Some("reset"), reset_required: .Some(true), generation: .Some(m.generation.clone()) }))
+}
+fn quota() -> core.Reply { core.fault(507, "group storage quota exceeded", "quota") }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Seen { node: str, last_seen: i64 }
+fn nodes() -> Vec<Seen> needs { core.Sql } {
+    let rows = core.query("select node, last_seen from nodes order by node", core.args())
+    let out: Vec<Seen> = []
+    for _ in 0..rows.len() {
+        let node = rows.text()
+        out.push(Seen { node, last_seen: rows.num() })
+    }
+    out
+}
+
+/// What recording `node` adds to the group's stored bytes, or why a new one is refused.
+fn admit(m: Meta, node: str, max_bytes: f64) -> Result<i64, core.Reply> needs { core.Sql } {
+    if !core.query("select 1 from nodes where node = ?", core.args().text(node)).is_empty() { return .Ok(0) }
+    let live = core.query("select count(*) from nodes", core.args())
+    if live.num() >= NODES { return .Err(core.fault(409, "a group holds at most $NODES machines", "tooManyNodes")) }
+    let size = core.units(node).to_i64() + 32
+    if (m.bytes + size).to_f64() > max_bytes { return .Err(quota()) }
+    .Ok(size)
+}
+fn see(node: str, now: i64) needs { core.Sql } { core.run("insert or replace into nodes values (?, ?)", core.args().text(node).num(now)) }
+
+/// Everything a push can be refused for is checked before its first write, so a refusal leaves nothing behind.
+fn push_entries(x: core.Step, m: Meta, push: Option<core.Push>, text: [u8]) -> core.Reply needs { core.Sql } {
+    let .Some(p) = push else { return core.fault(400, "invalid push", "shape") }
+    if p.generation != m.generation { return reset(m, "stale generation") }
+    let keys = std.SecureMap.with_key_and_capacity<str, ()>(std.crypto.SipKey.from_bytes(x.random(0)), p.entries.len())
+    for e in p.entries { keys.insert(e.key.clone(), ()) }
+    if keys.len() != p.entries.len() { return core.fault(400, "duplicate keys in one push", "shape") }
+
+    let max = x.e.settings.group_bytes()
+    let bytes = m.bytes + match admit(m, p.node, max) { .Ok(n) => n, .Err(r) => return r.clone() }
+    let node_units = core.units(p.node)
+    let changed: Vec<u64> = []
+    for i in 0..p.entries.len() {
+        let e = p.entries[i]
+        let blob = text[e.from..e.to]
+        // Stored sizes include a fixed per-row overhead so tiny entries still count against the quota.
+        bytes += (node_units + e.key.len() + blob.len() + 64).to_i64()
+        let row = core.query("select pusher_seq, size from entries where node = ? and key = ?", core.args().text(p.node).text(e.key))
+        if !row.is_empty() {
+            let seq = row.num()
+            bytes -= row.num()
+            // The same entry again: a push retried after its reply was lost changes nothing.
+            if e.seq == seq && is_stored(p.node, e.key, blob) { continue }
+            if e.seq <= seq { return core.fault(409, "counter conflict", "counter") }
+        }
+        changed.push(i)
+    }
+    if bytes.to_f64() > max { return quota() }
+
+    see(p.node, x.e.now)
+    let head = m.head
+    for i in changed {
+        let e = p.entries[i]
+        let blob = text[e.from..e.to]
+        let size = node_units + e.key.len() + blob.len() + 64
+        head += 1
+        core.run("insert or replace into entries values (?, ?, ?, ?, ?, ?)",
+            core.args().text(p.node).text(e.key).num(head).num(e.seq).text(blob[0..std.num.min(blob.len(), PART)]).num(size.to_i64()))
+        core.run("delete from parts where node = ? and key = ?", core.args().text(p.node).text(e.key))
+        let (at, idx) = (PART, 1i64)
+        while at < blob.len() {
+            let to = std.num.min(at + PART, blob.len())
+            core.run("insert into parts values (?, ?, ?, ?)", core.args().text(p.node).text(e.key).num(idx).text(blob[at..to]))
+            at = to
+            idx += 1
+        }
+    }
+    set("bytes", bytes)
+    set("head", head)
+    core.json(200, "{\"protocol\":1,\"generation\":\"${m.generation}\",\"headSeq\":$head}")
+}
+/// Appends a stored blob, whole again from its first part and any further ones.
+fn read_blob(node: str, key: str, mut out: std.bytes.Bytes) needs { core.Sql } {
+    let first = core.query("select blob from entries where node = ? and key = ?", core.args().text(node).text(key))
+    if first.is_empty() { return }
+    let from = out.len()
+    first.text_into(mut out)
+    if out.len() - from < PART { return }
+    let count = core.query("select count(*) from parts where node = ? and key = ?", core.args().text(node).text(key))
+    for i in 1..count.num().to_u64() + 1 {
+        let part = core.query("select data from parts where node = ? and key = ? and idx = ?", core.args().text(node).text(key).num(i.to_i64()))
+        if !part.is_empty() { part.text_into(mut out) }
+    }
+}
+fn is_stored(node: str, key: str, blob: [u8]) -> bool needs { core.Sql } {
+    let stored = std.bytes.Bytes.with_capacity(blob.len())
+    read_blob(node, key, mut stored)
+    stored.view_of() == blob
+}
+
+/// The entries after `since`, as far as one page goes.
+fn changes(mut x: core.Step, m: Meta, given: str) -> core.Reply needs { core.Sql } {
+    let (since, node, generation, blob_bytes, include_self): (Option<str>, Option<str>, Option<str>, Option<str>, Option<str>) = (.None, .None, .None, .None, .None)
+    for pair in given.split("&") {
+        let (k, v) = core.cut(pair, "=")
+        let name: str = ""
+        std.enc.push_percent_decode_form_lossy(mut name, k)
+        let value: str = ""
+        std.enc.push_percent_decode_form_lossy(mut value, v)
+        match name {
+            "since" => since = .Some(value)
+            "node" => node = .Some(value)
+            "generation" => generation = .Some(value)
+            "blobBytes" => blob_bytes = .Some(value)
+            "includeSelf" => include_self = .Some(value)
+            _ => ()
+        }
+    }
+    let invalid = core.fault(400, "invalid query", "shape")
+    let node = node ?? ""
+    let from = core.number(since ?? "0") ?? -1.0
+    // A daemon that does not name the blob size it takes is older, and rejects a page holding a larger blob, so it gets
+    // only entries that fit one part. So does one that names less than the whole limit.
+    let accepts = if blob_bytes is .Some(b) { core.number(b) ?? 0.0 } else { core.LEGACY_BLOB_BYTES.to_f64() }
+    if from < 0.0 || from > 9_007_199_254_740_991.0 || from.floor() != from || !core.is_node(node) || accepts < core.LEGACY_BLOB_BYTES.to_f64() { return invalid }
+    let since = from.to_i64()
+    if generation is .Some(g) {
+        if !core.is_hex_id(g, 32) { return invalid }
+        if g != m.generation { return reset(m, "stale generation") }
+    } else if since != 0 { return reset(m, "generation required") }
+    if since > m.head { return reset(m, "cursor is ahead of the group") }
+
+    let added = match admit(m, node, x.e.settings.group_bytes()) { .Ok(n) => n, .Err(r) => return r.clone() }
+    see(node, x.e.now)
+    if added > 0 { set("bytes", m.bytes + added) }
+
+    let one_part = if accepts < core.BLOB_BYTES.to_f64() { "and not exists (select 1 from parts p where p.node = entries.node and p.key = entries.key)" } else { "" }
+    let others = if include_self == .Some("1") { "" } else { "and node != ?" }
+    let a = core.args().num(since)
+    let a = if others.is_empty() { a } else { a.text(node) }
+    let rows = core.query("select node, key, seq, pusher_seq, case when size <= $INLINE then blob end from entries where seq > ? $others $one_part order by seq limit ?",
+        a.num(PULL_ENTRIES.to_i64() + 1))
+    x.raw.push_str("{\"protocol\":1,\"generation\":\"${m.generation}\",\"entries\":[")
+    let start = x.raw.len()
+    let (last, count, more) = (0i64, 0u64, false)
+    for _ in 0..rows.len() {
+        let before = x.raw.len()
+        let (from, key) = (rows.text(), rows.text())
+        let (seq, pusher_seq) = (rows.num(), rows.num())
+        if count > 0 { x.raw.push_str(",") }
+        x.raw.push_str("{\"node\":")
+        std.json.push_str(mut x.raw, from)
+        x.raw.push_str(",\"key\":\"$key\",\"seq\":$seq,\"pusherSeq\":$pusher_seq,\"blob\":\"")
+        let blob = x.raw.len()
+        rows.text_into(mut x.raw)
+        if x.raw.len() == blob { read_blob(from, key, mut x.raw) }
+        x.raw.push_str("\"}")
+        if count == PULL_ENTRIES || count > 0 && x.raw.len() - start > PAGE_BUDGET {
+            x.raw.truncate(before)
+            more = true
+            break
+        }
+        last = seq
+        count += 1
+    }
+    x.raw.push_str("],\"nextCursor\":${if more { last } else { m.head }},\"headSeq\":${m.head},\"more\":$more,\"seen\":{")
+    let first = true
+    for n in nodes() {
+        if !first { x.raw.push_str(",") }
+        first = false
+        std.json.push_str(mut x.raw, n.node)
+        x.raw.push_str(":${n.last_seen}")
+    }
+    x.raw.push_str("}}")
+    core.Reply { raw: true, ..core.json(200, "") }
+}

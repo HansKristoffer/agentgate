@@ -1,0 +1,297 @@
+namespace checkout
+
+const KEY: str = "github.com/bliss-budget/budget-app"
+const PROJECT: str = "bliss-budget/budget-app"
+const FIRST: str = "2026-10-01T00:00:00.000Z"
+
+struct Given { path: str, data: str, at: str = FIRST, machine: bool = false }
+/// A store in buncargo's format (docs/internals/checkout-files.md).
+priv fn store_at(dir: str, all: Vec<Given>, version: u64 = 1) needs { ag.All } fails { kit.Error } {
+    let entries: Vec<str> = []
+    for f in all {
+        disk.make(disk.parent("$dir/data/${f.path}"))?
+        disk.put("$dir/data/${f.path}", f.data)?
+        entries.push("${std.json.encode<str>(f.path)}:{\"sha256\":\"${kit.sha256_hex(f.data)}\",\"updatedAt\":\"${f.at}\",\"machine\":${f.machine},\"later\":1}")
+    }
+    disk.put("$dir/manifest.json", "{\"version\":$version,\"note\":\"kept\",\"files\":{${std.text.join(entries, ",")}}}")?
+}
+/// `path=contents` of everything in a store.
+priv fn contents(dir: str) -> str needs { ag.All } fails { kit.Error } {
+    let out: Vec<str> = []
+    for (path, f) in read_store(dir)?.files.entries() { out.push("$path=${if f.data is .Some(d) { std.text.from_utf8_lossy(d) } else { "(machine)" }}") }
+    out.sort_by { a, b => a.cmp(b) }
+    std.text.join(out, " ")
+}
+priv fn put_of(path: str, text: str, at: str) -> Put { Put { path: path.clone(), data: std.bytes.of_str(text), updated_at: at.clone() } }
+priv fn record() -> Vec<protocol.CheckoutFile> needs { ag.All } fails { kit.Error } { if store.get<protocol.Project>(PROJECT)? is .Some(p) { p.files ?? [] } else { [] } }
+priv fn mode_of(path: str) -> u16 needs { ag.All } { if disk.followed(path) is .Some(s) { s.mode & 0x1ff } else { 0 } }
+
+/// A checkout using buncargo, whose own CLI logs its calls. No `node_modules/.bin`: agentgate must not need one.
+priv fn buncargo_in(cwd: str, status: str = "{}") needs { ag.All } fails { kit.Error } {
+    disk.make("$cwd/node_modules/buncargo")?
+    disk.put("$cwd/dev.config.ts", "")?
+    disk.put("$cwd/node_modules/buncargo/package.json", "{\"name\":\"buncargo\",\"bin\":{\"buncargo\":\"./cli.js\"}}")?
+    disk.put("$cwd/node_modules/buncargo/cli.js", "")?
+    let bin = "${disk.parent(home.dir())}/bin"
+    disk.make(bin)?
+    disk.put("$cwd/status", status)?
+    disk.remove_all("$bin/bun")?
+    disk.put("$bin/bun", "#!/bin/sh\nshift\necho \"$$HOME $$*\" >> calls.log\n[ \"$$2\" = status ] && cat status\n[ ! -e broken ]\n", 0x1ed)?
+}
+
+priv fn locks(dir: str) needs { ag.All } fails { kit.Error } {
+    fixtures.prepare(dir)?
+    let at = "$dir/store"
+    lock_store(at)?
+    assert (try lock_store(at)) is .Err(e) && is_busy(e)
+    unlock_store(at)
+    assert !disk.leads("$at/.lock")
+    let mine = std.sys.Process.pid()
+    let now = kit.now()
+    for (pid, age, host, free) in [
+        (4_194_321u32, 1000i64, "test", true), (mine, 31_000, "test", true), (mine, 1000, "another-host", false), (mine, 1000, "test", false),
+    ] {
+        disk.make("$at/.lock")?
+        disk.put("$at/.lock/owner.json", "{\"pid\":$pid,\"host\":\"$host\",\"createdAt\":\"${kit.iso(now - age)}\"}")?
+        assert (try lock_store(at)).is_ok() == free
+        disk.remove_all("$at/.lock")?
+    }
+}
+
+priv fn reads_and_writes(dir: str) needs { ag.All } fails { kit.Error } {
+    fixtures.prepare(dir)?
+    let at = "$dir/store"
+    store_at(at, [Given { path: ".env", data: "A=1\n" }, Given { path: ".env.host", data: "H\n", machine: true }])?
+    disk.put("$at/data/stray", "not listed")?
+    assert contents(at)? == ".env.host=(machine) .env=A=1\n"
+    // Data first, then the manifest; a removed file is gone, permissions are private, and what we do not know stays.
+    write_store(at, [put_of("apps/x/.env", "B=1\n", FIRST)], [".env"])?
+    assert contents(at)? == ".env.host=(machine) apps/x/.env=B=1\n" && !disk.leads("$at/data/.env") && !disk.leads("$at/.lock")
+    assert mode_of("$at/data/apps/x/.env") == 0x180 && mode_of("$at/data/apps") == 0x1c0
+    assert fixtures.read("$at/manifest.json").contains("\"note\": \"kept\"") && fixtures.read("$at/manifest.json").contains("\"later\": 1")
+    assert (try write_store(at, [put_of("../escape", "", FIRST)], [])) is .Err(_) && !disk.leads("$at/.lock")
+    disk.put("$at/data/apps/x/.env", "B=2\n")?
+    assert read_store(at)?.state == .Pending
+}
+
+/// The other machine: its own store on disk and its own record, exchanged by hand.
+priv fn syncs(dir: str) needs { ag.All } fails { kit.Error } {
+    fixtures.prepare(dir)?
+    let a = root()
+    let s = "$a/$KEY"
+    store_at(s, [Given { path: ".env.local", data: "TOKEN=1\n" }, Given { path: "apps/expo-app/.env", data: "EXPO=1\n" }, Given { path: ".env.machine", data: "HOST\n", machine: true }])?
+    store_at("$a/local/0123456789abcdef", [Given { path: ".env", data: "LOCAL=1\n" }])?
+    sync()?
+    assert [f.path.clone() for f in record()?] == [".env.local", "apps/expo-app/.env"] && store.list<protocol.Project>()?.len() == 1
+
+    // Another machine edited one file, removed one and added one: it arrives here, and this machine's own stays.
+    let p = store.get<protocol.Project>(PROJECT)? ?? protocol.Project.new(PROJECT)
+    p.files = .Some([
+        protocol.CheckoutFile { path: ".env.local", data: .Some(fixtures.b64("TOKEN=2\n")), updated_at: "2026-10-03T00:00:00.000Z", deleted: .None }
+        protocol.CheckoutFile { path: "apps/expo-app/.env", data: .None, updated_at: "2026-10-03T00:00:00.000Z", deleted: .Some(true) }
+        protocol.CheckoutFile { path: "b.env", data: .Some(fixtures.b64("B\n")), updated_at: FIRST, deleted: .None }
+    ])
+    let _ = store.put(p)?
+    sync()?
+    assert contents(s)? == ".env.local=TOKEN=2\n .env.machine=(machine) b.env=B\n"
+    assert read_store(s)?.files.get_view("b.env") is .Some(b) && b.updated_at == FIRST
+
+    // Removed here, while a losing record from elsewhere still has it: the deletion stands, and the newer edit too.
+    write_store(s, [put_of(".env.local", "TOKEN=3\n", "2026-10-05T00:00:00.000Z")], ["b.env"])?
+    sync()?
+    let now = store.get<protocol.Project>(PROJECT)? ?? protocol.Project.new(PROJECT)
+    assert (now.files ?? []).any({ f => f.path == "b.env" && f.deleted == .Some(true) && f.data is .None })
+    let _ = store.put(p)?
+    sync()?
+    assert contents(s)? == ".env.local=TOKEN=3\n .env.machine=(machine)"
+    let after = store.seq()?
+    sync()?
+    assert store.seq()? == after
+
+    // A store that vanished deletes nothing: it is refilled from the record.
+    disk.remove_all(s)?
+    sync()?
+    assert contents(s)? == ".env.local=TOKEN=3\n" && record()?.filter({ f => f.deleted == .Some(true) }).len() == 2
+
+    // A format this agentgate does not know is left alone, and says so.
+    store_at(s, [Given { path: ".env", data: "V=1\n" }], 2)?
+    let before = fixtures.read("$s/manifest.json")
+    sync()?
+    assert fixtures.read("$s/manifest.json") == before && errors()?.lookup(PROJECT) is .Some(e) && e.contains("newer format")
+}
+
+priv fn too_large(dir: str) needs { ag.All } fails { kit.Error } {
+    fixtures.prepare(dir)?
+    store_at(store_dir(KEY), [Given { path: "a.env", data: std.text.repeat("x", 800_000) }])?
+    sync()?
+    assert record()?.is_empty() && errors()?.lookup(PROJECT) is .Some(e) && e.contains("larger than one synced record")
+    write_store(store_dir(KEY), [put_of("a.env", "x", "2026-10-02T00:00:00.000Z")], [])?
+    sync()?
+    assert record()?.len() == 1 && errors()?.is_empty()
+}
+
+priv fn fills(dir: str) needs { ag.All } fails { kit.Error } {
+    fixtures.prepare(dir)?
+    let s = store_dir(KEY)
+    let env = Given { path: ".env", data: "STORE=1\n" }
+    store_at(s, [env.clone(), Given { path: ".env.machine", data: "M\n", machine: true }])?
+    let main = "$dir/main"
+    fixtures.repo(main, [])?
+    disk.put("$main/.env", "MINE=1\n")?
+    store.set_local("checkouts", "{\"$main\":\"$PROJECT\"}")?
+    sync()?
+    fixtures.work()?
+    assert fixtures.read("$main/.env") == "MINE=1\n" && !disk.leads("$main/.env.machine")
+
+    // T3 Code makes a worktree outside the checkout.
+    let tree = "$dir/trees/feature"
+    let _ = fixtures.sh(main, ["worktree", "add", "-q", tree.clone()])?
+    sync()?
+    // By the end of the pass that notes it: a daemon that stops now never looks at this worktree again.
+    assert fixtures.read("$tree/.env") == "STORE=1\n" && mode_of("$tree/.env") == 0x180
+    // A file deleted there stays deleted; a file the repository gains later still arrives, once.
+    disk.unlink("$tree/.env")?
+    store_at(s, [env, Given { path: "core/.env", data: "PORT=8085\n", at: "2026-10-02T00:00:00.000Z" }])?
+    sync()?
+    fixtures.work()?
+    assert !disk.leads("$tree/.env") && fixtures.read("$tree/core/.env") == "PORT=8085\n" && fixtures.read("$main/core/.env") == "PORT=8085\n"
+    assert store.local("checkoutFiles:filled")? == .Some("{\"$main\":[\".env\",\"core/.env\"],\"$tree\":[\".env\",\"core/.env\"]}")
+
+    // A checkout agentgate made gets every later change to the store, but only what it lacks.
+    disk.make("$dir/made")?
+    remember("$dir/made", KEY)?
+    remember("$dir/gone", KEY)?
+    let p = store.get<protocol.Project>(PROJECT)? ?? protocol.Project.new(PROJECT)
+    p.files = .Some([protocol.CheckoutFile { path: "new.env", data: .Some(fixtures.b64("N\n")), updated_at: "2026-10-09T00:00:00.000Z", deleted: .None }])
+    let _ = store.put(p)?
+    sync()?
+    fixtures.work()?
+    assert fixtures.read("$dir/made/new.env") == "N\n" && fixtures.read("$dir/made/.env") == "STORE=1\n" && created()?.keys() == ["$dir/made"]
+}
+
+priv fn hands_over(dir: str) needs { ag.All } fails { kit.Error } {
+    fixtures.prepare(dir)?
+    let cwd = "$dir/work"
+    fixtures.repo(cwd, [])?
+    let _ = fixtures.sh(cwd, ["remote", "add", "origin", "git@github.com:Bliss-Budget/budget-app.git"])?
+    store_at(store_dir(KEY), [Given { path: ".env", data: "STORE\n" }, Given { path: ".env.host", data: "H\n", machine: true }])?
+    disk.put("$cwd/.env", "STORE\n")?
+    disk.put("$cwd/new.env", "N\n")?
+    disk.put("$cwd/.env.host", "mine\n")?
+    let listed: Vec<str> = [".env", "new.env", ".env.host", "missing.env", "../x"]
+    assert key(cwd)? == KEY && local_edits(cwd, listed)? == ["new.env"]
+    assert managed(cwd, ["new.env"])? == ["new.env", ".env", ".env.host"]
+    // Replaced only when the checkout's copy has no edits of its own.
+    assert place_edit(KEY, cwd, ".env", b"ARRIVED\n")? && fixtures.read("$cwd/.env") == "ARRIVED\n"
+    assert local_edits(cwd, listed)? == [".env", "new.env"]
+    disk.put("$cwd/.env", "MINE\n")?
+    assert !place_edit(KEY, cwd, ".env", b"ARRIVED AGAIN\n")? && fixtures.read("$cwd/.env") == "MINE\n"
+    assert place_edit(KEY, cwd, "deep/.env", b"NEW\n")? && fixtures.read("$cwd/deep/.env") == "NEW\n"
+    disk.link("$cwd/.env", "$cwd/linked.env")?
+    assert !place_edit(KEY, cwd, "linked.env", b"NEW\n")?
+    // Without an origin the store is this machine's own.
+    fixtures.repo("$dir/alone", [])?
+    assert key("$dir/alone")? == "local/${kit.sha256_hex("$dir/alone/.git")[0..16]}"
+
+    // With buncargo, its status picks what a handoff carries and its pull fills the checkout.
+    buncargo_in(cwd, "{\"version\":1,\"files\":[{\"path\":\".env\",\"state\":\"local-edits\",\"machine\":false},{\"path\":\"new.env\",\"state\":\"conflict\"},{\"path\":\".env.host\",\"state\":\"local-edits\",\"machine\":true},{\"path\":\"deep/.env\",\"state\":\"in-sync\"},{\"path\":\"gone\",\"state\":\"local-edits\"}]}")?
+    assert local_edits(cwd, [])? == [".env", "new.env"]
+    fill(cwd, KEY, .None)?
+    assert fixtures.read("$cwd/calls.log") == "$dir files status --json\n$dir files pull\n"
+    disk.put("$cwd/status", "TOKEN=secret")?
+    assert fixtures.refusal(try { let _ = local_edits(cwd, [])? }) == "buncargo files status answered in a format agentgate does not know"
+}
+
+priv fn edits(dir: str) needs { ag.All } fails { kit.Error } {
+    fixtures.prepare(dir)?
+    let s = store_dir(KEY)
+    store_at(s, [Given { path: ".env", data: "OLD=1\n" }, Given { path: ".env.machine", data: "HOST\n", machine: true }])?
+    sync()?
+    let main = "$dir/main"
+    fixtures.repo(main, ["$dir/plain", "$dir/cargo", "$dir/gone"])?
+    disk.remove_all("$dir/gone")?
+    buncargo_in("$dir/cargo")?
+    disk.put("$main/.env", "MINE=1\n")?
+    for tree in ["$dir/plain", "$dir/cargo"] { disk.put("$tree/.env", "OLD=1\n")? }
+    store.set_local("checkouts", "{\"$main\":\"Bliss-Budget/budget-app\"}")?
+
+    let opened = content(PROJECT, ".env")?
+    assert opened.content == "OLD=1\n" && content(PROJECT, "none.env")? == Content { content: "", sha256: kit.sha256_hex("") }
+    assert fixtures.refusal(try { let _ = content(PROJECT, ".env.machine")? }).contains("one machine")
+    let saved = set(PROJECT, ".env", "NEW=2\n", .Some(opened.sha256.clone()))?
+    assert saved == Saved { project: PROJECT, checkouts: Followed { updated: 1, kept: 1, pulled: 1 } }
+    assert contents(s)? == ".env.machine=(machine) .env=NEW=2\n" && record()?[0].data == .Some(fixtures.b64("NEW=2\n"))
+    assert fixtures.read("$dir/plain/.env") == "NEW=2\n" && fixtures.read("$main/.env") == "MINE=1\n" && fixtures.read("$dir/cargo/.env") == "OLD=1\n"
+    assert fixtures.read("$dir/cargo/calls.log") == "$dir files pull .env\n" && !disk.leads("$dir/gone")
+    // An editor still open on the old version cannot replace the new one.
+    assert fixtures.refusal(try { let _ = set(PROJECT, ".env", "STALE", .Some(opened.sha256))? }).contains("changed since you opened it")
+    assert fixtures.refusal(try { let _ = set(PROJECT, "../.env", "x", .None)? }).contains("plain path")
+
+    // Making a file lists it and writes it where there is none.
+    disk.put("$main/.env.local", "MINE=1\n")?
+    disk.put("$dir/cargo/broken", "")?
+    let made = set(PROJECT, ".env.local", "TOKEN=1\n", .Some(kit.sha256_hex("")))?
+    assert made.checkouts == Followed { updated: 1, kept: 1, failed: 1 }
+    let p = store.get<protocol.Project>(PROJECT)? ?? protocol.Project.new("x")
+    assert p.file_list == .Some([".env.local"]) && (p.files ?? []).len() == 2
+    // Names and dates are shown, contents never.
+    let shown = std.json.encode(projects.shown(p)?)
+    assert shown.contains("\"path\":\".env.local\"") && !shown.contains(fixtures.b64("TOKEN=1\n")) && shown.contains("\"revision\":")
+}
+
+/// Runs one of the above on a machine of its own.
+priv enum Case { Locks, ReadsAndWrites, Syncs, TooLarge, Fills, HandsOver, Edits }
+priv fn on_a_machine(c: Case) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Error } {
+    let dir = fixtures.temp()?
+    let d = db.open(":memory:")?
+    provide { http.DnsLookup, http.Client.Stub(.empty()) } {
+        provide { home.Home.Of(fixtures.home_in(dir)), db.Db.Live(move d), store.Changes.Live("b"), work.Queue.Live(true), ag.Fresh } {
+            fixtures.done(dir, try { match c {
+                .Locks => locks(dir)?
+                .ReadsAndWrites => reads_and_writes(dir)?
+                .Syncs => syncs(dir)?
+                .TooLarge => too_large(dir)?
+                .Fills => fills(dir)?
+                .HandsOver => hands_over(dir)?
+                .Edits => edits(dir)?
+            } })?
+        }
+    }
+}
+test "a lock is taken atomically, and one of a dead process or over 30 seconds old is taken over" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_a_machine(.Locks)? }
+}
+
+test "readers trust the manifest, and writing keeps what it does not know" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_a_machine(.ReadsAndWrites)? }
+}
+
+test "each file goes to its newer save, deletions last, and a vanished or unknown store harms nothing" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_a_machine(.Syncs)? }
+}
+
+test "files larger than one synced record stay on this machine and say why" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_a_machine(.TooLarge)? }
+}
+
+test "a checkout and each worktree get the repository's files once, and never lose their own" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_a_machine(.Fills)? }
+}
+
+test "a handoff carries local edits and keeps the checkout's own" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_a_machine(.HandsOver)? }
+}
+
+test "a save follows into every checkout without edits of its own" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_a_machine(.Edits)? }
+}
+
+test "repository keys follow the contract" {
+    for url in [
+        "https://github.com/Bliss-Budget/budget-app.git", "git@github.com:Bliss-Budget/budget-app.git", "ssh://git@github.com:22/Bliss-Budget/budget-app/",
+        "https://user:p%40ss@GitHub.com:8443/Bliss-Budget/budget-app.git/",
+    ] { assert repo_key(url) == .Some(KEY) }
+    assert repo_key("https://gitlab.com/group/sub/repo") == .Some("gitlab.com/group/sub/repo")
+    for url in ["/srv/repos/thing.git", "https://github.com/a b/c", "https://github.com/../x", ""] { assert repo_key(url) is .None }
+    assert key_for_project("Bliss-Budget/budget-app") == .Some(KEY) && key_for_project("../x") is .None
+}

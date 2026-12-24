@@ -1,0 +1,235 @@
+/// Reading a Linux machine: /proc, /sys and the few programs that know the rest, and the sample they make together.
+namespace health
+
+const GB: f64 = 1_073_741_824.0
+const MB: f64 = 1_048_576.0
+/// USER_HZ: /proc/<pid>/stat counts CPU time in 1/100 s.
+const CLOCK_TICKS: f64 = 100.0
+const PAGE_BYTES: f64 = 4096.0
+/// How long Tailscale, T3 Code and the worktree count are taken from the last time they were asked.
+const SERVICES_MS: i64 = 30_000
+
+priv struct Process { pid: u64, parent: u64, program: str, ticks: f64, memory: f64 }
+/// Counters since boot. Rates are the difference between two readings.
+priv struct Counters { at_ns: u64, idle: f64, total: f64, busy_ms: f64, read: f64, written: f64, received: f64, sent: f64, processes: Vec<Process> }
+
+priv fn round(v: f64) -> f64 { (v * 100.0 + 0.5).floor() / 100.0 }
+priv fn percent(part: f64, whole: f64) -> f64 { if whole > 0.0 { round(part / whole * 100.0) } else { 0.0 } }
+priv fn number(s: str) -> f64 { std.num.parse_f64(s) ?? 0.0 }
+priv fn whole(s: str) -> u64 { std.text.parse_u64(s) ?? 0 }
+/// A file's text, or empty when it is not there: kernels built without pressure stall information have no
+/// /proc/pressure, and such a machine reports no pressure.
+priv fn text(path: str) -> str needs { std.sys.Fs } { files.text(path) ?? "" }
+/// Names in a folder, or none when it is not there (no /sys/block in some containers).
+priv fn names(dir: str) -> Vec<str> needs { std.sys.Fs } { [e.name.clone() for e in std.sys.Fs.list(dir) ?? []] }
+/// The fields of a line, split on any run of blanks.
+priv fn fields(line: str) -> Vec<str> { [f.clone() for f in line.replace("\t", " ").split(" ") if !f.is_empty()] }
+/// The value after `name` at the start of a line.
+priv fn value_of(text: str, name: str) -> str {
+    for line in text.lines() { if line.starts_with(name) { return fields(line[name.len()..].clone()).get_cloned(0) ?? "" } }
+    ""
+}
+priv fn at(f: Vec<str>, i: u64) -> f64 { number(f.get_cloned(i) ?? "") }
+
+/// The machine's block devices, without partitions and virtual devices.
+priv fn physical_disks() -> Vec<str>
+    needs { std.sys.Fs } { [d.clone() for d in names("/sys/block") if files.exists("/sys/block/$d/device")] }
+/// The interface the default route uses: the public one.
+priv fn public_interface() -> str needs { std.sys.Fs } {
+    for line in text("/proc/net/route").lines() {
+        let f = fields(line)
+        if f.len() > 1 && f[1] == "00000000" { return f[0].clone() }
+    }
+    "eth0"
+}
+
+/// What a process is, from its command line: an agent started from a versioned Claude binary still counts as `claude`,
+/// and a process that rewrites its title (`postgres: user db host CREATE TYPE`) counts by its first word.
+priv fn program_name(argv0: str) -> str {
+    if argv0.contains("/claude/versions/") { return "claude" }
+    let parts = argv0.split("/")
+    let base = parts[parts.len() - 1].clone()
+    if base.starts_with("-") { base = base[1..].clone() }
+    let end = std.text.find_byte_from(base, 0, { b => b == ':' || b == ' ' }) ?? base.len()
+    if end == 0 { "?" } else { base[0..end].clone() }
+}
+priv fn processes() -> Vec<Process> needs { std.sys.Fs } {
+    let out: Vec<Process> = []
+    for pid in names("/proc") {
+        if !protocol.all(pid, 20, { b => protocol.is_digit(b) }) { continue }
+        // A process that exited while it was being read has no text any more; a kernel thread has no command line.
+        let argv0 = text("/proc/$pid/cmdline").split("\0").get_cloned(0) ?? ""
+        let stat = text("/proc/$pid/stat")
+        if argv0.is_empty() || stat.is_empty() { continue }
+        // The name in parentheses can hold spaces; the fields after it are fixed.
+        let f = fields(stat[(std.text.rfind(stat, ")") ?? 0) + 1..].clone())
+        if f.len() < 22 { continue }
+        out.push(Process { pid: whole(pid), parent: whole(f[1]), program: program_name(argv0), ticks: at(f, 11) + at(f, 12), memory: at(f, 21) * PAGE_BYTES })
+    }
+    out
+}
+priv fn counters() -> Counters needs { std.sys.Fs, std.sys.Clock } {
+    let c = Counters { at_ns: std.sys.Clock.now(), idle: 0.0, total: 0.0, busy_ms: 0.0, read: 0.0, written: 0.0, received: 0.0, sent: 0.0, processes: processes() }
+    // First line of /proc/stat: cpu user nice system idle iowait irq softirq steal ...
+    let cpu = fields(text("/proc/stat").lines().get_cloned(0) ?? "")
+    for i in 1..std.num.max(cpu.len(), 1) { c.total += at(cpu, i) }
+    c.idle = at(cpu, 4) + at(cpu, 5)
+    let disks = physical_disks()
+    for line in text("/proc/diskstats").lines() {
+        let f = fields(line)
+        if f.len() < 13 || !disks.contains(f[2]) { continue }
+        c.read += at(f, 5) * 512.0
+        c.written += at(f, 9) * 512.0
+        c.busy_ms += at(f, 12)
+    }
+    let name = "${public_interface()}:"
+    for line in text("/proc/net/dev").lines() {
+        if !line.trim().starts_with(name) { continue }
+        let f = fields(line.trim()[name.len()..].clone())
+        c.received = at(f, 0)
+        c.sent = at(f, 8)
+    }
+    c
+}
+priv fn memory() -> Memory needs { std.sys.Fs } {
+    let info = text("/proc/meminfo")
+    let total = number(value_of(info, "MemTotal:")) * 1024.0
+    let available = number(value_of(info, "MemAvailable:")) * 1024.0
+    Memory { total_gb: round(total / GB), used_gb: round((total - available) / GB), available_gb: round(available / GB), used_percent: percent(total - available, total) }
+}
+priv fn output(argv: Vec<str>, timeout_ms: u64) -> str needs { kit.Machine } {
+    let bin = proc.which(argv[0]) ?? return ""
+    let words = argv.clone()
+    words[0] = bin
+    let r = (try proc.run(words, proc.Options { timeout_ms })).ok() ?? return ""
+    if r.ok { r.out } else { "" }
+}
+/// The file system `/` is on: blocks, their size, what a user may still take, and inodes.
+priv fn disk() -> Disk needs { kit.Machine } { disk_of(output(["stat", "-f", "-c", "%b %S %a %c %d", "/"], 3000)) }
+priv fn disk_of(answer: str) -> Disk {
+    let f = fields(answer.trim())
+    let total = at(f, 0) * at(f, 1)
+    let free = at(f, 2) * at(f, 1)
+    let inodes = at(f, 3)
+    let used = if inodes > at(f, 4) { inodes - at(f, 4) } else { 0.0 }
+    let has = inodes > 0.0
+    Disk {
+        total_gb: round(total / GB), used_gb: round((total - free) / GB), free_gb: round(free / GB), used_percent: percent(total - free, total),
+        inodes_total: if has { .Some(inodes) } else { .None }, inodes_used: if has { .Some(used) } else { .None },
+        inodes_used_percent: if has { .Some(percent(used, inodes)) } else { .None },
+    }
+}
+priv fn pressure(resource: str) -> f64 needs { std.sys.Fs } { number(value_of(text("/proc/pressure/$resource"), "some avg10=")) }
+/// One cgroup scope per running container, readable without the Docker socket.
+priv fn containers() -> u64 needs { std.sys.Fs } {
+    names("/sys/fs/cgroup/system.slice").count({ n => n.starts_with("docker-") && n.ends_with(".scope") && n.len() > 13 })
+}
+
+/// Counts worktree folders under `dir` (typically `~/.t3/worktrees/<repo>/<worktree>`). None when `dir` does not exist,
+/// so a machine without T3 worktrees leaves the signal out.
+pub fn count_worktrees(dir: str) -> Option<Worktrees> needs { std.sys.Fs } {
+    if !files.is_dir(dir) { return .None }
+    let count: u64 = 0
+    for entry in names(dir) {
+        let at = std.path.join(dir, entry)
+        if entry.starts_with(".") || !files.is_dir(at) { continue }
+        if files.exists("$at/.git") { count += 1; continue }
+        for child in names(at) { if !child.starts_with(".") && files.is_dir("$at/$child") { count += 1 } }
+    }
+    .Some(Worktrees { count, path: dir.clone() })
+}
+
+/// `docker system df --format '{{json .}}'`, one JSON row per kind of disk use; none when there is no answer.
+pub fn docker_disk(answer: str) -> Option<DockerDisk> {
+    let rows: Vec<std.json.Value> = []
+    for line in answer.lines() { if !line.is_empty() { rows.push((try std.json.Value.parse(line)).ok()?) } }
+    if rows.is_empty() { return .None }
+    .Some(DockerDisk {
+        images: cell(rows, "Images", "Size"), images_reclaimable: cell(rows, "Images", "Reclaimable"),
+        volumes: cell(rows, "Local Volumes", "Size"), volumes_count: amount(cell(rows, "Local Volumes", "TotalCount")),
+        volumes_active: amount(cell(rows, "Local Volumes", "Active")), volumes_reclaimable: cell(rows, "Local Volumes", "Reclaimable"),
+        build_cache: cell(rows, "Build Cache", "Size"), build_cache_reclaimable: cell(rows, "Build Cache", "Reclaimable"),
+    })
+}
+priv fn cell(rows: Vec<std.json.Value>, kind: str, name: str) -> Option<str> {
+    for r in rows { if store.str_in(r, "Type") == .Some(kind.clone()) { return store.str_in(r, name) } }
+    .None
+}
+priv fn amount(s: Option<str>) -> Option<f64> { if s is .Some(t) { (try std.num.parse_f64(t.trim())).ok() } else { .None } }
+
+/// Whether something answers at a URL, within two seconds: any response counts.
+priv fn answers(url: str) -> bool
+    needs { http.Client } { (try web.fetch(http.ClientRequest.get(url).with_timeout(web.within(2000)))) is .Ok(_) }
+priv fn tailscale_running() -> bool needs { kit.Machine } {
+    let v = (try std.json.Value.parse(output(["tailscale", "status", "--json"], 3000))).ok() ?? return false
+    store.str_in(v, "BackendState") == .Some("Running")
+}
+/// Tailscale, the T3 Code agentgate is connected to, and the worktree count.
+priv fn slow_checks() -> Slow needs { kit.Machine, db.Db, http.Client, Sampler } fails { kit.Error } {
+    let now = kit.now()
+    if Sampler.slow() is .Some(s) && now - s.at < SERVICES_MS { return s }
+    let s = Slow {
+        at: now, tailscale: tailscale_running(), t3: if t3.state()?.url is .Some(url) { .Some(answers(url)) } else { .None },
+        worktrees: if handoff.worktrees_dir()? is .Some(d) { count_worktrees(d) } else { .None },
+    }
+    Sampler.set_slow(s)
+    s
+}
+
+/// A sample: what moved between two readings, and what is there now.
+priv fn measure(before: Counters, now: Counters) -> Machine needs { kit.Machine, db.Db, http.Client, Sampler } fails { kit.Error } {
+    let seconds = (now.at_ns - before.at_ns).to_f64() / 1_000_000_000.0
+    let ticks: Map<u64, f64> = Map.new()
+    for p in before.processes { ticks.insert(p.pid, p.ticks) }
+    let programs: Map<u64, str> = Map.new()
+    // Per program: CPU in cores over the interval, and resident memory in bytes until they are rounded below.
+    let groups: Map<str, Program> = Map.new()
+    for p in now.processes {
+        programs.insert(p.pid, p.program.clone())
+        let g = groups.lookup(p.program) ?? Program { program: p.program.clone(), processes: 0, cpu_cores: 0.0, memory_gb: 0.0 }
+        // A process born in this interval is counted from the next one.
+        if ticks.lookup(p.pid) is .Some(was) { g.cpu_cores += (p.ticks - was) / CLOCK_TICKS / seconds }
+        g.processes += 1
+        g.memory_gb += p.memory
+        groups.insert(p.program.clone(), g)
+    }
+    let top: Vec<Program> = [Program { cpu_cores: round(g.cpu_cores), memory_gb: round(g.memory_gb / GB), ..g.clone() } for g in groups.values()]
+    top.sort_by { a, b => if a.cpu_cores != b.cpu_cores { b.cpu_cores.cmp(a.cpu_cores) } else { b.memory_gb.cmp(a.memory_gb) } }
+    let oom = whole(value_of(text("/proc/vmstat"), "oom_kill "))
+    let load = fields(text("/proc/loadavg"))
+    let cpus: u64 = 0
+    for line in text("/proc/stat").lines() { if line.starts_with("cpu") && !line.starts_with("cpu ") { cpus += 1 } }
+    let elapsed = now.total - before.total
+    let slow = slow_checks()?
+    let docker = proc.which("docker") is .Some(_)
+    let busy = percent(now.busy_ms - before.busy_ms, seconds * 1000.0)
+    Machine {
+        host: home.Home.config().hostname, checked_at: kit.iso(kit.now()), uptime_hours: round(at(fields(text("/proc/uptime")), 0) / 3600.0),
+        cpus, cpu_used_percent: percent(elapsed - (now.idle - before.idle), elapsed),
+        load: Load { one: round(at(load, 0)), five: round(at(load, 1)), fifteen: round(at(load, 2)), per_cpu_1m: if cpus > 0 { round(at(load, 0) / cpus.to_f64()) } else { 0.0 } },
+        memory: memory(), disk: disk(), pressure: Pressure { cpu: pressure("cpu"), memory: pressure("memory"), io: pressure("io") },
+        disk_io: DiskIo { busy_percent: if busy > 100.0 { 100.0 } else { busy }, read_mb_s: round((now.read - before.read) / MB / seconds), write_mb_s: round((now.written - before.written) / MB / seconds) },
+        network: Network { name: public_interface(), in_mbit_s: round((now.received - before.received) * 8.0 / 1_000_000.0 / seconds), out_mbit_s: round((now.sent - before.sent) * 8.0 / 1_000_000.0 / seconds) },
+        workload: Workload {
+            agents: Agents { claude: agents(now.processes, programs, "claude"), codex: agents(now.processes, programs, "codex") },
+            runners: Runners { total: running(groups, "Runner.Listener"), busy: running(groups, "Runner.Worker") },
+            containers: Containers { running: containers(), disk: Sampler.docker() }, worktrees: slow.worktrees.clone(),
+            oom_kills: OomKills { since_boot: oom, last_hour: oom - std.num.min(Sampler.first_oom() ?? oom, oom) },
+        },
+        services: Services { tailscale: slow.tailscale, docker: if docker { .Some(running(groups, "dockerd") > 0) } else { .None }, t3_code: slow.t3 },
+        daemon_lag: .None, top_processes: top.slice(0, std.num.min(top.len(), 8)), sample_seconds: (SAMPLE_MS / 1000).to_f64(), history: [],
+    }
+}
+priv fn running(groups: Map<str, Program>, name: str) -> u64 { if groups.get_view_str(name) is .Some(g) { g.processes } else { 0 } }
+/// An agent is a session's top process: not a helper its own program started, and not a daemon left running with init as
+/// its parent (Codex's app-server).
+priv fn agents(list: Vec<Process>, programs: Map<u64, str>, name: str) -> u64 {
+    list.count({ p => p.program == name && p.parent != 1 && programs.lookup(p.parent) != .Some(name.clone()) })
+}
+priv fn point(m: Machine) -> Point needs { std.sys.Clock } {
+    Point {
+        t: kit.now(), cpu: m.cpu_used_percent, load_per_cpu: m.load.per_cpu_1m, memory: m.memory.used_percent, pressure_cpu: m.pressure.cpu,
+        pressure_memory: m.pressure.memory, pressure_io: m.pressure.io, agents: m.workload.agents.claude + m.workload.agents.codex,
+        runners_busy: m.workload.runners.busy, oom_kills: m.workload.oom_kills.since_boot,
+    }
+}

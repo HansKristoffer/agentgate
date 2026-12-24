@@ -1,0 +1,43 @@
+namespace env_file
+
+const FILE: str = "# Registry tokens\nexport GITHUB_PACKAGES_AUTH_TOKEN = \"ghp_old\"\nFONTAWESOME_NPM_AUTH_TOKEN=fa_old\n\n# done\n"
+fn of(key: str, value: str) -> Row { Row { key: key.clone(), value: value.clone() } }
+
+test "an env file round-trips unchanged, and an edit rewrites only its own line" {
+    let rows = parse(FILE) ?? []
+    assert serialize(rows) == FILE
+    assert ["${r.key} ${r.value}" for r in rows if !r.raw] == ["GITHUB_PACKAGES_AUTH_TOKEN \"ghp_old\"", "FONTAWESOME_NPM_AUTH_TOKEN fa_old"]
+    rows[1].value = "ghp_new"
+    let at = end_of(rows)
+    rows.insert(at, of("NEW", "1")) ?? ()
+    assert serialize(rows) == "# Registry tokens\nexport GITHUB_PACKAGES_AUTH_TOKEN=ghp_new\nFONTAWESOME_NPM_AUTH_TOKEN=fa_old\n\n# done\nNEW=1\n"
+    // A removed row drops its line; an empty row writes nothing.
+    rows.retain({ r => r.key != "FONTAWESOME_NPM_AUTH_TOKEN" })
+    rows.push(Row {})
+    assert !serialize(rows).contains("FONTAWESOME")
+}
+test "a new file gets one line per variable and a trailing newline" {
+    let rows = parse("") ?? []
+    for r in [of("A", "1"), of("B", "two words")] { let at = end_of(rows); rows.insert(at, r.clone()) ?? () }
+    assert serialize(rows) == "A=1\nB=two words\n"
+}
+test "files the rows cannot show are edited as text" {
+    for text in ["KEY=\"line one\nline two\"\n", "A=1\r\n", "not a variable\n", "KEY=\"\n", "1A=2", "export=", "exportA"] { assert parse(text) is .None == (text != "export=") }
+}
+test "a save names what is wrong with the rows" {
+    assert problem([of("A", "1"), of("", "")], true).is_empty() && problem([of("A.b", "1")], false).is_empty()
+    assert problem([of("", "secret")], true) == "Give every value a name"
+    assert problem([of("MY-KEY", "1")], true).contains("not a variable name") && !problem([of("A.b", "1")], true).is_empty() && !problem([of("1A", "1")], true).is_empty()
+    assert problem([of("A", "1"), of("A", "2")], true) == "A is set twice"
+}
+test "pasted NAME=value lines become rows, and a plain value stays a paste" {
+    assert ["${r.key} ${r.value}" for r in pasted("A=1\r\n# note\nexport B=2\n", false)] == ["A 1", "B 2"]
+    assert [r.value.clone() for r in pasted("A=\"x y\"\nB='z'\nC=\"", true)].is_empty() && [r.value.clone() for r in pasted("A=\"x y\"\nB='z'", true)] == ["x y", "z"]
+    assert pasted("ghp_plain_token", true).is_empty()
+}
+test "a save holds only what was edited, so variables another machine changed meanwhile stay" {
+    let opened: Vec<(str, str)> = [("KEEP", "1"), ("EDIT", "old"), ("RENAME", "x"), ("REMOVE", "y")]
+    let rows: Vec<Row> = [of("KEEP", "1"), of("EDIT", "new"), of("RENAMED", "x"), of("ADD", "z"), of("", "")]
+    assert work.object(changes(opened, rows)).encode() == "{\"EDIT\":\"new\",\"RENAMED\":\"x\",\"ADD\":\"z\",\"RENAME\":null,\"REMOVE\":null}"
+    assert changes(opened, [of(o.0, o.1) for o in opened]).is_empty()
+}

@@ -1,0 +1,212 @@
+/// Claude Desktop on this Mac: which account it uses, switching it, and what its user should hear about. It has no page
+/// of its own: Accounts shows it, and so does the menu bar item.
+namespace claude_desktop
+
+pub enum Msg {
+    /// The user has been told that switching restarts Claude Desktop, and need not be again.
+    RestartOk
+    Pool(bool)
+}
+pub fn update(mut m: app.Model, move msg: Msg) {
+    match msg {
+        .RestartOk => { m.memory.restart_ok = true; m.asks.push(.Remember) }
+        .Pool(on) => { let send = pool(m, on); app.update(mut m, move send) }
+    }
+}
+
+/// Runs an action that restarts Claude Desktop: says so once, then trusts the user.
+fn restarts(m: app.Model, move a: app.Act) -> app.Msg {
+    if m.memory.restart_ok { return .Act(move a) }
+    .Ask(app.Question {
+        text: "Claude Desktop will restart. Running Cowork and Code sessions stop, and messages you haven't sent are lost. You won't be asked again."
+        ok: "Restart Claude Desktop", then: [.Desktop(.RestartOk), .Act(move a)]
+    })
+}
+pub fn use_login(m: app.Model, l: data.DesktopLogin) -> app.Msg {
+    restarts(m, app.Act { job: work.op("desktop use", [work.s("accountUuid", l.account_uuid)]), say: "Claude Desktop is restarting with ${l.name()}" })
+}
+/// Has the user sign in there, with `email` when that account is meant.
+pub fn connect(m: app.Model, email: str) -> app.Msg {
+    let fields: Vec<(str, std.json.Value)> = []
+    work.maybe(mut fields, "expected", email)
+    restarts(m, app.Act { job: work.op("desktop add", fields), say: "Claude Desktop restarted. Sign in${if email.is_empty() { "" } else { " with $email" }} there; Agentgate saves it automatically." })
+}
+/// Keeps the login Desktop runs now, so switching back to it later needs no sign-in. `then` follows once it is kept.
+pub fn save(move then: Vec<app.Msg>) -> app.Msg { .Act(app.Act { job: work.op("desktop capture", []), say: "Login saved; you can switch back to it any time", then }) }
+pub fn pool(m: app.Model, on: bool) -> app.Msg {
+    restarts(m, app.Act {
+        job: work.op("desktop gateway", [work.b("on", on)])
+        say: if on { "Claude Desktop is restarting; its Code tab now shares your subscriptions" } else { "Claude Desktop is restarting with its own sign-in" }
+    })
+}
+pub fn forget(l: data.DesktopLogin) -> app.Msg {
+    .Ask(app.Question {
+        text: "Forget the saved Claude Desktop login for ${l.name()}? You can connect it again later.", ok: "Forget"
+        then: [.Act(app.Act { job: work.op("desktop forget", [work.s("accountUuid", l.account_uuid)]), say: "Login forgotten" })]
+    })
+}
+
+fn is_current(d: data.Desktop, l: data.DesktopLogin) -> bool { d.signed_in() is .Some(c) && c.account_uuid == l.account_uuid }
+/// Why this saved login needs attention, for the account's row. Empty when it does not.
+pub fn note(m: app.Model, d: data.Desktop, l: data.DesktopLogin) -> str {
+    if l.expired { return "Claude Desktop login expired" }
+    if l.problem is .Some(p) { return p.clone() }
+    let ends = l.session_expires_at ?? 0
+    if ends == 0 { return "" }
+    let days = (ends - m.now + words.DAY - 1) / words.DAY
+    if ends > m.now && days <= 5 && !is_current(d, l) { "Open it in Claude Desktop within ${words.count(days.to_u64(), "day", "days")} to stay connected" } else { "" }
+}
+
+fn used(d: data.Status, account: Option<str>) -> Option<data.QuotaWindow> { d.account(account.clone() ?? "")?.tightest() }
+/// The saved login to suggest when Desktop's account runs low: the least used one with room.
+fn suggestion(d: data.Status, desktop: data.Desktop) -> Option<(str, data.QuotaWindow, data.DesktopLogin)> {
+    let current = desktop.signed_in()?
+    let now = used(d, current.account_id)?
+    if now.used_pct < d.settings.threshold { return .None }
+    let best: Option<data.DesktopLogin> = .None
+    let least: f64 = d.settings.threshold
+    for l in desktop.logins {
+        if l.account_id is .None || l.account_uuid == current.account_uuid || !l.usable() { continue }
+        let n: f64 = if used(d, l.account_id) is .Some(w) { w.used_pct } else { 0.0 }
+        let full = d.account(l.account_id.clone() ?? "") is .Some(a) && a.exhausted
+        if n < least && !full { best = .Some(l.clone()); least = n }
+    }
+    .Some((current.name(), now, best?))
+}
+
+/// Sign-in progress and problems, above the accounts.
+pub fn alerts(m: app.Model, d: data.Status, desktop: data.Desktop, mut v: ui.View<app.Msg>) {
+    let dismiss = app.Msg.Act(app.Act { job: work.op("desktop add cancel", []) })
+    if desktop.pending_add is .Some(p) {
+        let who = if p.expected is .Some(e) { " with $e" } else { "" }
+        part.callout(m, mut v, "adding", .Accent, "Waiting for you to sign in to Claude Desktop$who", "Agentgate saves the login as soon as you're in. Don't use Log out in Claude Desktop: it ends saved logins.") { mut v => part.button(m, mut v, "cancel", "Cancel", part.Button {}, dismiss.clone()) }
+    }
+    if desktop.add_mismatch is .Some(x) {
+        let who = data.login_label(x.label, x.email, x.account_uuid)
+        part.callout(m, mut v, "mismatch", .Warn, "You signed in as $who, not ${x.expected}", "That login was saved. ${x.expected} is still not connected.") { mut v =>
+            part.button(m, mut v, "connect", "Connect ${x.expected}", part.Button { kind: .Primary }, connect(m, x.expected))
+            part.button(m, mut v, "dismiss", "Dismiss", part.Button {}, dismiss.clone())
+        }
+    }
+    if desktop.signed_out && desktop.pending_add is .None {
+        part.callout(m, mut v, "signed-out", .Warn, "Claude Desktop was signed out", "Signing out in Claude Desktop ends that saved login. Use Connect to Desktop instead; it keeps your other logins working.") { mut _v => () }
+    }
+    if suggestion(d, desktop) is .Some(s) {
+        let (from, w, to) = s
+        part.callout(m, mut v, "suggest", .Warn, "$from is at ${words.round(w.used_pct)}% of its ${w.name} limit", "${to.name()} has room. Switch Claude Desktop to it?") { mut v => part.button(m, mut v, "switch", "Switch", part.Button { kind: .Primary }, use_login(m, to)) }
+    }
+}
+
+const COMPARED: [(str, str, str); 6] = [
+    ("Chat", "Yes", "Not available"), ("Cowork", "Yes", "Not yet verified"), ("Code tab", "Yes", "Yes"),
+    ("Your claude.ai history and projects", "Yes", "No, a separate local profile"),
+    ("When a subscription runs out", "You switch (one click, Desktop restarts)", "Moves on by itself"),
+    ("Needs Agentgate running", "Only to switch", "Yes"),
+]
+pub fn help(m: app.Model, mut v: ui.View<app.Msg>) {
+    let t = m.look
+    let steps: Vec<(str, str)> = [
+        ("Why does Claude Desktop restart?", "It only reads its sign-in when it starts."),
+        ("What happens to my chats?", "They stay in your claude.ai account. The shared mode keeps its own local history next to it."),
+        ("Why not just sign out and in?", "Signing out in Claude Desktop ends that login for good. Agentgate keeps each login saved on this Mac, so switching back needs no password."),
+        ("What if I remove Agentgate?", "Claude Desktop keeps the account it was last switched to. Switch back to your own sign-in first if you use the shared mode."),
+        ("Which rules apply?", "Agentgate only uses accounts you sign in to yourself, and only sends Claude Code requests with subscription logins. The terms of each plan still apply."),
+    ]
+    shell.modal(m, mut v, "How Agentgate works with Claude Desktop", 520.0) { mut v =>
+        part.para(m, mut v, "about", "Claude Desktop can use your subscriptions in two ways:")
+        v.col("table", ui.Box { gap: 0.0 }) { mut v =>
+            let head = part.style(t.ink, 12.0, ui.FACE_SEMIBOLD)
+            row(m, mut v, "head", "", "Switch accounts", "Share automatically", head)
+            for i in 0..COMPARED.len() { row(m, mut v, "$i", COMPARED[i].0, COMPARED[i].1, COMPARED[i].2, part.style(t.ink, 12.0)) }
+        }
+        shell.list(m, mut v, "steps", steps)
+        part.para(m, mut v, "note", "Saved logins stay on this Mac. They're encrypted with its keychain and never synced to your other machines.")
+    }
+}
+fn row(m: app.Model, mut v: ui.View<app.Msg>, key: str, what: str, first: str, second: str, s: ui.Style) {
+    v.row(key, ui.Box { gap: 12.0, style: v.style(ui.Style { pad: ui.Insets.xy(4.0, 6.0) }) }) { mut v =>
+        part.text(mut v, "what", what, part.style(m.look.muted, 12.0))
+        part.text(mut v, "first", first, s)
+        part.text(mut v, "second", second, s)
+    }
+    v.rect("$key.line", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(m.look.border) }) })
+}
+
+// The menu bar item, for people who mostly live in Claude Desktop
+
+pub struct Tray { pub title: str, pub items: Vec<native.TrayItem> }
+fn percent(d: data.Status, account: Option<str>) -> str { if used(d, account) is .Some(w) { "${words.round(w.used_pct)}%" } else { "" } }
+fn switchable(desktop: data.Desktop) -> Vec<data.DesktopLogin> { [l.clone() for l in desktop.logins if l.usable()] }
+/// None while there is nothing to show: another machine's daemon, no Claude Desktop, or no saved login.
+pub fn tray(m: app.Model) -> Option<Tray> {
+    if !m.is_local() { return .None }
+    let d = m.status.clone()?
+    let desktop = m.desktop.clone()?
+    let shared = desktop.mode == "pool"
+    if !desktop.available || (desktop.logins.is_empty() && !shared) { return .None }
+    let current = desktop.signed_in()
+    let title = if shared { "✳ Shared" } else if current is .Some(c) { "✳ ${c.name()} ${percent(d, c.account_id)}".trim().clone() } else { "✳" }
+    let items: Vec<native.TrayItem> = [native.TrayItem { text: if shared { "Claude Desktop shares your subscriptions" } else { "Claude Desktop account" }, enabled: false }]
+    for l in switchable(desktop) {
+        let used = percent(d, l.account_id)
+        items.push(native.TrayItem { text: "${l.name()}${if used.is_empty() { "" } else { "  $used" }}", checked: is_current(desktop, l) })
+    }
+    items.push(native.TrayItem { text: "" })
+    items.push(native.TrayItem { text: if shared { "Use my own sign-in in Claude Desktop" } else { "Share subscriptions automatically (Code tab)" } })
+    items.push(native.TrayItem { text: "Open Agentgate" })
+    .Some(Tray { title, items })
+}
+/// The item at `i` of that menu was chosen.
+pub fn chosen(mut m: app.Model, i: u64) {
+    let desktop = m.desktop.clone() ?? return
+    let logins = switchable(desktop)
+    if i == 0 { return }
+    // A question can only be answered in the window.
+    if !m.memory.restart_ok || i == logins.len() + 3 { m.asks.push(.Show) }
+    if i <= logins.len() { let send = use_login(m, logins[i - 1]); app.update(mut m, move send) }
+    else if i == logins.len() + 2 { let send = pool(m, desktop.mode != "pool"); app.update(mut m, move send) }
+}
+
+// Notifications, for things to act on even while the window is out of sight
+
+fn notify(mut m: app.Model, key: str, title: str, body: str) {
+    if m.memory.notified.contains(key) { return }
+    m.memory.notified.push(key.clone())
+    let n = m.memory.notified.len()
+    if n > 50 { m.memory.notified = m.memory.notified.slice(n - 50, n) }
+    m.asks.push(.Remember)
+    m.asks.push(.Notify { title: title.clone(), body: body.clone() })
+}
+/// A shared login that stopped working, which breaks every machine at once, a service that needs a restart, and what a
+/// Claude Desktop user should know. Each once, until its reason changes.
+pub fn watch(mut m: app.Model) {
+    if !m.is_local() { return }
+    let down = !m.trouble().is_empty()
+    if down && m.desktop is .Some(x) && x.mode == "pool" {
+        notify(mut m, "pool-down:${m.zone.midnight(m.now)}", "Claude Desktop can't reach your subscriptions", "Its Code tab shares your subscriptions through Agentgate, which isn't running. Start Agentgate, or switch Claude Desktop back to your own sign-in.")
+    }
+    let d = m.status.clone() ?? return
+    for p in fixes.problems(d) {
+        if !p.key.starts_with("login:") && !p.key.starts_with("restart:") { continue }
+        notify(mut m, "${p.key}:${p.detail}", p.title, "${p.detail}${if p.sign_in.is_empty() { "" } else { " Open Agentgate to sign in again." }}".trim())
+    }
+    let desktop = m.desktop.clone() ?? return
+    if !desktop.available { return }
+    let current = desktop.signed_in()
+    if current is .Some(c) && d.account(c.account_id.clone() ?? "") is .Some(a) {
+        let worst = a.tightest()
+        if a.exhausted || (worst is .Some(w) && w.used_pct >= 100.0) {
+            let until = a.exhausted_until ?? (if worst is .Some(w) { w.resets_at ?? 0 } else { 0 })
+            let other: Option<data.DesktopLogin> = .None
+            for l in desktop.logins { if other is .None && l.account_uuid != c.account_uuid && l.usable() && !(d.account(l.account_id.clone() ?? "") is .Some(o) && o.exhausted) { other = .Some(l.clone()) } }
+            let next = if other is .Some(o) { "Switch Claude Desktop to ${o.name()} from the menu bar or in Agentgate." } else { "Add or connect another account in Agentgate to keep going." }
+            notify(mut m, "limit:${c.account_uuid}:$until", "${c.name()} has reached its limit", "${if until > 0 { "It resets ${m.zone.weekday(until)}. " } else { "" }}$next")
+        }
+    }
+    for l in desktop.logins {
+        let ends = l.session_expires_at ?? 0
+        if ends <= m.now || ends > m.now + 3 * words.DAY || is_current(desktop, l) { continue }
+        let days = ((ends - m.now + words.DAY - 1) / words.DAY).to_u64()
+        notify(mut m, "expiry:${l.account_uuid}:$ends", "${l.name()} will disconnect from Claude Desktop soon", "Use it in Claude Desktop once in the next ${words.count(days, "day", "days")} to keep it connected.")
+    }
+}

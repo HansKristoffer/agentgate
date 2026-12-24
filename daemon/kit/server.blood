@@ -1,0 +1,613 @@
+/// The daemon's HTTP/1.1 server: one task per connection, so a handler is plain code that blocks where it must.
+namespace web
+
+/// An open connection, read and written as far as it goes.
+pub bundle Sockets = { std.sys.Net, std.sys.Poll }
+
+/// Where a request came in. Only loopback is trusted without a token; `Channel` is a paired machine over the relay.
+@derive(Copy, Eq, Show)
+pub enum Listener { Loopback, Tailnet, Channel }
+
+pub struct Request {
+    pub method: str
+    /// Without the query, as sent: decode a piece of it with `param`.
+    pub path: str
+    /// Without the `?`; empty for none.
+    pub query: str = ""
+    pub headers: http.ClientHeaders = http.ClientHeaders.new()
+    pub body: Vec<u8> = []
+    pub listener: Listener = .Loopback
+    /// The paired machine that sent it, once its token (`sync.route`) or its sealed call (`channel`) proved so.
+    pub peer: str = ""
+}
+
+/// The body was longer than this path takes.
+@derive(Copy, Eq, Show)
+pub struct TooLarge { pub limit: u64 }
+
+/// The client left, or the daemon is stopping: nothing more can be written.
+@derive(Copy, Eq, Show)
+pub struct Gone {}
+
+/// Answers requests. `handle` must leave the exchange answered; one it leaves alone gets a 500.
+pub shareable service App {
+    /// The most bytes a body on `path` may have.
+    fn limit(path: str) -> u64
+    fn handle(mut x: Exchange)
+    /// Whether a request may go on for minutes with a task of its own beside the connection's, such as a model request.
+    /// Only so many of them run at once.
+    fn is_long(_req: Request) -> bool { false }
+    /// What the event stream `key` (`Exchange.stay`) says next: empty for nothing, or none once it is over. One thread
+    /// asks for all of them, a few times a second, so this must not wait.
+    fn more(_key: str) -> Option<str> { .None }
+    /// The event stream `key` is over: its client left, `more` said so, or the server stops.
+    fn left(_key: str) { }
+}
+
+pub const MAX_BODY: u64 = 16 * 1024 * 1024
+/// A connection that sends nothing for this long is closed.
+const IDLE_NS: u64 = 120_000_000_000
+/// How often the open event streams are looked after, and what a silent one gets so that its connection stays.
+const STAY_NS: u64 = 200_000_000
+const KEEP_ALIVE_NS: u64 = 15_000_000_000
+/// How often a connection between two requests looks whether the server is `crowded`.
+const REST_NS: u64 = 5_000_000_000
+/// A client that takes none of an answer for this long is gone.
+const WRITE_NS: u64 = 60_000_000_000
+const READ_CHUNK: u64 = 65_536
+const MAX_READ_CHUNK: u64 = 262_144
+/// Compressing less than this saves nothing.
+const GZIP_FROM: u64 = 2048
+const LIMITS: http.ConnLimits = http.ConnLimits { max_head: 65_536, max_headers: 100, max_body: 0xffff_ffff }
+
+priv linear struct Conn {
+    fd: std.os.Fd
+    poller: std.sys.Poller
+    events: Vec<std.sys.PollEvent>
+    rx: std.bytes.Bytes
+    watching_write: bool
+}
+
+/// One request and its answer.
+pub linear struct Exchange {
+    pub req: Request
+    /// The client takes gzip, so a long JSON answer goes out as that.
+    pub gzip: bool
+    /// The one connection, or none for a call made in this process (tests, and peers over the relay), whose answer
+    /// gathers in `memory`.
+    priv conn: Vec<Conn>
+    priv memory: std.bytes.Bytes
+    /// The status sent, or 0 before any.
+    priv status: u16
+    priv sent: http.ClientHeaders
+    priv answer: Answer
+    priv broken: bool
+    priv close: bool
+    /// The event stream this answer stays open as.
+    priv stays: Option<str>
+}
+/// How far an answer is: `Whole` went out in one go; `Open` has a head, and chunks follow until it is `Ended`.
+@derive(Copy, Eq)
+priv enum Answer { None, Whole, Open, Ended }
+
+pub fn Exchange.status(x: Exchange) -> u16 { x.status }
+pub fn Exchange.answered(x: Exchange) -> bool { x.status != 0 }
+/// The client left while it was being answered.
+pub fn Exchange.is_gone(x: Exchange) -> bool { x.broken }
+
+fn reason(status: u16) -> str {
+    match status {
+        200 => "OK", 201 => "Created", 202 => "Accepted", 204 => "No Content", 304 => "Not Modified",
+        400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found",
+        405 => "Method Not Allowed", 409 => "Conflict", 413 => "Payload Too Large", 415 => "Unsupported Media Type",
+        429 => "Too Many Requests", 500 => "Internal Server Error", 502 => "Bad Gateway",
+        503 => "Service Unavailable", 504 => "Gateway Timeout", 529 => "Overloaded",
+        _ => "Status"
+    }
+}
+
+/// Waits until the socket is readable (or writable). False when `within_ns` passed first.
+priv fn Conn.ready(mut c: Conn, write: bool, within_ns: u64) -> bool needs { std.sys.Poll } fails { Gone } {
+    try {
+        if c.watching_write != write {
+            let want = std.sys.Interest.of(if write { std.sys.InterestFlag.Writable } else { std.sys.InterestFlag.Readable })
+            std.sys.Poll.modify_fd(mut c.poller, c.fd.borrow(), std.sys.Token { raw: 0 }, want)?
+            c.watching_write = write
+        }
+        let _ = std.sys.Poll.wait(mut c.poller, mut c.events, .Some(within_ns))?
+        c.events.len() > 0
+    } catch { std.sys.IoError { .. } => fail Gone {} }
+}
+
+/// Reads what is there onto `rx`, waiting up to `within_ns` for the first byte. Fails `Gone` at the end or a timeout.
+priv fn Conn.fill(mut c: Conn, within_ns: u64, chunk: u64 = READ_CHUNK) needs { Sockets } fails { Gone } {
+    loop {
+        match (try std.sys.Net.recv_upto(c.fd, mut c.rx, chunk)) {
+            .Ok(n) => { if n == 0 { fail Gone {} } else { return } },
+            .Err(e) => {
+                if !(e.kind is std.sys.IoKind.WouldBlock) && !e.is_interrupted() { fail Gone {} }
+                if !c.ready(false, within_ns)? && !e.is_interrupted() { fail Gone {} }
+            },
+        }
+    }
+}
+
+/// Waits for the next request to begin. Every open connection holds one of the pool's threads (`Tasks.carrier_limit`,
+/// 254 on most machines), and nothing runs once they are all taken: in a crowd, one that waits for nothing goes.
+priv fn Conn.rest(mut c: Conn, crowded: Atomic<bool>) needs { std.sys.Poll } fails { Gone } {
+    if c.rx.len() > 0 { return }
+    for _ in 0..IDLE_NS / REST_NS {
+        if c.ready(false, REST_NS)? { return }
+        if crowded.load(.Acquire) { break }
+    }
+    fail Gone {}
+}
+
+priv fn Conn.write(mut c: Conn, tx: std.bytes.Bytes, within_ns: u64 = WRITE_NS) needs { Sockets } fails { Gone } {
+    let at: u64 = 0
+    while at < tx.len() {
+        match (try std.sys.Net.send_from(c.fd, tx, at)) {
+            .Ok(n) => { at += n },
+            .Err(e) => {
+                if !(e.kind is std.sys.IoKind.WouldBlock) && !e.is_interrupted() { fail Gone {} }
+                if !c.ready(true, within_ns)? && !e.is_interrupted() { fail Gone {} }
+            },
+        }
+    }
+}
+
+priv fn Conn.write_pair(mut c: Conn, a: [u8], b: [u8], within_ns: u64 = WRITE_NS) needs { Sockets } fails { Gone } {
+    let at: u64 = 0
+    let total = a.len + b.len
+    while at < total {
+        let step = if at < a.len {
+            try std.sys.Net.send_vectored2(c.fd, a[at..], b)
+        } else {
+            try std.sys.Net.send_vectored2(c.fd, b[at - a.len..], b"")
+        }
+        match step {
+            .Ok(n) => { at += n },
+            .Err(e) => {
+                if !(e.kind is std.sys.IoKind.WouldBlock) && !e.is_interrupted() { fail Gone {} }
+                if !c.ready(true, within_ns)? && !e.is_interrupted() { fail Gone {} }
+            },
+        }
+    }
+}
+
+priv fn Exchange.push(mut x: Exchange, tx: std.bytes.Bytes) needs { Sockets } fails { Gone } {
+    if x.broken { fail Gone {} }
+    if x.conn.len_linear() == 0 {
+        x.memory.push_bytes(tx)
+        return
+    }
+    if (try x.conn[0].write(tx)) is .Err(_) {
+        x.broken = true
+        fail Gone {}
+    }
+}
+priv fn Exchange.push_pair(mut x: Exchange, a: [u8], b: [u8]) needs { Sockets } fails { Gone } {
+    if x.broken { fail Gone {} }
+    if x.conn.len_linear() == 0 {
+        x.memory.push_bytes(a)
+        x.memory.push_bytes(b)
+        return
+    }
+    if (try x.conn[0].write_pair(a, b)) is .Err(_) {
+        x.broken = true
+        fail Gone {}
+    }
+}
+
+priv fn head(status: u16, headers: http.ClientHeaders, framing: str, close: bool) -> std.bytes.Bytes {
+    let tx = std.bytes.Bytes.with_capacity(512)
+    tx.push_str("HTTP/1.1 $status ${reason(status)}\r\n")
+    for h in headers.entries() {
+        tx.push_str("${h.name}: ")
+        tx.push_bytes(h.value)
+        tx.push_str("\r\n")
+    }
+    tx.push_str(framing)
+    if close { tx.push_str("Connection: close\r\n") }
+    tx.push_str("\r\n")
+    tx
+}
+
+/// Answers in one go. A second answer is ignored, so a handler's fallback cannot corrupt a stream under way.
+pub fn Exchange.reply(mut x: Exchange, status: u16, headers: http.ClientHeaders, body: [u8]) needs { Sockets } {
+    if x.status != 0 { return }
+    x.status = status
+    x.answer = .Whole
+    if x.gzip && body.len() >= GZIP_FROM && (headers.get("Content-Type") ?? "").starts_with("application/json") {
+        let zipped = headers.clone()
+        zipped.append("Content-Encoding", "gzip") ?? ()
+        zipped.append("Vary", "Accept-Encoding") ?? ()
+        x.send(status, zipped, std.compress.gzip.compress_level(body, 1))
+    } else { x.send(status, headers, body) }
+}
+priv fn Exchange.send(mut x: Exchange, status: u16, headers: http.ClientHeaders, body: [u8]) needs { Sockets } {
+    x.sent = headers.clone()
+    let bare = status == 204 || status == 304
+    let tx = head(status, headers, if bare { "" } else { "Content-Length: ${body.len()}\r\n" }, x.close)
+    if bare || x.req.method == "HEAD" || body.len() == 0 {
+        x.push(tx) ?? ()
+    } else if body.len() <= 4096 {
+        tx.push_bytes(body)
+        x.push(tx) ?? ()
+    } else {
+        x.push_pair(tx.view_of(), body) ?? ()
+    }
+}
+
+/// `name: value` pairs as headers. Traps on a name or value that is not one: only for text we wrote.
+pub fn headers(pairs: Vec<(str, str)>) -> http.ClientHeaders {
+    let h = http.ClientHeaders.new()
+    for p in pairs {
+        let ok = (try h.append(p.0, p.1)) is .Ok(_)
+        assert ok
+    }
+    h
+}
+
+/// Answers with JSON text.
+pub fn Exchange.json(mut x: Exchange, status: u16, text: str) needs { Sockets } {
+    x.reply(status, headers([("Content-Type", "application/json"), ("Cache-Control", "no-store")]), text)
+}
+
+/// Answers with pre-encoded JSON bytes without re-checking UTF-8.
+pub fn Exchange.json_bytes(mut x: Exchange, status: u16, body: [u8]) needs { Sockets } {
+    x.reply(status, headers([("Content-Type", "application/json"), ("Cache-Control", "no-store")]), body)
+}
+
+/// Answers `{"error": message}`.
+pub fn Exchange.error(mut x: Exchange, status: u16, message: str) needs { Sockets } {
+    x.json(status, "{\"error\":${std.json.encode<str>(message)}}")
+}
+
+pub fn Exchange.text(mut x: Exchange, status: u16, message: str) needs { Sockets } {
+    x.reply(status, headers([("Content-Type", "text/plain; charset=UTF-8"), ("Cache-Control", "no-store")]), message)
+}
+
+/// Starts an answer whose body follows with `chunk` and ends with `finish`.
+pub fn Exchange.start(mut x: Exchange, status: u16, headers: http.ClientHeaders) needs { Sockets } fails { Gone } {
+    if x.status != 0 { return }
+    x.status = status
+    x.answer = .Open
+    x.sent = headers.clone()
+    x.push(head(status, headers, "Transfer-Encoding: chunked\r\n", x.close))?
+}
+
+pub fn Exchange.chunk(mut x: Exchange, bytes: [u8]) needs { Sockets } fails { Gone } {
+    if bytes.len() == 0 { return }
+    x.push(framed(bytes))?
+}
+priv fn framed(bytes: [u8]) -> std.bytes.Bytes {
+    let tx = std.bytes.Bytes.with_capacity(bytes.len() + 24)
+    tx.push_str("${std.text.fmt_hex_u64(bytes.len(), 1)}\r\n")
+    tx.push_bytes(bytes)
+    tx.push_str("\r\n")
+    tx
+}
+
+/// Ends a streamed answer. Without it the connection is cut, which tells the client the answer is incomplete.
+pub fn Exchange.finish(mut x: Exchange) needs { Sockets } {
+    if x.answer != .Open { return }
+    x.answer = .Ended
+    x.push(std.bytes.Bytes.from_vec(b"0\r\n\r\n")) ?? ()
+}
+
+/// Leaves the event stream that `start` began open as `key` once the handler returns: from then on `App.more` feeds it,
+/// and it holds no thread. False when it cannot stay, as for a call made in this process.
+pub fn Exchange.stay(mut x: Exchange, key: str) -> bool {
+    if x.answer != .Open || x.broken || x.conn.len_linear() == 0 { return false }
+    x.stays = .Some(key.clone())
+    true
+}
+
+/// Whether the client is still there, without reading what it sends next. For a handler that waits on something else.
+pub fn Exchange.alive(mut x: Exchange) -> bool needs { std.sys.Net } {
+    if x.broken { return false }
+    if x.conn.len_linear() > 0 && (try x.conn[0].peek()) is .Err(_) { x.broken = true }
+    !x.broken
+}
+
+/// Takes in what has arrived, up to a limit, to see an end of stream behind it.
+priv fn Conn.peek(mut c: Conn) needs { std.sys.Net } fails { Gone } {
+    if c.rx.len() > READ_CHUNK { return }
+    match (try std.sys.Net.recv_upto(c.fd, mut c.rx, READ_CHUNK)) {
+        .Ok(n) => if n == 0 { fail Gone {} },
+        .Err(e) => if !(e.kind is std.sys.IoKind.WouldBlock) && !e.is_interrupted() { fail Gone {} },
+    }
+}
+
+/// The value of a query parameter, decoded.
+pub fn Request.param(r: Request, name: str) -> Option<str> {
+    for each in r.query.split("&") {
+        let (key, value) = kit.split_once(each, "=") ?? (each.clone(), "")
+        if decode(key) == name { return .Some(decode(value)) }
+    }
+    .None
+}
+/// A form-encoded piece as text; one that is not valid stays as sent.
+pub fn decode(s: str) -> str {
+    let out: str = ""
+    if (try std.enc.push_percent_decode_form(mut out, s)) is .Ok(_) { out } else { s.clone() }
+}
+/// A path segment as text.
+pub fn segment(s: str) -> str {
+    let out: str = ""
+    if (try std.enc.push_percent_decode(mut out, s)) is .Ok(_) { out } else { s.clone() }
+}
+pub fn Request.header(r: Request, name: str) -> Option<str> { r.headers.get(name) }
+
+/// The parts of `path` under a pattern such as `/requests/:id`, or none when it does not fit.
+pub fn matches(pattern: str, path: str) -> Option<Vec<str>> {
+    let want = pattern.split("/")
+    let have = path.split("/")
+    if want.len() != have.len() { return .None }
+    let out: Vec<str> = []
+    for i in 0..want.len() {
+        if want[i].starts_with(":") { out.push(segment(have[i])) } else if want[i] != have[i] { return .None }
+    }
+    .Some(out)
+}
+
+priv fn parse(rx: [u8], head: http.RequestHead, listener: Listener) -> Request {
+    let req = Request {
+        method: http.method_name(head.method), path: http.path(rx, head), query: http.query_text(rx, head), listener,
+    }
+    let lines = std.text.from_utf8_lossy(rx[head.headers.off.to_u64()..head.headers.off.to_u64() + head.headers.len.to_u64()])
+    for each in lines.split("\r\n") {
+        let (name, value) = kit.split_once(each, ":") ?? continue
+        req.headers.append(name, value.trim()) ?? ()
+    }
+    req
+}
+
+/// A request as it came in. `refused`: its body is longer than its path takes, and was not read.
+priv struct Received { req: Request, keep_alive: bool, refused: Option<TooLarge> = .None }
+/// The next request on a connection, or none when the client is done or sent something else than one.
+priv fn next(mut c: Conn, listener: Listener) -> Option<Received>
+    needs { Sockets, App } fails { Gone }
+{
+    let scan: u64 = 0
+    let (head, end): (http.RequestHead, u64) = loop {
+        match http.next_head(c.rx, mut scan, LIMITS) {
+            .Whole { head, end } => break (head, end),
+            .More => c.fill(IDLE_NS)?,
+            .Refused { status, .. } => {
+                c.write(std.bytes.Bytes.from_vec(std.bytes.of_str("HTTP/1.1 $status ${reason(status)}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")))?
+                return .None
+            },
+        }
+    }
+    let req = parse(c.rx, head, listener)
+    c.rx.consume(end)
+    if head.expect_continue { c.write(std.bytes.Bytes.from_vec(b"HTTP/1.1 100 Continue\r\n\r\n"))? }
+    let limit = App.limit(req.path)
+    if head.chunked {
+        let decoder = http.ChunkedDecoder.new()
+        let body = std.bytes.Bytes.new()
+        while !decoder.is_done() {
+            if c.rx.len() == 0 { c.fill(IDLE_NS)? }
+            let used = match (try decoder.feed(c.rx, mut body)) { .Ok(n) => n, .Err(_) => fail Gone {} }
+            c.rx.consume(used)
+            if body.len() > limit { return .Some(Received { req, keep_alive: false, refused: .Some(TooLarge { limit }) }) }
+            if used == 0 && !decoder.is_done() { c.fill(IDLE_NS)? }
+        }
+        req.body = std.bytes.Bytes.into_vec(move body)
+    } else if head.content_length > 0 {
+        let want = head.content_length
+        if want > limit { return .Some(Received { req, keep_alive: false, refused: .Some(TooLarge { limit }) }) }
+        while c.rx.len() < want {
+            let need = std.num.min(want - c.rx.len(), MAX_READ_CHUNK)
+            c.fill(IDLE_NS, std.num.max(need, READ_CHUNK))?
+        }
+        if c.rx.len() == want {
+            req.body = std.bytes.Bytes.into_vec(std.mem.take(mut c.rx))
+        } else {
+            req.body = c.rx.view_of()[0..want].to_vec()
+            c.rx.consume(want)
+        }
+    }
+    .Some(Received { req, keep_alive: head.keep_alive })
+}
+
+/// An event stream whose handler has returned.
+priv linear struct Stream { key: str, conn: Conn, written_ns: u64 }
+
+/// Passes on what the app has for an open stream. False once it is over. It never waits for the client: one that takes
+/// none of a line this short is gone.
+priv fn Stream.tend(mut s: Stream) -> bool needs { Sockets, App, std.sys.Clock } {
+    if (try s.conn.peek()) is .Err(_) { return false }
+    let .Some(said) = App.more(s.key) else { s.conn.write(std.bytes.Bytes.from_vec(b"0\r\n\r\n"), 0) ?? (); return false }
+    let now = std.sys.Clock.now()
+    let next = if !said.is_empty() { said } else if now - s.written_ns > KEEP_ALIVE_NS { ": keepalive\n\n" } else { return true }
+    s.written_ns = now
+    (try s.conn.write(framed(next), 0)) is .Ok(_)
+}
+priv fn drop_stream(move s: Stream) needs { Sockets, App } {
+    let Stream { key, conn, .. } = move s
+    shut(move conn)
+    App.left(key)
+}
+
+/// What the connections of one listener share.
+priv struct Hall {
+    stopping: Atomic<bool>
+    /// Idle connections should go: see `Conn.rest`.
+    crowded: Atomic<bool>
+    /// One for each long request that may run beside those there are.
+    long: std.sync.Semaphore
+}
+
+/// Lets the app answer, unless this is one long request too many. Each of them holds two threads; past the last thread
+/// not even a short request would be answered, and those under way would wait for ever for the second one of theirs.
+priv fn answer(mut x: Exchange, long: std.sync.Semaphore) needs { Sockets, App } {
+    if !App.is_long(x.req) { App.handle(mut x); return }
+    if !long.try_acquire_one() {
+        let h = headers([("Content-Type", "application/json"), ("Retry-After", "2")])
+        x.reply(503, h, "{\"error\":{\"type\":\"overloaded_error\",\"message\":\"agentgate: too many requests at once; try again in a moment\"}}")
+        return
+    }
+    defer long.release(1)
+    App.handle(mut x)
+}
+
+/// Serves one connection until either side is done with it. An event stream that stays goes on in `streams`.
+priv fn converse(move fd: std.os.Fd, listener: Listener, hall: Hall, streams: std.sync.Channel<Stream>)
+    needs { Sockets, App } fails { std.sys.IoError }
+{
+    std.sys.Net.set_nonblocking(fd, true) ?? ()
+    let poller = std.sys.Poll.open() catch { e => { std.sys.Net.close_quiet(move fd); fail e } }
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable)) ?? ()
+    let c = Conn { fd: move fd, poller, events: [], rx: std.bytes.Bytes.new(), watching_write: false }
+    while !hall.stopping.load(.Acquire) {
+        if (try c.rest(hall.crowded)) is .Err(_) { break }
+        let got = (try next(mut c, listener)).ok() ?? .None
+        let .Some(Received { req, keep_alive, refused }) = move got else { break }
+        let conn = Vec.new_linear<Conn>()
+        conn.push_linear(move c)
+        let x = Exchange {
+            req: move req, gzip: false, conn: move conn, memory: std.bytes.Bytes.new(), status: 0,
+            sent: http.ClientHeaders.new(), answer: .None, broken: false, stays: .None,
+            // In a crowd a client is told not to come back on this connection, rather than find it closed.
+            close: !keep_alive || refused.is_some() || hall.crowded.load(.Acquire),
+        }
+        if refused is .Some(l) { x.error(413, "request exceeds ${l.limit / 1024 / 1024} MiB") } else { answer(mut x, hall.long) }
+        if !x.answered() { x.error(500, "request failed") }
+        let more = x.answer != .Open && !x.broken && !x.close
+        let Exchange { conn: back, stays, .. } = move x
+        c = back.pop_linear() ?? { assert false }
+        Vec.drain_with(move back) { move extra => shut(move extra) }
+        if stays is .Some(key) {
+            match move streams.send(Stream { key: key.clone(), conn: move c, written_ns: 0 }) {
+                .Ok(_) => (),
+                .Err(.Full { item }) | .Err(.Closed { item }) => drop_stream(move item),
+            }
+            return
+        }
+        if !more { break }
+    }
+    shut(move c)
+}
+
+priv fn shut(move c: Conn) needs { Sockets } {
+    let Conn { fd, poller, .. } = move c
+    std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Listens on one IPv4 address. Port 0 takes a free one, which `port_of` tells.
+pub fn listen(ip: std.sys.Ipv4Addr, port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.v4(ip, port), std.sys.ListenOptions { backlog: 512 })?
+    std.sys.Net.set_nonblocking(fd, true) ?? ()
+    move fd
+}
+pub fn port_of(fd: std.os.Fd) -> u16 needs { std.sys.Net } { std.sys.Net.local_port(fd) ?? 0 }
+
+/// Serves the next accepted connection, then reports its number. A descriptor cannot be moved into a task, so it comes
+/// through `accepted`.
+priv fn connection(n: u64, accepted: std.sync.Channel<std.os.Fd>, ended: std.sync.Channel<u64>, listener: Listener, hall: Hall, streams: std.sync.Channel<Stream>)
+    needs { Sockets, App }
+{
+    try { converse(accepted.recv()?, listener, hall, streams)? } catch { _ => () }
+    let _ = ended.send(n)
+}
+
+/// Serves connections from `fd` until `stop` says so, then cuts the ones still open and waits for their handlers.
+///
+/// A connection holds a thread for as long as it lasts, and the pool has 254 of them on most machines
+/// (`Tasks.carrier_limit`). Once they are all taken nothing runs, so each kind of work keeps to its share: long requests to
+/// a third of them, with a second thread each, and this machine's other connections and those of other machines to an
+/// eighth each. The rest is for the daemon's jobs and its MCP servers. Connections past that wait to be accepted.
+pub fn serve(fd: std.os.Fd, listener: Listener, stop: Atomic<bool>)
+    needs { Sockets, App, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError }
+{
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let accepted: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(0)
+    defer std.sync.Channel.close_drain(move accepted) { move left => std.sys.Net.close_quiet(move left) }
+    let ended: std.sync.Channel<u64> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move ended)
+    let streams: std.sync.Channel<Stream> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.close_drain(move streams) { move s => drop_stream(move s) }
+    let threads = std.tasks.Tasks.carrier_limit()
+    let long = std.num.max(threads / 3, 1)
+    let most = std.num.max(threads / 8, 1) + (if listener == .Loopback { long } else { 0 })
+    let hall = Hall { stopping: Atomic.new(false), crowded: Atomic.new(false), long: std.sync.Semaphore.new(long) }
+    let open = Vec.new_linear<Stream>()
+    scope {
+        let crew = kit.Crew.new()
+        let tended = std.sys.Clock.now()
+        while !stop.load(.Acquire) {
+            let full = crew.len() >= most
+            // One that waits to be accepted would end each wait at once.
+            if full { std.sys.Clock.sleep(std.time.millis(20)) } else { let _ = (try std.sys.Poll.wait(mut poller, mut events, .Some(STAY_NS))) }
+            while crew.len() < most {
+                let .Ok(peer) = move (try std.sys.Net.accept_nonblocking(fd)) else { break }
+                match move accepted.send(move peer) {
+                    .Ok(_) => (),
+                    .Err(.Full { item }) | .Err(.Closed { item }) => { std.sys.Net.close_quiet(move item); break },
+                }
+                let n = crew.next()
+                crew.add(fork { connection(n, accepted, ended, listener, hall, streams) })
+            }
+            crew.sweep(ended)
+            hall.crowded.store(crew.len() > most * 3 / 4, .Release)
+            tended = tend(mut open, streams, tended)
+        }
+        hall.stopping.store(true, .Release)
+        std.tasks.scope_token().cancel()
+        kit.Crew.finish(move crew)
+    }
+    Vec.drain_with(move open) { move s => drop_stream(move s) }
+}
+/// Looks after the open streams when it is time to, and returns when it last was.
+priv fn tend(mut open: Vec<Stream>, streams: std.sync.Channel<Stream>, last_ns: u64) -> u64 needs { Sockets, App, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now - last_ns < STAY_NS { return last_ns }
+    loop {
+        let .Ok(s) = move streams.try_recv() else { break }
+        s.written_ns = now
+        open.push_linear(move s)
+    }
+    let i: u64 = 0
+    while i < open.len_linear() {
+        if open[i].tend() { i += 1 } else { drop_stream(move (open.swap_remove(i) ?? { assert false })) }
+    }
+    now
+}
+
+/// A request made in this process, for tests and for calls that arrive over the relay. `reply_of` ends it.
+pub fn call(method: str, target: str, body: str, listener: Listener = .Loopback) -> Exchange {
+    let (path, query) = kit.split_once(target, "?") ?? (target.clone(), "")
+    let h = http.ClientHeaders.new()
+    if !body.is_empty() { h.append("Content-Type", "application/json") ?? () }
+    Exchange {
+        req: Request { method: method.clone(), path, query, headers: h, body: std.bytes.of_str(body), listener }, gzip: false,
+        conn: Vec.new_linear<Conn>(), memory: std.bytes.Bytes.new(), status: 0, sent: http.ClientHeaders.new(),
+        answer: .None, broken: false, close: false, stays: .None,
+    }
+}
+/// The status and body of an in-process answer.
+pub fn reply_of(move x: Exchange) -> (u16, str) needs { Sockets } {
+    let (status, _headers, body) = into_reply(move x)
+    (status, std.text.from_utf8_lossy(body))
+}
+pub fn into_reply(move x: Exchange) -> (u16, http.ClientHeaders, Vec<u8>) needs { Sockets } {
+    let Exchange { conn, memory, status, sent, answer, .. } = move x
+    Vec.drain_with(move conn) { move c => shut(move c) }
+    let raw = memory.view_of()
+    let from = std.bytes.find(raw, 0, raw.len(), b"\r\n\r\n") + 4
+    let body = std.bytes.Bytes.new()
+    if from <= raw.len() {
+        if answer == .Open || answer == .Ended {
+            let d = http.ChunkedDecoder.new()
+            let _ = d.feed(raw[from..], mut body) ?? 0
+        } else { body.push_bytes(raw[from..]) }
+    }
+    (status, sent, std.bytes.Bytes.into_vec(move body))
+}

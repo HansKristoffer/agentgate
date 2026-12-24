@@ -1,0 +1,105 @@
+/// Env variables as name and value rows, in a dialog: `env_rows.open` with what there is, `env_rows.draw` in the dialog,
+/// `env_rows.now` for what to save, and `env_rows.forget` once it closed. One dialog at a time edits some.
+namespace env_rows
+
+/// A row's fields are in `Model.form` under its number; `was` is the line it came from.
+struct Line { n: u64, was: env_file.Row }
+pub struct State {
+    lines: Vec<Line> = []
+    next: u64 = 0
+    /// The values can be read.
+    pub shown: bool = false
+    /// A pasted value loses the quotes around it, as a shell would read it.
+    literal: bool = false
+}
+pub enum Msg { Add, Remove(u64), Show }
+
+const NAME: str = "env.name."
+const VALUE: str = "env.value."
+
+fn put(mut m: app.Model, at: u64, rows: Vec<env_file.Row>) {
+    let i = at
+    for r in rows {
+        let n = m.env.next
+        m.env.next += 1
+        m.set("$NAME$n", r.key)
+        m.set("$VALUE$n", r.value)
+        m.env.lines.insert(i, Line { n, was: r.clone() }) ?? ()
+        i += 1
+    }
+}
+/// Starts editing these, with an empty row when there is no variable yet.
+pub fn open(mut m: app.Model, rows: Vec<env_file.Row>, literal: bool) {
+    forget(mut m)
+    m.env.literal = literal
+    put(mut m, 0, rows)
+    if rows.all({ r => r.raw }) { add(mut m) }
+}
+/// Drops the values, which are secrets, and what the fields remember of them.
+pub fn forget(mut m: app.Model) {
+    for l in m.env.lines { drop_fields(mut m.form, mut m.edits, l.n) }
+    m.env = State { next: m.env.next }
+}
+fn drop_fields(mut form: Map<str, str>, mut edits: Map<str, edit.Cursor>, n: u64) {
+    for key in ["$NAME$n", "$VALUE$n"] { let _ = form.remove(key); let _ = edits.remove(key) }
+}
+/// The rows as they are now.
+pub fn now(m: app.Model) -> Vec<env_file.Row> {
+    let out: Vec<env_file.Row> = []
+    for l in m.env.lines {
+        let r = l.was.clone()
+        if !r.raw { r.key = m.val("$NAME${l.n}"); r.value = m.val("$VALUE${l.n}") }
+        out.push(r)
+    }
+    out
+}
+fn add(mut m: app.Model) { let at = env_file.end_of(now(m)); put(mut m, at, [env_file.Row {}]) }
+fn remove(mut m: app.Model, n: u64) {
+    m.env.lines.retain({ l => l.n != n })
+    drop_fields(mut m.form, mut m.edits, n)
+}
+
+pub fn update(mut m: app.Model, move msg: Msg) {
+    match msg {
+        .Add => add(mut m)
+        .Remove(n) => remove(mut m, n)
+        .Show => m.env.shown = !m.env.shown
+    }
+}
+/// Pasting NAME=value lines into a name adds a row for each. False when the field is none of these, or takes the text as it is.
+pub fn pasted(mut m: app.Model, key: str, text: str) -> bool {
+    if text.contains("\n") && key.starts_with(VALUE) { let _ = edit.apply(mut m, key, .Insert(std.text.replace(text, "\n", ""))); return true }
+    if !key.starts_with(NAME) { return false }
+    let n = std.num.parse_u64(key[NAME.len()..]) ?? return false
+    let i = m.env.lines.find_index({ l => l.n == n }) ?? return false
+    let rows = env_file.pasted(text, m.env.literal)
+    if rows.is_empty() { let _ = edit.apply(mut m, key, .Insert(std.text.replace(text, "\n", ""))); return true }
+    let kept = !m.val(key).is_empty() || !m.val("$VALUE$n").is_empty()
+    if !kept { remove(mut m, n) }
+    put(mut m, if kept { i + 1 } else { i }, rows)
+    true
+}
+
+/// The button that shows the values or hides them again.
+pub fn eye(m: app.Model, mut v: ui.View<app.Msg>) {
+    part.button(m, mut v, "eye", if m.env.shown { "Hide values" } else { "Show values" }, part.Button { kind: .Ghost, icon: .Some(if m.env.shown { .EyeOff } else { .Eye }) }, .Env(.Show))
+}
+/// The rows, `width` points wide, and a way to add one.
+pub fn draw(m: app.Model, mut v: ui.View<app.Msg>, width: f32) {
+    let left = (width - 44.0) * 0.42
+    v.col("env", ui.Box { gap: 6.0 }) { mut v =>
+        for l in m.env.lines {
+            if l.was.raw { continue }
+            let name = m.val("$NAME${l.n}")
+            v.row("${l.n}", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                part.mono(m, mut v, "$NAME${l.n}", "Name", "NAME", left, false)
+                part.mono(m, mut v, "$VALUE${l.n}", "Value of ${if name.is_empty() { "the variable" } else { name }}", "value", width - 44.0 - left, !m.env.shown)
+                part.icon_button(m, mut v, "remove", "Remove ${if name.is_empty() { "this variable" } else { name }}", .X, part.Button { kind: .Ghost }, .Env(.Remove(l.n)))
+            }
+        }
+        v.row("add", ui.Box { gap: 8.0, align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(0.0, 4.0) }) }) { mut v =>
+            part.button(m, mut v, "button", "Add variable", part.Button { icon: .Some(.Plus) }, .Env(.Add))
+            part.small(m, mut v, "how", "Paste NAME=value lines into a name to add them all.")
+        }
+    }
+}

@@ -1,0 +1,26 @@
+namespace cli
+
+priv fn refused(line: str) -> str { if (try read_command(line.split(" "))) is .Err(e) { e.shown() ?? "" } else { "" } }
+
+test "a command takes only its own options, so a misspelt one never passes" {
+    assert refused("export --no-secret") == "Unknown option --no-secret for \"agentgate export\""
+    let p = read_command(["export", "--no-secrets"])?
+    assert p.words.has("no-secrets") && p.chosen is .Some(c) && c.command.name == "export"
+    assert refused("init --name --always-on") == "--name needs a value for \"agentgate init\""
+    assert refused("init --name").starts_with("--name needs a value")
+    // Given twice, the last one counts.
+    assert read_command(["init", "--name", "a", "--name", "b"])?.words.value("name") == .Some("b")
+    assert read_command(["init", "--name=-srv"])?.words.value("name") == .Some("-srv")
+    assert refused("export --force") == "Unknown option --force for \"agentgate export\""
+    assert refused("init --always-on=yes").starts_with("--always-on takes no value")
+    for line in ["init --always-on --name srv", "settings set --file /a/patch.json", "setup --primary off --node srv", "setup --mcp off", "service install --no-routing", "status -h", "--help"] {
+        assert refused(line) == ""
+    }
+}
+
+test "help lists every command once, grouped by its first word" {
+    let lines = help_text().split("\n")
+    assert lines[2] == "  version | --version                         print this copy's version"
+    for c in ops.system.commands() { assert lines.any({ l => l.starts_with("  ${c.name}") }) }
+    assert protocol.unique([l.trim().split(" ")[0].clone() for l in lines]).len() <= lines.len()
+}

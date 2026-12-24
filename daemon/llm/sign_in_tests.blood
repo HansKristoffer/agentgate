@@ -1,0 +1,152 @@
+namespace sign_in
+
+priv fn jwt(claims: str) -> str { "e30.${std.enc.base64_str(claims, .UrlNoPad)}.sig" }
+
+const PERSON: str = "471a6875-0000-4000-8000-000000000000"
+const OWN: str = "aaaaaaaa-0000-4000-8000-000000000000"
+const TEAM: str = "bbbbbbbb-0000-4000-8000-000000000000"
+/// Signs in with a Claude Code config folder for one of a person's organizations.
+priv fn take_up(org: str, org_name: str, token: str) -> str needs { llm.fake.Lab } fails { kit.Error } {
+    let dir = temp_folder("test")?
+    files.write("$dir/.credentials.json", "{\"claudeAiOauth\":{\"accessToken\":\"$token\",\"refreshToken\":\"r-$token\",\"expiresAt\":1}}")?
+    files.write("$dir/.claude.json", "{\"oauthAccount\":{\"accountUuid\":\"$PERSON\",\"emailAddress\":\"rw@example.com\",\"organizationUuid\":\"$org\",\"organizationName\":\"$org_name\"}}")?
+    let id = try provider.import_from(.Claude, dir, .None)
+    std.sys.Fs.remove_tree(dir) ?? ()
+    id?
+}
+priv fn token_of(id: str) -> str needs { db.Db } fails { kit.Error } { if store.get<protocol.Credential>(id)? is .Some(c) { c.access_token } else { "" } }
+
+/// One person's own and organization logins are separate accounts.
+priv fn organizations() needs { llm.fake.Lab } fails { kit.Error } {
+    let mine = take_up(OWN, "Personal", "a")?
+    let work = take_up(TEAM, "Kanpla", "b")?
+    assert mine == "claude-471a6875-aaaaaaaa" && work == "claude-471a6875-bbbbbbbb" && token_of(mine)? == "a" && token_of(work)? == "b"
+    assert store.get<protocol.Account>(work)? is .Some(a) && a.label == "rw@example.com (Kanpla)" && a.email == .Some("rw@example.com")
+    // Signing in to the organization again replaces only that login.
+    assert take_up(TEAM, "Kanpla", "c")? == work && token_of(work)? == "c" && token_of(mine)? == "a"
+}
+
+/// An account from before organizations keeps its id for its own organization only.
+priv fn legacy() needs { llm.fake.Lab } fails { kit.Error } {
+    let old = "claude-471a6875"
+    let a = llm.fake.account(old, .Claude, 0.0)
+    a.label = "Individual"
+    let _ = store.put(a)?
+    let c = llm.fake.login(old, "n1")
+    c.access_token = "old"
+    let _ = store.put(c)?
+    llm.fake.on("old", "/api/oauth/profile", 200, [], "{\"account\":{\"uuid\":\"$PERSON\"},\"organization\":{\"uuid\":\"$OWN\"}}")
+    assert take_up(TEAM, "Kanpla", "b")? != old && token_of(old)? == "old"
+    assert take_up(OWN, "Personal", "a")? == old
+    assert store.get<protocol.Account>(old)? is .Some(kept) && kept.label == "Individual"
+    // A signed-out login whose organization cannot be read is signed in again, not duplicated.
+    c.access_token = "dead"
+    c.needs_login = .Some(true)
+    let _ = store.put(c)?
+    assert take_up(OWN, "Personal", "d")? == old && store.list<protocol.Account>()?.len() == 2
+}
+
+/// A Claude browser sign-in checks its state and fills in the plan.
+priv fn claude_browser() needs { llm.fake.Lab } fails { kit.Error } {
+    let url = provider.authorize_url(.Claude, "ch", "st", .Some("me@x"))
+    assert url.starts_with("https://claude.com/cai/oauth/authorize?code=true&client_id=") && url.contains("&code_challenge=ch&code_challenge_method=S256&state=st&login_hint=me%40x")
+    assert (try claude.exchange("code#wrong", "v", .None, "st")) is .Err(_) && http.ClientStubCtrl.request_count() == 0
+    http.ClientStubCtrl.on_post("/v1/oauth/token", 200, "{\"access_token\":\"new\",\"refresh_token\":\"r\",\"expires_in\":60,\"account\":{\"uuid\":\"$PERSON\",\"email_address\":\"me@x\"},\"organization\":{\"uuid\":\"$OWN\",\"name\":\"Me\"}}")
+    llm.fake.on("new", "/api/oauth/profile", 200, [], "{\"organization\":{\"organization_type\":\"claude_max\"}}")
+    let id = claude.exchange(" code#st\n", "v", .None, "st")?
+    assert store.get<protocol.Account>(id)? is .Some(a) && a.plan == .Some("claude_max") && a.email == .Some("me@x")
+    assert store.get<protocol.Credential>(id)? is .Some(c) && c.expires_at == kit.now() + 60_000 && c.organization_uuid == .Some(OWN) && c.holder == "n1"
+}
+
+/// A Codex browser sign-in checks its state and names the account by its person.
+priv fn codex_browser() needs { llm.fake.Lab } fails { kit.Error } {
+    let callback = "http://localhost:1455/auth/callback?code=x%2By&state="
+    assert (try codex.exchange("${callback}wrong", "v", .None, "expected")) is .Err(e) && (e.shown() ?? "").contains("state") && http.ClientStubCtrl.request_count() == 0
+    let id_token = jwt("{\"email\":\"some.one@x.com\",\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"abcd-1234-5678\",\"chatgpt_plan_type\":\"pro\"}}")
+    let access = jwt("{\"exp\":1900000000}")
+    http.ClientStubCtrl.on_post("/oauth/token", 200, "{\"access_token\":\"$access\",\"refresh_token\":\"r\",\"id_token\":\"$id_token\"}")
+    let id = codex.exchange("${callback}expected", "v", .Some("Work"), "expected")?
+    assert id == "codex-abcd1234-someone" && llm.fake.last_body().contains("code=x%2By&")
+    assert store.get<protocol.Account>(id)? is .Some(a) && a.label == "Work" && a.plan == .Some("pro")
+    assert store.get<protocol.Credential>(id)? is .Some(c) && c.expires_at == 1_900_000_000_000 && c.chatgpt_account_id == .Some("abcd-1234-5678")
+    // The same person again keeps the name.
+    assert codex.exchange("${callback}expected", "v", .None, "expected")? == id && store.get<protocol.Account>(id)? is .Some(a) && a.label == "Work"
+}
+
+/// A Cursor sign-in is waited for, and names the account by its subject.
+priv fn cursor_browser() needs { llm.fake.Lab } fails { kit.Error } {
+    let access = jwt("{\"sub\":\"auth0|user_1\",\"exp\":4000000000}")
+    http.ClientStubCtrl.on_get("/auth/poll", 404, "")
+    let started = kit.now()
+    assert cursor.finish("u", "v", .None, 5000)? is .None && kit.now() - started >= 5000 && http.ClientStubCtrl.request_count() == 3
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.on_get("/auth/poll", 200, "{\"accessToken\":\"$access\",\"refreshToken\":\"$access\"}")
+    llm.fake.on(access, "/aiserver.v1.DashboardService/GetMe", 200, [], "{\"authId\":\"auth0|user_1\",\"email\":\"me@example.com\"}")
+    llm.fake.on(access, "/aiserver.v1.DashboardService/GetPlanInfo", 200, [], "{\"planInfo\":{\"planName\":\"Pro\"}}")
+    let id = cursor.finish("u", "v", .None)? ?? ""
+    assert id == "cursor-${kit.sha256_hex("auth0|user_1")[..8]}"
+    assert store.get<protocol.Account>(id)? is .Some(a) && a.label == "me@example.com" && a.plan == .Some("Pro")
+    assert store.get<protocol.Credential>(id)? is .Some(c) && c.expires_at == 4_000_000_000_000
+    // Without an answer about who it is, the token itself says.
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.on_get("/auth/poll", 200, "{\"accessToken\":\"$access\",\"refreshToken\":\"$access\"}")
+    assert cursor.finish("u", "v", .None)? == .Some(id)
+    // Its refresh token is the access token, and a login Cursor ended is over.
+    let next = jwt("{\"exp\":4100000000}")
+    http.ClientStubCtrl.on_post("/oauth/token", 200, "{\"access_token\":\"$next\"}")
+    let t = provider.refresh(.Cursor, access)?
+    assert t.refresh == next && t.access == next && t.expires_at == 4_100_000_000_000
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.on_post("/oauth/token", 200, "{\"shouldLogout\":true}")
+    assert (try provider.refresh(.Cursor, access)) is .Err(e) && credentials.is_invalid_grant(e)
+}
+
+/// Logins are taken over from a tool's folder.
+priv fn folders() needs { llm.fake.Lab } fails { kit.Error } {
+    let dir = temp_folder("test")?
+    let id_token = jwt("{\"email\":\"me@x\",\"https://api.openai.com/auth\":{\"chatgpt_plan_type\":\"plus\"}}")
+    assert (try provider.import_from(.Codex, dir, .None)) is .Err(e) && (e.shown() ?? "").starts_with("no auth.json in ")
+    files.write("$dir/auth.json", "{\"tokens\":{\"access_token\":\"a\",\"refresh_token\":\"r\",\"id_token\":\"$id_token\",\"account_id\":\"abcd1234\"}}")?
+    assert codex.detect(dir) == .Some(provider.Detected { email: "me@x", plan: .Some("plus") })
+    assert provider.import_from(.Codex, dir, .None)? == "codex-abcd1234-me"
+    assert (try provider.import_from(.Cursor, dir, .None)) is .Err(_) && (try provider.import_from(.Claude, dir, .None)) is .Err(_)
+    files.write("$dir/cli-config.json", "{\"authInfo\":{\"email\":\"c@x\"}}")?
+    assert cursor.detect("$dir/cli-config.json") is .Some(d) && d.email == "c@x"
+    // The tool's own sign-in, in a folder that stays only when the import failed.
+    files.write("$dir/tool", "#!/bin/sh\necho \"$$1\" > \"$$FOLDER/said\"\n", 0x1c0)?
+    let said = in_folder("tool", ["$dir/tool", "hi"], "FOLDER", .Some(("config", "x")), { at => .Ok("$at ${files.text("$at/said") ?? ""}${files.text("$at/config") ?? ""}") })?
+    let (at, words) = kit.split_once(said, " ") ?? ("", "")
+    assert words == "hi\nx" && !files.exists(at)
+    let kept = try in_folder("tool", ["$dir/tool", "hi"], "FOLDER", .None, { _ => .Err(kit.user("no login")) })
+    assert kept is .Err(e) && (e.shown() ?? "").contains("no login. Temporary login retained at ")
+    if kept is .Err(e) { std.sys.Fs.remove_tree((e.shown() ?? "").split("retained at ")[1].split(";")[0]) ?? () }
+    std.sys.Fs.remove_tree(dir) ?? ()
+}
+
+/// Runs scenario `n`; false when there is none.
+priv fn scenario(n: u64) -> bool needs { llm.fake.Lab } fails { kit.Error } {
+    llm.fake.begin()?
+    match n {
+        0 => organizations()?,
+        1 => legacy()?,
+        2 => claude_browser()?,
+        3 => codex_browser()?,
+        4 => cursor_browser()?,
+        5 => folders()?,
+        _ => return false,
+    }
+    true
+}
+// Every scenario has a daemon of its own. They share one test because each test compiles all it reaches again.
+test "logins become accounts" {
+    let n: u64 = 0
+    let more = true
+    while more {
+        provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()), llm.fake.ByToken } {
+            let c = kit.test_home("/tmp/none")
+            let d = db.open(":memory:")?
+            provide { std.sys.Clock.Test, home.Home.Of(move c), db.Db.Live(move d), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh } { more = scenario(n)? }
+        }
+        n += 1
+    }
+}
