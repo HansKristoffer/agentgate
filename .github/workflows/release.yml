@@ -53,12 +53,34 @@ jobs:
           gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
-  # Both Linux programs, each tried on the oldest CPU it is for, and the checks and unit tests optimized as a release is.
-  linux:
+  # The checks and tests, optimized as a release is, and every program, each tried on the oldest CPU it is for. None of it
+  # waits for the rest, and publish waits for all of it. Nothing is restored from a cache other workflows can write.
+  part:
+    name: ${{ matrix.part }}
     needs: tag
     if: always() && needs.tag.result == 'success'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 60
+    strategy:
+      matrix:
+        include:
+          - { part: linux tests, os: ubuntu-24.04, run: bun scripts/test.ts check unit relay-shell --release }
+          - { part: linux-x64, artifact: linux-x64, os: ubuntu-24.04, run: scripts/build.sh linux-x64 }
+          - { part: linux-arm64, artifact: linux-arm64, os: ubuntu-24.04, run: scripts/build.sh linux-arm64 }
+          - { part: mac daemon tests, os: macos-latest, run: bun scripts/test.ts daemon --release }
+          - {
+              part: mac other tests,
+              artifact: macpart-app-x64,
+              os: macos-latest,
+              run: bun scripts/test.ts check relay app --release && app/package-mac.sh compile x64,
+            }
+          - {
+              part: mac-arm64,
+              artifact: macpart-arm64,
+              os: macos-latest,
+              run: scripts/build.sh darwin-arm64 && app/package-mac.sh compile arm64,
+            }
+          - { part: mac-x64, artifact: macpart-x64, os: macos-latest, run: scripts/build.sh darwin-x64 }
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
@@ -66,17 +88,20 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0; the version is packageManager in package.json
       - run: node -e 'if ("v" + require("./package.json").version !== process.argv[1]) process.exit(1)' "${{ needs.tag.outputs.tag }}"
       - run: bun install --frozen-lockfile
-      - run: scripts/build.sh linux-x64 linux-arm64
-      - run: bun scripts/test.ts check unit relay-shell --release
+      - run: ${{ matrix.run }}
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: matrix.artifact
         with:
-          name: linux
-          path: dist/agentgate-linux-*
+          name: ${{ matrix.artifact }}
+          path: |
+            dist/agentgate-*
+            dist/app-*
+          if-no-files-found: error
 
   # The Arm program on a real Arm machine.
   arm64:
-    needs: [tag, linux]
-    if: always() && needs.linux.result == 'success'
+    needs: [tag, part]
+    if: always() && needs.part.result == 'success'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 10
     steps:
@@ -86,16 +111,16 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0; the version is packageManager in package.json
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: linux
+          name: linux-arm64
           path: dist
       - run: chmod +x dist/agentgate-linux-arm64 && bun scripts/smoke.ts dist/agentgate-linux-arm64
 
-  # Both macOS programs and the app, signed and notarized.
+  # Both macOS programs and the app, signed and notarized, on a machine that compiled nothing.
   mac:
-    needs: tag
-    if: always() && needs.tag.result == 'success'
+    needs: [tag, part]
+    if: always() && needs.part.result == 'success'
     runs-on: macos-latest
-    timeout-minutes: 90
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
@@ -103,10 +128,14 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0; the version is packageManager in package.json
       # The updater's signer, by the hash in bun.lock.
       - run: bun install --frozen-lockfile
-      # Everything that compiles runs before the signing keys are here.
-      - run: bun scripts/test.ts check unit app --release
-      - run: scripts/build.sh darwin-arm64 darwin-x64
-      - run: app/package-mac.sh
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: macpart-*
+          path: dist
+          merge-multiple: true
+      # An artifact does not keep that a file may be run.
+      - run: chmod +x dist/agentgate-darwin-arm64 dist/agentgate-darwin-x64 dist/app-arm64 dist/app-x64
+      - run: app/package-mac.sh assemble
       # Into a temporary keychain. An App Store Connect key rather than an Apple ID: no 2FA in CI.
       - name: Import the signing certificate and the notarization key
         env:
@@ -149,8 +178,8 @@ jobs:
 
   # Only when all of it is there: scripts/pack.ts takes no program that scripts/check.ts did not pass.
   publish:
-    needs: [tag, linux, arm64, mac]
-    if: always() && needs.linux.result == 'success' && needs.arm64.result == 'success' && needs.mac.result == 'success'
+    needs: [tag, part, arm64, mac]
+    if: always() && needs.part.result == 'success' && needs.arm64.result == 'success' && needs.mac.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -165,7 +194,9 @@ jobs:
         with:
           node-version: "24"
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        # Not macpart-*: those are the same programs before they were signed.
         with:
+          pattern: "{linux-x64,linux-arm64,mac}"
           path: dist
           merge-multiple: true
       # The script skips versions already on npm, so a failed run can be rerun.
