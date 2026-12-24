@@ -2,5 +2,5 @@
 /// `relay/tests` runs them on a database in memory.
 Package {
     name: "relayd"
-    version: "0.57.2" // x-release-please-version
+    version: "0.58.0" // x-release-please-version
 }

@@ -1,7 +1,7 @@
 /// Installing a newer release on this machine, as `agentgate update` and the app do.
 namespace update
 
-pub const VERSION: str = "0.57.2" // x-release-please-version
+pub const VERSION: str = "0.58.0" // x-release-please-version
 const NPM: str = "@hanskristoffer/agentpool"
 
 fn repo() -> str needs { home.Home } { home.env("AGENTGATE_REPO") ?? "HansKristoffer/agentgate" }
