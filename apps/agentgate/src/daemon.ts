@@ -13,7 +13,8 @@ import { LOG_DIRS, backfillTokens, collectAntigravity, publishTokens } from "./l
 import { Quotas } from "./llm/quota.ts";
 import { interruptPending } from "./llm/telemetry.ts";
 import { ProxyOperations } from "./llm/operations.ts";
-import { Gateway, aliasesFor, gcloudLoginChanged } from "./mcp/gateway.ts";
+import { detectProject } from "./git.ts";
+import { Gateway, gcloudLoginChanged, sessionServersFor } from "./mcp/gateway.ts";
 import { expireLogins, refreshMcp, tickMcp } from "./mcp/oauth.ts";
 import { BodyTooLarge, MAX_PROXY_BODY, serialTask } from "./runtime.ts";
 import { desktopState, pollDesktopLogin } from "./desktop.ts";
@@ -224,15 +225,41 @@ export function app(ctx: Ctx) {
   app.all("/mcp", loopbackOnly, async (c) =>
     fromBrowser(c.req.raw) ? c.json({ error: "Use an MCP client" }, 403) : ctx.gateway.handle(c.req.raw),
   );
-  app.get("/api/shim", loopbackOnly, (c) => {
-    const project = c.req.query("project") || "*";
-    const out = Object.entries(aliasesFor(s, project))
-      .map(([alias, id]) => ({ alias, instance: s.get("mcp", id) }))
-      .filter((x) => x.instance?.mode === "perSession");
-    return c.json(out);
+  // How `agentgate mcp` starts its session: with where it runs, and the coding tool's `initialize`, which this answers.
+  // From then on it speaks MCP with /mcp.
+  app.post("/api/session", loopbackOnly, async (c) => {
+    const { cwd, env, initialize } = z
+      .object({
+        cwd: z.string().min(1).max(4096),
+        env: z.record(z.string(), z.string()),
+        initialize: z.looseObject({ method: z.literal("initialize") }),
+      })
+      .parse(await jsonInput(c.req.raw));
+    const project = await detectProject(cwd, env);
+    if (project !== "*" && !projectIdSchema.safeParse(project).success)
+      return c.json({ error: "invalid project" }, 400);
+    const response = await ctx.gateway.startSession(project, { cwd, env }, initialize);
+    // Too late for this session's skills, which agents read before starting MCP servers, but that repo's worktrees get
+    // their project skills before the next session starts.
+    if (project !== "*" && response.ok)
+      setTimeout(() => {
+        try {
+          ctx.skills.register(cwd, project);
+          fillCheckouts(ctx);
+        } catch (e) {
+          console.error(`project files of ${project}: ${getErrorMessage(e)}`);
+        }
+      });
+    return response;
   });
 
-  // The shim reports its checkout, so that repo's worktrees get their project skills before the next session starts.
+  // Sessions that an `agentgate mcp` up to 0.57 started before an update still ask for their own servers, which it runs
+  // itself, and report their checkout.
+  app.get("/api/shim", loopbackOnly, (c) =>
+    c.json(
+      Array.from(sessionServersFor(s, c.req.query("project") || "*"), ([alias, instance]) => ({ alias, instance })),
+    ),
+  );
   app.post("/api/checkout", loopbackOnly, async (c) => {
     const f = z
       .object({ path: z.string().min(1).max(4096), project: projectIdSchema.optional() })

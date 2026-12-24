@@ -16,6 +16,8 @@ See [running agentgate](running.md#distribution-checks) for the live checks CI c
 
 ## What a release builds
 
+Each binary carries `agentgate mcp`, which is built first ([`scripts/mcp.ts`](../../scripts/mcp.ts)): the Linux ones on a Linux runner of each kind, and the macOS ones where the binaries are compiled. No single machine builds all four, so a local `bun run build` needs the others in `dist/mcp`.
+
 `bun run build` compiles the four standalone CLI binaries (macOS and Linux, arm64 and x64) and `dist/SHA256SUMS`; the installer verifies a binary against the checksum from the same release before replacing an installed one. `scripts/npm.ts` packs them as `@hanskristoffer/agentpool` plus one `agentpool-<os>-<cpu>` package per binary. The release job signs the macOS CLI binaries with the Developer ID certificate, without the hardened runtime. macOS ties privacy grants such as access to `~/Documents` to that signature, so they survive `agentgate update`; an ad-hoc signed binary would ask again after every update.
 
 `build-macos.yml` builds the universal app (`bun run --filter @agentgate/desktop tauri build --target universal-apple-darwin`, after `rustup target add x86_64-apple-darwin aarch64-apple-darwin`), signs and notarizes it, and attaches the DMG, a signed app archive and `latest.json` to the release. Installed apps check `latest.json` on launch and every four hours and offer a restart to update; on launch, an updated app also replaces the daemon copy the service runs when it differs from the bundled one, then restarts the service. The service executable lives outside the app bundle, so closing or updating the app never removes the daemon.

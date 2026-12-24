@@ -7,4 +7,5 @@ apps/desktop/src-tauri/gen
 .DS_Store
 .wrangler
 .agentgate
+.blood
 .plans

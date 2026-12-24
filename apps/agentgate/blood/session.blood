@@ -1,0 +1,685 @@
+/// The session: the coding tool on stdin and stdout, the daemon over HTTP, one thread and one readiness queue.
+///
+/// The link to the daemon comes up in steps, each an exchange of its own: the tool's `initialize` with where we run
+/// (`Hello`), `notifications/initialized` (`Ready`), and then the notification stream (`Stream`), which stays open. What
+/// the tool asks in the meantime waits in `waiting`. A daemon that restarted gets the same `initialize` again.
+///
+/// A call is sent once. It is sent a second time only when the daemon refused it with a 404 for a session it no longer
+/// knows, which it does before it runs anything.
+namespace shim
+
+/// As the daemon's own limits: `CALL_LIMIT` in `src/mcp/oauth.ts` and the timeouts of `mergedServer`.
+const CALL_NS: u64 = 1800 * SECOND
+const CALL_IDLE_NS: u64 = 300 * SECOND
+const LIST_NS: u64 = 60 * SECOND
+const ASIDE_NS: u64 = 5 * SECOND
+const BYE_NS: u64 = 2 * SECOND
+/// How long after the notification stream ends the daemon is asked for it again: a restart takes about this long.
+const STREAM_RETRY_NS: u64 = SECOND
+
+const READ: u64 = 65536
+/// The SDK's transport gives up on a longer message too (`STDIO_DEFAULT_MAX_BUFFER_SIZE`).
+const MAX_LINE: u64 = 10485760
+
+/// Past this a message's memory is given back once it is written: the C library would keep it for the next one.
+const BIG: u64 = 131072
+
+const STDIN: u64 = 1
+const STDOUT: u64 = 2
+const SIGNALS: u64 = 3
+const FIRST_EXCHANGE: u64 = 16
+
+const DAEMON_DOWN: str = "agentgate daemon is not running on this machine (run `agentgate service start`). Tools reconnect automatically when the daemon becomes available."
+const DAEMON_OLD: str = "The agentgate daemon on this machine runs an older version than this agentgate (run `agentgate service restart`). Tools reconnect automatically when it has restarted."
+const LOST: str = "The connection to the agentgate daemon was lost before it answered. The tool may or may not have run."
+
+@derive(Copy, Eq, Show)
+enum Purpose {
+    Hello,
+    Ready,
+    Stream,
+    List,
+    Call,
+    /// Nobody waits for the answer.
+    Aside,
+    /// Ends the daemon's session, last of all.
+    Bye,
+}
+
+/// One HTTP request to the daemon and what came back of it.
+struct Exchange {
+    token: u64,
+    purpose: Purpose,
+    /// -1 when it never got a socket.
+    fd: i32,
+    is_connected: bool,
+    writes: bool,
+    out: std.bytes.Bytes,
+    sent: u64,
+    response: Response,
+    /// The daemon's session it was sent in.
+    session: str,
+    started: u64,
+    deadline: u64,
+    ask: Ask,
+}
+
+/// A listing or a call of the tool's.
+struct Ask {
+    is_call: bool,
+    id: Vec<u8>,
+    line: Vec<u8>,
+    /// It was refused once for a forgotten session.
+    is_second: bool,
+}
+
+fn Ask.none() -> Ask { Ask { is_call: false, id: [], line: [], is_second: false } }
+
+@derive(Copy, Eq, Show)
+enum Goal { Run, Exit }
+
+/// How an exchange came out.
+@derive(Copy, Eq, Show)
+enum End {
+    /// The daemon never got it: nothing listens there.
+    Refused,
+    /// It broke off, and nobody knows how far the daemon got.
+    Lost,
+    TimedOut,
+    Answered,
+}
+
+struct Session {
+    settings: Settings,
+    now: u64,
+    goal: Goal,
+    exchanges: Vec<Exchange>,
+    next_token: u64,
+
+    // The tool.
+    input: std.bytes.Bytes,
+    scanned: u64,
+    output: std.bytes.Bytes,
+    output_at: u64,
+    watches_output: bool,
+    had_big: bool,
+    /// Its `initialize`, empty until it comes.
+    greeting: Vec<u8>,
+    is_greeted: bool,
+
+    // The daemon.
+    /// Empty while there is no link.
+    session: str,
+    protocol: str,
+    /// The link is being made, until `settle`.
+    is_checking: bool,
+    check_deadline: u64,
+    /// The daemon has a session for us, but hasn't heard that we are ready.
+    is_linking: bool,
+    /// Made after the tool had its answer, so its tools may be others now.
+    is_new_link: bool,
+    waiting: Vec<Ask>,
+    /// When to look for the daemon, or its stream, again; 0 is not.
+    link_at: u64,
+    stream_at: u64,
+}
+
+fn Session.new(move settings: Settings, now: u64) -> Session {
+    Session {
+        settings: move settings,
+        now,
+        goal: .Run,
+        exchanges: [],
+        next_token: FIRST_EXCHANGE,
+        input: std.bytes.Bytes.new(),
+        scanned: 0,
+        output: std.bytes.Bytes.new(),
+        output_at: 0,
+        watches_output: false,
+        had_big: false,
+        greeting: [],
+        is_greeted: false,
+        session: "",
+        protocol: "",
+        is_checking: false,
+        check_deadline: 0,
+        is_linking: false,
+        is_new_link: false,
+        waiting: [],
+        link_at: 0,
+        stream_at: 0,
+    }
+}
+
+fn is_linked(s: Session) -> bool { !s.session.is_empty() }
+
+fn interest(reads: bool, writes: bool) -> std.sys.Interest {
+    let i = std.sys.Interest.of(if reads { .Readable } else { .Writable })
+    if reads && writes { i.with(.Writable) } else { i }
+}
+
+fn watch(mut poll: std.sys.Poller, fd: i32, token: u64, writes: bool, is_new: bool) -> bool needs { std.sys.Poll } {
+    let t = std.sys.Token { raw: token }
+    let wanted = interest(token != STDOUT, writes)
+    try {
+        if is_new { std.sys.Poll.register(mut poll, fd, t, wanted)? } else { std.sys.Poll.modify(mut poll, fd, t, wanted)? }
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+// Exchanges
+
+/// Starts a request. One that can't be started ends in the next round, like one that is refused.
+fn send(mut s: Session, mut poll: std.sys.Poller, purpose: Purpose, r: Request, body: [u8], move ask: Ask, wait_ns: u64) needs { std.sys.Net, std.sys.Poll } {
+    let token = s.next_token
+    s.next_token += 1
+    let is_connected = false
+    let fd: i32 = try {
+        match std.sys.Net.connect_start(std.sys.SocketAddr.localhost(s.settings.port))? {
+            .Connected { fd } => {
+                is_connected = true
+                std.os.into_raw(move fd)
+            },
+            .InProgress { fd } => std.os.into_raw(move fd),
+        }
+    } catch {
+        std.sys.IoError { .. } => -1,
+    }
+    let is_watched = fd >= 0 && watch(mut poll, fd, token, true, true)
+    s.exchanges.push(Exchange {
+        token,
+        purpose,
+        fd,
+        is_connected,
+        writes: true,
+        out: write_request(r, s.settings.port, body),
+        sent: 0,
+        response: Response.new(),
+        session: r.session.clone(),
+        started: s.now,
+        deadline: if !is_watched { s.now } else if wait_ns == 0 { 0 } else { s.now + wait_ns },
+        ask: move ask,
+    })
+}
+
+fn close_fd(mut poll: std.sys.Poller, fd: i32) needs { std.sys.Net, std.sys.Poll } {
+    if fd < 0 { return }
+    std.sys.Poll.deregister(mut poll, fd) ?? ()
+    let f = std.os.from_raw(fd)
+    std.sys.Net.close_quiet(move f)
+}
+
+fn index_of(s: Session, token: u64) -> Option<u64> {
+    for i in 0..s.exchanges.len() { if s.exchanges[i].token == token { return .Some(i) } }
+    .None
+}
+
+/// Closes the exchange and takes it out of the list. The daemon stops a call whose connection is gone.
+fn drop_exchange(mut s: Session, mut poll: std.sys.Poller, i: u64) -> Exchange needs { std.sys.Net, std.sys.Poll } fails { std.NotFound } {
+    let x = s.exchanges.remove(i)?
+    close_fd(mut poll, x.fd)
+    x.fd = -1
+    x
+}
+
+fn mcp_request(s: Session, method: str) -> Request {
+    Request { method: method.clone(), path: "/mcp", session: s.session.clone(), protocol: s.protocol.clone() }
+}
+
+/// Posts a message nobody waits for.
+fn tell_daemon(mut s: Session, mut poll: std.sys.Poller, message: [u8]) needs { std.sys.Net, std.sys.Poll } {
+    if !is_linked(s) { return }
+    let r = mcp_request(s, "POST")
+    send(mut s, mut poll, .Aside, r, message, Ask.none(), ASIDE_NS)
+}
+
+// The link to the daemon
+
+/// Makes the link, unless the tool hasn't said who it is yet. `settle` runs when that is done or has failed.
+fn link(mut s: Session, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    if s.is_checking || s.greeting.is_empty() || s.goal != .Run { return }
+    s.is_checking = true
+    s.link_at = 0
+    s.check_deadline = s.now + s.settings.handshake_ns
+    let body = std.bytes.Bytes.with_capacity(s.settings.place.len() + s.greeting.len() + 32)
+    body.push_byte('{')
+    body.push_bytes(s.settings.place)
+    body.push_str(",\"initialize\":")
+    body.push_bytes(s.greeting)
+    body.push_byte('}')
+    send(mut s, mut poll, .Hello, Request { method: "POST", path: "/api/session" }, body, Ask.none(), s.settings.handshake_ns)
+}
+
+/// What is left of the check's time.
+fn check_left(s: Session) -> u64 { if s.check_deadline > s.now { s.check_deadline - s.now } else { 1 } }
+
+fn open_stream(mut s: Session, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    s.stream_at = 0
+    let r = mcp_request(s, "GET")
+    r.accept = "text/event-stream"
+    // No deadline: the daemon sends the head with the first notification, which may be hours away.
+    send(mut s, mut poll, .Stream, r, [], Ask.none(), 0)
+}
+
+/// The daemon is gone or has forgotten the session. An exchange of an earlier session says nothing about this one.
+fn lose_link(mut s: Session, mut poll: std.sys.Poller, session: str) needs { std.sys.Net, std.sys.Poll } {
+    if !is_linked(s) || s.session != session { return }
+    s.session = ""
+    s.stream_at = 0
+    s.link_at = s.now + s.settings.reconnect_ns
+    for i in 0..s.exchanges.len() {
+        if s.exchanges[i].purpose == .Stream {
+            let _ = drop_exchange(mut s, mut poll, i) ?? return
+            break
+        }
+    }
+}
+
+/// The link is made, or not.
+fn settle(mut s: Session, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    s.is_checking = false
+    if !is_linked(s) {
+        s.link_at = s.now + s.settings.reconnect_ns
+        if !s.is_greeted { greet(mut s, DAEMON_DOWN) }
+    } else if s.is_new_link {
+        s.output.push_str("{\"method\":\"notifications/tools/list_changed\",\"jsonrpc\":\"2.0\"}\n")
+    }
+    s.is_new_link = false
+    let asks = std.mem.take(mut s.waiting)
+    for ask in move asks { pass_on(mut s, mut poll, move ask) }
+}
+
+/// Answers the tool's `initialize` without a daemon, and tells it why there is none.
+fn greet(mut s: Session, reason: str) {
+    s.is_greeted = true
+    let id = raw_at(s.greeting, ["id"])
+    push_initialized(mut s.output, id, text_at(s.greeting, ["params", "protocolVersion"]), reason)
+}
+
+/// Sends the tool's listing or call to the daemon, or answers it when there is none.
+fn pass_on(mut s: Session, mut poll: std.sys.Poller, move ask: Ask) needs { std.sys.Net, std.sys.Poll } {
+    if !is_linked(s) {
+        answer_without_daemon(mut s, ask)
+        return
+    }
+    let r = mcp_request(s, "POST")
+    let body = ask.line.clone()
+    if ask.is_call { send(mut s, mut poll, .Call, r, body, move ask, CALL_IDLE_NS) } else { send(mut s, mut poll, .List, r, body, move ask, LIST_NS) }
+}
+
+fn answer_without_daemon(mut s: Session, ask: Ask) {
+    if ask.is_call {
+        push_unavailable(mut s.output, ask.id, text_at(ask.line, ["params", "name"]))
+    } else {
+        push_response(mut s.output, ask.id, "result", "{\"tools\":[]}")
+    }
+}
+
+// What came of an exchange
+
+/// The response to a request, wherever the daemon put it: the whole body, or an event of it.
+fn answer_of(mut x: Exchange) -> std.bytes.Bytes {
+    if x.response.is_events { x.response.next_event() ?? std.bytes.Bytes.new() } else { std.mem.take(mut x.response.body) }
+}
+
+fn is_ok(x: Exchange) -> bool { x.response.status >= 200 && x.response.status < 300 }
+
+/// `x` is over and out of the list. `body` is the message it brought, if any.
+fn finish(mut s: Session, mut poll: std.sys.Poller, move x: Exchange, end: End, body: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll } {
+    match x.purpose {
+        .Hello => {
+            let protocol = text_at(body, ["result", "protocolVersion"])
+            if end != .Answered || !is_ok(x) || protocol.is_empty() || x.response.session.is_empty() {
+                // Up to 0.57 it has no such route.
+                if end == .Answered && x.response.status == 404 && !s.is_greeted { greet(mut s, DAEMON_OLD) }
+                settle(mut s, mut poll)
+                return
+            }
+            s.is_linking = true
+            s.session = x.response.session.clone()
+            s.protocol = move protocol
+            if s.is_greeted { s.is_new_link = true } else {
+                s.is_greeted = true
+                s.output.push_bytes(body)
+                s.output.push_byte('\n')
+            }
+            let r = mcp_request(s, "POST")
+            let left = check_left(s)
+            send(mut s, mut poll, .Ready, r, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", Ask.none(), left)
+        },
+        .Ready => {
+            s.is_linking = false
+            if end == .Answered && is_ok(x) { open_stream(mut s, mut poll) } else {
+                s.session = ""
+            }
+            settle(mut s, mut poll)
+        },
+        .Stream => {
+            if s.session != x.session { return }
+            if end == .Refused || end == .Answered {
+                lose_link(mut s, mut poll, x.session)
+                if x.response.status == 404 { link(mut s, mut poll) }
+            } else {
+                // The tool isn't told: a daemon that restarts is back before it would have asked for its tools.
+                s.stream_at = s.now + std.num.min(STREAM_RETRY_NS, s.settings.reconnect_ns)
+            }
+        },
+        .List | .Call => finish_ask(mut s, mut poll, move x, end, body),
+        .Aside | .Bye => (),
+    }
+}
+
+fn finish_ask(mut s: Session, mut poll: std.sys.Poller, move x: Exchange, end: End, body: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll } {
+    let status = x.response.status
+    if end == .Answered && status == 404 {
+        lose_link(mut s, mut poll, x.session)
+        if !x.ask.is_second {
+            x.ask.is_second = true
+            s.waiting.push(move x.ask)
+            link(mut s, mut poll)
+            return
+        }
+    }
+    if end == .Refused { lose_link(mut s, mut poll, x.session) }
+    if end == .Answered && is_ok(x) {
+        for key in ["result", "error"] {
+            let value = raw_at(body, [key.clone()])
+            if value.is_empty() || (key == "error" && !x.ask.is_call) { continue }
+            push_response(mut s.output, x.ask.id, key, value)
+            return
+        }
+    }
+    if !x.ask.is_call {
+        // A daemon that can't list leaves the session without tools, not without an answer.
+        push_response(mut s.output, x.ask.id, "result", "{\"tools\":[]}")
+        return
+    }
+    let message = match end {
+        .Refused => DAEMON_DOWN.clone(),
+        .Lost => LOST.clone(),
+        .TimedOut => {
+            tell_daemon(mut s, mut poll, cancelled(x.ask.id, "Request timed out"))
+            "Request timed out"
+        },
+        .Answered => if is_ok(x) { "The agentgate daemon's answer could not be read. The tool may have run." } else { "The agentgate daemon answered HTTP ${status}" },
+    }
+    push_error(mut s.output, x.ask.id, INTERNAL_ERROR, message)
+}
+
+/// A message the daemon sent on its own account, in the stream or before a call's answer.
+fn on_notification(mut s: Session, mut poll: std.sys.Poller, i: u64, m: Message, event: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll } {
+    if m.method == "notifications/progress" && s.exchanges[i].purpose == .Call {
+        s.output.push_bytes(event)
+        s.output.push_byte('\n')
+        s.exchanges[i].deadline = std.num.min(s.now + CALL_IDLE_NS, std.num.max(s.exchanges[i].started + CALL_NS, s.now + 1))
+    } else if m.method == "notifications/tools/list_changed" && s.exchanges[i].purpose == .Stream {
+        s.output.push_bytes(event)
+        s.output.push_byte('\n')
+    }
+}
+
+/// Something came for exchange `i`, or its connection ended.
+fn on_exchange(mut s: Session, mut poll: std.sys.Poller, token: u64, ev: std.sys.PollEvent) needs { std.sys.Net, std.sys.Poll } fails { std.NotFound } {
+    let .Some(i) = index_of(s, token) else { return }
+    let f = std.os.from_raw(s.exchanges[i].fd)
+    let end: Option<End> = .None
+    if !s.exchanges[i].is_connected && (ev.writable || ev.hangup || ev.error) {
+        try {
+            std.sys.Net.connect_finish(f)?
+            s.exchanges[i].is_connected = true
+        } catch {
+            std.sys.IoError { .. } => { end = .Some(.Refused) },
+        }
+    }
+    if end is .None && s.exchanges[i].is_connected {
+        while s.exchanges[i].sent < s.exchanges[i].out.len() {
+            let n: u64 = try { std.sys.Net.send_from(f, s.exchanges[i].out, s.exchanges[i].sent)? } catch {
+                // It can't take more now, or it is gone, which reading says.
+                std.sys.IoError { .. } => 0,
+            }
+            if n == 0 { break }
+            s.exchanges[i].sent += n
+        }
+    }
+    let is_over = false
+    if end is .None && (ev.readable || ev.hangup || ev.error) {
+        let data = std.bytes.Bytes.new()
+        try {
+            is_over = std.sys.Net.recv_upto(f, mut data, READ)? == 0
+        } catch {
+            err => { is_over = !(err.kind is .WouldBlock) },
+        }
+        s.exchanges[i].response.feed(data)
+        if is_over { s.exchanges[i].response.close() }
+    }
+    let _ = std.os.into_raw(move f)
+    if end is .Some(how) {
+        let x = drop_exchange(mut s, mut poll, i)?
+        finish(mut s, mut poll, move x, how, std.bytes.Bytes.new())
+        return
+    }
+    let has_more = s.exchanges[i].sent < s.exchanges[i].out.len()
+    if s.exchanges[i].writes && !has_more {
+        s.exchanges[i].writes = false
+        s.exchanges[i].out = std.bytes.Bytes.new()
+        s.exchanges[i].sent = 0
+        let _ = watch(mut poll, s.exchanges[i].fd, token, false, false)
+    }
+
+    // Events, as they come: progress before a call's answer, and all there is of the stream.
+    if s.exchanges[i].response.is_events {
+        while s.exchanges[i].response.next_event() is .Some(event) {
+            let .Some(m) = read_message(event) else { continue }
+            if !m.method.is_empty() {
+                on_notification(mut s, mut poll, i, m, event)
+            } else if s.exchanges[i].purpose != .Stream && (m.has_result || m.has_error) {
+                let x = drop_exchange(mut s, mut poll, i)?
+                finish(mut s, mut poll, move x, .Answered, event)
+                return
+            }
+        }
+    }
+    let is_whole = s.exchanges[i].response.is_whole()
+    if !is_whole && !s.exchanges[i].response.is_broken() { return }
+    let x = drop_exchange(mut s, mut poll, i)?
+    // A stream of events that ended has brought no answer, whole or not.
+    let how: End = if is_whole && !(x.response.is_events && is_ok(x)) { .Answered } else { .Lost }
+    let body = answer_of(mut x)
+    finish(mut s, mut poll, move x, how, body)
+}
+
+// The tool
+
+/// The tool stopped waiting for `id`.
+fn cancel(mut s: Session, mut poll: std.sys.Poller, id: [u8], line: [u8]) needs { std.sys.Net, std.sys.Poll } fails { std.NotFound } {
+    if id.len() == 0 { return }
+    for i in 0..s.waiting.len() {
+        if s.waiting[i].id == id {
+            let _ = s.waiting.remove(i)?
+            return
+        }
+    }
+    for i in 0..s.exchanges.len() {
+        if s.exchanges[i].ask.id == id {
+            tell_daemon(mut s, mut poll, line)
+            let _ = drop_exchange(mut s, mut poll, i)?
+            return
+        }
+    }
+}
+
+fn on_line(mut s: Session, mut poll: std.sys.Poller, move line: Vec<u8>) needs { std.sys.Net, std.sys.Poll } fails { std.NotFound } {
+    let .Some(m) = read_message(line) else { return }
+    if m.id.is_empty() {
+        if m.method == "notifications/cancelled" {
+            cancel(mut s, mut poll, raw_at(line, ["params", "requestId"]), line)?
+        }
+        return
+    }
+    match m.method {
+        "initialize" => {
+            s.greeting = move line
+            s.is_greeted = false
+            let session = s.session.clone()
+            lose_link(mut s, mut poll, session)
+            link(mut s, mut poll)
+        },
+        "ping" => push_response(mut s.output, m.id, "result", "{}"),
+        "tools/list" | "tools/call" => {
+            let ask = Ask { is_call: m.method == "tools/call", id: move m.id, line: move line, is_second: false }
+            if is_linked(s) && !s.is_linking {
+                pass_on(mut s, mut poll, move ask)
+            } else {
+                s.waiting.push(move ask)
+                if s.greeting.is_empty() { settle(mut s, mut poll) } else { link(mut s, mut poll) }
+            }
+        },
+        "" => (),
+        _ => push_error(mut s.output, m.id, METHOD_NOT_FOUND, "Method not found"),
+    }
+}
+
+/// Deals with every whole line there is, until the session is to end.
+fn read_lines(mut s: Session, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } fails { std.NotFound } {
+    while s.goal == .Run {
+        let n = s.input.len()
+        let end = std.bytes.find_byte(s.input, s.scanned, n, '\n')
+        s.scanned = end
+        if end == n { break }
+        let to = if end > 0 && s.input.view_range(end - 1, end)[0] == '\r' { end - 1 } else { end }
+        let line = s.input.view_range(0, to).to_vec()
+        s.input.consume(end + 1)
+        s.scanned = 0
+        on_line(mut s, mut poll, move line)?
+    }
+    if s.input.is_empty() { s.input = std.bytes.Bytes.new() }
+    if s.input.len() > MAX_LINE { s.goal = .Exit }
+}
+
+fn on_input(mut s: Session) needs { std.os.Libc } {
+    let f = std.os.from_raw(0i32)
+    let is_over = try { s.input.read_from_fd_upto(f, READ)? == 0 } catch { std.os.Errno { code } => code != std.os.EINTR && code != std.os.EAGAIN }
+    let _ = std.os.into_raw(move f)
+    // The tool has closed our stdin or is gone: nobody waits for an answer any more.
+    if is_over { s.goal = .Exit }
+}
+
+/// Writes what the tool can take. The rest waits until it takes more.
+fn flush(mut s: Session, mut poll: std.sys.Poller) needs { std.os.Libc, std.sys.Poll } {
+    while s.output_at < s.output.len() {
+        let n: i64 = try { std.os.Libc.write(1i32, s.output.view_range(s.output_at, s.output.len()))? } catch {
+            std.os.Errno { code } => if code == std.os.EAGAIN { 0 } else if code == std.os.EINTR { continue } else { -1 },
+        }
+        if n < 0 {
+            s.goal = .Exit
+            return
+        }
+        if n == 0 { break }
+        s.output_at += n.to_u64()
+    }
+    if s.output.len() > BIG || s.input.len() > BIG { s.had_big = true }
+    let has_more = s.output_at < s.output.len()
+    if !has_more && !s.output.is_empty() {
+        s.output = std.bytes.Bytes.new()
+        s.output_at = 0
+    }
+    if has_more == s.watches_output { return }
+    s.watches_output = has_more
+    if has_more { let _ = watch(mut poll, 1i32, STDOUT, true, true) } else { std.sys.Poll.deregister(mut poll, 1i32) ?? () }
+}
+
+// The loop
+
+/// Everything whose time has come.
+fn on_time(mut s: Session, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } fails { std.NotFound } {
+    let late: Vec<u64> = []
+    for x in s.exchanges { if x.deadline != 0 && x.deadline <= s.now { late.push(x.token) } }
+    for token in late {
+        let .Some(i) = index_of(s, token) else { continue }
+        let x = drop_exchange(mut s, mut poll, i)?
+        let end: End = if x.is_connected { .TimedOut } else { .Refused }
+        finish(mut s, mut poll, move x, end, std.bytes.Bytes.new())
+    }
+    if s.goal != .Run { return }
+    if s.link_at != 0 && s.link_at <= s.now { link(mut s, mut poll) }
+    if s.stream_at != 0 && s.stream_at <= s.now && is_linked(s) { open_stream(mut s, mut poll) }
+}
+
+/// How long there is nothing to do but listen.
+fn idle_ns(s: Session) -> Option<u64> {
+    let next = std.u64.MAX
+    if s.link_at != 0 && !s.is_checking { next = s.link_at }
+    if s.stream_at != 0 { next = std.num.min(next, s.stream_at) }
+    for x in s.exchanges { if x.deadline != 0 { next = std.num.min(next, x.deadline) } }
+    if next == std.u64.MAX { return .None }
+    .Some(if next > s.now { next - s.now } else { 0 })
+}
+
+/// Drops every exchange, and ends the daemon's session.
+fn wind_down(mut s: Session, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } fails { std.NotFound } {
+    while s.exchanges.len() > 0 { let _ = drop_exchange(mut s, mut poll, 0)? }
+    s.link_at = 0
+    s.stream_at = 0
+    if !is_linked(s) { return }
+    let r = mcp_request(s, "DELETE")
+    send(mut s, mut poll, .Bye, r, [], Ask.none(), BYE_NS)
+    s.session = ""
+}
+
+/// Serves the tool until it is gone.
+fn serve(mut s: Session, mut poll: std.sys.Poller, signals: std.sys.SignalWatcher) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.os.Libc } fails { std.sys.IoError, std.NotFound } {
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    // Only a file or /dev/null can't be waited for, and no coding tool is behind one.
+    if !watch(mut poll, 0i32, STDIN, false, true) { return }
+    let is_ending = false
+    while true {
+        if s.goal != .Run && !is_ending {
+            is_ending = true
+            std.sys.Poll.deregister(mut poll, 0i32) ?? ()
+            wind_down(mut s, mut poll)?
+        }
+        if is_ending && s.exchanges.is_empty() { return }
+        let _ = std.sys.Poll.wait(mut poll, mut ready, idle_ns(s))?
+        s.now = std.sys.Clock.now()
+        for n in 0..ready.len() {
+            let ev = ready[n]
+            match ev.token.raw {
+                STDIN => if s.goal == .Run { on_input(mut s) },
+                STDOUT => (),
+                SIGNALS => if std.sys.Signals.try_recv(signals)? is .Some(_) { s.goal = .Exit },
+                token => on_exchange(mut s, mut poll, token, ev)?,
+            }
+        }
+        read_lines(mut s, mut poll)?
+        on_time(mut s, mut poll)?
+        flush(mut s, mut poll)
+        if s.had_big && s.output.is_empty() && s.input.is_empty() {
+            s.had_big = false
+            let _ = std.mem.trim_heap()
+        }
+    }
+}
+
+/// Runs the session. Returns when the tool is gone.
+pub fn run(move settings: Settings) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.os.Libc } fails { std.sys.IoError, std.NotFound } {
+    let poll = std.sys.Poll.open()?
+    let signals = std.sys.Signals.open([.Term, .Int, .Hup])?
+    let s = Session.new(move settings, std.sys.Clock.now())
+    let flags = std.os.Libc.fcntl(1i32, std.os.F_GETFL, 0i32) ?? 0i32
+    let _ = std.os.Libc.fcntl(1i32, std.os.F_SETFL, flags | std.os.O_NONBLOCK) ?? 0i32
+    if std.sys.Signals.poll_fd(signals) is .Some(fd) { let _ = watch(mut poll, fd.raw_fd(), SIGNALS, false, true) }
+    let failure: Option<std.sys.IoError> = try {
+        serve(mut s, mut poll, signals)?
+        .None
+    } catch {
+        std.sys.IoError { kind, path } => .Some(std.sys.IoError { kind, path }),
+        std.NotFound { .. } => .Some(std.sys.io(std.sys.IoKind.Invalid, "exchange")),
+    }
+    // The tool may share it with others.
+    let _ = std.os.Libc.fcntl(1i32, std.os.F_SETFL, flags) ?? 0i32
+    std.sys.Poll.close(mut poll) ?? ()
+    std.sys.Signals.close(move signals) ?? ()
+    if failure is .Some(e) { fail std.sys.io(e.kind, e.path) }
+}

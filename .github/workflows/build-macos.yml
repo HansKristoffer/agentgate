@@ -34,6 +34,9 @@ jobs:
         with:
           workspaces: apps/desktop/src-tauri
       - run: bun install --frozen-lockfile
+      # Before any step that has the signing secrets; a tag up to v0.57 has no such program.
+      - if: hashFiles('scripts/mcp.ts') != ''
+        run: bun run build:mcp
 
       # Without these tauri-action quietly builds an unsigned DMG, which macOS
       # refuses to open, or one installed copies cannot update from. Fail

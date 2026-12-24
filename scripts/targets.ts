@@ -1,5 +1,7 @@
 // The platforms agentgate ships, and the compile step build.ts, desktop-prepare.ts and npm.ts share.
+// `bun scripts/targets.ts <outfile>` compiles the CLI for this machine, as a release does.
 import { resolve } from "node:path";
+import { mcpProgram } from "./mcp.ts";
 
 export const root = resolve(import.meta.dir, "..");
 
@@ -23,15 +25,18 @@ export async function run(cmd: string[]) {
   if ((await child.exited) !== 0) process.exit(1);
 }
 
-/** Compiles the CLI for a Bun target such as `darwin-arm64`. */
-export const compile = (target: string, outfile: string) =>
+/** Compiles the CLI for a Bun target such as `darwin-arm64`, with that target's `agentgate mcp` in it (src/mcp/program.ts). */
+export const compile = async (target: string, outfile: string) =>
   run([
     process.execPath,
     "build",
     resolve(root, "apps/agentgate/src/cli.ts"),
+    await mcpProgram(target),
     "--compile",
     "--minify",
     `--target=bun-${target}`,
     "--outfile",
     outfile,
   ]);
+
+if (import.meta.main) await compile(`${process.platform}-${process.arch}`, Bun.argv[2] ?? "dist/agentgate");

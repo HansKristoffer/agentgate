@@ -1,5 +1,5 @@
 import { API_VERSION } from "../packages/protocol/src/index.ts";
-import { lstatSync, mkdirSync, mkdtempSync, readlinkSync, realpathSync, rmSync } from "node:fs";
+import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readlinkSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 const binary = resolve(Bun.argv[2] ?? "dist/agentgate");
@@ -60,6 +60,37 @@ try {
     }
   }
   if (!ready) throw new Error("compiled daemon did not become ready");
+  // The binary carries `agentgate mcp` as a program of its own, which it puts in the home and becomes.
+  const mcp = Bun.spawn([binary, "mcp"], {
+    env: { ...process.env, AGENTGATE_HOME: home, AGENTGATE_PORT: "19878", AGENTGATE_PROJECT: "*" },
+    stdin: "pipe",
+    stdout: "pipe",
+    stderr: "inherit",
+  });
+  const giveUp = setTimeout(() => mcp.kill(), 20_000);
+  for (const message of [
+    {
+      id: 1,
+      method: "initialize",
+      params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "smoke", version: "0" } },
+    },
+    { method: "notifications/initialized" },
+    { id: 2, method: "tools/list" },
+  ])
+    mcp.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
+  await mcp.stdin.flush();
+  let said = "";
+  for await (const chunk of mcp.stdout.pipeThrough(new TextDecoderStream())) {
+    said += chunk;
+    if (/"id":2\b.*\n/.test(said)) break;
+  }
+  await mcp.stdin.end();
+  const left = await mcp.exited;
+  clearTimeout(giveUp);
+  const programs = readdirSync(join(home, "bin")).filter((name) => name.startsWith("agentgate-mcp-"));
+  if (left !== 0 || !said.includes('"agentgate__agents_md_read"') || programs.length !== 1)
+    throw new Error(`compiled agentgate mcp failed (exit ${left}, programs ${programs}): ${said.slice(0, 500)}`);
+
   const proxyPatch = join(home, "proxy-settings.json");
   await Bun.write(proxyPatch, JSON.stringify({ strategy: "round-robin", sessionAffinity: true, retryLimit: 0 }));
   for (const args of [
@@ -122,7 +153,7 @@ try {
   await daemon.exited;
   daemon = undefined;
   console.log(
-    "compiled CLI smoke passed (init, setup, exports, shim config, headless daemon, native API, skill creation/assignment/preparation, no web UI)",
+    "compiled CLI smoke passed (init, setup, exports, shim config, headless daemon, mcp session, native API, skill creation/assignment/preparation, no web UI)",
   );
 } finally {
   if (daemon) {
