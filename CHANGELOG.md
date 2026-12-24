@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.57.2](https://github.com/HansKristoffer/agentgate/compare/v0.57.1...v0.57.2) (2026-12-24)
+
+
+### Performance Improvements
+
+* **mcp:** each session's agentgate mcp takes under 1 MB instead of about 30 ([#263](https://github.com/HansKristoffer/agentgate/issues/263)) ([e8ebf36](https://github.com/HansKristoffer/agentgate/commit/e8ebf36f7190fb3611da5d4cd997e337f13ec9a7))
+
 ## [0.57.1](https://github.com/HansKristoffer/agentgate/compare/v0.57.0...v0.57.1) (2026-12-22)
 
 
