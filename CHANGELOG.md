@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.58.0](https://github.com/HansKristoffer/agentgate/compare/v0.57.2...v0.58.0) (2026-12-24)
+
+
+### ⚠ BREAKING CHANGES
+
+* Outbound connections now use direct IPv4 and TLS 1.3 with system CA certificates only (`HTTPS_PROXY`, `NODE_EXTRA_CA_CERTS`, IPv6-only hosts, and TLS 1.2 servers are no longer supported), machines with up to 16 CPUs cap at 84 concurrent long-lived requests, and CLIs from `0.57` or earlier must update to talk to the new daemon.
+
+### Features
+
+* rewrite daemon, CLI, relay, and desktop app in Blood ([#265](https://github.com/HansKristoffer/agentgate/issues/265)) ([07f450e](https://github.com/HansKristoffer/agentgate/commit/07f450ed649f21b7a6ce15b430291f047a17d254))
+
 ## [0.57.2](https://github.com/HansKristoffer/agentgate/compare/v0.57.1...v0.57.2) (2026-12-24)
 
 
