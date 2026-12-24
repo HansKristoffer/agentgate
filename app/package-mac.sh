@@ -2,8 +2,32 @@
 # Makes the Mac app from dist/agentgate-darwin-{arm64,x64}, which scripts/build.sh makes first: dist/mac/Agentgate.app, for
 # both kinds of Mac, signed for this machine alone. app/release-mac.sh makes a release of it.
 # The app brings the agentgate program with it, which it installs and keeps up to date (local.blood).
+#   app/package-mac.sh                    all of it
+#   app/package-mac.sh compile [arm64 x64]  only the app's own programs, into dist/app-<cpu>
+#   app/package-mac.sh assemble           the app from those, which CI compiles on other machines
 set -eu
 cd "$(dirname "$0")/.."
+step=${1:-all}
+[ $# = 0 ] || shift
+compile() {
+  # See scripts/build.sh about --lto.
+  case "$1" in
+    arm64) triple=aarch64-apple-darwin ;;
+    x64) triple="x86_64-apple-darwin --lto full" ;;
+    *) echo "no such CPU: $1" >&2; exit 1 ;;
+  esac
+  mkdir -p dist
+  # shellcheck disable=SC2086 # the triple and its options
+  scripts/env.sh sh -c 'blood pkg fetch >/dev/null && exec blood build app.main --release --target "$@"' sh $triple -o "$PWD/dist/app-$1"
+}
+case "$step" in
+  compile)
+    [ $# != 0 ] || set -- arm64 x64
+    for cpu in "$@"; do compile "$cpu"; done
+    exit ;;
+  assemble | all) ;;
+  *) echo "usage: app/package-mac.sh [compile [arm64 x64] | assemble]" >&2; exit 2 ;;
+esac
 version=$(sed -n 's/^  "version": "\(.*\)",$/\1/p' package.json)
 for cpu in arm64 x64; do
   [ "$(shasum -a 256 "dist/agentgate-darwin-$cpu" | cut -d' ' -f1)" = "$(cat "dist/agentgate-darwin-$cpu.checked")" ] || { echo "run scripts/build.sh first" >&2; exit 1; }
@@ -12,14 +36,13 @@ done
 out="$PWD/dist/mac"
 rm -rf "$out"
 app="$out/Agentgate.app"
-mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$out/parts"
-scripts/env.sh sh -ec 'blood pkg fetch >/dev/null
-  blood build app.main --release --target aarch64-apple-darwin -o "$1/arm64"
-  # See scripts/build.sh about --lto.
-  blood build app.main --release --target x86_64-apple-darwin --lto full -o "$1/x64"' sh "$out/parts"
-lipo -create "$out/parts/arm64" "$out/parts/x64" -output "$app/Contents/MacOS/agentgate-desktop"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+if [ "$step" = all ]; then
+  compile arm64
+  compile x64
+fi
+lipo -create dist/app-arm64 dist/app-x64 -output "$app/Contents/MacOS/agentgate-desktop"
 lipo -create dist/agentgate-darwin-arm64 dist/agentgate-darwin-x64 -output "$app/Contents/MacOS/agentgate"
-rm -r "$out/parts"
 cp app/icon.icns "$app/Contents/Resources/icon.icns"
 bun scripts/pack.ts --notices
 cp dist/THIRD-PARTY-NOTICES.txt "$app/Contents/Resources/"
