@@ -1,0 +1,171 @@
+namespace store
+
+/// A store in memory, on a clock tests move.
+priv fn fresh(node: str) needs { Writes } fails { kit.Error } {
+    prepare()?
+    this_node().put(node)?
+}
+priv fn account(id: str, label: str) -> protocol.Account {
+    protocol.Account { id: id.clone(), provider: .Claude, label: label.clone(), email: .None, plan: .None, pinned: .None, policy: .None }
+}
+priv fn credential(id: str, refresh: str, needs_login: Option<bool>) -> protocol.Credential {
+    protocol.Credential {
+        account_id: id.clone(), access_token: "a", refresh_token: refresh.clone(), expires_at: 1, account_uuid: .None,
+        organization_uuid: .None, chatgpt_account_id: .None, holder: "n", needs_login,
+    }
+}
+priv fn incoming(kind: str, id: str, rev: i64, node: str, at: i64, data: str) -> Rec {
+    Rec { kind: kind.clone(), id: id.clone(), rev, node: node.clone(), updated_at: at, deleted: 0, data: data.clone(), seq: .None }
+}
+
+priv fn writes_and_reads() needs { Writes } fails { kit.Error } {
+    fresh("n")?
+    prepare()?
+    let _ = put(account("a", "One"))?
+    let _ = put(account("a", "Two"))?
+    assert get<protocol.Account>("a")? is .Some(a) && a.label == "Two" && a.enabled
+    assert rec(.Account, "a")? is .Some(r) && r.rev == 2 && r.node == "n"
+    let before = revision(.Account, "a")?
+    del(.Account, "a")?
+    assert get<protocol.Account>("a")? is .None && list<protocol.Account>()?.is_empty()
+    assert revision(.Account, "a")? != before
+    assert rec(.Account, "a")? is .Some(r) && r.deleted == 1 && r.data == "{}"
+    assert seq()? == 3
+    assert (try put(protocol.ShellVar { id: "1BAD", value: "x" })) is .Err(_)
+    assert settings()?.threshold == 98.0
+}
+test "a write moves the revision and a delete leaves a tombstone" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, Watcher.None } {
+        let d = db.open(":memory:")?
+        provide { db.Db.Live(move d) } { writes_and_reads()? }
+    }
+}
+
+priv fn variable(n: u64) -> str { std.json.encode(protocol.ShellVar { id: "V", value: std.text.repeat("𝒳", n) }) }
+priv fn converges() needs { Writes, std.sys.Stdio } fails { kit.Error } {
+    fresh("n")?
+    let _ = put(account("a", "Mine"))?
+    let _ = put(account("a", "Mine again"))?
+    let theirs = account("a", "Theirs")
+    // More edits beat a later single edit.
+    assert !merge(incoming("account", "a", 1, "z", 9_999_999_999_999, std.json.encode(theirs)))?
+    assert merge(incoming("account", "a", 3, "m", 1, std.json.encode(theirs)))?
+    assert !merge(incoming("account", "a", 3, "m", 1, std.json.encode(theirs)))?
+    assert merge(incoming("account", "a", 3, "z", 1, std.json.encode(theirs)))?
+    assert get<protocol.Account>("a")? is .Some(a) && a.label == "Theirs"
+    assert (try merge(incoming("account", "a", 9, "z", 1, "{\"id\":\"b\"}"))) is .Err(_)
+    assert (try merge(incoming("future", "a", 9, "z", 1, "{}"))) is .Err(_)
+    // Numbers JavaScript cannot hold are refused: one more edit of the first would end the daemon.
+    for (rev, at) in [(9_223_372_036_854_775_807i64, 1i64), (9_007_199_254_740_992, 1), (9, 9_223_372_036_854_775_807)] {
+        assert (try merge(incoming("account", "a", rev, "z", at, std.json.encode(theirs)))) == .Err(.Unreadable)
+    }
+    del(.Account, "a")?
+    // A limit counts an emoji as one character, and members are repositories.
+    assert merge(incoming("shellVar", "V", 1, "z", 1, variable(32 * 1024)))?
+    assert (try merge(incoming("shellVar", "V", 2, "z", 1, variable(32 * 1024 + 1)))) is .Err(_)
+    assert merge(incoming("project", "group:g", 1, "z", 1, "{\"members\":[\"o/r\"]}"))?
+    assert (try merge(incoming("project", "group:g", 2, "z", 1, "{\"members\":[\"o/r/x\"]}"))) is .Err(_)
+    // A TypeScript machine refuses a login whose answer has members of another type, so they go no further.
+    let odd = "{\"instanceId\":\"m\",\"holder\":\"z\",\"tokens\":{\"access_token\":\"a\",\"token_type\":\"b\",\"expires_in\":\"60\",\"scope\":[1],\"x\":1},\"client\":{\"client_id\":\"c\",\"client_secret_expires_at\":null}}"
+    assert merge(incoming("mcpCredential", "m", 1, "z", 1, odd))?
+    assert rec(.McpCredential, "m")? is .Some(r) && r.data == "{\"client\":{\"client_id\":\"c\"},\"tokens\":{\"access_token\":\"a\",\"token_type\":\"b\",\"expires_in\":60,\"x\":1},\"instanceId\":\"m\",\"holder\":\"z\"}"
+    // Unknown fields are dropped, as older versions do.
+    assert merge(incoming("node", "z", 1, "z", 1, "{\"id\":\"z\",\"later\":1}"))?
+    assert rec(.Node, "z")? is .Some(r) && r.data == "{\"id\":\"z\",\"alwaysOn\":false}"
+}
+test "records converge by revision, then time, then node" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, Watcher.None } {
+        let d = db.open(":memory:")?
+        provide { db.Db.Live(move d) } { converges()? }
+    }
+}
+
+priv fn defends() needs { Writes, std.sys.Stdio } fails { kit.Error } {
+    fresh("n")?
+    let _ = put(credential("a", "new", .None))?
+    let _ = rotated_away(.Credential, "a").put([kit.sha256_hex("old")])?
+    assert !merge(incoming("credential", "a", 7, "z", 1, std.json.encode(credential("a", "old", .Some(true)))))?
+    assert get<protocol.Credential>("a")? is .Some(c) && c.refresh_token == "new"
+    assert rec(.Credential, "a")? is .Some(r) && r.rev == 8 && r.node == "n"
+    assert merge(incoming("credential", "a", 9, "z", 1, std.json.encode(credential("a", "fresh", .None))))?
+    assert get<protocol.Credential>("a")? is .Some(c) && c.refresh_token == "fresh"
+}
+test "a copy with a token already rotated away never replaces working ones" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, Watcher.None } {
+        let d = db.open(":memory:")?
+        provide { db.Db.Live(move d) } { defends()? }
+    }
+}
+
+priv fn pages_and_groups() needs { Writes, std.sys.Stdio } fails { kit.Error } {
+    fresh("n")?
+    for i in 0..5 { let _ = put(account("a$i", "x"))? }
+    let g = protocol.Project.new("group:web")
+    g.members = .Some(["Owner/Repo"])
+    g.mcp.insert("docs", "from-group")
+    g.skills = ["s1"]
+    let _ = put(g)?
+    let first = change_page(0, 8_388_608, 2)?
+    assert first.records.len() == 2 && first.more && first.seq == 2
+    let rest = change_page(first.seq)?
+    assert rest.records.len() == 4 && !rest.more && rest.seq == 6
+    let sent = rest.records[3].clone()
+    assert !sent.data.contains("\"id\"")
+    sent.rev = 9
+    assert merge(sent)?
+    let gs = groups_of("owner/repo")?
+    assert gs.len() == 1 && gs[0].id == "group:web"
+    let mine = protocol.Project.new("Owner/Repo")
+    mine.mcp.insert("docs", "mine")
+    let _ = put(mine)?
+    assert canonical_project("owner/REPO")? == "Owner/Repo"
+    assert servers_of(get<protocol.Project>("Owner/Repo")?, gs).lookup("docs") == .Some("mine")
+    del(.Project, "Owner/Repo")?
+    assert groups_of("owner/repo")?.is_empty()
+    assert acquire_lease("l", "a")? && !acquire_lease("l", "b")? && acquire_lease("l", "a")?
+    release_lease("l", "b")?
+    assert !acquire_lease("l", "b")?
+    release_lease("l", "a")?
+    assert acquire_lease("l", "b")?
+}
+test "pages end where they say, groups travel without their id, leases exclude" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, Watcher.None } {
+        let d = db.open(":memory:")?
+        provide { db.Db.Live(move d) } { pages_and_groups()? }
+    }
+}
+
+priv fn restores() needs { Writes, std.sys.Stdio } fails { kit.Error } {
+    fresh("n")?
+    let _ = put(account("a", "Backed up"))?
+    let _ = put(credential("a", "used", .None))?
+    let g = protocol.Project.new("group:web")
+    g.members = .Some(["Owner/Repo"])
+    let _ = put(g)?
+    let p = protocol.Project.new("Owner/Repo")
+    p.files = .Some([protocol.CheckoutFile { path: ".env", data: .Some("U0VDUkVUPTE="), updated_at: "2026-01-01T00:00:00.000Z", deleted: .None }])
+    let _ = put(p)?
+    let m = protocol.Mcp {
+        id: "m1", label: .Some("M1"), template: "custom", transport: .Http, mode: .Shared,
+        secrets: Map.new(), fields: Map.new(), url: .Some("https://example.com/mcp"),
+        headers: .Some(Map.new()), command: .None, args: .None, env: .None,
+        tools: .None, instructions: .None, max_result_chars: .None, tool_options: .None, oauth: .None,
+    }
+    let _ = put(m)?
+    let b = export_backup(true)?
+    assert std.text.from_utf8_lossy(export_backup_json(true)?) == std.json.encode(b)
+    assert std.text.from_utf8_lossy(export_backup_json(false)?) == std.json.encode(export_backup(false)?)
+    assert !std.json.encode(export_backup(false)?).contains("used")
+    let _ = put(account("a", "Changed"))?
+    let _ = put(credential("a", "newer", .None))?
+    let r = import_backup(b)?
+    assert r == Restored { restored: 4, kept: 1 }
+    assert get<protocol.Account>("a")? is .Some(a) && a.label == "Backed up"
+    assert get<protocol.Credential>("a")? is .Some(c) && c.refresh_token == "newer"
+}
+test "a restore brings configuration back and leaves working logins" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, Watcher.None } {
+        let d = db.open(":memory:")?
+        provide { std.sys.Clock.Test, db.Db.Live(move d) } { restores()? }
+    }
+}

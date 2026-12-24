@@ -1,0 +1,68 @@
+/// Which servers a project has, and what of them a connection and a session's tool list depend on.
+namespace mcp
+
+/// The prefix of agentgate's own tools in every session; reserved in project mappings.
+pub const BUILTIN_ALIAS: str = "agentgate"
+
+/// Tool prefixes to servers: a repository's own win over its groups', which win over the global defaults.
+pub fn aliases_for(project: str) -> Map<str, str> needs { db.Db } fails { kit.Error } {
+    let p: Option<protocol.Project> = if project == "*" { .None } else { store.get<protocol.Project>(store.canonical_project(project)?)? }
+    if protocol.is_virtual(project) || protocol.is_group(project) { return if p is .Some(v) { v.mcp.clone() } else { Map.new() } }
+    let inherits = if p is .Some(v) { v.inherit_defaults } else { true }
+    let out: Map<str, str> = if inherits && store.get<protocol.Project>("*")? is .Some(d) { d.mcp.clone() } else { Map.new() }
+    let id = if p is .Some(v) { v.id.clone() } else { project.clone() }
+    store.servers_of(p, store.groups_of(id)?).for_each { k, v => out.insert(k.clone(), v.clone()) }
+    out
+}
+/// The servers that a session in `project` has to itself, by tool prefix.
+pub fn session_servers_for(project: str) -> Map<str, protocol.Mcp> needs { db.Db } fails { kit.Error } {
+    let out: Map<str, protocol.Mcp> = Map.new()
+    for (alias, id) in aliases_for(project)?.entries() {
+        if store.get<protocol.Mcp>(id)? is .Some(m) && m.mode == .PerSession { out.insert(alias.clone(), m) }
+    }
+    out
+}
+
+/// What of a server's login a connection depends on, as JSON text. A sign-in can change permissions and the tool list;
+/// renewing the same login leaves both alone.
+priv fn login_key(m: protocol.Mcp) -> str needs { db.Db } fails { kit.Error } {
+    if m.template == "infisical" { return rpc.quote(store.revision(.Login, "infisical-identity")?) }
+    if google.is_used_by(m) { return rpc.quote(store.revision(.Login, "gcloud")?) }
+    let .Some(c) = store.get<protocol.McpCredential>(m.id)? else { return NO_LOGIN }
+    if c.tokens is .None { return NO_LOGIN }
+    "[${if c.login_id is .Some(id) { rpc.quote(id) } else { "null" }},${c.needs_login ?? false}]"
+}
+const NO_LOGIN: str = "false"
+/// The settings a connection depends on: a new label, tool filter or result limit keeps the connection. A digest, since
+/// it goes into the health record and what it is made from can hold secrets.
+priv fn connection_key(m: protocol.Mcp, login: str) -> str {
+    let r = templates.resolve(m)
+    let out = std.bytes.Bytes.from_vec(b"{")
+    rpc.push_member(mut out, "template", rpc.quote(m.template))
+    rpc.push_member(mut out, "transport", std.json.encode(m.transport))
+    if m.url is .Some(_) { rpc.push_member(mut out, "url", rpc.quote(r.url)) }
+    rpc.push_member(mut out, "headers", std.json.encode(r.headers))
+    if m.command is .Some(c) { rpc.push_member(mut out, "command", rpc.quote(c)) }
+    rpc.push_member(mut out, "args", std.json.encode(r.args))
+    rpc.push_member(mut out, "env", std.json.encode(r.env))
+    rpc.push_member(mut out, "login", login)
+    out.push_byte('}')
+    std.enc.hex_32(kit.sha256(out))
+}
+/// A stored server's connection key as of now, or none when it is gone.
+pub fn binding(id: str) -> Option<str> needs { db.Db } fails { kit.Error } {
+    let .Some(m) = store.get<protocol.Mcp>(id)? else { return .None }
+    .Some(connection_key(m, login_key(m)?))
+}
+/// A session's own server has no login of its own.
+pub fn session_binding(m: protocol.Mcp) -> str { connection_key(m, NO_LOGIN) }
+
+/// What a session's tool list depends on: its project's mapping, the mapped servers' settings and which are signed in.
+pub fn tools_key(project: str) -> str needs { db.Db } fails { kit.Error } {
+    let out = ""
+    for (alias, id) in aliases_for(project)?.entries() {
+        out.push("${rpc.quote(alias)}${rpc.quote(id)}")
+        if store.get<protocol.Mcp>(id)? is .Some(m) { out.push("${std.json.encode(m)}${login_key(m)?}") }
+    }
+    kit.sha256_hex(out)
+}

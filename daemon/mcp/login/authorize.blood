@@ -1,0 +1,296 @@
+/// A login to a hosted MCP server as OAuth has it, without anything of ours: where to log in (RFC 9728, RFC 8414 and
+/// OpenID discovery), dynamic registration (RFC 7591), PKCE, and the token endpoint. Follows the MCP SDK, whose order of
+/// fallbacks servers are written against.
+namespace authorize
+
+/// What a server says of who signs people in to it (RFC 9728).
+@derive(Eq, std.Json)
+pub struct Resource {
+    pub resource: str
+    @std.Json(omit_empty: true) pub authorization_servers: Option<Vec<str>>
+    @std.Json(omit_empty: true) pub scopes_supported: Option<Vec<str>>
+}
+/// What an authorization server says of itself (RFC 8414).
+@derive(Eq, std.Json)
+pub struct Authority {
+    pub issuer: str
+    pub authorization_endpoint: str
+    pub token_endpoint: str
+    @std.Json(omit_empty: true) pub registration_endpoint: Option<str>
+    pub response_types_supported: Vec<str>
+    @std.Json(omit_empty: true) pub scopes_supported: Option<Vec<str>>
+    @std.Json(omit_empty: true) pub code_challenge_methods_supported: Option<Vec<str>>
+    @std.Json(omit_empty: true) pub token_endpoint_auth_methods_supported: Option<Vec<str>>
+    @std.Json(omit_empty: true) pub authorization_response_iss_parameter_supported: Option<bool>
+}
+/// Where a server sends people to log in. Kept with a pending login, so the code goes to the authorization server the
+/// browser was sent to.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Discovery {
+    pub authorization_server_url: str
+    @std.Json(omit_empty: true) pub resource_metadata: Option<Resource>
+    @std.Json(omit_empty: true) pub authorization_server_metadata: Option<Authority>
+}
+
+/// One clock for a whole flow.
+pub struct Deadline { until: u64 }
+pub fn Deadline.of(ms: u64) -> Deadline needs { std.sys.Clock } { Deadline { until: std.sys.Clock.now() + ms * 1_000_000 } }
+fn Deadline.left(d: Deadline) -> u64 needs { std.sys.Clock } fails { kit.Error } {
+    let now = std.sys.Clock.now()
+    if now >= d.until { fail kit.Error.Call { reason: "timed out", status: 0 } }
+    (d.until - now) / 1_000_000 + 1
+}
+
+fn broken(message: str) -> kit.Error { kit.Error.Internal(message.clone()) }
+/// The server takes no registration from us: it admits only the clients on its own list.
+pub fn registration_refused() -> kit.Error { kit.Error.Call { reason: "registration refused", status: 403 } }
+
+fn url_of(s: str) -> std.url.Url fails { kit.Error } { std.url.parse(s) catch { _ => fail broken("a URL in the server's answer is not valid") } }
+/// `path` at the origin of `u`.
+fn at_origin(u: std.url.Url, path: str) -> str { "${u.origin()}$path" }
+
+fn get(url: str, d: Deadline) -> wire.Answer needs { http.Client, std.sys.Clock } fails { kit.Error } {
+    let req = http.ClientRequest.get(url)
+    req.headers.set("MCP-Protocol-Version", rpc.PROTOCOLS[0]) ?? ()
+    req.headers.set("Accept", "application/json") ?? ()
+    wire.fetch(req, d.left()?)?
+}
+
+/// The server's own word on who signs people in to it, if it has one. Only a server that does not answer is an error.
+fn resource_metadata(server: std.url.Url, d: Deadline) -> Option<Resource> needs { http.Client, std.sys.Clock } fails { kit.Error } {
+    let path = std.text.strip_suffix(server.path, "/") ?? server.path.clone()
+    let query = if server.query is .Some(q) { "?$q" } else { "" }
+    let a = get(at_origin(server, "/.well-known/oauth-protected-resource$path$query"), d)?
+    if ((a.status >= 300 && a.status < 500) || a.status == 502) && server.path != "/" { a = get(at_origin(server, "/.well-known/oauth-protected-resource"), d)? }
+    if !a.is_ok() { return .None }
+    let r = (try std.json.decode<Resource>(a.body)).ok()?
+    if (try std.url.parse(r.resource)) is .Ok(_) { .Some(r) } else { .None }
+}
+fn is_web_address(s: str) -> bool { (try std.url.parse(s)) is .Ok(u) && (u.scheme == "https" || u.scheme == "http") }
+fn authority(address: str, d: Deadline) -> Option<Authority> needs { http.Client, std.sys.Clock } fails { kit.Error } {
+    let u = url_of(address)?
+    let path = std.text.strip_suffix(u.path, "/") ?? u.path.clone()
+    let places: Vec<str> = ["/.well-known/oauth-authorization-server$path", "/.well-known/openid-configuration$path"]
+    if !path.is_empty() { places.push("$path/.well-known/openid-configuration") }
+    for place in places {
+        let a = get(at_origin(u, place), d)?
+        if !a.is_ok() {
+            if a.status < 500 || a.status == 502 { continue }
+            fail broken("HTTP ${a.status} for the authorization server's metadata")
+        }
+        let m = std.json.decode<Authority>(a.body) catch { b => fail broken("the authorization server's metadata is not valid: ${b.path() ?? ""}") }
+        if !is_web_address(m.authorization_endpoint) || !is_web_address(m.token_endpoint) { fail broken("the authorization server's endpoints are not valid") }
+        // One that names another issuer is someone else's (RFC 8414 3.3).
+        if !is_same_issuer(m.issuer, address) { fail broken("the authorization server names another issuer") }
+        return .Some(m)
+    }
+    .None
+}
+/// Finds where to log in to `server_url`. A server that says nothing is its own authorization server.
+pub fn discover(server_url: str, d: Deadline) -> Discovery needs { http.Client, std.sys.Clock } fails { kit.Error } {
+    let server = url_of(server_url)?
+    let resource = resource_metadata(server, d)?
+    let named: Option<str> = if resource is .Some(r) { (r.authorization_servers ?? []).get_cloned(0) } else { .None }
+    let address = named ?? at_origin(server, "/")
+    Discovery { authorization_server_metadata: authority(address, d)?, authorization_server_url: address, resource_metadata: resource }
+}
+
+/// One slash at the end is no difference: we write one where an authorization server may not.
+fn is_same_issuer(a: str, b: str) -> bool { a == b || a == "$b/" || b == "$a/" }
+fn Discovery.issuer(x: Discovery) -> str { if x.authorization_server_metadata is .Some(m) { m.issuer.clone() } else { x.authorization_server_url.clone() } }
+
+@derive(Copy)
+enum Endpoint { Authorize, Token, Register }
+/// Where the authorization server has it. One that says nothing of itself has them where MCP first put them.
+fn Discovery.endpoint(x: Discovery, e: Endpoint) -> std.url.Url fails { kit.Error } {
+    let .Some(m) = x.authorization_server_metadata else {
+        return url_of(at_origin(url_of(x.authorization_server_url)?, match e { .Authorize => "/authorize", .Token => "/token", .Register => "/register" }))?
+    }
+    url_of(match e {
+        .Authorize => m.authorization_endpoint.clone()
+        .Token => m.token_endpoint.clone()
+        .Register => m.registration_endpoint.clone() ?? fail broken("the authorization server takes no registrations")
+    })?
+}
+fn slashed(path: str) -> str { if path.ends_with("/") { path.clone() } else { "$path/" } }
+/// The resource a token is for (RFC 8707), as the server wrote it. Fails when it is not the server we connect to.
+fn Discovery.resource(x: Discovery, server_url: str) -> Option<str> fails { kit.Error } {
+    let .Some(m) = x.resource_metadata else { return .None }
+    let want = url_of(server_url)?
+    let have = url_of(m.resource)?
+    if want.origin() != have.origin() || !slashed(want.path).starts_with(slashed(have.path)) { fail broken("the server's metadata is for another resource") }
+    .Some(m.resource.clone())
+}
+/// What to ask for: what the server lists, and a refresh token where the authorization server has them.
+fn Discovery.scopes(x: Discovery) -> Vec<str> {
+    let scopes: Vec<str> = if x.resource_metadata is .Some(r) { r.scopes_supported.clone() ?? [] } else { [] }
+    let has_refresh = x.authorization_server_metadata is .Some(m) && (m.scopes_supported ?? []).contains(REFRESH_SCOPE)
+    if !scopes.is_empty() && has_refresh && !scopes.contains(REFRESH_SCOPE) { scopes.push(REFRESH_SCOPE.clone()) }
+    scopes
+}
+const REFRESH_SCOPE: str = "offline_access"
+
+fn is_loopback_host(host: str) -> bool { host == "localhost" || host.ends_with(".localhost") || host == "127.0.0.1" || host == "[::1]" }
+
+@derive(std.Json)
+struct Registration {
+    client_name: str, redirect_uris: Vec<str>, grant_types: Vec<str>, response_types: Vec<str>, token_endpoint_auth_method: str,
+    application_type: str, @std.Json(omit_empty: true) scope: Option<str>,
+}
+/// Registers agentgate as a client that logs in through `redirect_uri`, and returns the registration as the server gave
+/// it, bound to its issuer.
+pub fn Discovery.register(x: Discovery, redirect_uri: str, d: Deadline) -> std.json.Value
+    needs { http.Client, std.sys.Clock } fails { kit.Error }
+{
+    let url = x.endpoint(.Register)?
+    let scopes = x.scopes()
+    let us = Registration {
+        client_name: "agentgate", redirect_uris: [redirect_uri.clone()], grant_types: ["authorization_code", "refresh_token"], response_types: ["code"],
+        token_endpoint_auth_method: "none", application_type: if is_loopback_host(url_of(redirect_uri)?.host) { "native" } else { "web" },
+        scope: if scopes.is_empty() { .None } else { .Some(std.text.join(scopes, " ")) },
+    }
+    let a = wire.fetch(http.ClientRequest.post(url.href()).with_json_body(std.json.encode(us)), d.left()?)?
+    if !a.is_ok() { fail registration_refused() }
+    let v = std.json.Value.parse(a.body) catch { _ => fail broken("the registration is not JSON") }
+    if store.str_in(v, "client_id") is .None { fail broken("the registration has no client id") }
+    bound(v, x.issuer())
+}
+/// A credential with the issuer it is for, which only we write (never the server).
+fn bound(v: std.json.Value, issuer: str) -> std.json.Value {
+    std.json.Value.parse(rpc.with_members(v.encode(), ["issuer"], [("issuer", rpc.quote(issuer))])) ?? .Null
+}
+/// A stored credential, unless it is for another issuer.
+fn of_issuer(v: Option<std.json.Value>, issuer: str) -> Option<std.json.Value> {
+    let c = v.clone()?
+    if store.str_in(c, "issuer") is .Some(i) { if !is_same_issuer(i, issuer) { return .None } }
+    .Some(c)
+}
+
+/// The address of a login page, and the secret half of its PKCE pair.
+pub struct Page { pub url: str, pub verifier: str }
+fn base64url(bytes: [u8]) -> str { std.enc.base64_str(bytes, .UrlNoPad) }
+pub fn Discovery.start(x: Discovery, client: std.json.Value, server_url: str, redirect_uri: str, state: str) -> Page
+    needs { std.sys.Random } fails { kit.Error }
+{
+    let page = x.endpoint(.Authorize)?
+    if x.authorization_server_metadata is .Some(m) {
+        if !m.response_types_supported.contains("code") { fail broken("the authorization server does not offer the code flow") }
+        if m.code_challenge_methods_supported is .Some(l) && !l.contains("S256") { fail broken("the authorization server does not offer PKCE") }
+    }
+    let verifier = base64url(kit.random_bytes(32))
+    let scopes = x.scopes()
+    let params: Vec<(str, str)> = [
+        ("response_type", "code"), ("client_id", store.str_in(client, "client_id") ?? ""),
+        ("code_challenge", base64url(kit.sha256(std.bytes.of_str(verifier)))), ("code_challenge_method", "S256"),
+        ("redirect_uri", redirect_uri.clone()), ("state", state.clone()),
+    ]
+    if !scopes.is_empty() { params.push(("scope", std.text.join(scopes, " "))) }
+    if scopes.contains(REFRESH_SCOPE) { params.push(("prompt", "consent")) }
+    if x.resource(server_url)? is .Some(r) { params.push(("resource", r)) }
+    let query: Vec<str> = []
+    for each in (page.query ?? "").split("&") {
+        let (key, _value) = kit.split_once(each, "=") ?? (each.clone(), "")
+        if !each.is_empty() && !params.any({ p => p.0 == web.decode(key) }) { query.push(each.clone()) }
+    }
+    query.push(form(params))
+    Page { url: "${at_origin(page, page.path)}?${std.text.join(query, "&")}", verifier }
+}
+fn form(params: Vec<(str, str)>) -> str {
+    let out = ""
+    for (key, value) in params {
+        if !out.is_empty() { out.push("&") }
+        std.url.push_query(mut out, key, value)
+    }
+    out
+}
+
+/// How the client proves itself at the token endpoint.
+@derive(Copy, Eq)
+enum Proof { Basic, Post, None }
+fn Proof.from_name(s: str) -> Option<Proof> {
+    match s { "client_secret_basic" => .Some(.Basic), "client_secret_post" => .Some(.Post), "none" => .Some(.None), _ => .None }
+}
+fn Discovery.proof(x: Discovery, client: std.json.Value) -> Proof {
+    let names: Vec<str> = if x.authorization_server_metadata is .Some(m) { m.token_endpoint_auth_methods_supported.clone() ?? [] } else { [] }
+    let known = [Proof.from_name(n) for n in names]
+    let own = Proof.from_name(store.str_in(client, "token_endpoint_auth_method") ?? "")
+    if own is .Some(p) && (known.is_empty() || known.contains(own)) { return p }
+    if store.str_in(client, "client_secret") is .None { return .None }
+    if known.is_empty() || known.contains(.Some(.Basic)) { return .Basic }
+    if known.contains(.Some(.Post)) || !known.contains(.Some(.None)) { .Post } else { .None }
+}
+/// Asks the token endpoint, and returns what it issued. Fails with `credentials.invalid_grant` when it refuses the
+/// grant or the client for good.
+fn Discovery.ask(x: Discovery, client: std.json.Value, server_url: str, params: Vec<(str, str)>, d: Deadline) -> std.json.Value
+    needs { http.Client, std.sys.Clock } fails { kit.Error }
+{
+    let url = x.endpoint(.Token)?
+    // Credentials go out only encrypted, or to this machine.
+    if url.scheme != "https" && !is_loopback_host(url.host) { fail broken("the token endpoint is not https") }
+    let req = http.ClientRequest.post(url.href())
+    let all = params.clone()
+    if x.resource(server_url)? is .Some(r) { all.push(("resource", r)) }
+    let id = store.str_in(client, "client_id") ?? ""
+    let secret = store.str_in(client, "client_secret") ?? ""
+    match x.proof(client) {
+        .Basic => {
+            if secret.is_empty() { fail broken("the registration has no client secret") }
+            req.headers.set("Authorization", "Basic ${std.enc.base64_str("$id:$secret", .Standard)}") ?? ()
+        },
+        .Post => { all.push(("client_id", id)); if !secret.is_empty() { all.push(("client_secret", secret)) } },
+        .None => all.push(("client_id", id)),
+    }
+    req.headers.set("Content-Type", "application/x-www-form-urlencoded") ?? ()
+    req.headers.set("Accept", "application/json") ?? ()
+    req.body = .Text(form(all))
+    let a = wire.fetch(req, d.left()?)?
+    let v = std.json.Value.parse(a.body) ?? .Null
+    if a.is_ok() && store.str_in(v, "access_token") is .Some(_) && store.str_in(v, "token_type") is .Some(_) { return issued(v) }
+    match store.str_in(v, "error") ?? "" {
+        "invalid_grant" | "invalid_client" | "unauthorized_client" => fail credentials.invalid_grant(),
+        _ => fail broken("the token endpoint answered HTTP ${a.status}"),
+    }
+}
+/// The members of a token answer we keep.
+fn issued(v: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    for key in ["access_token", "id_token", "token_type", "expires_in", "scope", "refresh_token"] {
+        if v.get_view(key) is .Some(m) { if !m.is_null() { out.push(key, m) } }
+    }
+    out.finish()
+}
+/// How long the tokens live, in seconds. Some servers send it as text.
+pub fn lifetime(tokens: std.json.Value) -> Option<i64> {
+    let v = tokens.get_view("expires_in")?
+    let n = v.as_f64() ?? (std.num.parse_f64(v.as_str() ?? "") ?? 0.0)
+    // A century at most: what a server sends must not overflow our clock.
+    if n > 0.0 { .Some(std.num.min(n.to_i64(), 3_153_600_000)) } else { .None }
+}
+
+/// Turns the code the browser came back with into tokens. `iss` is who the browser says it came from (RFC 9207).
+pub fn Discovery.redeem(x: Discovery, client: std.json.Value, server_url: str, redirect_uri: str, code: str, verifier: str, iss: Option<str>, d: Deadline) -> std.json.Value
+    needs { http.Client, std.sys.Clock } fails { kit.Error }
+{
+    if x.authorization_server_metadata is .Some(m) {
+        let names_itself = m.authorization_response_iss_parameter_supported == .Some(true)
+        if iss != .Some(m.issuer.clone()) && (iss is .Some(_) || names_itself) { fail broken("the login came back from another authorization server") }
+    }
+    if of_issuer(.Some(client.clone()), x.issuer()) is .None { fail broken("the registration is for another authorization server") }
+    let params: Vec<(str, str)> = [("grant_type", "authorization_code"), ("code", code.clone()), ("code_verifier", verifier.clone()), ("redirect_uri", redirect_uri.clone())]
+    bound(x.ask(client, server_url, params, d)?, x.issuer())
+}
+/// Renews tokens. The answer keeps the refresh token there was when the server sends no other.
+pub fn renew(server_url: str, client: Option<std.json.Value>, tokens: std.json.Value, d: Deadline) -> std.json.Value
+    needs { http.Client, std.sys.Clock } fails { kit.Error }
+{
+    let x = discover(server_url, d)?
+    let ours = of_issuer(client, x.issuer()) ?? fail broken("the registration is for another authorization server")
+    if of_issuer(.Some(tokens.clone()), x.issuer()) is .None { fail broken("the login is for another authorization server") }
+    let refresh = store.str_in(tokens, "refresh_token") ?? ""
+    let got = x.ask(ours, server_url, [("grant_type", "refresh_token"), ("refresh_token", refresh.clone())], d)?
+    let kept = if store.str_in(got, "refresh_token") is .Some(_) { got } else {
+        std.json.Value.parse(rpc.with_members(got.encode(), [], [("refresh_token", rpc.quote(refresh))])) ?? got
+    }
+    bound(kept, x.issuer())
+}

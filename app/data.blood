@@ -1,0 +1,671 @@
+/// What the daemon's control API answers with, as the app reads it (daemon/protocol/). Kinds are kept as the text they
+/// arrive as, and a field a daemon may leave out has a default: a paired machine can run another version.
+namespace data
+
+pub const API_VERSION: i64 = 6
+
+@derive(Eq, std.Json)
+pub struct Connection {
+    pub url: str
+    @std.Json(omit_empty: true) pub token: Option<str>
+}
+
+@derive(Copy, Eq, Show)
+pub enum Topic { Status, Desktop, Threads, Activity }
+pub const TOPICS: [Topic; 4] = [Topic.Status, Topic.Desktop, Topic.Threads, Topic.Activity]
+pub fn Topic.id(t: Topic) -> str { match t { .Status => "status", .Desktop => "desktop", .Threads => "threads", .Activity => "activity" } }
+
+@derive(Eq, std.Json)
+pub struct Changes { pub token: str, pub versions: Map<str, f64> }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Provider { Claude, Codex, Cursor }
+pub const PROVIDERS: [Provider; 3] = [Provider.Claude, Provider.Codex, Provider.Cursor]
+pub fn Provider.id(p: Provider) -> str { match p { .Claude => "claude", .Codex => "codex", .Cursor => "cursor" } }
+pub fn Provider.name(p: Provider) -> str { match p { .Claude => "Claude", .Codex => "Codex", .Cursor => "Cursor" } }
+/// The coding tool whose sessions use this provider's accounts.
+pub fn Provider.tool(p: Provider) -> str { match p { .Claude => "Claude Code", .Codex => "Codex", .Cursor => "Cursor" } }
+pub fn Provider.from_id(s: str) -> Option<Provider> {
+    for p in PROVIDERS { if p.id() == s { return .Some(p) } }
+    .None
+}
+
+// Accounts
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ModelPolicy {
+    @std.Json(omit_empty: true) pub retry_limit: Option<i64> = .None
+    @std.Json(omit_empty: true) pub allow_models: Option<Vec<str>> = .None
+    @std.Json(omit_empty: true) pub exclude_models: Option<Vec<str>> = .None
+}
+@derive(Eq, std.Json)
+pub struct Account {
+    pub id: str
+    pub provider: Provider
+    pub label: str
+    @std.Json(omit_empty: true) pub email: Option<str>
+    @std.Json(omit_empty: true) pub plan: Option<str>
+    pub enabled: bool = true
+    pub priority: f64 = 0.0
+    pub pinned: bool = false
+    @std.Json(omit_empty: true) pub policy: Option<ModelPolicy>
+}
+@derive(Eq, std.Json)
+pub struct QuotaScope { pub kind: str, @std.Json(omit_empty: true) pub model: Option<str> }
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct QuotaWindow {
+    pub name: str
+    pub used_pct: f64
+    @std.Json(omit_empty: true) pub resets_at: Option<i64>
+    @std.Json(omit_empty: true) pub scope: Option<QuotaScope>
+    pub inferred_reset: bool = false
+}
+@derive(Eq, std.Json)
+pub struct QuotaHealth { @std.Json(omit_empty: true) pub error: Option<str> }
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Cooldown { pub scope: str, @std.Json(omit_empty: true) pub model: Option<str>, pub reason: str, pub retry_at: i64 }
+@derive(Eq, std.Json)
+pub struct ModelSnapshot { pub at: i64, pub models: Vec<str> }
+@derive(Eq, std.Json)
+pub struct AccountState {
+    pub kind: str
+    @std.Json(omit_empty: true) pub holder: Option<str>
+    @std.Json(omit_empty: true) pub reason: Option<str>
+}
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct AccountStatus {
+    pub account: Account
+    pub windows: Vec<QuotaWindow>
+    @std.Json(omit_empty: true) pub revision: Option<str>
+    @std.Json(omit_empty: true) pub quota_state: Option<str>
+    @std.Json(omit_empty: true) pub quota_health: Option<QuotaHealth>
+    @std.Json(default: true) pub cooldowns: Vec<Cooldown>
+    @std.Json(omit_empty: true) pub models: Option<ModelSnapshot>
+    @std.Json(omit_empty: true) pub model_error: Option<str>
+    pub active: bool
+    pub exhausted: bool
+    pub needs_login: bool
+    pub expired: bool
+    @std.Json(omit_empty: true) pub exhausted_until: Option<i64>
+    @std.Json(omit_empty: true) pub observed_at: Option<i64>
+    @std.Json(omit_empty: true) pub waiting_for: Option<str>
+    @std.Json(omit_empty: true) pub refresh_error: Option<str>
+    @std.Json(omit_empty: true) pub state: Option<AccountState>
+}
+/// The window closest to its limit.
+pub fn AccountStatus.tightest(a: AccountStatus) -> Option<QuotaWindow> {
+    let best: Option<QuotaWindow> = .None
+    for w in a.windows { if best is .Some(b) { if w.used_pct > b.used_pct { best = .Some(w.clone()) } } else { best = .Some(w.clone()) } }
+    best
+}
+@derive(Eq, std.Json)
+pub struct LocalClaudeLogin {
+    @std.Json(omit_empty: true) pub email: Option<str>
+    pub state: str
+    @std.Json(omit_empty: true) pub error: Option<str>
+}
+@derive(Eq, std.Json)
+pub struct Detected { pub provider: Provider, pub email: str, @std.Json(omit_empty: true) pub plan: Option<str>, pub source: str }
+
+// Servers, projects and skills
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Server {
+    pub id: str
+    @std.Json(omit_empty: true) pub label: Option<str>
+    pub template: str
+    pub transport: str
+    pub mode: str
+    pub endpoint: str
+    pub logged_in: bool
+    pub needs_login: bool
+    pub gcloud: bool = false
+    @std.Json(omit_empty: true) pub available: Option<bool>
+    @std.Json(omit_empty: true) pub checked_at: Option<i64>
+    @std.Json(omit_empty: true) pub refresh_error: Option<str>
+}
+pub fn Server.name(s: Server) -> str { s.label.clone() ?? s.id.clone() }
+/// A server that can be added by name (`GET /presets`): a hosted address, or a local command.
+@derive(Eq, std.Json)
+pub struct Preset {
+    pub id: str
+    pub label: str
+    @std.Json(omit_empty: true) pub url: Option<str>
+    @std.Json(omit_empty: true) pub mode: Option<str>
+    @std.Json(omit_empty: true) pub note: Option<str>
+}
+/// A tool of a server. `chars` is how long the definition is that an agent loads to call it; an older daemon sends none.
+@derive(Eq, std.Json)
+pub struct Tool { pub name: str, @std.Json(omit_empty: true) pub description: Option<str>, @std.Json(omit_empty: true) pub chars: Option<f64> }
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ToolOption { @std.Json(omit_empty: true) pub max_result_chars: Option<f64>, @std.Json(omit_empty: true) pub defaults: Option<std.json.Value> }
+/// How a server is offered to agents where it differs from the default. A missing key is the default.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Tuning {
+    pub id: str
+    /// Only these tools are offered.
+    @std.Json(omit_empty: true) pub tools: Option<Vec<str>>
+    /// Replaces the server's own instructions; empty hides them.
+    @std.Json(omit_empty: true) pub instructions: Option<str>
+    /// Results past this many characters are cut; 0 never cuts.
+    @std.Json(omit_empty: true) pub max_result_chars: Option<f64>
+    @std.Json(default: true) pub tool_options: Map<str, ToolOption>
+}
+@derive(Eq, std.Json)
+pub struct Tested { pub tools: Vec<Tool>, pub tuning: Tuning }
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Remote {
+    pub enabled: bool
+    pub served_by: str
+    pub url: str
+    @std.Json(omit_empty: true) pub connected: Option<bool>
+    pub updating: bool = false
+    @std.Json(omit_empty: true) pub error: Option<str>
+    @std.Json(default: true) pub failed_aliases: Vec<str>
+    @std.Json(omit_empty: true) pub last_call: Option<i64>
+}
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct CheckoutFile { pub path: str, pub updated_at: str }
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Project {
+    pub id: str
+    @std.Json(default: true) pub mcp: Map<str, str>
+    @std.Json(omit_empty: true) pub members: Option<Vec<str>>
+    @std.Json(default: true) pub skills: Vec<str>
+    @std.Json(default: true) pub skill_repos: Vec<str>
+    pub inherit_defaults: bool = true
+    @std.Json(omit_empty: true) pub remote: Option<Remote>
+    @std.Json(omit_empty: true) pub seen_at: Option<i64>
+    @std.Json(omit_empty: true) pub seen_on: Option<str>
+    @std.Json(omit_empty: true) pub t3_title: Option<str>
+    @std.Json(omit_empty: true) pub files: Option<Vec<CheckoutFile>>
+    @std.Json(omit_empty: true) pub file_list: Option<Vec<str>>
+    @std.Json(omit_empty: true) pub agents_md: Option<str>
+    @std.Json(omit_empty: true) pub setup_script: Option<str>
+    @std.Json(omit_empty: true) pub revision: Option<str>
+}
+/// A group of repositories, `group:<name>`, rather than one repository.
+pub fn Project.is_group(p: Project) -> bool { p.id.starts_with("group:") }
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Skill {
+    pub id: str
+    pub description: str = ""
+    @std.Json(omit_empty: true) pub source: Option<str>
+    @std.Json(omit_empty: true) pub hash: Option<str>
+    @std.Json(omit_empty: true) pub content_hash: Option<str>
+    pub updated_at: i64
+    pub size: i64 = 0
+}
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SkillRepo {
+    pub url: str
+    pub projects: Vec<str>
+    pub skills: Vec<str>
+    @std.Json(omit_empty: true) pub commit: Option<str>
+    @std.Json(omit_empty: true) pub synced_at: Option<i64>
+    @std.Json(omit_empty: true) pub error: Option<str>
+    pub skipped: Vec<str>
+    @std.Json(default: true) pub conflicts: Vec<str>
+}
+/// A skill a source has, before it is installed.
+@derive(Eq, std.Json)
+pub struct SkillPreview {
+    pub id: str
+    pub description: str = ""
+    pub files: i64 = 0
+    pub size: i64 = 0
+    /// The skills.sh audit, such as `gen: low` and `socket: 0 alerts`; `details` is its address.
+    @std.Json(default: true) pub security: Map<str, str>
+    pub installed: bool = false
+    /// Why it can't be installed.
+    @std.Json(omit_empty: true) pub conflict: Option<str>
+}
+@derive(Eq, std.Json)
+pub struct SkillPreviews { pub token: str, pub skills: Vec<SkillPreview> }
+@derive(Eq, std.Json)
+pub struct SkillHit { pub source: str, pub skill: str, pub installs: f64 = 0.0 }
+/// What an update or a sync did: `updated`, or that there was nothing new.
+@derive(Eq, std.Json)
+pub struct Outcome { pub name: str, pub outcome: str }
+/// `owner/repo` of a GitHub address, and any other address as it is.
+pub fn repo_name(url: str) -> str { std.text.replace(url, "https://github.com/", "") }
+@derive(Eq, std.Json)
+pub struct SkillError { pub path: str, pub message: str }
+@derive(Eq, std.Json)
+pub struct SkillHealth { pub errors: Vec<SkillError> }
+@derive(Eq, std.Json)
+pub struct Checkout { pub path: str, pub project: str, pub skills: Vec<str>, pub mirror: bool }
+
+// Machines
+
+@derive(Copy, Eq, std.Json)
+pub struct Routing { pub claude: bool, pub codex: bool }
+@derive(Eq, std.Json)
+pub struct NodeUpdate { pub state: str, @std.Json(omit_empty: true) pub version: Option<str>, @std.Json(omit_empty: true) pub error: Option<str> }
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Node {
+    pub id: str
+    @std.Json(omit_empty: true) pub url: Option<str>
+    pub always_on: bool = false
+    @std.Json(omit_empty: true) pub protocol: Option<i64>
+    @std.Json(omit_empty: true) pub version: Option<str>
+    @std.Json(omit_empty: true) pub routing: Option<Routing>
+    @std.Json(omit_empty: true) pub t3: Option<bool>
+    pub last_seen: i64 = 0
+    pub online: bool
+    @std.Json(omit_empty: true) pub sync_error: Option<str>
+    @std.Json(default: true) pub via: Vec<str>
+    @std.Json(omit_empty: true) pub update: Option<NodeUpdate>
+}
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Relay {
+    pub url: str
+    pub hosted: bool
+    pub reconciling: bool = false
+    pub rotating: bool = false
+    @std.Json(omit_empty: true) pub rotated_at: Option<i64>
+    pub cleanup_pending: bool = false
+    @std.Json(omit_empty: true) pub push_error: Option<str>
+    @std.Json(omit_empty: true) pub pull_error: Option<str>
+    @std.Json(omit_empty: true) pub skipped: Option<i64>
+}
+@derive(Eq, std.Json)
+pub struct LoginProfile {
+    pub name: str
+    @std.Json(omit_empty: true) pub email: Option<str>
+    @std.Json(omit_empty: true) pub organization: Option<str>
+    @std.Json(omit_empty: true) pub problem: Option<str>
+}
+@derive(Eq, std.Json)
+pub struct LoginProblem { pub node: str, pub problem: str }
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SharedLogin {
+    pub id: str
+    pub account: str
+    @std.Json(omit_empty: true) pub profiles: Option<Vec<LoginProfile>>
+    @std.Json(default: true) pub repos: Map<str, str>
+    @std.Json(omit_empty: true) pub holder: Option<str>
+    pub from: str
+    pub signed_in: bool
+    @std.Json(omit_empty: true) pub error: Option<str>
+    @std.Json(default: true) pub problems: Vec<LoginProblem>
+    @std.Json(default: true) pub waiting: Vec<str>
+}
+/// A login Agentgate shares (LOGIN_KINDS): its id, its name, whether signing in again in a browser fixes it, and
+/// whether `logins share` reads it from this machine's own tool.
+pub struct LoginKind { pub id: str, pub name: str, pub signs_in: bool = false, pub shared: bool = true }
+pub const LOGIN_KINDS: [LoginKind; 7] = [
+    LoginKind { id: "github", name: "GitHub" }, LoginKind { id: "infisical", name: "Infisical", signs_in: true },
+    LoginKind { id: "infisical-identity", name: "Infisical machine identity", shared: false }, LoginKind { id: "opencode", name: "OpenCode" },
+    LoginKind { id: "antigravity", name: "Antigravity" }, LoginKind { id: "vercel", name: "Vercel" },
+    LoginKind { id: "gcloud", name: "Google Cloud (application default)", signs_in: true },
+]
+pub fn login_name(id: str) -> str {
+    for k in LOGIN_KINDS { if k.id == id { return k.name.clone() } }
+    id.clone()
+}
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ShellVar { pub name: str, pub from: str, pub updated_at: i64 }
+@derive(Eq, std.Json)
+pub struct ShellHook { pub path: str, pub on: bool }
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ShellSetup {
+    pub file: str
+    pub hooks: Vec<ShellHook>
+    @std.Json(omit_empty: true) pub bash_env: Option<str>
+    @std.Json(default: true) pub restart: Vec<str>
+    pub off: bool = false
+}
+@derive(Eq, std.Json)
+pub struct ShellVars { pub vars: Vec<ShellVar>, pub setup: ShellSetup }
+
+// Settings and the daemon
+
+@derive(Eq, std.Json)
+pub struct Alias { pub provider: Provider, pub alias: str, pub target: str }
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Settings {
+    pub threshold: f64 = 98.0
+    pub when_exhausted: str = "fail"
+    pub retry_limit: f64 = 3.0
+    pub log_retention: f64 = 5000.0
+    pub log_retention_bytes: f64 = 16_777_216.0
+    pub strategy: str = "automatic"
+    pub session_affinity: bool = true
+    pub affinity_ttl_ms: f64 = 1_800_000.0
+    pub max_accounts: f64 = 100.0
+    pub bootstrap_timeout_ms: f64 = 660_000.0
+    @std.Json(default: true) pub aliases: Vec<Alias>
+    pub codex_quota_polling: bool = false
+    pub t3_project_sync: bool = false
+    pub t3_handoff_history: bool = true
+}
+@derive(Copy, Eq, std.Json)
+pub struct Capabilities { pub quota: bool, pub models: bool, pub session: bool, pub probe: bool }
+@derive(Copy, Eq, std.Json)
+pub struct ProviderCapabilities { pub claude: Capabilities, pub codex: Capabilities, pub cursor: Capabilities }
+pub fn ProviderCapabilities.of(p: ProviderCapabilities, provider: Provider) -> Capabilities {
+    match provider { .Claude => p.claude, .Codex => p.codex, .Cursor => p.cursor }
+}
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Daemon { pub version: str, pub build: str, pub project_assignments: bool = false, pub providers: ProviderCapabilities }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Status {
+    pub api_version: i64
+    pub node: str
+    pub accounts: Vec<AccountStatus>
+    @std.Json(omit_empty: true) pub local_claude_login: Option<LocalClaudeLogin>
+    pub detected: Vec<Detected>
+    pub servers: Vec<Server>
+    pub projects: Vec<Project>
+    pub skills: Vec<Skill>
+    pub skill_conflicts: Vec<str>
+    pub skill_kept: Vec<str>
+    @std.Json(omit_empty: true) pub agents_md_path: Option<str>
+    pub skill_repos: Vec<SkillRepo>
+    pub skill_health: SkillHealth
+    pub file_errors: Map<str, str>
+    pub checkouts: Vec<Checkout>
+    pub nodes: Vec<Node>
+    @std.Json(omit_empty: true) pub relay: Option<Relay>
+    pub unknown_quota: Map<str, str>
+    pub settings: Settings
+    pub settings_revision: str
+    pub daemon: Daemon
+    pub logins: Vec<SharedLogin>
+    @std.Json(omit_empty: true) pub shell_vars: Option<ShellVars>
+}
+pub fn Status.account(d: Status, id: str) -> Option<AccountStatus> {
+    for a in d.accounts { if a.account.id == id { return .Some(a.clone()) } }
+    .None
+}
+/// The account's label, or its id when it is gone.
+pub fn Status.label(d: Status, account: str) -> str {
+    for a in d.accounts { if a.account.id == account { return a.account.label.clone() } }
+    account.clone()
+}
+
+// Claude Desktop
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct DesktopLogin {
+    pub account_uuid: str
+    @std.Json(omit_empty: true) pub account_id: Option<str>
+    @std.Json(omit_empty: true) pub label: Option<str>
+    @std.Json(omit_empty: true) pub email: Option<str>
+    @std.Json(omit_empty: true) pub session_expires_at: Option<i64>
+    pub expired: bool = false
+    @std.Json(omit_empty: true) pub problem: Option<str>
+}
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct DesktopCurrent {
+    pub account_uuid: str
+    @std.Json(omit_empty: true) pub account_id: Option<str>
+    @std.Json(omit_empty: true) pub label: Option<str>
+    @std.Json(omit_empty: true) pub email: Option<str>
+    pub saved: bool = true
+}
+@derive(Eq, std.Json)
+pub struct PendingAdd { @std.Json(omit_empty: true) pub expected: Option<str> }
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct AddMismatch {
+    pub expected: str
+    pub account_uuid: str
+    @std.Json(omit_empty: true) pub label: Option<str>
+    @std.Json(omit_empty: true) pub email: Option<str>
+}
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Desktop {
+    pub available: bool
+    /// signed-in, pool or other-gateway.
+    pub mode: str
+    @std.Json(omit_empty: true) pub current: Option<DesktopCurrent>
+    pub signed_out: bool = false
+    @std.Json(default: true) pub logins: Vec<DesktopLogin>
+    @std.Json(omit_empty: true) pub pending_add: Option<PendingAdd>
+    @std.Json(omit_empty: true) pub add_mismatch: Option<AddMismatch>
+    pub routing: bool = false
+    pub mcp: bool = false
+    @std.Json(omit_empty: true) pub cursor_mcp: Option<bool>
+    @std.Json(omit_empty: true) pub antigravity_mcp: Option<bool>
+}
+/// The account Claude Desktop is signed in to with its own sign-in.
+pub fn Desktop.signed_in(d: Desktop) -> Option<DesktopCurrent> { if d.mode == "signed-in" { d.current.clone() } else { .None } }
+pub fn Desktop.login_for(d: Desktop, account_id: str) -> Option<DesktopLogin> {
+    for l in d.logins { if l.account_id == .Some(account_id.clone()) { return .Some(l.clone()) } }
+    .None
+}
+pub fn DesktopLogin.usable(l: DesktopLogin) -> bool { !l.expired && l.problem is .None }
+pub fn login_label(label: Option<str>, email: Option<str>, uuid: str) -> str {
+    if label is .Some(l) { return l.clone() }
+    if email is .Some(e) { return e.clone() }
+    "Account ${uuid[0..uuid.floor_char_boundary(8)]}"
+}
+pub fn DesktopLogin.name(l: DesktopLogin) -> str { login_label(l.label, l.email, l.account_uuid) }
+pub fn DesktopCurrent.name(l: DesktopCurrent) -> str { login_label(l.label, l.email, l.account_uuid) }
+
+// Tokens and requests
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ModelTokens { pub provider: str, pub model: str, pub input: f64, pub output: f64, pub cache_read: f64, pub cache_write: f64 }
+pub fn ModelTokens.total(t: ModelTokens) -> f64 { t.input + t.output + t.cache_read + t.cache_write }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Request {
+    pub id: str
+    pub at: i64
+    pub provider: str
+    pub requested_model: str = ""
+    pub routed_model: str = ""
+    pub account: str = ""
+    pub selection: str = ""
+    pub status: f64 = 0.0
+    pub outcome: str
+    @std.Json(omit_empty: true) pub failure: Option<str>
+    pub attempts: f64 = 0.0
+    @std.Json(omit_empty: true) pub headers_ms: Option<f64>
+    @std.Json(omit_empty: true) pub first_byte_ms: Option<f64>
+    @std.Json(omit_empty: true) pub duration_ms: Option<f64>
+    @std.Json(omit_empty: true) pub stream: Option<str>
+}
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct RequestPage { pub requests: Vec<Request>, @std.Json(omit_empty: true) pub next_cursor: Option<str>, pub cursor_reset: bool = false }
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Attempt {
+    pub id: str
+    pub number: f64
+    pub account: str
+    pub selection: str
+    pub status: f64
+    pub headers_ms: f64
+    @std.Json(omit_empty: true) pub failure: Option<str>
+}
+@derive(Eq, std.Json)
+pub struct RequestDetail { pub request: Request, pub attempts: Vec<Attempt> }
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Candidate { pub id: str, pub eligible: bool, pub reasons: Vec<str>, pub in_flight: f64 }
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Route {
+    @std.Json(omit_empty: true) pub routed_model: Option<str>
+    @std.Json(omit_empty: true) pub account: Option<str>
+    pub reason: str
+    pub candidates: Vec<Candidate>
+}
+@derive(Eq, std.Json)
+pub struct BatchResult { pub id: str, pub ok: bool, @std.Json(omit_empty: true) pub error: Option<str> }
+
+// Machine health
+
+@derive(Copy, Eq, std.Json)
+pub struct HealthPoint {
+    pub t: f64, pub cpu: f64, pub load_per_cpu: f64, pub memory: f64
+    pub pressure_cpu: f64, pub pressure_memory: f64, pub pressure_io: f64, pub agents: f64, pub runners_busy: f64
+}
+@derive(Copy, Eq, std.Json)
+pub struct Load {
+    @std.Json(rename: "1m") pub m1: f64, @std.Json(rename: "5m") pub m5: f64, @std.Json(rename: "15m") pub m15: f64, pub per_cpu_1m: f64
+}
+@derive(Copy, Eq, std.Json)
+pub struct Memory { pub total_gb: f64, pub used_gb: f64, pub used_percent: f64 }
+@derive(Copy, Eq, std.Json)
+pub struct Disk {
+    pub total_gb: f64, pub used_gb: f64, pub used_percent: f64, pub free_gb: f64
+    @std.Json(omit_empty: true) pub inodes_total: Option<f64>
+    @std.Json(omit_empty: true) pub inodes_used: Option<f64>
+    @std.Json(omit_empty: true) pub inodes_used_percent: Option<f64>
+}
+@derive(Copy, Eq, std.Json)
+pub struct Pressure { pub cpu: f64, pub memory: f64, pub io: f64 }
+@derive(Copy, Eq, std.Json)
+pub struct DiskIo { pub busy_percent: f64, pub read_mb_s: f64, pub write_mb_s: f64 }
+@derive(Eq, std.Json)
+pub struct Network { pub interface: str, pub in_mbit_s: f64, pub out_mbit_s: f64 }
+@derive(Copy, Eq, std.Json)
+pub struct Agents { pub claude: f64, pub codex: f64 }
+@derive(Copy, Eq, std.Json)
+pub struct Runners { pub total: f64, pub busy: f64 }
+@derive(Eq, std.Json)
+pub struct DockerDisk {
+    @std.Json(omit_empty: true) pub images: Option<str>
+    @std.Json(omit_empty: true) pub volumes: Option<str>
+    @std.Json(omit_empty: true) pub volumes_count: Option<f64>
+    @std.Json(omit_empty: true) pub volumes_active: Option<f64>
+    @std.Json(omit_empty: true) pub volumes_reclaimable: Option<str>
+}
+@derive(Eq, std.Json)
+pub struct Containers { pub running: f64, @std.Json(omit_empty: true) pub disk: Option<DockerDisk> }
+@derive(Eq, std.Json)
+pub struct Worktrees { pub count: f64, pub path: str }
+@derive(Copy, Eq, std.Json)
+pub struct OomKills { pub since_boot: f64, pub last_hour: f64 }
+@derive(Eq, std.Json)
+pub struct Workload {
+    pub agents: Agents, pub runners: Runners, pub containers: Containers
+    @std.Json(omit_empty: true) pub worktrees: Option<Worktrees>
+    pub oom_kills: OomKills
+}
+@derive(Copy, Eq, std.Json)
+pub struct Services { pub tailscale: bool, @std.Json(omit_empty: true) pub docker: Option<bool>, @std.Json(omit_empty: true) pub t3_code: Option<bool> }
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Lag { pub worst_ms: f64, pub p99_ms: f64 }
+@derive(Eq, std.Json)
+pub struct Program { pub program: str, pub processes: f64, pub cpu_cores: f64, pub memory_gb: f64 }
+@derive(Eq, std.Json)
+pub struct Health {
+    pub host: str
+    pub uptime_hours: f64
+    pub cpus: f64
+    pub cpu_used_percent: f64
+    pub load: Load
+    pub memory: Memory
+    pub disk: Disk
+    pub pressure: Pressure
+    pub disk_io: DiskIo
+    pub network: Network
+    pub workload: Workload
+    pub services: Services
+    @std.Json(omit_empty: true) pub daemon_lag: Option<Lag>
+    pub top_processes: Vec<Program>
+    pub history: Vec<HealthPoint>
+}
+
+// T3 Code's threads and their handoffs
+
+/// A machine's connection to the T3 Code beside it.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct T3State {
+    pub connected: bool
+    @std.Json(omit_empty: true) pub url: Option<str>
+    @std.Json(omit_empty: true) pub label: Option<str>
+    @std.Json(omit_empty: true) pub expires_at: Option<i64>
+    /// The token expired or is about to: that T3 Code has to be paired again.
+    pub repair: bool = false
+    @std.Json(omit_empty: true) pub error: Option<str>
+    /// Why the last sync of projects there could not add one.
+    @std.Json(omit_empty: true) pub project_sync_error: Option<str>
+}
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Thread {
+    pub id: str
+    pub title: str
+    pub project: str
+    @std.Json(omit_empty: true) pub branch: Option<str>
+    pub running: bool
+    /// A handoff can move it: a Claude Code or Codex thread. Named when only Claude Code's could move.
+    pub claude: bool
+    pub last_activity: str
+    @std.Json(omit_empty: true) pub working_since: Option<str>
+    @std.Json(omit_empty: true) pub snoozed_until: Option<str>
+    @std.Json(omit_empty: true) pub link: Option<str>
+    pub node: str
+}
+@derive(Eq, std.Json)
+pub struct HandoffTiming { pub step: str, pub node: str, pub ms: f64 }
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Handoff {
+    pub id: str
+    pub role: str
+    /// The machine that drives it.
+    pub node: str
+    pub from: str
+    pub to: str
+    pub thread: str
+    @std.Json(omit_empty: true) pub title: Option<str>
+    pub step: str
+    /// running, imported, done or failed. `imported` is success already: the thread runs on `to`.
+    pub status: str
+    pub warnings: Vec<str>
+    @std.Json(omit_empty: true) pub error: Option<str>
+    pub timings: Vec<HandoffTiming>
+    pub updated_at: i64
+}
+@derive(Eq, std.Json)
+pub struct NodeThreads {
+    pub node: str
+    pub server: bool
+    pub online: bool
+    @std.Json(omit_empty: true) pub t3: Option<T3State>
+    pub threads: Vec<Thread>
+    pub jobs: Vec<Handoff>
+    @std.Json(omit_empty: true) pub error: Option<str>
+}
+/// A pairing link a machine's T3 Code made, good for one use within a few minutes.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct PairingLink { pub url: str, @std.Json(omit_empty: true) pub expires_at: Option<str>, @std.Json(default: true) pub notes: Vec<str> }

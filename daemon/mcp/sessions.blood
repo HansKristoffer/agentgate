@@ -1,0 +1,182 @@
+/// The sessions of coding tools, as the daemon knows them between two of their requests.
+namespace mcp
+
+pub struct Session {
+    pub id: str
+    pub project: str
+    /// Where it runs, for one that `agentgate mcp` started: only that one has servers of its own.
+    pub place: Option<link.Place>
+    /// The name of the client that said `initialize`.
+    pub client: str
+    /// What servers are told of it, as JSON text, or empty.
+    pub caller: str
+    /// What its tool list depends on (`tools_key`), as of its last notice.
+    pub tools_key: str
+}
+/// What a tool's name in a session stands for.
+@derive(Eq)
+pub struct Route { pub alias: str, pub tool: str }
+
+/// A session's notification stream. While there is one, the coding tool is there.
+@derive(Copy, Eq)
+priv enum Stream { Open, NoneSince(i64) }
+priv struct Seat {
+    session: Session
+    /// When it was last used, and its calls under way, which the idle sweep leaves alone.
+    last_used: i64
+    calls: u64
+    stream: Stream
+    /// Its tools changed, and it was not told yet.
+    has_notice: bool = false
+    /// Some of its servers were still starting when it did: it is told when they arrive.
+    late: bool = false
+    /// By the tool names it was last given.
+    routes: Map<str, Route>
+    listing: bool = false
+    /// Requests the client gave up on.
+    cancelled: Set<str>
+}
+
+pub shareable service Sessions {
+    /// False when there are too many.
+    fn add(s: Session, now: i64) -> bool
+    fn remove(id: str)
+    /// The session, marked as used now.
+    fn enter(id: str, now: i64) -> Option<Session>
+    fn all() -> Vec<Session>
+    /// A session whose tools its client may have to list again: with `key`, only when that differs.
+    fn notify(id: str, key: str)
+    fn set_late(id: str)
+    fn arrived(id: str)
+
+    fn begin_call(id: str, now: i64)
+    fn end_call(id: str, request: str, now: i64)
+    fn cancel(id: str, request: str)
+    fn is_cancelled(id: str, request: str) -> bool
+
+    /// Takes the one place for a notification stream.
+    fn open_stream(id: str) -> bool
+    fn close_stream(id: str, now: i64)
+    /// Whether there is a notice to tell of, or none once the session is over.
+    fn take_notice(id: str) -> Option<bool>
+
+    fn route(id: str, name: str) -> Option<Route>
+    fn add_route(id: str, name: str, r: Route)
+    fn set_routes(id: str, routes: Map<str, Route>)
+    /// One listing at a time per session, so that parallel first calls share it.
+    fn begin_listing(id: str) -> bool
+    fn end_listing(id: str)
+
+    /// Sessions with servers of their own that have had no stream since `before` and no call now.
+    fn left(before: i64) -> Vec<str>
+    /// Sessions unused since `before`, but for those that still listen and have `running` servers.
+    fn idle(before: i64, running: Vec<str>) -> Vec<str>
+    /// Whether this text was not logged before: which instructions were cut is news once.
+    fn is_news(note: str) -> bool
+}
+const MAX_SESSIONS: u64 = 256
+
+priv struct Room { seats: Map<str, Seat>, news: Set<str> }
+priv fn Room.change(mut r: Room, id: str, f: (mut Seat) -> ()) { let _ = r.seats.modify(id, f) }
+priv fn room() -> Mutex<Room> { Mutex.new(Room { seats: Map.new(), news: Set.new() }) }
+
+pub layer Sessions.Live: Sessions {
+    let m: Mutex<Room> = room()
+
+    fn add(s: Session, now: i64) -> bool {
+        m.with { mut r =>
+            if r.seats.len() >= MAX_SESSIONS { return false }
+            r.seats.insert(s.id.clone(), Seat { session: s.clone(), last_used: now, calls: 0, stream: .NoneSince(now), routes: Map.new(), cancelled: Set.new() })
+            true
+        }
+    }
+    fn remove(id: str) { m.with { mut r => let _ = r.seats.remove(id) } }
+    fn enter(id: str, now: i64) -> Option<Session> {
+        m.with { mut r =>
+            r.change(id) { mut s => s.last_used = now }
+            if r.seats.get_view(id) is .Some(s) { Option.Some(s.session.clone()) } else { Option.None }
+        }
+    }
+    fn all() -> Vec<Session> { m.with { mut r => [s.session.clone() for s in r.seats.values_view()] } }
+    fn notify(id: str, key: str) {
+        m.with { mut r => r.change(id) { mut s =>
+            if !key.is_empty() && s.session.tools_key == key { return }
+            if !key.is_empty() { s.session.tools_key = key.clone() }
+            s.has_notice = true
+        } }
+    }
+    fn set_late(id: str) { m.with { mut r => r.change(id) { mut s => s.late = true } } }
+    fn arrived(id: str) { m.with { mut r => r.change(id) { mut s => if s.late { s.late = false; s.has_notice = true } } } }
+
+    fn begin_call(id: str, now: i64) { m.with { mut r => r.change(id) { mut s => s.calls += 1; s.last_used = now } } }
+    fn end_call(id: str, request: str, now: i64) {
+        m.with { mut r => r.change(id) { mut s => s.calls -= 1; s.last_used = now; let _ = s.cancelled.remove(request) } }
+    }
+    fn cancel(id: str, request: str) { m.with { mut r => r.change(id) { mut s => if s.calls > 0 { let _ = s.cancelled.insert(request.clone()) } } } }
+    fn is_cancelled(id: str, request: str) -> bool {
+        m.with { mut r => if r.seats.get_view(id) is .Some(s) { s.cancelled.contains(request) } else { false } }
+    }
+
+    fn open_stream(id: str) -> bool {
+        m.with { mut r =>
+            let free = false
+            r.change(id) { mut s => if s.stream != .Open { s.stream = .Open; free = true } }
+            free
+        }
+    }
+    fn close_stream(id: str, now: i64) { m.with { mut r => r.change(id) { mut s => s.stream = .NoneSince(now) } } }
+    fn take_notice(id: str) -> Option<bool> {
+        m.with { mut r =>
+            let news: Option<bool> = Option.None
+            r.change(id) { mut s => news = .Some(s.has_notice); s.has_notice = false }
+            news
+        }
+    }
+
+    fn route(id: str, name: str) -> Option<Route> {
+        m.with { mut r => if r.seats.get_view(id) is .Some(s) { s.routes.lookup(name) } else { Option.None } }
+    }
+    fn add_route(id: str, name: str, r: Route) { m.with { mut room => room.change(id) { mut s => s.routes.insert(name.clone(), r.clone()) } } }
+    fn set_routes(id: str, routes: Map<str, Route>) { m.with { mut r => r.change(id) { mut s => s.routes = routes.clone() } } }
+    fn begin_listing(id: str) -> bool {
+        m.with { mut r =>
+            let mine = true
+            r.change(id) { mut s => mine = !s.listing; s.listing = true }
+            mine
+        }
+    }
+    fn end_listing(id: str) { m.with { mut r => r.change(id) { mut s => s.listing = false } } }
+
+    fn left(before: i64) -> Vec<str> {
+        m.with { mut r => [s.session.id.clone() for s in r.seats.values_view() if s.session.place is .Some(_) && s.calls == 0 && s.stream is .NoneSince(at) && at <= before] }
+    }
+    fn idle(before: i64, running: Vec<str>) -> Vec<str> {
+        m.with { mut r => [s.session.id.clone() for s in r.seats.values_view() if s.calls == 0 && s.last_used < before && !(s.stream == .Open && running.contains(s.session.id))] }
+    }
+    fn is_news(note: str) -> bool { m.with { mut r => r.news.insert(note.clone()) } }
+}
+
+/// Ends a session, and the servers it has to itself.
+pub fn end_session(id: str) needs { link.Links, Sessions } {
+    Sessions.remove(id)
+    link.Links.end_session(id)
+}
+
+/// A wait only a checkout's own daemon can set, for tests.
+priv fn timing(name: str, other: i64) -> i64 needs { home.Home } {
+    if !home.is_dev() { return other }
+    let ms: i64 = std.num.parse_i64(home.env(name) ?? "") ?? 0
+    if ms > 0 { ms } else { other }
+}
+/// How long a new session waits for its servers: `agentgate mcp` gives up on the handshake after 5 s, and one slow or
+/// hung server must not cost the session every tool.
+pub fn session_wait_ms() -> u64 needs { home.Home } { timing("AGENTGATE_MCP_WAIT_MS", 3000).to_u64() }
+/// How long a session without a notification stream keeps its own servers. `agentgate mcp` asks for the stream again
+/// after a second, and one that was killed never does.
+priv fn gone_after_ms() -> i64 needs { home.Home } { timing("AGENTGATE_MCP_GONE_MS", 30_000) }
+/// Looks, once it is time, whether the program behind a session that has no stream now is gone.
+pub fn leave_later(session: str)
+    needs { home.Home, work.Queue } { work.Queue.later(.McpLeave(session.clone()), gone_after_ms().to_u64() + 20) }
+/// Ends the sessions with servers of their own whose program is gone.
+pub fn leave()
+    needs { home.Home, link.Links, Sessions, std.sys.Clock } { for id in Sessions.left(kit.now() - gone_after_ms()) { end_session(id) } }

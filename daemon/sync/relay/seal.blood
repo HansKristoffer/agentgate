@@ -1,0 +1,58 @@
+/// The relay's cryptography: a group's keys, and sealing. Entries and node channel messages share the format
+/// and differ in their authenticated data. Every byte here is a wire format that machines on other versions read; the
+/// test vectors are in docs/operations/relay.md.
+namespace relay
+
+const SALT: str = "agentgate-relay-v1"
+
+/// What a group's secret yields: who it is, what the relay knows us by, and the two keys that never leave this machine.
+pub struct Keys { pub group: str, pub auth: str, priv enc: Vec<u8>, priv mac: Vec<u8> }
+
+pub fn Keys.of(secret: [u8]) -> Keys fails { kit.Error } {
+    let prk = std.crypto.hkdf_sha256_extract(SALT, secret)
+    try {
+        Keys {
+            group: std.enc.hex_str(std.crypto.hkdf_sha256_expand(prk, "agentgate-relay-v1/group", 16)?),
+            auth: std.enc.base64_str(std.crypto.hkdf_sha256_expand(prk, "agentgate-relay-v1/auth", 32)?, .UrlNoPad),
+            enc: std.crypto.hkdf_sha256_expand(prk, "agentgate-relay-v1/enc", 32)?,
+            mac: std.crypto.hkdf_sha256_expand(prk, "agentgate-relay-v1/mac", 32)?,
+        }
+    } catch { _ => fail kit.Error.Internal("relay keys could not be derived") }
+}
+/// Where the relay files a record: it learns neither its kind nor its id.
+pub fn Keys.entry(keys: Keys, kind: str, id: str) -> str {
+    let m = std.crypto.HmacSha256.new(keys.mac)
+    m.update("$kind\0$id")
+    std.enc.base64_str(m.finish(), .UrlNoPad)
+}
+/// AES-GCM under the group key, as base64url of a random 12-byte nonce followed by the ciphertext and tag. `aad` names
+/// the place it is for.
+pub fn Keys.seal(keys: Keys, aad: str, plain: [u8]) -> str needs { std.sys.Random } fails { kit.Error } {
+    keys.seal_with(aad, plain, kit.random_bytes(12))?
+}
+pub fn Keys.seal_with(keys: Keys, aad: str, plain: [u8], nonce: [u8]) -> str fails { kit.Error } {
+    let sealed = std.bytes.Bytes.with_capacity(plain.len() + 16)
+    std.crypto.aes_gcm_seal(keys.enc, nonce, aad, plain, mut sealed) catch { _ => fail kit.Error.Internal("sealing failed") }
+    let out = std.bytes.Bytes.with_capacity(sealed.len() + 12)
+    out.push_bytes(nonce)
+    out.push_bytes(sealed)
+    std.enc.base64_str(out, .UrlNoPad)
+}
+/// Fails `Unreadable` for anything this group did not seal for exactly this place.
+pub fn Keys.open(keys: Keys, aad: str, sealed: str) -> std.bytes.Bytes fails { kit.Error } {
+    let raw = unb64(sealed) catch { std.Malformed { .. } => fail kit.Error.Unreadable }
+    if raw.len() < 28 { fail kit.Error.Unreadable }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let v = raw.view_of()
+    std.crypto.aes_gcm_open(keys.enc, v[0..12], aad, v[12..], mut out) catch { _ => fail kit.Error.Unreadable }
+    out
+}
+/// Lenient about unused trailing bits, as the machines that wrote these are.
+priv fn unb64(s: [u8]) -> Vec<u8> fails { std.Malformed } { std.enc.base64_decode_vec_with(s, .UrlNoPad, .Lenient)? }
+
+/// Where an entry of the change feed is, which it is sealed for: the relay cannot move it to another place.
+pub struct Place { pub group: str, pub generation: str, pub node: str, pub key: str, pub pusher_seq: i64 }
+pub fn Place.aad(p: Place) -> str {
+    "[1,${quoted(p.group)},${quoted(p.generation)},${quoted(p.node)},${quoted(p.key)},${p.pusher_seq}]"
+}
+priv fn quoted(s: str) -> str { std.json.encode<str>(s) }

@@ -1,0 +1,225 @@
+/// Projects, their env files and endpoints at the terminal.
+namespace cli
+
+/// `agentgate project ...` and `agentgate remote ...`: the words after the operation's name.
+pub fn projects(name: str, args: Vec<str>) -> u8 needs { home.Home, control.Projects, std.sys.Fs, std.sys.Stdio } fails { kit.Error } {
+    match name {
+        "project set" => {
+            let w = ops.words(args, [ops.Flag { name: "if-revision" }, ops.Flag { name: "join" }, ops.Flag { name: "leave" }], name)?
+            let grouped = w.has("join") || w.has("leave")
+            if w.args.is_empty() || w.args[0].is_empty() || (w.args.len() == 1 && !grouped) { fail ops.usage() }
+            let changes: Map<str, Option<str>> = Map.new()
+            for pair in w.args.slice(1, w.args.len()) {
+                let parts = pair.split("=")
+                if parts.len() != 2 || parts[0].is_empty() { fail ops.usage("Not a prefix=server pair: $pair") }
+                changes.insert(parts[0].clone(), if parts[1].is_empty() { .None } else { .Some(parts[1].clone()) })
+            }
+            let edit = projects.Edit { id: w.args[0].clone(), revision: w.value("if-revision") }
+            if !changes.is_empty() { edit.mcp = .Some(changes) }
+            if grouped { edit.groups = .Some(projects.Groups { add: [group_named(g) for g in w.values("join")], remove: [group_named(g) for g in w.values("leave")] }) }
+            let r = control.Projects.set(edit)?
+            say("${r.id} saved (revision ${r.revision})")
+        }
+        "project group" => {
+            if args.len() < 2 || args[1].is_empty() || (args[0] != "create" && args.len() == 2) { fail ops.usage() }
+            let action: projects.Action = match args[0] { "create" => .Create, "add" => .Add, "remove" => .Remove, _ => fail ops.usage() }
+            let id = control.Projects.group(action, "group:${args[1]}", args.slice(2, args.len()))?.id
+            say("$id saved. See members with agentgate project show $id")
+        }
+        "project defaults" => {
+            let (project, on) = switched(args)?
+            let id = control.Projects.defaults(project, on)?.id
+            say(if on { "$id gets the Global defaults' servers" } else { "$id leaves out the Global defaults" })
+        }
+        "project rm" => say("removed ${control.Projects.remove(one(args)?)?.id}")
+        "project mirroring" => {
+            let (project, on) = switched(args)?
+            let found = control.Projects.mirroring(project, on)?.checkouts
+            say("${if on { "Sharing" } else { "No longer sharing" }} repository skills between Claude and Codex in:")
+            for path in found { say("  $path") }
+        }
+        "project infisical" => {
+            if args.len() != 2 || args[0].is_empty() || args[1].is_empty() { fail ops.usage() }
+            let r = control.Projects.infisical(projects.Profile { project: args[0].clone(), profile: or_null(args[1], "default") })?
+            say(if r.profile.text is .Some(p) { "${r.project} uses the Infisical profile $p on every machine" } else { "${r.project} uses the Infisical CLI's default profile again" })
+        }
+        "project setup" => {
+            if args.len() < 2 || args[0].is_empty() { fail ops.usage() }
+            let r = control.Projects.setup(projects.Setup { project: args[0].clone(), command: or_null(std.text.join(args.slice(1, args.len()), " "), "none") })?
+            say(if r.command.text is .Some(c) { "T3 Code runs `$c` in each new worktree of ${r.project} on every machine" } else { "${r.project} has no setup command; T3 Code's own project scripts apply again" })
+        }
+        "project scan" => {
+            let given = one(args)?
+            let dir = if given.starts_with("~") { given } else { disk.absolute(given) }
+            let repos = control.Projects.scan(dir)?.repos
+            if repos.is_empty() { say("No repositories with a GitHub origin in $dir") }
+            for r in repos { say("${pad(r.repo, 40)} ${r.path}") }
+        }
+        "project tools" => {
+            let id = one(args)?
+            let tools = control.Projects.tools(id)?
+            if tools.is_empty() { say("No tools mapped to $id"); return 0 }
+            for t in tools { say("${pad(t.name, 40)} ${t.error.clone() ?? (t.description.clone() ?? "")}".trim_end()) }
+            say("")
+            print(definition_summary(tools))
+        }
+        "project files add" => {
+            if args.is_empty() { fail ops.usage() }
+            say("saved for ${control.Projects.add_files(.None, .Some(disk.here()), args)?.project} on every machine")
+        }
+        "project files rm" => {
+            if args.is_empty() { fail ops.usage() }
+            say("removed from ${control.Projects.remove_files(.None, .Some(disk.here()), args)?.project} on every machine")
+        }
+        "project files set" => {
+            let (sha256, rest) = option(args, "if-sha")?
+            let path = one(rest)?
+            let content = piped() ?? fail ops.usage("Pipe the new contents in")
+            // Usually a command before the pipe that failed: saving it would empty the file on every machine.
+            if content.trim().is_empty() { fail ops.usage("The new contents are empty, so $path was left as it was. To stop syncing it: project files rm $path") }
+            let r = control.Projects.set_file(.None, .Some(disk.here()), path, content, sha256)?
+            let followed = r.checkouts.parts()
+            say("saved for ${r.project} on every machine${if followed.is_empty() { "" } else { "; checkouts here: ${std.text.join(followed, ", ")}" }}")
+        }
+        "remote enable" => {
+            let (served_by, rest) = option(args, "node")?
+            print(endpoint_lines(control.Projects.enable(projects.Endpoint { id: one(rest)?, served_by })?))
+        }
+        "remote secret" => print(endpoint_lines(control.Projects.rotate_secret(one(args)?)?))
+        "remote regenerate" => print(endpoint_lines(control.Projects.regenerate(one(args)?)?))
+        _ => say("${control.Projects.disable(one(args)?)?.id}'s endpoint is off")
+    }
+    0
+}
+/// The one value of `--<name> <value>` in words read otherwise as they are, and the words without it.
+priv fn option(args: Vec<str>, name: str) -> (Option<str>, Vec<str>) fails { kit.Error } {
+    let at = args.find_index({ a => a == "--$name" })
+    let .Some(i) = at else { return (.None, args.clone()) }
+    let value = args.get_cloned(i + 1) ?? ""
+    if value.is_empty() || value.starts_with("-") { fail ops.usage("--$name needs a value") }
+    let rest = args.slice(0, i)
+    rest.append_cloned(args.slice(i + 2, args.len()))
+    (.Some(value), rest)
+}
+/// `<project> on|off`.
+priv fn switched(args: Vec<str>) -> (str, bool) fails { kit.Error } {
+    if args.is_empty() || args.len() > 2 || args[0].is_empty() { fail ops.usage() }
+    (args[0].clone(), ops.on_off(args.get_cloned(1))?)
+}
+priv fn group_named(name: str) -> str { if protocol.is_group(name) { name.clone() } else { "group:$name" } }
+/// `word`, where `none` is the one that clears it.
+priv fn or_null(word: str, none: str) -> projects.OrNull { projects.OrNull { text: if word == none { .None } else { .Some(word.clone()) } } }
+priv fn endpoint_lines(e: remote.Address) -> Vec<str> {
+    [
+        "URL:            ${e.url}", "Authorization:  Bearer ${e.secret}", "",
+        "The relay can read requests and results for this endpoint; your logins stay on your machines.",
+    ]
+}
+
+/// A tool definition over this many characters is worth noticing.
+const LARGE_DEFINITION: u64 = 8000
+priv fn definition_size(chars: u64) -> str {
+    if chars < 10_000 { "${std.text.fmt_f64_fixed(chars.to_f64() / 1000.0, 1)} KB" } else { "${(chars + 500) / 1000} KB" }
+}
+/// The total size of a project's tool definitions, and the large ones, largest first.
+priv fn definition_summary(tools: Vec<projects.Tool>) -> Vec<str> {
+    // Per-session servers and servers that failed to connect have a row but no definition to measure.
+    let measured = tools.filter { t => t.chars is .Some(_) }
+    let chars: u64 = 0
+    for t in measured { chars += t.chars ?? 0 }
+    let out: Vec<str> = ["${measured.len()} tools, ${definition_size(chars)} of definitions"]
+    let large = measured.filter { t => (t.chars ?? 0) > LARGE_DEFINITION }
+    large.sort_by { a, b => (b.chars ?? 0).cmp(a.chars ?? 0) }
+    if !large.is_empty() { out.push("Large definitions, which an agent loads in full before calling the tool (offer fewer with mcp tools):") }
+    for t in large { out.push("  ${pad(t.name, 40)} ${definition_size(t.chars ?? 0)}") }
+    out
+}
+
+// The commands that are not operations
+
+pub fn project_commands() -> Vec<ops.Command> {
+    [
+        ops.Command { name: "project ls", help: [("project ls | show <owner/repo|group:name>", "projects, and everything one is configured with")] }
+        ops.Command { name: "project show", help: [] }
+        ops.Command { name: "project files", help: [("project files ls | cat <path>", "in a checkout: its synced gitignored files (.env.local), or one's contents")] }
+        ops.Command { name: "remote", help: [("remote ls | show @name", "virtual projects' endpoints, or one's URL and secret")], subs: ["ls", "show"] }
+    ]
+}
+/// Runs one in the CLI's own process, on the words after its name.
+pub fn project_command(name: str, w: ops.Words) -> u8 needs { kit.Machine, db.Db, std.sys.Stdio } fails { kit.Error } {
+    match name {
+        "project ls" => list_projects()?
+        "project show" => print(project_lines(w.args.get_cloned(0) ?? fail kit.user("project show <owner/repo|group:name|*|@name>"))?)
+        "project files" => show_files(w.args)?
+        "remote" => if (w.args.get_cloned(0) ?? "ls") == "ls" { list_endpoints()? } else {
+            let r = remote.show(w.args.get_cloned(1) ?? fail kit.user("remote show @name"))?
+            print(endpoint_lines(remote.Address { url: r.url, secret: r.secret }))
+        }
+        _ => fail ops.usage()
+    }
+    0
+}
+priv fn list_projects() needs { db.Db, std.sys.Stdio } fails { kit.Error } {
+    for p in store.list<protocol.Project>()? {
+        let line = "${pad(p.id, 32)} ${std.text.join([("$a=$i") for (a, i) in p.mcp.entries()], " ")}"
+        if !p.skills.is_empty() { line.push("  skills: ${std.text.join(p.skills, ",")}") }
+        if protocol.is_group(p.id) { let m = p.members ?? []; line.push("  members: ${if m.is_empty() { "none" } else { std.text.join(m, ",") }}") }
+        let from = store.groups_of(p.id)?
+        if !from.is_empty() { line.push("  groups: ${std.text.join([g.id.clone() for g in from], ",")}") }
+        if protocol.is_repository(p.id) && !p.inherit_defaults { line.push("  (no global MCP servers)") }
+        say(line)
+    }
+}
+/// Everything a repository is configured with, as `project show` prints it. File names and dates only, never contents.
+priv fn project_lines(project: str) -> Vec<str> needs { db.Db } fails { kit.Error } {
+    let id = store.canonical_project(project)?
+    let p = store.get<protocol.Project>(id)?
+    let groups = store.groups_of(id)?
+    let out: Vec<str> = []
+    if p is .Some(x) && protocol.is_group(id) { let m = x.members ?? []; out.push("members          ${if m.is_empty() { "none" } else { std.text.join(m, ", ") }}") }
+    if !groups.is_empty() { out.push("groups           ${std.text.join([g.id.clone() for g in groups], ", ")}") }
+    if p is .Some(x) && protocol.is_repository(id) { out.push("defaults         ${if x.inherit_defaults { "on" } else { "off" }} (global MCP servers)") }
+    for (alias, inst) in mcp.aliases_for(id)?.entries() { out.push("${pad(alias, 16)} → $inst${if store.has(.Mcp, inst)? { "" } else { "  (missing)" }}") }
+    if store.get<protocol.Login>("infisical")? is .Some(.Infisical { repos, .. }) {
+        for (repo, profile) in (repos ?? Map.new()).entries() { if std.text.lower(repo) == std.text.lower(id) { out.push("infisical        $profile"); break } }
+    }
+    let used: Vec<str> = []
+    if p is .Some(x) {
+        if x.setup_script is .Some(c) { out.push("setup            $c") }
+        let live = (x.files ?? []).filter { f => !(f.deleted ?? false) }
+        if !live.is_empty() { out.push("files:") }
+        for f in live { out.push("  ${pad(f.path, 38)} ${f.updated_at}") }
+        used.append_cloned(x.skill_repos)
+    }
+    let ids = store.skills_of(p, groups)
+    if !ids.is_empty() { out.push("skills           ${std.text.join(ids, ", ")}") }
+    for g in groups { used.append_cloned(g.skill_repos) }
+    if !used.is_empty() { out.push("skill repos      ${std.text.join(protocol.unique(used), ", ")}") }
+    // What `project set --if-revision` names to refuse a change made since.
+    if p is .Some(_) { out.push("revision ${store.revision(.Project, id)?}") }
+    out
+}
+priv fn show_files(args: Vec<str>) needs { kit.Machine, db.Db, std.sys.Stdio } fails { kit.Error } {
+    let here = disk.here()
+    let top = git.output(here, ["rev-parse", "--show-toplevel"]) ?? fail kit.user("Run project files in a checkout of the repository")
+    let action = args.get_cloned(0) ?? "ls"
+    if action == "cat" && args.len() == 2 {
+        // Paths are relative to where you are, stored relative to the checkout.
+        let path = std.path.relative(top, std.path.normalize(std.path.join(here, args[1])))
+        std.sys.Stdio.write_out(checkout.content(checkout.project_at(top)?.project, path)?.content) ?? ()
+        return
+    }
+    if action != "ls" { fail kit.user("project files add|rm <path> [...] | cat <path> | set <path> [--if-sha <sha256>] | ls") }
+    let l = checkout.listing(top)?
+    for f in l.files {
+        let saved = match f.kept { .No => "not saved", .Here => "this machine only", .Everywhere(at) => at.clone() }
+        say("${pad(f.path, 40)} $saved${if f.listed { "" } else { "  (buncargo)" }}")
+    }
+    if l.files.is_empty() { say("no files for ${l.project}; add one with: agentgate project files add .env.local") }
+    if l.error is .Some(e) { say("not syncing: $e") }
+}
+priv fn list_endpoints() needs { db.Db, std.sys.Stdio } fails { kit.Error } {
+    for p in store.list<protocol.Project>()? {
+        if p.remote is .Some(r) { say("${pad(p.id, 24)} ${if r.enabled { "on " } else { "off" }} served by ${pad(r.served_by, 12)} ${remote.endpoint_url(r)}") }
+    }
+}

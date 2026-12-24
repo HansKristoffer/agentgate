@@ -1,0 +1,206 @@
+namespace skill_import
+
+/// A program of ours first on the PATH.
+priv fn program(dir: str, name: str, body: str) needs { ag.All } fails { kit.Error } {
+    disk.make("$dir/bin")?
+    disk.remove_all("$dir/bin/$name")?
+    disk.put("$dir/bin/$name", "#!/bin/sh\n$body\n", 0x1ed)?
+}
+
+priv fn reads(dir: str) needs { ag.All } fails { kit.Error } {
+    fixtures.prepare(dir)?
+    let src = "$dir/src"
+    fixtures.folder(src, "demo")?
+    disk.make("$src/scripts")?
+    disk.make("$src/.git")?
+    disk.put("$src/.git/config", "secret")?
+    disk.put("$src/scripts/run.sh", "echo", 0x1ed)?
+    let k = read_skill(src)?
+    assert k.id == "src" && k.description == "demo helps." && k.files.len() == 2
+    assert k.files[0].path == "SKILL.md" && k.files[0].executable is .None && k.files[1].path == "scripts/run.sh" && k.files[1].executable == .Some(true)
+    disk.link("SKILL.md", "$src/alias")?
+    assert fixtures.refusal(try { let _ = read_skill(src)? }).contains("symlinks")
+    disk.unlink("$src/alias")?
+    disk.put("$src/large", Vec.filled(protocol.MAX_SKILL, 0u8))?
+    assert fixtures.refusal(try { let _ = read_skill(src)? }).contains("encoded")
+    assert fixtures.refusal(try { let _ = read_skill("$dir/bin")? }) != ""
+}
+
+priv fn reads_repos(dir: str) needs { ag.All } fails { kit.Error } {
+    fixtures.prepare(dir)?
+    let repo = "$dir/gh"
+    fixtures.folder("$repo/.claude/skills/alpha", "alpha")?
+    fixtures.folder("$repo/.agents/skills/beta", "beta")?
+    fixtures.folder("$repo/.agents/skills/broken", "broken")?
+    fixtures.folder("$repo/skills/beta", "later")?
+    fixtures.folder("$repo/skills/Top Level", "top")?
+    disk.link("../../.claude/skills/alpha", "$repo/.agents/skills/alpha")?
+    disk.link("SKILL.md", "$repo/.agents/skills/broken/link.md")?
+    disk.make("$repo/.claude/skills/notes")?
+    let r = read_repo_skills(repo)?
+    assert [("${k.id}: ${k.description}") for k in r.skills] == ["alpha: alpha helps.", "beta: beta helps.", "top-level: top helps."]
+    assert r.skipped.len() == 1 && r.skipped[0].starts_with("broken: ") && r.skipped[0].contains("symlinks") && r.unreadable == ["broken"]
+    disk.make("$dir/empty")?
+    assert fixtures.refusal(try { let _ = read_repo_skills("$dir/empty")? }).starts_with("no skills in ")
+    // A skills folder that links outside the repository is ignored.
+    fixtures.folder("$dir/outside/secret", "secret")?
+    fixtures.folder("$dir/linked/.agents/skills/beta", "beta")?
+    disk.make("$dir/linked/.claude")?
+    disk.link("$dir/outside", "$dir/linked/.claude/skills")?
+    assert [k.id.clone() for k in read_repo_skills("$dir/linked")?.skills] == ["beta"]
+}
+
+priv fn runs_the_cli(dir: str) needs { ag.All } fails { kit.Error } {
+    fixtures.prepare(dir)?
+    // Writes one skill where it runs, as `npx skills add --copy` does.
+    program(dir, "npx", r#"echo "$@" >> "$HOME/calls"
+mkdir -p ".agents/skills/Demo Skill"
+printf -- '---\nname: demo\ndescription: from %s\n---\nHi\n' "$4" > ".agents/skills/Demo Skill/SKILL.md"
+printf '[{"status":"installed","name":"demo","path":"%s/.agents/skills/Demo Skill","hash":null,"security":{"gen":"low"}},{"status":"skipped"}]' "$PWD""#)?
+    let p = preview("owner/pack")?
+    assert p.skills.len() == 1 && p.skills[0].id == "demo-skill" && p.skills[0].selector == .Some("demo") && p.skills[0].hash is .None
+    assert p.skills[0].description == "from owner/pack" && p.skills[0].security is .Some(s) && s.lookup("gen") == .Some("low")
+    // The same source is not fetched again, and its files come by token.
+    assert preview("owner/pack")?.token == p.token && previewed(p.token)?.skills == p.skills
+    assert fixtures.read("$dir/calls") == "-y skills@1.7.0 add owner/pack --skill * --agent codex --copy -y --json\n"
+    // Its scratch folder is gone.
+    for name in disk.names(dir) ?? [] { assert !name.starts_with("agentgate-skills-") }
+
+    program(dir, "npx", "echo 'fatal: ghp_abc123 https://me:pw@x.example/a' >&2; exit 3")?
+    assert fixtures.refusal(try { let _ = fetch_skills("other/pack")? }) == "skills add failed: fatal: [redacted] https://x.example/a"
+    // What it says it wrote must be in its scratch folder.
+    fixtures.folder("$dir/elsewhere", "x")?
+    program(dir, "npx", "printf '[{\"status\":\"installed\",\"path\":\"$dir/elsewhere\"}]'")?
+    assert fixtures.refusal(try { let _ = fetch_skills("other/pack")? }) == "the skills CLI wrote outside its scratch folder"
+    assert fixtures.refusal(try { let _ = fetch_skills("-x")? }).contains("dash")
+}
+
+priv fn clones(dir: str) needs { ag.All } fails { kit.Error } {
+    fixtures.prepare(dir)?
+    let origin = "$dir/origin"
+    fixtures.repo(origin, [])?
+    fixtures.folder("$origin/skills/alpha", "alpha")?
+    disk.put("$origin/big", "not needed")?
+    let _ = fixtures.sh(origin, ["add", "-A"])?
+    let _ = fixtures.sh(origin, ["commit", "-q", "-m", "skills"])?
+    let head = fixtures.sh(origin, ["rev-parse", "HEAD"])?
+    let config = fixtures.read("$dir/gitconfig")
+    disk.put("$dir/gitconfig", "$config[url \"file://$origin\"]\n\tinsteadOf = https://github.com/owner/pack\n[url \"file://$dir/none\"]\n\tinsteadOf = https://github.com/owner/none\n")?
+    let f = fetch_repo("Owner/Pack")?
+    assert f.commit == head && f.skills.len() == 1 && f.skills[0].id == "alpha" && f.skipped.is_empty()
+    assert fetch_repo_since("owner/pack", .Some(head.clone()))? is .None
+    assert fixtures.refusal(try { let _ = fetch_repo("owner/none")? }).starts_with("https://github.com/owner/none was not found or is not public (")
+
+    // Connected for real: it installs, notices a new commit, and keeps a failure on its summary.
+    let made = skills.connect_repo("owner/pack", ["*"])?
+    assert made.skills == ["alpha"] && made.commit == .Some(head)
+    assert !skills.sync_repo("owner/pack")?
+    fixtures.folder("$origin/skills/beta", "beta")?
+    let _ = fixtures.sh(origin, ["add", "-A"])?
+    let _ = fixtures.sh(origin, ["commit", "-q", "-m", "more"])?
+    assert skills.sync_repo("owner/pack")? && fixtures.skills_in("*")? == ["alpha", "beta"]
+    disk.rename(origin, "$dir/moved")?
+    skills.sync_repos()?
+    assert skills.repo_summaries()?[0].error is .Some(e) && e.contains("not found or is not public")
+}
+
+priv fn searches(dir: str) needs { ag.All, http.ClientStubCtrl } fails { kit.Error } {
+    fixtures.prepare(dir)?
+    http.ClientStubCtrl.on_get("/api/search", 200, "{\"skills\":[{\"source\":\"o/r\",\"skillId\":\"x\",\"installs\":3,\"more\":1},{\"source\":\"o/s\",\"skillId\":\"y\"}]}")
+    assert fixtures.asked("GET", "/api/skills/search?q=code%20review") == (200, "[{\"source\":\"o/r\",\"skill\":\"x\",\"installs\":3},{\"source\":\"o/s\",\"skill\":\"y\",\"installs\":0}]")
+    assert fixtures.asked("GET", "/api/skills/search?q=x").0 == 400
+}
+
+priv fn bounded(dir: str) needs { ag.All, std.sys.Clock.TestControl } fails { kit.Error } {
+    fixtures.prepare(dir)?
+    let pack: Vec<Fetched> = [fixtures.skill("x")]
+    let bytes = std.json.encode(pack).len()
+    let first = hold("owner/pack#part", "x", pack, bytes + 1)?
+    let second = hold("owner/pack", "part#x", pack, bytes + 1)?
+    assert first.token != second.token
+    assert (try previewed(first.token)) is .Err(.Conflict(_)) && previewed(second.token)?.source == "owner/pack"
+    assert fixtures.refusal(try { let _ = hold("a/b", "*", pack, 10)? }).contains("cache limit")
+    std.sys.Clock.Test.advance(std.time.millis(600_000))
+    assert (try previewed(second.token)) is .Err(.Conflict(_))
+    assert (try hold("a/b", "*", [Fetched { files: [], ..fixtures.skill("x") }])) is .Err(_)
+    assert fixtures.refusal(try { let _ = validated([fixtures.skill("x"), fixtures.skill("x")])? }).contains("duplicate")
+    skills.memory { mut k => k.importing = 2 }
+    assert fixtures.refusal(try { let _ = preview("c/d")? }).contains("already running")
+}
+
+/// Runs one of the above on a machine of its own.
+priv enum Case { Reads, ReadsRepos, RunsTheCli, Clones }
+priv fn on_a_machine(c: Case) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Error } {
+    let dir = fixtures.temp()?
+    let d = db.open(":memory:")?
+    provide { http.DnsLookup, http.Client.Stub(.empty()) } {
+        provide { home.Home.Of(fixtures.home_in(dir)), db.Db.Live(move d), store.Changes.Live("b"), work.Queue.Live(true), ag.Fresh } {
+            fixtures.done(dir, try { match c {
+                .Reads => reads(dir)?
+                .ReadsRepos => reads_repos(dir)?
+                .RunsTheCli => runs_the_cli(dir)?
+                .Clones => clones(dir)?
+            } })?
+        }
+    }
+}
+test "a skill folder is read with its exec bits, and symlinks and oversized files are refused" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_a_machine(.Reads)? }
+}
+
+test "a repository's skills are read from its three folders, skipping mirrors and unreadable ones" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_a_machine(.ReadsRepos)? }
+}
+
+test "the skills CLI runs in a scratch folder, and only what it wrote there is taken" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_a_machine(.RunsTheCli)? }
+}
+
+test "a public repository is cloned shallowly, connected, and synced when its HEAD moves" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_a_machine(.Clones)? }
+}
+
+test "the skills.sh search answers what it found" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
+        let dir = fixtures.temp()?
+        let d = db.open(":memory:")?
+        provide { home.Home.Of(fixtures.home_in(dir)), db.Db.Live(move d), store.Changes.Live("b"), work.Queue.Live(true), ag.Fresh } { fixtures.done(dir, try searches(dir))? }
+    }
+}
+
+test "previews are bounded in bytes, expire, and two run at once" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
+        let dir = fixtures.temp()?
+        let d = db.open(":memory:")?
+        provide { std.sys.Clock.Test } {
+            provide { home.Home.Of(fixtures.home_in(dir)), db.Db.Live(move d), store.Changes.Live("b"), work.Queue.Live(true), ag.Fresh } { fixtures.done(dir, try bounded(dir))? }
+        }
+    }
+}
+
+test "a repository is named in one way, and only on GitHub without credentials" {
+    for ok in ["owner/Repo", "github.com/owner/repo", "https://github.com/owner/repo.git", " https://www.github.com/owner/repo/ "] {
+        assert repo_url(ok)? == "https://github.com/owner/repo"
+    }
+    for bad in ["https://user:token@github.com/o/r", "https://gitlab.com/o/r", "o/r/tree/main", "o/..", "-x", ""] { assert (try repo_url(bad)) is .Err(_) }
+}
+
+test "frontmatter is read loosely on import and strictly when written by hand" {
+    assert description("no frontmatter")? == "" && description("---\nname: x")? == ""
+    assert description("---\r\nname: x\r\ndescription: \"  a: b \"\r\n---\r\nrest")? == "a: b"
+    assert description("---\ndescription: >\n  two\n  lines\n---")? == "two lines"
+    assert description("---\ndescription: 12\n---\n")? == "" && description("---\nname: [\n---\nbody")? == ""
+    let strict: Option<str> = .Some("x")
+    assert fixtures.refusal(try { let _ = description("---\nname: x", strict)? }).contains("unterminated")
+    assert fixtures.refusal(try { let _ = description("---\nname: y\n---\n", strict)? }).contains("name must be x")
+    assert fixtures.refusal(try { let _ = description("---\nname: [\n---\nbody", strict)? }).contains("Invalid SKILL.md frontmatter")
+    assert description("---\nname: x\n---\n", strict)? == ""
+    assert skill_id("My  Skill!") == "my-skill-" && skill_id("--A.b_c") == "a.b_c"
+}
+
+test "the pinned CLI JSON contract reports invalid and incompatible output clearly" {
+    assert fixtures.refusal(try { let _ = skill_rows("log lines instead of JSON")? }).contains("invalid JSON")
+    assert fixtures.refusal(try { let _ = skill_rows("{\"results\":[]}")? }).contains("incompatible JSON")
+    assert fixtures.refusal(try { let _ = skill_rows("[{\"status\":\"installed\"}]")? }).contains("path")
+    assert skill_rows("[{\"name\":\"x\",\"status\":\"installed\",\"path\":\"/s/x\",\"hash\":null,\"security\":{\"gen\":\"low\"},\"new\":1}]")?.len() == 1
+}

@@ -1,0 +1,65 @@
+namespace feed
+
+fn changes(token: str, status: f64, threads: f64) -> data.Changes {
+    let v: Map<str, f64> = Map.new()
+    v.insert("status", status); v.insert("desktop", 1.0); v.insert("threads", threads); v.insert("activity", 1.0)
+    data.Changes { token: token.clone(), versions: v }
+}
+test "only the topics whose counter changed move, and a restart moves them all" {
+    let before = changes("boot.1", 1.0, 1.0)
+    assert moved(before, changes("boot.2", 1.0, 2.0)) == [data.Topic.Threads]
+    assert moved(before, before).is_empty()
+    assert moved(before, changes("again.1", 1.0, 1.0)).len() == 4
+    // A topic the daemon does not report always moves.
+    let old = data.Changes { token: "boot.3", versions: Map.new() }
+    assert moved(before, old).len() == 4
+}
+
+fn read() -> Vec<Read> { timed(0, 0, 0) }
+fn timed(gap: i64, fresh: i64, hidden: i64) -> Vec<Read> { [Read { key: "a", job: .Get("/a"), topics: [.Activity], gap, fresh, hidden }] }
+fn starts(mut f: Feed, reads: Vec<Read>, now: i64, visible: bool = true) -> u64 { f.due(reads, now, visible).len() }
+
+test "one request is in flight, and a reload asked for meanwhile runs once after it" {
+    let f = Feed {}
+    assert starts(mut f, read(), 0) == 1 && starts(mut f, read(), 10) == 0
+    f.reload("a")
+    f.changed([.Activity])
+    assert starts(mut f, read(), 20) == 0
+    assert f.landed(0, "a", .Ok("1"), 30)
+    assert starts(mut f, read(), 40) == 1 && starts(mut f, read(), 50) == 0
+    // The same answer is no change, so nothing is decoded again.
+    assert !f.landed(0, "a", .Ok("1"), 60)
+}
+test "a burst of changes becomes one reload after the gap" {
+    let f = Feed {}
+    assert starts(mut f, timed(1000, 0, 0), 0) == 1
+    assert f.landed(0, "a", .Ok("1"), 0)
+    f.changed([.Activity])
+    assert starts(mut f, timed(1000, 0, 0), 100) == 0
+    f.changed([.Activity])
+    assert starts(mut f, timed(1000, 0, 0), 900) == 0 && starts(mut f, timed(1000, 0, 0), 1000) == 1
+}
+test "failures count up beside the data that is kept, and another daemon's answers are dropped" {
+    let f = Feed {}
+    let _ = starts(mut f, read(), 0)
+    let _ = f.landed(0, "a", .Ok("1"), 0)
+    f.reload("a")
+    let _ = starts(mut f, read(), 1)
+    assert !f.landed(0, "a", .Err("down"), 2)
+    assert f.slot("a") is .Some(s) && s.text == "1" && s.failures == 1 && s.error == "down"
+    f.restart()
+    let _ = starts(mut f, read(), 3)
+    assert !f.landed(0, "a", .Ok("old"), 4) && f.landed(1, "a", .Ok("new"), 5)
+}
+test "showing a view again keeps a fresh answer, and a hidden window asks slowly or not at all" {
+    let f = Feed {}
+    let _ = starts(mut f, timed(0, 5000, 0), 1)
+    let _ = f.landed(0, "a", .Ok("1"), 1)
+    let _ = starts(mut f, [], 10)
+    assert starts(mut f, timed(0, 5000, 0), 4000) == 0
+    let _ = starts(mut f, [], 4001)
+    assert starts(mut f, timed(0, 5000, 0), 6000) == 1
+    let _ = f.landed(0, "a", .Ok("1"), 6000)
+    assert starts(mut f, timed(0, 5000, 0), 100_000, false) == 0
+    assert starts(mut f, timed(0, 5000, 60_000), 100_001, false) == 1
+}

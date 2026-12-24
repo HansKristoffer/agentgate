@@ -1,0 +1,58 @@
+/// The words the whole area shares: how requests end, what they used, and what a provider says of an account.
+namespace llm
+
+/// Why a request or an account failed.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Failure { Quota, Rate, Login, Model, Transient, Request, Cancelled, Budget, Stateful }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Outcome { Pending, Success, Failed, Interrupted, Cancelled }
+/// How a reply's body ended.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "kebab-case")
+pub enum StreamEnd { None, Eof, Completed, ProviderError, IdleTimeout, UpstreamError, Cancelled }
+
+/// Token counts, each kind apart.
+@derive(Copy, Eq, Show, Default, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Counts { pub input: i64 = 0, pub output: i64 = 0, pub cache_read: i64 = 0, pub cache_write: i64 = 0 }
+pub fn Counts.total(c: Counts) -> i64 { c.input + c.output + c.cache_read + c.cache_write }
+pub fn Counts.plus(c: Counts, more: Counts) -> Counts {
+    Counts {
+        input: c.input + more.input, output: c.output + more.output, cache_read: c.cache_read + more.cache_read,
+        cache_write: c.cache_write + more.cache_write,
+    }
+}
+
+/// What a provider said about an account's quota.
+@derive(Eq)
+pub struct Observation { pub windows: Vec<protocol.QuotaWindow>, pub status: protocol.UsageStatus }
+/// From windows alone, where a provider says no more than that. None without any.
+pub fn Observation.of(move windows: Vec<protocol.QuotaWindow>) -> Option<Observation> {
+    if windows.is_empty() { return .None }
+    .Some(Observation { status: if windows.any({ w => w.used_pct >= 100.0 }) { .Exhausted } else { .Ok }, windows })
+}
+/// A login's tokens, as a provider issued them.
+@derive(Eq)
+pub struct Tokens { pub access: str, pub refresh: str, pub expires_at: i64 }
+
+/// An enum's word as JSON and the database have it, and back.
+pub fn word<T: std.Json>(x: T) -> str {
+    let quoted = std.json.encode<T>(x)
+    quoted[1..quoted.len() - 1].clone()
+}
+pub fn from_word<T: std.Json>(s: str) -> Option<T> { (try std.json.decode<T>(std.json.encode<str>(s))).ok() }
+
+/// A line for the daemon's log, as `<source> <subject>: <note>`. Notes never carry secrets.
+pub fn event(source: str, subject: str, note: str) needs { std.sys.Stdio } {
+    kit.log("$source${if subject.is_empty() { "" } else { " $subject" }}: $note")
+}
+/// Tells the app about something it shows that is not a record, when that `changed`.
+pub fn tell(changed: bool) needs { store.Watcher } { if changed { store.Watcher.changed(.Status) } }
+
+/// Why a provider call failed, in words safe for status and the app.
+pub fn why(e: kit.Error) -> str { if e == kit.Error.Cancelled { "timed out" } else { e.shown() ?? "unexpected error" } }
+pub fn unreadable() -> kit.Error { kit.Error.Call { reason: "unreadable response", status: 0 } }
+pub fn timed_out() -> kit.Error { kit.Error.Call { reason: "timed out", status: 0 } }

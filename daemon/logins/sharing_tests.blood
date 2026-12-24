@@ -1,0 +1,335 @@
+namespace logins
+
+// GitHub, and what every login shares
+
+priv fn nothing_here() needs { ag.All } fails { kit.Error } {
+    boot(16)?
+    for name in ["infisical", "vercel", "gcloud"] { fake(name, "exit 1")? }
+    fake("gh", GH)?
+    let said = share(.None)?.map({ s => "${s.id.id()}: ${s.skipped ?? "shared"}" })
+    assert said == [
+        "github: gh is not logged in to github.com (gh auth login)",
+        "infisical: the Infisical CLI is not logged in",
+        "opencode: OpenCode is not installed",
+        "antigravity: the Antigravity CLI is not logged in (run agy and sign in)",
+        "vercel: the Vercel CLI is not logged in (vercel login)",
+        "gcloud: gcloud has no application-default login (gcloud auth application-default login)",
+    ]
+    fake("opencode", "echo '[]'")?
+    assert share(.Some(.Opencode))?[0].skipped == .Some("OpenCode has no API keys (opencode auth login)")
+    // A login a machine on an older agentgate cannot read waits for it.
+    node("b", 12)?
+    assert share(.Some(.Gcloud))?[0].skipped == .Some("update agentgate on b first")
+    assert why(try share(.Some(.InfisicalIdentity))).contains("agentgate logins identity")
+    // Infisical in the system keychain cannot be read; the user is told how to move it.
+    put_file(".infisical/infisical-config.json", "{\"loggedInUserEmail\":\"me@example.com\",\"vaultBackendType\":\"auto\"}")?
+    assert (share(.Some(.Infisical))?[0].skipped ?? "").contains("infisical vault set file")
+    assert store.list<protocol.Login>()?.is_empty()
+}
+priv fn dev_guard() needs { ag.All } fails { kit.Error } {
+    boot(16)?
+    fake("gh", GH)?
+    put_file("gh.token", "gho_x")?
+    assert why(try share(.None)).contains("a checkout's dev daemon must not do")
+    assert why(try logins.identity.set(identity("a", "b", "https://x.example"))).contains("must not do")
+    let _ = store.put<protocol.Login>(.Github { from: "b", account: "me", token: "gho_other" })?
+    sync_all([])?
+    assert log_of("gh").is_empty() && get_file("gh.token") == "gho_x"
+}
+priv fn github_shares() -> Vec<store.Rec> needs { ag.All } fails { kit.Error } {
+    boot(16)?
+    fake("gh", GH)?
+    put_file("gh.token", "gho_shared")?
+    assert share(.Some(.Github))?[0].account == .Some("octocat")
+    assert !std.json.encode(store.export_backup(false)?).contains("gho_shared")
+    records()?
+}
+priv fn github_receives(rs: Vec<store.Rec>) needs { ag.All } fails { kit.Error } {
+    boot(16)?
+    take(rs)?
+    // Without gh, it says how to get it, and signs in once it has it.
+    sync_all([.Github])?
+    assert list()?[0].error == .Some("install gh to sign in to GitHub") && !list()?[0].signed_in
+    assert store.get<protocol.Node>("b")? is .Some(me) && (me.login_problems ?? Map.new()).lookup("github") == .Some("install gh to sign in to GitHub")
+    fake("gh", GH)?
+    sync_all([])?
+    assert get_file("gh.token") == "gho_shared"
+    assert log_of("gh").contains("auth setup-git --hostname github.com")
+    // The token goes in on stdin.
+    assert !log_of("gh").contains("gho_shared")
+    assert list()?[0].signed_in && list()?[0].error is .None && list()?[0].from == "a"
+    assert !std.json.encode(list()?).contains("gho_shared")
+    // Unchanged: nothing is run again but the check.
+    std.sys.Fs.remove(home.under("gh.log")) ?? ()
+    let before = store.Changes.snapshot(false)
+    sync_all([])?
+    assert log_of("gh").is_empty() && store.Changes.snapshot(false) == before
+    forget(.Github)?
+    assert list()?.is_empty() && state_slot(.Github).get()? is .None && get_file("gh.token") == "gho_shared"
+    assert why(try forget(.Github)) == "github is not shared"
+}
+priv fn github_refuses() needs { ag.All } fails { kit.Error } {
+    let _ = github_shares()?
+    sync_all([])?
+    let rows = list()?
+    assert rows[0].problems.len() == 1 && rows[0].problems[0].node == "a"
+    assert rows[0].problems[0].problem == "GitHub rejected the shared token; run gh auth login on a, then agentgate logins share github"
+}
+priv fn github_forgiven() needs { ag.All } fails { kit.Error } {
+    sync_all([])?
+    assert list()?[0].problems.is_empty()
+    // One tool that cannot be read keeps the last shared login, and says so without the tool's own words.
+    fake("gh", "echo private output >&2; exit 1")?
+    sync_all([])?
+    let row = list()?[0].clone()
+    assert row.error == .Some("gh is not logged in to github.com (gh auth login). Other machines keep the last shared login.")
+    assert shared(.Github)?.get_view("token") is .Some(.Str("gho_shared"))
+}
+
+/// A slow read on the sharing machine cannot restore a login forgotten while it ran.
+priv fn slow_read() needs { ag.All } fails { kit.Error } {
+    let _ = github_shares()?
+    fake("gh", "touch \"$$HOME/reading\"; while [ ! -f \"$$HOME/go\" ]; do sleep 0.02; done; echo changed")?
+    scope {
+        let t = fork { round(.Github) }
+        let r = try {
+            while !files.exists(home.under("reading")) { std.sys.Clock.sleep(std.time.millis(10)) }
+            forget(.Github)?
+            put_file("go", "")?
+        }
+        std.tasks.Task.join_ok(move t)
+        if r is .Err(e) { fail e }
+    }
+    assert !store.has(.Login, "github")? && state_slot(.Github).get()? is .None
+}
+
+test "a machine without a tool's login shares nothing and says why, and a dev daemon touches no tool" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
+        let t = std.r#test.TempDir.with_prefix("ag")?
+        let r = try {
+            let (a, b) = (Box { dir: t.path(), name: "a" }, Box { dir: t.path(), name: "b" })
+            let d = a.store()?
+            provide { home.Home.Of(a.config()), db.Db.Live(move d), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } { nothing_here()? }
+            let e = b.store()?
+            provide { home.Home.Of(b.dev()), db.Db.Live(move e), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } { dev_guard()? }
+        }
+        std.r#test.TempDir.close(move t)?
+        if r is .Err(e) { fail e }
+    }
+}
+test "other machines sign gh in with a shared token once, off the command line, and keep it when it is forgotten" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
+        let t = std.r#test.TempDir.with_prefix("ag")?
+        let r = try {
+            let (a, b) = (Box { dir: t.path(), name: "a" }, Box { dir: t.path(), name: "b" })
+            let rs: Vec<store.Rec> = []
+            let d = a.store()?
+            provide { home.Home.Of(a.config()), db.Db.Live(move d), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } { rs = github_shares()? }
+            let e = b.store()?
+            provide { home.Home.Of(b.config()), db.Db.Live(move e), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } { github_receives(rs)? }
+            let c = Box { dir: t.path(), name: "c" }
+            let f = c.store()?
+            provide { home.Home.Of(c.config()), db.Db.Live(move f), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } { slow_read()? }
+        }
+        std.r#test.TempDir.close(move t)?
+        if r is .Err(e) { fail e }
+    }
+}
+test "a token GitHub no longer accepts shows as not working, until it does" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup } {
+        let t = std.r#test.TempDir.with_prefix("ag")?
+        let r = try {
+            let a = Box { dir: t.path(), name: "a" }
+            let d = a.store()?
+            provide { home.Home.Of(a.config()), db.Db.Live(move d), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } {
+                provide { http.Client.Stub(http.ClientStubConfig.empty().with_route(http.StubRoute.text(.Get, .Exact { path: "/user" }, 401, "{}"))) } { github_refuses()? }
+                provide { http.Client.Stub(http.ClientStubConfig.empty().with_route(http.StubRoute.text(.Get, .Exact { path: "/user" }, 200, "{}"))) } { github_forgiven()? }
+            }
+        }
+        std.r#test.TempDir.close(move t)?
+        if r is .Err(e) { fail e }
+    }
+}
+
+// The machine identity
+
+priv fn identity(client_id: str, client_secret: str, site_url: str) -> logins.identity.Identity {
+    logins.identity.Identity { client_id: client_id.clone(), client_secret: client_secret.clone(), site_url: .Some(site_url.clone()) }
+}
+
+priv fn identity_here() needs { ag.All, http.ClientStubCtrl } fails { kit.Error } {
+    boot(16)?
+    http.ClientStubCtrl.on_post("/api/v1/auth/universal-auth/login", 200, "{}")
+    logins.identity.set(identity("client-1", "secret-1", "https://eu.infisical.com/api"))?
+    let sent = http.ClientStubCtrl.requests()
+    assert sent.len() == 1 && sent[0].url == "https://eu.infisical.com/api/v1/auth/universal-auth/login"
+    let body = if sent[0].body is .Json(b) { b.clone() } else { "" }
+    assert body == "{\"clientId\":\"client-1\",\"clientSecret\":\"secret-1\"}"
+    // The machine it was set on uses it too; the secret never shows in the listing.
+    assert get_file(".infisical/universal-auth.json") == "{\n  \"clientId\": \"client-1\",\n  \"clientSecret\": \"secret-1\",\n  \"siteUrl\": \"https://eu.infisical.com\"\n}\n"
+    assert list()?[0].signed_in && !std.json.encode(list()?).contains("secret-1")
+    assert infisical_mcp_env()?[2] == ("INFISICAL_HOST_URL", "https://eu.infisical.com")
+    forget(.InfisicalIdentity)?
+    assert !files.exists(home.under(".infisical/universal-auth.json"))
+    assert why(try infisical_mcp_env()).contains("set an Infisical machine identity first")
+    // A file this node did not write stays.
+    put_file(".infisical/universal-auth.json", "{}")?
+    sync_all([])?
+    assert files.exists(home.under(".infisical/universal-auth.json"))
+}
+priv fn identity_refused() needs { ag.All, http.ClientStubCtrl } fails { kit.Error } {
+    boot(16)?
+    http.ClientStubCtrl.on_post("/api/v1/auth/universal-auth/login", 401, "secret-1")
+    assert why(try logins.identity.set(identity("c", "wrong", "https://eu.infisical.com"))) == "Infisical at https://eu.infisical.com did not accept this client id and secret (401)"
+    assert why(try logins.identity.set(identity("c", "wrong", "https://eu.infisical.com:8443/x"))).contains("https://eu.infisical.com:8443 did")
+    assert store.list<protocol.Login>()?.is_empty()
+}
+/// What `forget` does while a round is writing the file: the round tidies up after itself.
+priv fn identity_race() needs { ag.All } fails { kit.Error } {
+    let l: protocol.Login = .InfisicalIdentity { from: "b", account: "user", client_secret: "example", site_url: "https://example.org" }
+    let _ = store.put(l)?
+    store.del(.Login, "infisical-identity")?
+    sync_login(l)?
+    assert files.exists(home.under(".infisical/universal-auth.json"))
+    round(.InfisicalIdentity)
+    assert !files.exists(home.under(".infisical/universal-auth.json")) && state_slot(.InfisicalIdentity).get()? is .None
+}
+test "an Infisical machine identity is checked, written, and removed when forgotten" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup } {
+        let t = std.r#test.TempDir.with_prefix("ag")?
+        let r = try {
+            let a = Box { dir: t.path(), name: "a" }
+            let d = a.store()?
+            provide { home.Home.Of(a.config()), db.Db.Live(move d), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } {
+                provide { http.Client.Stub(.empty()) } { identity_here()? }
+                provide { http.Client.Stub(.empty()) } { identity_refused()? }
+                provide { http.Client.Stub(.empty()) } { identity_race()? }
+            }
+        }
+        std.r#test.TempDir.close(move t)?
+        if r is .Err(e) { fail e }
+    }
+}
+
+// OpenCode
+
+priv fn opencode_shares() -> Vec<store.Rec> needs { ag.All } fails { kit.Error } {
+    boot(16)?
+    fake("opencode", "cat \"$$HOME/oc.json\"")?
+    // A login that refreshes stays on its machine, and what the CLI prints first is skipped.
+    put_file("oc.json", "Starting\n[{\"id\":\"cred_rp\",\"integrationID\":\"runpod\",\"label\":\"runpod\",\"active\":true,\"value\":{\"type\":\"key\",\"key\":\"rp-1\"}},{\"id\":\"cred_or\",\"integrationID\":\"openrouter\",\"label\":\"openrouter\",\"active\":true,\"value\":{\"type\":\"key\",\"key\":\"sk-2\"}},{\"id\":\"cp\",\"integrationID\":\"github-copilot\",\"active\":true,\"value\":{\"type\":\"oauth\"}},{\"id\":\"-x\",\"integrationID\":\"bad\",\"value\":{\"type\":\"key\",\"key\":\"k\"}}]")?
+    assert share(.Some(.Opencode))?[0].account == .Some("openrouter, runpod")
+    assert log_of("opencode") == "auth export --standalone\n"
+    records()?
+}
+priv fn opencode_receives(rs: Vec<store.Rec>) needs { ag.All } fails { kit.Error } {
+    boot(16)?
+    take(rs)?
+    sync_all([.Opencode])?
+    assert list()?[0].error == .Some("install OpenCode to use its shared API keys")
+    // Its installer's folder, which a service's PATH lacks.
+    fake("opencode", "[ \"$$2\" = import ] && cat > \"$$HOME/imported\"; cat \"$$HOME/oc.json\"", ".opencode/bin")?
+    put_file("oc.json", "[{\"id\":\"mine\",\"integrationID\":\"runpod\",\"active\":true,\"value\":{\"type\":\"key\",\"key\":\"own\"}},{\"id\":\"cred_or\",\"integrationID\":\"openrouter\",\"active\":true,\"value\":{\"type\":\"key\",\"key\":\"sk-1\"}}]")?
+    sync_all([.Opencode])?
+    // A key changed under the same id is logged out first; the shared one takes over from this machine's own.
+    assert log_of("opencode") == "auth export --standalone\nauth logout openrouter cred_or --standalone\nauth import --standalone\nauth switch runpod cred_rp --standalone\n"
+    assert get_file("imported") == "[{\"id\":\"cred_or\",\"integrationID\":\"openrouter\",\"label\":\"openrouter\",\"active\":true,\"value\":{\"type\":\"key\",\"key\":\"sk-2\"}},{\"id\":\"cred_rp\",\"integrationID\":\"runpod\",\"label\":\"runpod\",\"active\":true,\"value\":{\"type\":\"key\",\"key\":\"rp-1\"}}]"
+    assert list()?[0].signed_in
+}
+test "OpenCode's API keys reach another machine on stdin, and take over from its own" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
+        let t = std.r#test.TempDir.with_prefix("ag")?
+        let r = try {
+            let (a, b) = (Box { dir: t.path(), name: "a" }, Box { dir: t.path(), name: "b" })
+            let rs: Vec<store.Rec> = []
+            let d = a.store()?
+            provide { home.Home.Of(a.config()), db.Db.Live(move d), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } { rs = opencode_shares()? }
+            let e = b.store()?
+            provide { home.Home.Of(b.config()), db.Db.Live(move e), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } { opencode_receives(rs)? }
+        }
+        std.r#test.TempDir.close(move t)?
+        if r is .Err(e) { fail e }
+    }
+}
+
+// Antigravity
+
+const SECURITY: str = r#"case "$1" in
+find-generic-password) cat "$HOME/keychain/$3" 2>/dev/null || exit 44 ;;
+-i) read -r _ _ _ service _ _ _ password; mkdir -p "$HOME/keychain"; echo "$password" > "$HOME/keychain/$service" ;;
+esac"#
+const AGY_FILE: str = ".gemini/antigravity-cli/antigravity-oauth-token"
+const T3_FILE: str = ".t3/userdata/providers/antigravity/abc/antigravity-acp/antigravity-oauth-token"
+
+priv fn agy_mac() -> Vec<store.Rec> needs { ag.All } fails { kit.Error } {
+    boot(18)?
+    fake("security", SECURITY)?
+    fake("agy", "", ".local/bin")?
+    let saved = "{\"token\":{\"access_token\":\"ya29.x\",\"refresh_token\":\"1//work\"},\"auth_method\":\"gcp\",\"project_id\":\"acme\",\"tier\":{\"a\":1,\"b\":[2]},\"id_token_email\":\"me@acme.com\"}"
+    put_file("keychain/gemini", "go-keyring-base64:${std.enc.base64_str(saved, .Standard)}")?
+    assert share(.Some(.Antigravity))?[0].account == .Some("me@acme.com")
+    let r = shared(.Antigravity)?
+    // Only the refresh token travels, with the project and tier.
+    assert !r.encode().contains("ya29") && r.get_view("saved") is .Some(s) && foreign.is_same(s, json("{\"tier\":{\"b\":[2],\"a\":1},\"project_id\":\"acme\",\"id_token_email\":\"me@acme.com\"}"))
+    records()?
+}
+priv fn agy_linux(rs: Vec<store.Rec>) needs { ag.All, http.ClientStubCtrl } fails { kit.Error } {
+    boot(18)?
+    take(rs)?
+    sync_all([.Antigravity])?
+    assert (list()?[0].error ?? "").starts_with("installing the Antigravity CLI failed") && !files.exists(home.under(".gemini"))
+    // A server without agy gets it from Google's installer, which runs from stdin.
+    http.ClientStubCtrl.on_get("/cli/install.sh", 200, "PATH=/bin; mkdir -p \"$$HOME/.local/bin\"; echo > \"$$HOME/.local/bin/agy\"")
+    // T3 on this machine signed agy in with a personal login of its own.
+    put_file(T3_FILE, "{\"token\":{\"refresh_token\":\"1//personal\"},\"auth_method\":\"consumer\"}")?
+    sync_all([.Antigravity])?
+    let want = json("{\"id_token_email\":\"me@acme.com\",\"project_id\":\"acme\",\"tier\":{\"a\":1,\"b\":[2]},\"token\":{\"refresh_token\":\"1//work\",\"token_type\":\"Bearer\"},\"auth_method\":\"gcp\"}")
+    assert value_at(AGY_FILE) == want && value_at(T3_FILE) == want && list()?[0].signed_in
+    // agy refreshes its access token into the file; an unchanged login leaves it alone.
+    let fresh = "{\"token\":{\"access_token\":\"ya29.b\",\"refresh_token\":\"1//work\"},\"auth_method\":\"gcp\",\"tier\":{\"b\":[2],\"a\":1},\"project_id\":\"acme\",\"id_token_email\":\"me@acme.com\"}"
+    put_file(AGY_FILE, fresh)?
+    state_slot(.Antigravity).clear()?
+    sync_all([.Antigravity])?
+    assert get_file(AGY_FILE) == fresh
+    // T3 may create another profile long after the shared login arrived.
+    let later = T3_FILE.replace("/abc/", "/def/")
+    files.make_dirs(home.under(std.path.parent(later) ?? ""))?
+    sync_all([.Antigravity])?
+    assert value_at(later) == want
+}
+priv fn agy_second_mac(rs: Vec<store.Rec>) needs { ag.All } fails { kit.Error } {
+    boot(18)?
+    take(rs)?
+    fake("agy", "")?
+    fake("security", "exit 1")?
+    sync_all([.Antigravity])?
+    assert list()?[0].error == .Some("the Antigravity login could not be saved in the Keychain")
+    fake("security", SECURITY)?
+    sync_all([.Antigravity])?
+    assert list()?[0].signed_in && !log_of("security").contains("go-keyring")
+    let kept = std.enc.base64_decode_vec(get_file("keychain/gemini").trim()["go-keyring-base64:".len()..], .Standard) ?? []
+    assert std.text.from_utf8_lossy(kept).contains("\"refresh_token\":\"1//work\",\"token_type\":\"Bearer\"")
+}
+test "agy's login goes from a Mac's Keychain to a server's files, installing agy first, and to another Mac's Keychain" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
+        let t = std.r#test.TempDir.with_prefix("ag")?
+        let r = try {
+            let (a, b, c) = (Box { dir: t.path(), name: "a" }, Box { dir: t.path(), name: "b" }, Box { dir: t.path(), name: "c" })
+            let rs: Vec<store.Rec> = []
+            let d = a.store()?
+            provide { home.Home.Of(a.config()), db.Db.Live(move d), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } {
+                provide { Machine.Mac } { rs = agy_mac()? }
+            }
+            let e = b.store()?
+            provide { home.Home.Of(b.config()), db.Db.Live(move e), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } {
+                provide { Machine.Linux } { agy_linux(rs)? }
+            }
+            let f = c.store()?
+            provide { home.Home.Of(c.config()), db.Db.Live(move f), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } {
+                provide { Machine.Mac } { agy_second_mac(rs)? }
+            }
+        }
+        std.r#test.TempDir.close(move t)?
+        if r is .Err(e) { fail e }
+    }
+}

@@ -1,0 +1,360 @@
+/// Sync through a relay that only stores ciphertext (docs/internals/relay.md). Each node upserts its sealed change feed
+/// into a group mailbox and pulls everyone else's entries since a cursor.
+namespace relay
+
+/// What a round with the relay takes.
+pub bundle Round = { store.Writes, home.Home, work.Queue, http.Client, Turns, sync.Memory, std.sys.Random, std.sys.Stdio }
+
+const PUSH_ENTRIES: u64 = 500
+const PULL_ENTRIES: u64 = 1000
+/// Decoded sealed blob. Older relays say nothing about their limit and take the smaller one.
+const BLOB_BYTES: u64 = 5 * MIB
+const OLD_BLOB_BYTES: u64 = MIB
+const MAX_SEQ: i64 = 9_007_199_254_740_991
+
+// Reading
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Entry { node: str, key: str, seq: i64, pusher_seq: i64, blob: str }
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Page { protocol: u64, generation: str, next_cursor: i64, head_seq: i64, more: bool, entries: Vec<Entry>, seen: Map<str, i64> }
+@derive(std.Json)
+priv struct Payload { protocol: u64, record: store.Rec }
+
+/// Names are printed, so no control characters.
+priv fn is_node(s: str) -> bool { protocol.all(s, 512, { b => b > 31 && b != 127 }) }
+
+/// What is wrong with a page, checked before its cursor is kept.
+priv fn problem(p: Page, generation: str, since: i64) -> Option<str> {
+    let fits = p.protocol == PROTOCOL && p.generation == generation && p.entries.len() <= PULL_ENTRIES && p.head_seq <= MAX_SEQ
+    if !fits || p.seen.keys().any({ n => !is_node(n) }) || p.seen.values().any({ at => at < 0 }) { return .Some("") }
+    if p.next_cursor < since || p.next_cursor > p.head_seq { return .Some(" (cursor out of range)") }
+    let last = since
+    for e in p.entries {
+        if !is_node(e.node) || !is_b64url(e.key, 43, 43) || e.pusher_seq < 1 || e.pusher_seq > MAX_SEQ || !is_b64url(e.blob, 38, 6_990_507) { return .Some("") }
+        if e.seq <= last || e.seq > p.next_cursor { return .Some(" (entries out of order)") }
+        last = e.seq
+    }
+    if p.more && (p.entries.is_empty() || p.next_cursor != last) { return .Some(" (page made no progress)") }
+    if !p.more && p.next_cursor != p.head_seq { return .Some(" (final page does not reach the head)") }
+    .None
+}
+
+/// A record out of its entry. None for a retired kind, which an older node may still push: not a failure, just nothing
+/// to merge. Fails `Unreadable` for what this group did not seal for that place, or in a form this version cannot read.
+priv fn unsealed(g: Group, at: Place, blob: str) -> Option<store.Rec> fails { kit.Error } {
+    let plain = g.keys.open(at.aad(), blob)?
+    let p = std.json.decode_bytes<Payload>(plain) catch { std.json.Bad { .. } => fail kit.Error.Unreadable }
+    if p.protocol != sync.SYNC_PROTOCOL { fail kit.Error.Unreadable }
+    if store.is_retired(p.record.kind) { return .None }
+    if g.keys.entry(p.record.kind, p.record.id) != at.key { fail kit.Error.Unreadable }
+    .Some(p.record)
+}
+/// An entry that could be opened.
+priv struct Opened { at: Place, record: store.Rec }
+
+/// Reads one page, then commits it with its cursor in one transaction. True when there is more. `full` reads this node's
+/// entries too, with a cursor of its own.
+priv fn pull_page(t: Target, g: Group, full: bool) -> bool
+    needs { store.Writes, work.Queue, http.Client, Turns, sync.Memory, std.sys.Stdio } fails { kit.Error }
+{
+    let was = t.get()? ?? fail moved()
+    let generation = was.generation ?? ""
+    let me = store.node_id()?
+    let since = if full { was.read_cursor } else { was.cursor }
+    let query = "?generation=$generation&since=$since&node="
+    std.url.encode_component(mut query, me)
+    query.push("&includeSelf=${if full { "1" } else { "0" }}&blobBytes=$BLOB_BYTES")
+    let body = call(g, .Get, "/changes$query", "")?
+    let page = std.json.decode_bytes<Page>(body) catch { std.json.Bad { .. } => fail invalid("page") }
+    if problem(page, generation, since) is .Some(why) { fail invalid("page$why") }
+
+    let opened: Vec<Opened> = []
+    let skipped: u64 = 0
+    for e in page.entries {
+        let at = Place { group: g.keys.group.clone(), generation: generation.clone(), node: e.node.clone(), key: e.key.clone(), pusher_seq: e.pusher_seq }
+        match (try unsealed(g, at, e.blob)) {
+            .Ok(r) => if r is .Some(record) { opened.push(Opened { at, record: record.clone() }) }
+            .Err(_) => { skipped += 1 }
+        }
+    }
+    db.tx({ =>
+        let now = unchanged(t, was)?
+        for o in opened {
+            // Only strictly newer counters count.
+            if o.at.pusher_seq <= counter(o.at)? { continue }
+            match (try store.merge(o.record)) {
+                .Ok(_) => count(o.at)?
+                .Err(.Unreadable) => { skipped += 1 }
+                .Err(e) => fail e
+            }
+        }
+        if full { now.read_cursor = page.next_cursor } else { now.cursor = page.next_cursor }
+        if skipped > 0 { now.skipped = .Some(Skipped { count: skipped + (if now.skipped is .Some(s) { s.count } else { 0 }), at: kit.now() }) }
+        now.pull_error = .None
+        t.put(now)?
+        note_heard(page.seen)?
+        if t == .Active && !page.more { sync.note_round()? }
+    })?
+    if t == .Active && !page.more { Turns.pulled() }
+    if full {
+        if since == 0 { Turns.forget_uploaded() }
+        for o in opened { if o.at.node == me { Turns.found(o.at.key, o.record.version()) } }
+    }
+    page.more
+}
+
+/// Heartbeats are availability hints from the relay: clamped, bounded, never proof of anything.
+priv fn note_heard(seen: Map<str, i64>) needs { db.Db, std.sys.Clock } fails { kit.Error } {
+    let me = store.node_id()?
+    let now = kit.now()
+    let left = NODES
+    for (node, at) in seen.entries() {
+        if left == 0 { break }
+        left -= 1
+        if node == me { continue }
+        let _ = HEARD.of(node).put(std.num.min(at, now))?
+        sync.heard_of(node, at)?
+    }
+}
+
+// Writing
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Envelope { key: str, pusher_seq: i64, blob: str }
+@derive(std.Json)
+priv struct Push { protocol: u64, generation: str, node: str, entries: Vec<Envelope> }
+
+/// Seals the next chunk of the change feed after what is uploaded, and saves its counters and exact body before it is
+/// sent, so a crash never reuses a counter for different ciphertext. None when the relay has or cannot take all of it.
+priv fn next_chunk(t: Target, g: Group, was: Membership) -> Option<Chunk>
+    needs { db.Db, store.Watcher, Turns, std.sys.Random } fails { kit.Error }
+{
+    let me = store.node_id()?
+    let generation = was.generation ?? ""
+    // One chunk's worth of the feed at a time. The byte bound fits one 4 MiB record even with its JSON escaped.
+    let page = store.change_page(was.pushed, 16 * MIB, PUSH_ENTRIES)?
+    let entries: Vec<Envelope> = []
+    let oversize = was.oversize.clone()
+    let limit = was.blob_limit()
+    let bytes = 256 + me.len() * 6
+    let checkpoint = page.seq
+    let own = false
+    let last: i64 = 0
+    for r in page.records {
+        let at = Place { group: g.keys.group.clone(), generation: generation.clone(), node: me.clone(), key: g.keys.entry(r.kind, r.id), pusher_seq: 0 }
+        if Turns.uploaded(at.key) != .Some(r.version()) {
+            at.pusher_seq = counter(at)? + 1
+            let blob = g.keys.seal(at.aad(), std.json.encode(Payload { protocol: sync.SYNC_PROTOCOL, record: store.Rec { seq: .None, ..r.clone() } }))?
+            let name = "${r.kind} ${r.id}"
+            // Too large for the relay. Holding the feed at it would stop every later record for every relay machine,
+            // refreshed credentials included, so it is left out and reported until it changes.
+            if blob.len() * 3 / 4 > limit {
+                if !oversize.contains(name) { oversize.push(name) }
+            } else {
+                let sealed = Envelope { key: at.key.clone(), pusher_seq: at.pusher_seq, blob }
+                let size = std.json.encode(sealed).len() + 1
+                if !entries.is_empty() && bytes + size > MESSAGE_BYTES { checkpoint = last; break }
+                oversize.retain({ o => o != name })
+                bytes += size
+                entries.push(sealed)
+            }
+        }
+        own = own || r.node == me
+        last = r.seq ?? last
+    }
+    db.tx({ =>
+        let now = unchanged(t, was)?
+        now.oversize = oversize.clone()
+        if entries.is_empty() { now.pushed = checkpoint }
+        t.put(now)?
+        if entries.is_empty() { .None } else {
+            for e in entries { count(Place { group: g.keys.group.clone(), generation: generation.clone(), node: me.clone(), key: e.key.clone(), pusher_seq: e.pusher_seq })? }
+            let push = Push { protocol: PROTOCOL, generation: generation.clone(), node: me.clone(), entries: entries.clone() }
+            let out = Chunk { generation: generation.clone(), checkpoint, body: std.json.encode(push), own }
+            keep_pending(g.keys.group, out)?
+            .Some(out)
+        }
+    })?
+}
+
+/// Uploads the change feed after what is uploaded, in chunks. A chunk whose answer was lost is sent again byte for byte.
+/// The checkpoint never passes the snapshot a chunk came from. True when what it sent held this node's own writes.
+priv fn push_all(t: Target, g: Group) -> bool needs { store.Writes, work.Queue, http.Client, Turns, std.sys.Random } fails { kit.Error } {
+    // A pending rotation means the old secret is being retired: nothing new goes to the old group.
+    if t == .Active && ROTATION.get()? is .Some(_) { return false }
+    let group = g.keys.group
+    let own = false
+    // Stop at what exists now, so constant local writes cannot keep this loop from reaching the pull.
+    let target = store.seq()?
+    loop {
+        if ended() { fail kit.Error.Cancelled }
+        let m = t.get()? ?? fail moved()
+        let left = pending(group)?
+        if left is .Some(c) && c.generation != (m.generation ?? "") { drop_pending(group)?; left = .None }
+        if left is .None {
+            if m.pushed > store.seq()? {
+                t.edit({ mut now => now.phase = .Read })?
+                fail kit.user("Local history moved backwards; reconciling with the relay")
+            }
+            if m.pushed >= target { return own }
+            left = next_chunk(t, g, m)?
+        }
+        let .Some(chunk) = left else { continue }
+        own = own || chunk.own
+        if (try call(g, .Post, "/push", chunk.body)) is .Err(e) {
+            // A counter this node no longer knows about is on the relay (e.g. after a restore): re-read first.
+            if e == counter_conflict() {
+                db.tx({ =>
+                    drop_pending(group)?
+                    t.edit({ mut now => now.phase = .Read })?
+                })?
+            }
+            fail e.clone()
+        }
+        db.tx({ =>
+            let now = unchanged(t, m)?
+            if !(pending(group)? is .Some(c) && c.body == chunk.body) { fail moved() }
+            t.put(Membership { pushed: chunk.checkpoint, ..now })?
+            drop_pending(group)?
+        })?
+        continue
+    }
+}
+
+/// Full reconciliation: reads every entry (this node's included) to recover newer records and counters, then uploads
+/// every record whose version the relay does not hold under this node's name. Runs on startup, join, rotation and after
+/// any reset, because a restored database restores its own checkpoints too. False when it stopped early.
+priv fn reconcile(t: Target, g: Group) -> bool
+    needs { store.Writes, work.Queue, http.Client, Turns, sync.Memory, std.sys.Random, std.sys.Stdio } fails { kit.Error }
+{
+    if (t.get()? ?? fail moved()).phase != .Upload {
+        let there = create(g)?
+        db.tx({ =>
+            let m = t.get()? ?? fail moved()
+            m.blob_bytes = there.blob_bytes
+            if m.generation != .Some(there.generation.clone()) {
+                m = Membership { generation: .Some(there.generation.clone()), pushed: 0, cursor: 0, read_cursor: 0, ..m }
+                drop_pending(g.keys.group)?
+            }
+            if m.read_cursor == 0 { m.skipped = .None } // a full re-read retries skipped entries
+            t.put(m)?
+        })?
+        let budget: u64 = 200
+        while pull_page(t, g, true)? {
+            budget -= 1
+            if budget == 0 { return false }
+        }
+        db.tx({ =>
+            // Pending chunks predate the recovered counters; the full upload below supersedes them.
+            drop_pending(g.keys.group)?
+            t.edit({ mut m => m.cursor = m.read_cursor; m.pushed = 0; m.phase = .Upload })?
+        })?
+    }
+    let _ = push_all(t, g)?
+    t.edit({ mut m => m.phase = .Done; m.push_error = .None })?
+    Turns.forget_uploaded()
+    true
+}
+
+// Turns
+
+/// What status may say of a failure.
+priv fn message(e: kit.Error) -> str { e.shown() ?? "Relay sync failed" }
+
+/// Why uploads to the active group wait: a pending rotation sends nothing new to the old secret's group.
+priv fn rotation_blocks(t: Target) -> Option<str> needs { db.Db } fails { kit.Error } {
+    if t != .Active || ROTATION.get()? is .None { return .None }
+    let why: Option<str> = if Target.Replacement.get()? is .Some(m) { m.problem() } else { .None }
+    .Some("Uploads wait for the new relay group: ${why ?? "it is not ready yet"}")
+}
+
+/// Notes a failed step: backs off, keeps the error for its direction, and starts over against whatever is there now when
+/// the group was wiped, expired or replaced. Raises it again when we are stopping.
+priv fn failed(t: Target, g: Group, step: Step, e: kit.Error)
+    needs { store.Writes, work.Queue, Turns, std.sys.Random, std.sys.Stdio } fails { kit.Error }
+{
+    if ended() { fail e.clone() }
+    if e.shown() is .None { kit.log("relay: ${e.logged()}") }
+    Turns.failed(g.keys.group, step, kit.now(), sync.random_below(500).to_i64())
+    db.tx({ =>
+        if is_reset(e) { drop_pending(g.keys.group)? }
+        t.edit({ mut m =>
+            if is_reset(e) { m = Membership { generation: .None, pushed: 0, cursor: 0, read_cursor: 0, phase: .Read, ..m.clone() } }
+            if step == .Push || (step == .Reconcile && m.phase == .Upload) { m.push_error = .Some(message(e)) } else { m.pull_error = .Some(message(e)) }
+        })?
+    })?
+}
+
+/// Reconciles if needed, then pushes and pulls independently. Errors are kept per direction.
+priv fn sync_target(t: Target, want: Want) needs { Round } fails { kit.Error } {
+    let m = t.get()? ?? return
+    let g = group(m.invite)?
+    let id = g.keys.group
+    // A new process (or configuration) always re-reads everything before uploading: a restored database cannot be
+    // detected by comparing values stored inside it.
+    if Turns.start(m.invite) { t.edit({ mut now => now.phase = .Read; now.read_cursor = 0 })? }
+    // Per group: failures against a group that was left or rotated away say nothing about the next one.
+    if (t.get()? ?? return).phase != .Done && (want.force || Turns.is_ready(id, .Reconcile, kit.now())) {
+        match (try reconcile(t, g)) {
+            .Ok(all) => if all { Turns.succeeded(id, .Reconcile) }
+            .Err(e) => failed(t, g, .Reconcile, e)?
+        }
+    }
+    if want.push && (t.get()? ?? return).phase == .Done && (want.force || Turns.is_ready(id, .Push, kit.now())) {
+        match (try push_all(t, g)) {
+            .Ok(own) => {
+                let blocked = rotation_blocks(t)?
+                t.edit({ mut now => now.push_error = blocked.clone() })?
+                Turns.succeeded(id, .Push)
+                if own && t == .Active { channel.poke_members()? }
+            }
+            .Err(e) => failed(t, g, .Push, e)?
+        }
+    }
+    // Pulls continue while an upload is blocked, so newer credentials still arrive.
+    let now = t.get()? ?? return
+    if want.pull && now.phase != .Read && now.generation.is_some() && (want.force || Turns.is_ready(id, .Pull, kit.now())) {
+        match (try pull_pages(t, g)) {
+            .Ok(_) => Turns.succeeded(id, .Pull)
+            .Err(e) => failed(t, g, .Pull, e)?
+        }
+    }
+}
+priv fn pull_pages(t: Target, g: Group)
+    needs { store.Writes, work.Queue, http.Client, Turns, sync.Memory, std.sys.Stdio } fails { kit.Error }
+{
+    for _ in 0u64..20 { if !pull_page(t, g, false)? { return } }
+}
+
+/// The relay half of a sync turn. Concurrent callers share at most one that is still to come, and wait for it. If
+/// another process holds the lease, this turn is skipped.
+pub fn sync(want: Want) needs { Round } {
+    if Turns.ask(want) is .Some(serial) {
+        while !Turns.is_over(serial) && !std.tasks.scope_cancelled() { std.sys.Clock.sleep(std.time.millis(10)) }
+        return
+    }
+    while Turns.take() is .Some(w) {
+        if ended() { continue }
+        if (try run_turn(w)) is .Err(e) && e != busy() && !ended() { kit.log("relay: ${message(e)}") }
+    }
+}
+priv fn run_turn(want: Want) needs { Round } fails { kit.Error } {
+    Turns.woke(kit.now())
+    if invite()? is .None && cleanups()?.is_empty() && ROTATION.get()? is .None { return }
+    exclusively(0, { =>
+        // Only a rotation interrupted by a crash or shutdown is still pending here; nobody has seen its invite.
+        match (try rotation_step(want.force)) {
+            .Ok(switched) => if switched {
+                tell_if(ROTATED_AT.put(kit.now())?)
+                kit.log("relay: finished an interrupted rotation; run `agentgate pair --relay` here for the command the other relay machines need to join again")
+            }
+            .Err(e) => if ended() { fail e }
+        }
+        sync_target(.Active, want)?
+        run_cleanups(false)?
+    })?
+}

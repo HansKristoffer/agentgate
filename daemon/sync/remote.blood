@@ -1,0 +1,157 @@
+/// Remote endpoints (docs/internals/remote-mcp.md): a virtual project's tools at a public relay URL for clients like
+/// Grok. This is what the project's record says of its endpoint; `endpoints` serves it.
+namespace remote
+
+priv fn token(bytes: u64) -> str needs { std.sys.Random } { std.enc.base64_str(kit.random_bytes(bytes), .UrlNoPad) }
+priv fn fresh(at: str, served_by: str, enabled: bool) -> protocol.Remote needs { std.sys.Random } {
+    protocol.Remote { key: token(16), secret: token(32), token: token(32), enabled, served_by: served_by.clone(), relay: at.clone() }
+}
+pub fn endpoint_url(r: protocol.Remote) -> str { "${r.relay}/mcp/${r.key}" }
+
+priv fn virtual(id: str) -> protocol.Project needs { db.Db } fails { kit.Error } {
+    if !protocol.is_virtual(id) { fail kit.user("Only virtual projects (@name) have a remote endpoint") }
+    store.get<protocol.Project>(id)? ?? fail kit.user("no project $id")
+}
+priv fn endpoint(id: str) -> protocol.Remote needs { db.Db } fails { kit.Error } {
+    virtual(id)?.remote ?? fail kit.user("$id has no remote endpoint; enable it first")
+}
+/// An always-on node is the natural host; otherwise this one.
+priv fn default_server() -> str needs { db.Db } fails { kit.Error } {
+    if store.list<protocol.Node>()?.find({ n => n.always_on }) is .Some(n) { n.id } else { store.node_id()? }
+}
+
+/// Where a client reaches an endpoint, and what it sends as its bearer token.
+@derive(Eq, std.Json)
+pub struct Address { pub url: str, pub secret: str }
+priv fn save(id: str, r: protocol.Remote) -> Address needs { store.Writes } fails { kit.Error } {
+    let _ = store.put(protocol.Project { remote: .Some(r.clone()), ..virtual(id)? })?
+    Address { url: endpoint_url(r), secret: r.secret.clone() }
+}
+
+pub fn enable(id: str, served_by: Option<str>) -> Address needs { store.Writes, home.Home, std.sys.Random } fails { kit.Error } {
+    db.tx({ =>
+        let here = virtual(id)?.remote
+        if served_by is .Some(n) && !store.has(.Node, n)? { fail kit.user("no machine $n") }
+        save(id, if here is .Some(r) { protocol.Remote { enabled: true, served_by: served_by.clone() ?? r.served_by.clone(), ..r.clone() } }
+            else { fresh(relay.check_url(relay.url()?)?, served_by.clone() ?? default_server()?, true) })?
+    })?
+}
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Shown { pub url: str, pub secret: str, pub enabled: bool, pub served_by: str }
+pub fn show(id: str) -> Shown needs { db.Db } fails { kit.Error } {
+    let r = endpoint(id)?
+    Shown { url: endpoint_url(r), secret: r.secret, enabled: r.enabled, served_by: r.served_by }
+}
+pub fn disable(id: str) needs { store.Writes } fails { kit.Error } {
+    db.tx({ => if virtual(id)?.remote is .Some(r) { let _ = save(id, protocol.Remote { enabled: false, ..r.clone() })? } })?
+}
+/// A new secret at the same URL.
+pub fn rotate_secret(id: str) -> Address needs { store.Writes, std.sys.Random } fails { kit.Error } {
+    db.tx({ => save(id, protocol.Remote { secret: token(32), ..endpoint(id)? })? })?
+}
+/// A new key, secret and token: a new URL that no removed machine has seen. The old relay object is deleted best-effort
+/// (queued, and retried), since a token another machine knows can't revoke it.
+pub fn regenerate(id: str, served_by: Option<str>) -> Address needs { store.Writes, std.sys.Random } fails { kit.Error } {
+    db.tx({ =>
+        let r = endpoint(id)?
+        queue_delete(r)?
+        save(id, fresh(r.relay, served_by.clone() ?? r.served_by.clone(), r.enabled))?
+    })?
+}
+@derive(Eq, std.Json)
+pub struct Moved { pub project: str, pub url: str }
+/// After unpairing `removed`: every endpoint gets a new URL, and ones it served move here.
+pub fn regenerate_after_unpair(removed: str) -> Vec<Moved> needs { store.Writes, std.sys.Random } fails { kit.Error } {
+    let me = store.node_id()?
+    let out: Vec<Moved> = []
+    for p in store.list<protocol.Project>()? {
+        let r = p.remote.clone() ?? continue
+        out.push(Moved { url: regenerate(p.id, if r.served_by == removed { .Some(me.clone()) } else { .None })?.url, project: p.id.clone() })
+    }
+    out
+}
+/// Deleting a virtual project also deletes its relay endpoint.
+pub fn delete_project(id: str) needs { store.Writes } fails { kit.Error } {
+    db.tx({ =>
+        if store.get<protocol.Project>(id)? is .Some(p) && p.remote is .Some(r) { queue_delete(r)? }
+        store.del(.Project, id)?
+    })?
+}
+
+/// An endpoint to delete on its relay. A new one goes out on the next pass.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Deletion {
+    relay: str
+    key: str
+    token: str
+    @std.Json(omit_empty: true) attempts: Option<u64>
+    @std.Json(omit_empty: true) next_at: Option<i64>
+}
+const DELETIONS: store.Slot<Vec<Deletion>> = store.Slot.at("remote:delete")
+priv fn deletions() -> Vec<Deletion> needs { db.Db } fails { kit.Error } { DELETIONS.get()? ?? [] }
+pub fn queue_delete(r: protocol.Remote) needs { db.Db } fails { kit.Error } {
+    db.tx({ =>
+        let queue = deletions()?
+        queue.push(Deletion { relay: r.relay.clone(), key: r.key.clone(), token: r.token.clone(), attempts: .None, next_at: .None })
+        let from = if queue.len() > 100 { queue.len() - 100 } else { 0 }
+        let _ = DELETIONS.put(queue.slice(from, queue.len()))?
+    })?
+}
+
+pub fn delete_queued() needs { home.Home, db.Db, work.Queue, http.Client, std.sys.Clock } fails { kit.Error } {
+    for d in deletions()? {
+        if (d.next_at ?? 0) > kit.now() { continue }
+        let req = http.ClientRequest.delete("${d.relay}/e/${d.key}").with_timeout(web.within(10_000))
+        let answer = try web.fetch(relay.signed(req, d.token, relay.service_key_for(d.relay)?)?)
+        let gone = answer is .Ok(res) && (res.is_ok() || res.status == 404 || res.status == 401)
+        if relay.ended() { return }
+        db.tx({ =>
+            let queue = deletions()?
+            if gone { queue.retain({ q => q.key != d.key }) }
+            for q in mut queue {
+                // A relay that keeps failing is asked less often, up to hourly.
+                if q.key == d.key {
+                    let attempts = (d.attempts ?? 0) + 1
+                    q.attempts = .Some(attempts)
+                    q.next_at = .Some(kit.now() + relay.backoff(attempts, 30_000, 3_600_000))
+                }
+            }
+            let _ = DELETIONS.put(queue)?
+        })?
+    }
+}
+
+// What the app shows
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Summary {
+    pub enabled: bool
+    pub served_by: str
+    pub url: str
+    @std.Json(omit_empty: true) pub connected: Option<bool>
+    @std.Json(omit_empty: true) pub updating: Option<bool>
+    @std.Json(omit_empty: true) pub error: Option<str>
+    @std.Json(omit_empty: true) pub failed_aliases: Option<Vec<str>>
+    @std.Json(omit_empty: true) pub last_call: Option<i64>
+}
+/// An endpoint's state, with what only its serving node knows.
+pub fn summary(p: protocol.Project) -> Option<Summary> needs { db.Db, Endpoints } fails { kit.Error } {
+    let r = p.remote.clone() ?? return .None
+    let out = Summary {
+        enabled: r.enabled, served_by: r.served_by.clone(), url: endpoint_url(r), connected: .None, updating: .None, error: .None,
+        failed_aliases: .None, last_call: .None,
+    }
+    if r.served_by != store.node_id()? { return .Some(out) }
+    out.connected = .Some(false)
+    out.updating = .Some(r.enabled && PUSHED.of(r.key).get()? != .Some(pushed(r)))
+    if Endpoints.get(p.id) is .Some(s) {
+        out.connected = .Some(s.connected)
+        out.error = s.error.clone()
+        out.failed_aliases = .Some(s.failed.clone())
+        out.last_call = s.last_call
+    }
+    .Some(out)
+}

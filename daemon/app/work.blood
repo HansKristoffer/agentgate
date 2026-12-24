@@ -1,0 +1,305 @@
+/// What the daemon does beside answering: work it repeats, and work that outlives the call that asked for it. A task can
+/// only be forked inside a scope that waits for it, so code deep in an area asks here, and the daemon's loop runs it.
+namespace work
+
+/// One piece of work, with what it needs. The same work asked for twice before it started runs once; the `after` some
+/// carry tells their repeats apart.
+@derive(Eq, std.Name)
+pub enum Work {
+    /// The coding tools' own settings, which something else may have changed.
+    KeepSetup
+    RotateLogs
+    /// Every login that is about to run out.
+    RefreshLogins
+    /// What other machines asked this one to refresh, as the login's holder.
+    AnswerRefreshRequests
+    PollQuota
+    PollCursor
+    CollectAntigravity
+    PublishTokens
+    /// Flushes buffered proxy requests, attempts and token deltas to SQLite in one transaction.
+    FlushTelemetry
+    /// Ends the window that gathers changes to the activity feed into one.
+    CloseMeter
+
+    MaintainMcp
+    McpLink { link: u64 }
+    /// Passes on what the programs of stdio servers say, for as long as there is one.
+    McpPipes
+    McpCancel { link: u64, id: u64, reason: str }
+    McpLeave { session: str }
+    McpLook { server: str }
+    McpCheckout { project: str, cwd: str }
+
+    /// Asks every peer that is due.
+    SyncTurn
+    SyncAll
+    SyncPull { node: str }
+    /// A peer said it has something new.
+    SyncPoked { node: str }
+    SyncPoke { node: str }
+    FollowPeers
+    Follow { node: str }
+    RelaySync
+    RelayPush
+    RelayPull
+    ReconcileChannel
+    ChannelSocket
+    ChannelPoke { node: str }
+    ReconcileEndpoints
+    EndpointPut { project: str }
+    EndpointSocket { project: str }
+    EndpointDeletions
+    HealthSample
+    HealthDocker
+
+    LinkSkills { after: u64 = 0 }
+    WatchSkills
+    SyncSkillRepos
+    UpdateSkills
+    SyncCheckouts { after: u64 = 0 }
+    FillCheckout { fill: checkout.Fill }
+    LookAtWorktree { path: str, after: u64 }
+
+    SyncLogins
+    LoginsChanged
+    BindCheckouts
+    SignIn { flight: u64 }
+    CheckOwnClaude
+    SignInOwnClaude { flight: u64 }
+    RefreshShellVars
+    NoteStaleShells
+    PollDesktop
+
+    ResumeHandoffs
+    TrimHandoffs
+    Handoff { side: handoff.Side, id: str }
+    HandoffHeadStart { id: str }
+    HandoffSetup { id: str }
+    SyncT3Projects
+    PublishT3
+
+    Update
+    Restart
+    RefreshCopies { attempt: u64 }
+}
+
+pub fn Work.run(w: Work) needs { ag.All } fails { kit.Error } {
+    match w {
+        .KeepSetup => setup.keep_current()?
+        .RotateLogs => service.rotate_logs()?
+        .RefreshLogins => { credentials.tick(); logins.tick() }
+        .AnswerRefreshRequests => credentials.answer_requests()?
+        .PollQuota => quota.poll()?
+        .PollCursor => cursor.poll_tokens()?
+        .CollectAntigravity => token_history.collect_antigravity(token_history.antigravity_dirs())?
+        // The backfill runs once per store, and the history is only published with it.
+        .PublishTokens => { telemetry.flush(); token_history.backfill(token_history.log_dirs())?; token_history.publish()? }
+        .FlushTelemetry => telemetry.flush()
+        .CloseMeter => telemetry.close_window()
+
+        .MaintainMcp => mcp.maintain()
+        .McpLink(n) => link.run(n)
+        .McpPipes => stdio.pump(Vec.new_linear<stdio.Pipe>())
+        .McpCancel { link: n, id, reason } => link.cancel(n, id, reason)
+        .McpLeave(_) => mcp.leave()
+        .McpLook(server) => mcp.look(server)
+        .McpCheckout { project, cwd } => mcp.checkout(project, cwd)
+
+        .SyncTurn => sync.turn()?
+        .SyncAll => sync.round()
+        .SyncPull(node) => { let _ = sync.pull_outcome(node) }
+        // Neither says anything when it fails: the next turn pulls anyway, and a peer that sleeps would fill the log.
+        .SyncPoked(node) => { let _ = try sync.pull(node) }
+        .SyncPoke(node) => { let _ = try sync.send_poke(node) }
+        .FollowPeers => sync.follow_peers()?
+        .Follow(node) => sync.follow(node)
+        .RelaySync => relay.sync(relay.Want {})
+        .RelayPush => relay.sync(relay.Want { pull: false })
+        .RelayPull => relay.sync(relay.Want { push: false })
+        .ReconcileChannel => channel.reconcile()?
+        .ChannelSocket => channel.keep_socket()
+        .ChannelPoke(node) => { let _ = try channel.poke(node) }
+        .ReconcileEndpoints => remote.reconcile()?
+        .EndpointPut(project) => remote.push(project)?
+        .EndpointSocket(project) => remote.keep_socket(project)
+        .EndpointDeletions => remote.delete_queued()?
+        .HealthSample => health.take_sample()
+        .HealthDocker => health.measure_docker()
+
+        .LinkSkills(_) => said("skills", "sync", try skill_links.sync())
+        .WatchSkills => watching.run()
+        .SyncSkillRepos => said("skills", "repos", try skills.sync_repos())
+        .UpdateSkills => skills.update_quietly()
+        .SyncCheckouts(_) => said("checkout files", "sync", try checkout.sync())
+        .FillCheckout(f) => checkout.fill_or_log(f)
+        .LookAtWorktree { path, .. } => watching.look(path)
+
+        .SyncLogins => logins.sync_all([])?
+        .LoginsChanged => logins.changed(false)?
+        .BindCheckouts => logins.infisical.bind_checkouts()?
+        .SignIn(n) => logins.run_sign_in(n)
+        .CheckOwnClaude => if !home.is_dev() { let _ = claude_local.login()? }
+        .SignInOwnClaude(n) => claude_local.run_sign_in(n)?
+        .RefreshShellVars => shell_vars.refresh()
+        .NoteStaleShells => if !home.is_dev() { shell_vars.note_stale()? }
+        .PollDesktop => desktop.poll()?
+
+        .ResumeHandoffs => handoff.tick()
+        .TrimHandoffs => handoff.trim()
+        .Handoff { side, id } => handoff.run(side, id)
+        .HandoffHeadStart(id) => handoff.guarded("head start", try handoff.source.head_start(id))
+        .HandoffSetup(id) => handoff.guarded("setup", try handoff.destination.run_setup(id))
+        .SyncT3Projects => handoff.guarded("projects", try handoff.projects.sync())
+        .PublishT3 => t3.publish()?
+
+        .Update => { let _ = update.update_here()? }
+        .Restart => std.sys.Process.kill(std.sys.Process.pid().to_u64(), std.sys.Signal.Term.number()) catch { _ => fail kit.Error.Internal("could not restart") }
+        .RefreshCopies(attempt) => update.refresh_all_copies(attempt)
+    }
+}
+priv fn said(area: str, what: str, r: Result<(), kit.Error>) needs { std.sys.Stdio } {
+    if r is .Err(e) && !(e is .Cancelled) { kit.log("$area: $what failed: ${e.logged()}") }
+}
+
+/// How a stopping daemon treats work under way.
+@derive(Copy, Eq)
+pub enum Ending {
+    /// It is waited for: it is short, or holds the only copy of a rotated token.
+    Finish
+    /// Its calls and child processes are cut off: long work that the next start does again.
+    Cut
+    /// It gets 15 s: a handoff step that outlasts them resumes on the next start.
+    Resume
+}
+pub fn Work.ending(w: Work) -> Ending {
+    match w {
+        .ResumeHandoffs | .TrimHandoffs | .Handoff { .. } | .HandoffHeadStart(_) | .HandoffSetup(_) | .SyncT3Projects => .Resume
+        .SyncSkillRepos | .UpdateSkills | .PollQuota | .PollCursor | .CollectAntigravity | .PublishTokens | .RelaySync | .RelayPush | .RelayPull
+            | .EndpointSocket(_) | .ReconcileChannel | .ChannelSocket | .ChannelPoke(_) | .SyncAll | .SyncPull(_) | .FollowPeers | .Follow(_)
+            | .SyncPoked(_) | .SyncPoke(_) | .HealthSample | .HealthDocker | .SignIn(_) | .SignInOwnClaude(_) | .Update => .Cut
+        .KeepSetup | .RotateLogs | .RefreshLogins | .AnswerRefreshRequests | .FlushTelemetry | .CloseMeter | .MaintainMcp | .McpLink(_) | .McpPipes | .McpCancel { .. }
+            | .McpLeave(_) | .McpLook(_) | .McpCheckout { .. } | .SyncTurn | .ReconcileEndpoints | .EndpointPut(_) | .EndpointDeletions | .LinkSkills(_)
+            | .WatchSkills | .SyncCheckouts(_) | .FillCheckout(_) | .LookAtWorktree { .. } | .SyncLogins | .LoginsChanged | .BindCheckouts
+            | .CheckOwnClaude | .RefreshShellVars | .NoteStaleShells | .PollDesktop | .PublishT3 | .Restart | .RefreshCopies(_) => .Finish
+    }
+}
+
+/// Work the daemon repeats, from its start on. A run never overlaps the last; one that comes due meanwhile follows it.
+pub struct Timer {
+    pub work: Work
+    pub every_ms: u64
+    /// Changes this machine's real setup, which a checkout's daemon must not do.
+    pub real: bool = false
+}
+const SECOND: u64 = 1000
+const MINUTE: u64 = 60 * SECOND
+pub fn timers() -> Vec<Timer> {
+    [
+        Timer { work: .KeepSetup, every_ms: MINUTE, real: true },
+        Timer { work: .RotateLogs, every_ms: 60 * MINUTE },
+        Timer { work: .RefreshLogins, every_ms: MINUTE },
+        Timer { work: .MaintainMcp, every_ms: MINUTE },
+        Timer { work: .PollQuota, every_ms: MINUTE },
+        Timer { work: .PollCursor, every_ms: MINUTE },
+        Timer { work: .CollectAntigravity, every_ms: 5 * MINUTE },
+        Timer { work: .PublishTokens, every_ms: 15 * MINUTE },
+        Timer { work: .SyncTurn, every_ms: 15 * SECOND },
+        Timer { work: .RelaySync, every_ms: 15 * SECOND },
+        Timer { work: .FollowPeers, every_ms: 250 },
+        Timer { work: .ReconcileEndpoints, every_ms: 30 * SECOND },
+        Timer { work: .ReconcileChannel, every_ms: 30 * SECOND },
+        Timer { work: .LinkSkills(0), every_ms: 30 * SECOND },
+        Timer { work: .SyncCheckouts(0), every_ms: 30 * SECOND },
+        Timer { work: .SyncSkillRepos, every_ms: 10 * MINUTE },
+        Timer { work: .UpdateSkills, every_ms: 60 * MINUTE },
+        Timer { work: .SyncLogins, every_ms: 10 * MINUTE, real: true },
+        Timer { work: .BindCheckouts, every_ms: 30 * SECOND, real: true },
+        Timer { work: .CheckOwnClaude, every_ms: 30 * SECOND, real: true },
+        Timer { work: .NoteStaleShells, every_ms: MINUTE, real: true },
+        Timer { work: .PollDesktop, every_ms: 2 * SECOND },
+        Timer { work: .ResumeHandoffs, every_ms: 5 * SECOND },
+        Timer { work: .SyncT3Projects, every_ms: 30 * SECOND },
+        Timer { work: .TrimHandoffs, every_ms: 60 * MINUTE },
+        Timer { work: .PublishT3, every_ms: 30 * SECOND },
+    ]
+}
+
+pub shareable service Queue {
+    /// Runs `w` after `delay_ms`. Asked for again before it started, it runs once, at the later time; asked for while it
+    /// runs, it runs once more after.
+    fn later(w: Work, delay_ms: u64)
+    /// Takes work that is due and not running. The daemon's dispatcher calls this, and `done` when it ended.
+    fn next() -> Option<Work>
+    /// Waits up to `max_ns` until queued work is due, new work arrives, or the queue stops.
+    fn wait_ready(max_ns: u64)
+    fn done(w: Work)
+    fn running() -> Vec<Work>
+    /// The daemon is stopping: long work ends early, and nothing new starts.
+    fn is_stopping() -> bool
+    fn stop()
+    /// Whether this process is the daemon. The CLI runs store operations itself when no daemon answers.
+    fn is_daemon() -> bool
+}
+pub fn soon(w: Work) needs { Queue } { Queue.later(w, 0) }
+
+priv struct Waiting { work: Work, at_ns: u64 }
+priv struct Known { waiting: Vec<Waiting>, running: Vec<Work>, stopping: bool }
+priv fn nothing() -> Mutex<Known> { Mutex.new(Known { waiting: [], running: [], stopping: false }) }
+priv fn wake_new() -> std.sync.Channel<()> { std.sync.Channel.new(1) }
+priv fn wake_close(move ch: std.sync.Channel<()>) { std.sync.Channel.release(move ch) }
+
+pub layer Queue.Live(daemon: bool): Queue needs { std.sys.Clock } {
+    let q: Mutex<Known> = nothing()
+    let wake: std.sync.Channel<()> = wake_new()
+    defer wake_close(move wake)
+
+    fn later(w: Work, delay_ms: u64) {
+        let at_ns = std.sys.Clock.now() + delay_ms * 1_000_000
+        let notify = q.with { mut s =>
+            if s.waiting.find_index({ x => x.work == w }) is .Some(i) { s.waiting[i].at_ns = at_ns; true }
+            else if !s.stopping { s.waiting.push(Waiting { work: w.clone(), at_ns }); true }
+            else { false }
+        }
+        if notify { let _ = wake.try_send(()) }
+    }
+    fn next() -> Option<Work> {
+        let now = std.sys.Clock.now()
+        q.with { mut s =>
+            let i = s.waiting.find_index({ x => x.at_ns <= now && !s.running.contains(x.work) })
+            if i is .Some(at) {
+                let w = s.waiting[at].work.clone()
+                let _ = try s.waiting.remove(at)
+                s.running.push(w.clone())
+                .Some(w)
+            } else { .None }
+        }
+    }
+    fn wait_ready(max_ns: u64) {
+        let now = std.sys.Clock.now()
+        let sleep_ns: u64 = q.with { mut s =>
+            if s.stopping { return 0u64 }
+            let soonest = max_ns
+            for x in s.waiting {
+                if s.running.contains(x.work) { continue }
+                if x.at_ns <= now { return 0u64 }
+                let left = x.at_ns - now
+                if left < soonest { soonest = left }
+            }
+            soonest
+        }
+        if sleep_ns > 0u64 { let _ = wake.recv_timeout(sleep_ns) }
+    }
+    fn done(w: Work) {
+        let has_waiting = q.with { mut s => s.running.retain({ r => r != w }); !s.waiting.is_empty() }
+        if has_waiting { let _ = wake.try_send(()) }
+    }
+    fn running() -> Vec<Work> { q.with { mut s => s.running.clone() } }
+    fn is_stopping() -> bool { q.with { mut s => s.stopping } }
+    fn stop() {
+        q.with { mut s => s.stopping = true; s.waiting.clear() }
+        let _ = wake.try_send(())
+        wake.close()
+    }
+    fn is_daemon() -> bool { daemon }
+}

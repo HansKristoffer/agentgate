@@ -1,0 +1,122 @@
+/// What logins remember while the daemon runs: work under way that several callers share, and what was last seen.
+namespace logins
+
+/// What sharing a login can take: the tool it is for, its files and its server.
+pub bundle All = {
+    store.Writes, kit.Machine, work.Queue, http.Client, flights.Flights, Machine, Memory, std.sys.Random, std.sys.Stdio, std.tasks.Tasks
+}
+
+/// Work that whoever asks for it meanwhile gets the same run of.
+@derive(Eq)
+pub enum Job {
+    /// Bringing this machine's tool in line with one shared login.
+    Round(protocol.LoginId)
+    SignIn { id: protocol.LoginId, which: Which }
+    ClaudeSignIn
+}
+/// Whether asking for `b` while `a` runs gets `a`: a tool's browser login answers on a fixed loopback port, so one sign-in
+/// to a shared login runs at a time, whichever it is.
+fn Job.shares_run_with(a: Job, b: Job) -> bool { a == b || (a is .SignIn { .. } && b is .SignIn { .. }) }
+
+/// `Failed` holds what to tell the user, when there is anything.
+@derive(Eq)
+pub enum End { Done, Failed(Option<str>) }
+
+@derive(Eq)
+pub struct Flight {
+    pub n: u64
+    pub job: Job
+    /// The caller started it: it does the work and calls `end`.
+    pub mine: bool = false
+    /// The page to open in a browser.
+    pub url: Option<str> = .None
+    /// The code the browser showed, on its way to the program that signs in.
+    pub code: Option<str> = .None
+    pub cancelled: bool = false
+    pub end: Option<End> = .None
+}
+
+pub shareable service Memory {
+    /// Joins the work under way, or starts `job`.
+    fn begin(job: Job) -> Flight
+    fn running(job: Job) -> Option<Flight>
+    fn look(n: u64) -> Option<Flight>
+    fn tell(n: u64, url: str)
+    fn send(n: u64, code: str)
+    fn cancel(n: u64)
+    fn end(n: u64, how: End)
+    /// Remembers a login's revision, and says whether it is another than before.
+    fn is_news(id: protocol.LoginId, revision: str) -> bool
+    /// Whether this machine's own Claude login should be read again: it was not in the last 30 s, and nobody is signing in.
+    fn claude_is_due(now: i64) -> bool
+    fn look_at_claude_again()
+    /// Remembers Claude Desktop's status, and says whether it moved since the last one.
+    fn has_moved(s: desktop.Status) -> bool
+}
+
+priv struct Kept { next: u64 = 1, flights: Vec<Flight> = [], revisions: Map<str, str>, claude_read: Option<i64> = .None, desktop: Option<desktop.Status> = .None }
+priv fn kept_new() -> Mutex<Kept> { Mutex.new(Kept { revisions: Map.new() }) }
+priv fn Kept.under_way(k: Kept, job: Job) -> Option<u64> { k.flights.find_index({ f => f.end is .None && f.job.shares_run_with(job) }) }
+/// Ended work stays this many deep, for callers that still wait on it.
+const ENDED: u64 = 32
+const CLAUDE_MS: i64 = 30_000
+
+pub layer Memory.Live: Memory {
+    let kept: Mutex<Kept> = kept_new()
+
+    fn begin(job: Job) -> Flight {
+        kept.with { mut k =>
+            if k.under_way(job) is .Some(i) { k.flights[i].clone() } else {
+                let f = Flight { n: k.next, job: job.clone() }
+                k.next += 1
+                k.flights.push(f.clone())
+                Flight { mine: true, ..f }
+            }
+        }
+    }
+    fn running(job: Job) -> Option<Flight> { kept.with { mut k => if k.under_way(job) is .Some(i) { .Some(k.flights[i].clone()) } else { .None } } }
+    fn look(n: u64) -> Option<Flight> { kept.with { mut k => k.flights.find({ f => f.n == n }) } }
+    fn tell(n: u64, url: str) { kept.with { mut k => for f in mut k.flights { if f.n == n { f.url = .Some(url.clone()) } } } }
+    fn send(n: u64, code: str) { kept.with { mut k => for f in mut k.flights { if f.n == n { f.code = .Some(code.clone()) } } } }
+    fn cancel(n: u64) { kept.with { mut k => for f in mut k.flights { if f.n == n { f.cancelled = true } } } }
+    fn end(n: u64, how: End) {
+        kept.with { mut k =>
+            for f in mut k.flights { if f.n == n { f.end = .Some(how.clone()); f.code = .None } }
+            if k.flights.filter({ f => f.end is .Some(_) }).len() > ENDED {
+                if k.flights.find_index({ f => f.end is .Some(_) }) is .Some(i) { let _ = try k.flights.remove(i) }
+            }
+        }
+    }
+    fn is_news(id: protocol.LoginId, revision: str) -> bool { kept.with { mut k => k.revisions.replace(id.id(), revision.clone()) != .Some(revision.clone()) } }
+    fn claude_is_due(now: i64) -> bool {
+        kept.with { mut k =>
+            let due = (k.claude_read ?? now - CLAUDE_MS) <= now - CLAUDE_MS && k.under_way(.ClaudeSignIn) is .None
+            if due { k.claude_read = .Some(now) }
+            due
+        }
+    }
+    fn look_at_claude_again() { kept.with { mut k => k.claude_read = .None } }
+    fn has_moved(s: desktop.Status) -> bool {
+        kept.with { mut k =>
+            let moved = k.desktop is .Some(before) && before != s
+            k.desktop = .Some(s.clone())
+            moved
+        }
+    }
+}
+
+/// How often a caller looks whether the work it waits on has news.
+const LOOK_NS: u64 = 20_000_000
+
+/// Waits until flight `n` has ended. Its work has a deadline of its own.
+pub fn wait(n: u64) -> Flight needs { work.Queue, Memory, std.sys.Clock } fails { kit.Error } { wait_for(n, false)? }
+/// Waits until flight `n` has a page to open, or has ended without one.
+pub fn wait_for_page(n: u64) -> Flight needs { work.Queue, Memory, std.sys.Clock } fails { kit.Error } { wait_for(n, true)? }
+priv fn wait_for(n: u64, page: bool) -> Flight needs { work.Queue, Memory, std.sys.Clock } fails { kit.Error } {
+    loop {
+        let .Some(f) = Memory.look(n) else { fail kit.Error.Cancelled }
+        if f.end is .Some(_) || (page && f.url is .Some(_)) { return f }
+        if std.tasks.scope_cancelled() || work.Queue.is_stopping() { fail kit.Error.Cancelled }
+        std.sys.Clock.sleep(std.time.nanos(LOOK_NS))
+    }
+}

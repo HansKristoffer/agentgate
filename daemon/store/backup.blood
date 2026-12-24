@@ -1,0 +1,134 @@
+/// A whole store as one file: `agentgate export` and `import-backup`.
+namespace store
+
+@derive(std.Json)
+pub struct BackupRecord { pub kind: str, pub id: str, pub data: std.json.Value }
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Backup { pub agentgate: u64, pub secrets: bool = true, pub exported_at: str = "", pub from: str = "", pub records: Vec<BackupRecord> }
+@derive(Copy, Eq, Show, std.Json)
+pub struct Restored { pub restored: u64, pub kept: u64 }
+
+const PLACEHOLDER_URL: str = "https://configure.invalid/mcp"
+const PLACEHOLDER_COMMAND: str = "configure-command"
+
+/// An inventory leaves out every string that may carry a credential.
+fn public_mcp(m: protocol.Mcp) -> protocol.Mcp {
+    let http = m.transport == .Http
+    protocol.Mcp {
+        id: m.id.clone(), label: m.label.clone(), template: m.template.clone(), transport: m.transport, mode: m.mode,
+        secrets: Map.new(), fields: Map.new(),
+        url: if http { .Some(PLACEHOLDER_URL) } else { .None }, headers: if http { .Some(Map.new()) } else { .None },
+        command: if http { .None } else { .Some(PLACEHOLDER_COMMAND) }, args: if http { .None } else { .Some([]) },
+        env: if http { .None } else { .Some(Map.new()) },
+        tools: .None, instructions: .None, max_result_chars: .None, tool_options: .None, oauth: .None,
+    }
+}
+
+pub fn export_backup(secrets: bool) -> Backup needs { db.Db, std.sys.Clock } fails { kit.Error } {
+    let raw = std.text.from_utf8_lossy(export_backup_json(secrets)?)
+    std.json.decode<Backup>(raw) catch { _ => fail kit.Error.Internal("exported backup could not be decoded") }
+}
+
+/// Streams the backup JSON by splicing stored JSON objects directly instead of parsing megabytes of skills/tokens into a DOM.
+pub fn export_backup_json(secrets: bool) -> std.bytes.Bytes needs { db.Db, std.sys.Clock } fails { kit.Error } {
+    let r = db.Db.query("select kind, id, data from records where deleted = 0 order by kind, id", [])?
+    let out = std.bytes.Bytes.with_capacity(if r.len() > 64 { 262_144 } else { 4096 })
+    out.push_str("{\"agentgate\":4,\"secrets\":")
+    out.push_str(if secrets { "true" } else { "false" })
+    out.push_str(",\"exportedAt\":")
+    out.push_str(std.json.encode<str>(kit.iso(kit.now())))
+    out.push_str(",\"from\":")
+    out.push_str(std.json.encode<str>(node_id()?))
+    out.push_str(",\"records\":[")
+    let first = true
+    for i in 0..r.len() {
+        let kind_str = str_at(r, i, 0)
+        let .Some(kind) = Kind.from_id(kind_str) else { continue }
+        if !secrets && kind.is_secret() { continue }
+        let id = str_at(r, i, 1)
+        let raw = str_at(r, i, 2)
+        let data_json: str = if kind == .Project && (protocol.is_group(id) || !secrets) {
+            let v = std.json.Value.parse(raw) ?? continue
+            if protocol.is_group(id) { v = without(v, ["id"]) }
+            if !secrets { v = without(v, ["remote", "files"]) }
+            v.encode()
+        } else if !secrets && kind == .Mcp {
+            let m = decoded<protocol.Mcp>(raw) ?? continue
+            std.json.encode(public_mcp(m))
+        } else if raw.starts_with("{") && raw.ends_with("}") {
+            raw
+        } else {
+            let v = std.json.Value.parse(raw) ?? continue
+            v.encode()
+        }
+        if !first { out.push_str(",") }
+        first = false
+        out.push_str("{\"kind\":")
+        out.push_str(std.json.encode<str>(kind_str))
+        out.push_str(",\"id\":")
+        out.push_str(std.json.encode<str>(id))
+        out.push_str(",\"data\":")
+        out.push_str(data_json)
+        out.push_str("}")
+    }
+    out.push_str("]}")
+    out
+}
+
+/// Whether a restore leaves the record here as it is. Kinds a running setup keeps current by itself are only filled in
+/// where missing: a backup's refresh tokens may have been used since, and a restored copy wins on every paired machine,
+/// which would sign them all out.
+fn keeps(kind: Kind, id: str, data: str) -> bool needs { db.Db } fails { kit.Error } {
+    // A machine removed since the backup stays removed; an old record of it would hold back features on the others.
+    if kind == .Node { return rec(kind, id)? is .Some(_) }
+    let .Some(here) = rec(kind, id)? else { return false }
+    if here.deleted == 1 { return false }
+    if kind is .Credential | .McpCredential | .RefreshRequest | .Login | .Usage | .Tokens {
+        return !(decoded<Rotating>(here.data) is .Some(r) && r.needs_login == .Some(true))
+    }
+    // An inventory names servers without their address or command.
+    kind == .Mcp && decoded<protocol.Mcp>(data) is .Some(m) && (m.url == .Some(PLACEHOLDER_URL) || m.command == .Some(PLACEHOLDER_COMMAND))
+}
+
+struct Checked { kind: Kind, id: str, data: str }
+
+/// Restores a backup over what is here: configuration comes from the backup, working logins stay. All or nothing.
+pub fn import_backup(b: Backup) -> Restored needs { Writes } fails { kit.Error } {
+    if b.agentgate < 1 || b.agentgate > 4 { fail protocol.bad("agentgate", "is not a backup this version reads") }
+    if b.records.len() > 100_000 { fail protocol.bad("records", "at most 100000 records") }
+    let checked: Vec<Checked> = []
+    for r in b.records {
+        // The software factory's records and the skills it installed from its folder, which nothing updates now.
+        if is_retired(r.kind) { continue }
+        if r.kind == "skill" && (str_in(r.data, "source") ?? "").starts_with("factory:") { continue }
+        let kind = Kind.from_id(r.kind) ?? fail protocol.bad("records", "${r.kind} is not a kind of record")
+        let data = normalized(kind, r.id, r.data.encode()) catch { _ => fail protocol.bad("records", "${r.kind} ${r.id} is not valid") }
+        checked.push(Checked { kind, id: r.id.clone(), data })
+    }
+    db.tx({ =>
+        let kept: u64 = 0
+        for Checked { kind, id, data } in checked {
+            if keeps(kind, id, data)? { kept += 1; continue }
+            let next = data.clone()
+            if kind == .Mcp && decoded<protocol.Mcp>(data) is .Some(m) {
+                next = std.json.encode(protocol.Mcp { oauth: .None, ..m.clone() })
+                if m.oauth is .Some(o) && !has(.McpCredential, id)? {
+                    let _ = put(protocol.McpCredential {
+                        redirect_uri: o.redirect_uri.clone(), client: o.client.clone(), tokens: o.tokens.clone(), instance_id: id.clone(),
+                        holder: node_id()?, expires_at: .None, needs_login: .None, login_id: .None,
+                    })?
+                }
+            }
+            // The endpoint's keys and the env files are secrets an inventory leaves out, and newer here in any other.
+            if kind == .Project && parse<protocol.Project>(id, data) is .Some(p) && get<protocol.Project>(id)? is .Some(here) {
+                next = std.json.encode(protocol.Project {
+                    remote: if here.remote.is_some() { here.remote.clone() } else { p.remote.clone() },
+                    files: if here.files.is_some() { here.files.clone() } else { p.files.clone() }, ..p.clone()
+                })
+            }
+            write(kind, id, .Some(next))?
+        }
+        Restored { restored: checked.len() - kept, kept }
+    })?
+}

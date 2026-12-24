@@ -1,0 +1,230 @@
+/// Projects as the CLI and the app see them: what they map, their env files, and virtual projects' endpoints.
+namespace control
+
+@derive(ops.Family)
+pub shareable service Projects {
+    /// map tool prefixes (prefix= removes one) or join and leave groups. --if-revision <r> checks for changes since show
+    @ops.op(usage: "project set <project> [<prefix>=<server> ...] [--join <group> ...] [--leave <group> ...]")
+    fn set(input: projects.Edit) -> projects.Saved fails { kit.Error }
+
+    /// create a project group or add or remove repositories; assign skills and servers to group:<name>
+    @ops.op(usage: "project group create|add|remove <name> [owner/repo ...]")
+    fn group(action: projects.Action, id: str, members: Vec<str>) -> projects.Saved fails { kit.Error }
+
+    /// whether a repository also gets the Global defaults' servers
+    @ops.op(usage: "project defaults <owner/repo> on|off")
+    fn defaults(id: str, on: bool) -> projects.Saved fails { kit.Error }
+
+    /// remove a project, and a virtual project's endpoint with it
+    @ops.op(usage: "project rm <owner/repo|group:name|@name>")
+    fn remove(id: str) -> projects.Id fails { kit.Error }
+
+    // Local: it links folders inside this machine's checkouts.
+    /// share a repository's own skills between Claude and Codex in its checkouts here
+    @ops.op(usage: "project mirroring <owner/repo> on|off", daemon: true, local: true)
+    fn mirroring(project: str, on: bool) -> projects.Mirrored fails { kit.Error }
+
+    /// bind a repository's checkouts on every machine to a shared Infisical profile
+    @ops.op(usage: "project infisical <owner/repo> <profile>|default")
+    fn infisical(input: projects.Profile) -> projects.Profile fails { kit.Error }
+
+    /// set the command T3 Code runs in each new worktree of a repository, on every machine
+    @ops.op(usage: "project setup <owner/repo> \"<command>\"|none")
+    fn setup(input: projects.Setup) -> projects.Setup fails { kit.Error }
+
+    /// find the repositories in a folder here; their checkouts get their projects' skills
+    @ops.op(usage: "project scan <folder>", daemon: true, local: true)
+    fn scan(dir: str) -> projects.Scanned fails { kit.Error }
+
+    /// the tools a project's sessions see
+    @ops.op(usage: "project tools <owner/repo|*|@name>", daemon: true)
+    fn tools(id: str) -> Vec<projects.Tool> fails { kit.Error }
+
+    // The file operations run in a checkout on the daemon's machine (`cwd`, as the CLI sends it), or for a project.
+
+    // Local: it reads files from this machine's checkouts.
+    /// save gitignored files (.env.local) from a checkout here for every machine
+    @ops.op(usage: "project files add <path> [...]", local: true)
+    fn add_files(project: Option<str>, cwd: Option<str>, paths: Vec<str>) -> projects.Of fails { kit.Error }
+
+    /// stop syncing a project's files and remove them from every machine's store
+    @ops.op(usage: "project files rm <path> [...]")
+    fn remove_files(project: Option<str>, cwd: Option<str>, paths: Vec<str>) -> projects.Of fails { kit.Error }
+
+    // Local: a file's contents are secrets.
+    /// create a synced file or replace its contents; --if-sha <sha256> refuses a newer version than cat printed
+    @ops.op(usage: "project files set <path> < new-contents", local: true)
+    fn set_file(project: Option<str>, cwd: Option<str>, path: str, content: str, sha256: Option<str>) -> checkout.Saved fails { kit.Error }
+
+    // The endpoint operations that answer with its secret are local.
+    /// a public MCP endpoint for a virtual project (e.g. for Grok), or a new machine to serve it
+    @ops.op(usage: "remote enable @name [--node <node>]", local: true)
+    fn enable(input: projects.Endpoint) -> remote.Address fails { kit.Error }
+
+    /// a new secret for a virtual project's endpoint, at the same URL
+    @ops.op(usage: "remote secret @name", local: true)
+    fn rotate_secret(id: str) -> remote.Address fails { kit.Error }
+
+    /// a new URL and secret for a virtual project's endpoint
+    @ops.op(usage: "remote regenerate @name", local: true)
+    fn regenerate(id: str) -> remote.Address fails { kit.Error }
+
+    /// turn a virtual project's endpoint off; enable keeps its URL and secret
+    @ops.op(usage: "remote disable @name")
+    fn disable(id: str) -> projects.Id fails { kit.Error }
+}
+
+pub layer Projects.Live: Projects needs { link.All, skills.All, web.Sockets, stdio.Spawner } {
+    fn set(input: projects.Edit) -> projects.Saved fails { kit.Error } {
+        // A form opened before another change is refused as any input is, with what to do.
+        projects.told(projects.set(input) catch { kit.Error.Conflict(m) => fail kit.user(m), e => fail e })
+    }
+    fn group(action: projects.Action, id: str, members: Vec<str>) -> projects.Saved fails { kit.Error } {
+        protocol.need(projects.is_group_id(id), "id", "is not a project group: lowercase letters, digits and dashes")?
+        projects.told(projects.set(projects.Edit { id: id.clone(), members: .Some(members.clone()) }, .Some(action))?)
+    }
+    fn defaults(id: str, on: bool) -> projects.Saved fails { kit.Error } {
+        protocol.need(protocol.is_project_id(id), "id", "is not a project")?
+        let saved = projects.set(projects.Edit { id: id.clone(), inherit_defaults: .Some(on) })?
+        projects.told(projects.Saved { on: .Some(on), ..saved })
+    }
+    fn remove(id: str) -> projects.Id fails { kit.Error } { projects.remove(id)?; projects.told(projects.Id { id: id.clone() }) }
+    fn mirroring(project: str, on: bool) -> projects.Mirrored fails { kit.Error } { projects.Mirrored { checkouts: projects.mirror(project, on)? } }
+    fn infisical(input: projects.Profile) -> projects.Profile fails { kit.Error } {
+        let profile = input.profile.text.clone()
+        if profile is .Some(p) { projects.need_length(p, 64, "profile")? }
+        let project = projects.canonical(input.project)?
+        logins.infisical.bind_repo(project, profile)?
+        projects.Profile { project, profile: input.profile.clone() }
+    }
+    fn setup(input: projects.Setup) -> projects.Setup fails { kit.Error } {
+        let project = projects.canonical(input.project)?
+        let text = (input.command.text ?? "").trim()
+        protocol.need(protocol.units(text) <= 4096, "command", "must have at most 4096 characters")?
+        let command: Option<str> = if text.is_empty() { .None } else { .Some(text) }
+        t3_scripts.set_setup_script(project, command)?
+        projects.Setup { project, command: projects.OrNull { text: command } }
+    }
+    fn scan(dir: str) -> projects.Scanned fails { kit.Error } { projects.Scanned { repos: projects.scan(dir)? } }
+    fn tools(id: str) -> Vec<projects.Tool> fails { kit.Error } { projects.need_length(id, 512, "id")?; projects.tools_of(id)? }
+    fn add_files(project: Option<str>, cwd: Option<str>, paths: Vec<str>) -> projects.Of fails { kit.Error } {
+        projects.Of {
+            project: match projects.place_of(project, cwd, paths)? {
+                .Checkout { top, paths: inside, .. } => checkout.add(top, inside)?
+                .Project(id) => {
+                    if paths.any({ p => !p.starts_with("/") }) { fail kit.user("Name each file by its full path") }
+                    let saved = id.clone()
+                    for file in paths { saved = checkout.add_at(id, file)? }
+                    saved
+                }
+            },
+        }
+    }
+    fn remove_files(project: Option<str>, cwd: Option<str>, paths: Vec<str>) -> projects.Of fails { kit.Error } {
+        projects.Of { project: match projects.place_of(project, cwd, paths)? {
+            .Checkout { project: id, paths: inside, .. } => checkout.remove(id, inside)?
+            .Project(id) => checkout.remove(id, paths)?
+        } }
+    }
+    fn set_file(project: Option<str>, cwd: Option<str>, path: str, content: str, sha256: Option<str>) -> checkout.Saved fails { kit.Error } {
+        protocol.need(protocol.units(content) <= 1024 * 1024, "content", "must have at most 1048576 characters")?
+        match projects.place_of(project, cwd, [path.clone()])? {
+            .Checkout { project: id, paths, .. } => checkout.set(id, paths[0], content, sha256)?
+            .Project(id) => checkout.set(id, path, content, sha256)?
+        }
+    }
+    fn enable(input: projects.Endpoint) -> remote.Address fails { kit.Error } {
+        projects.need_length(input.id, 80, "id")?
+        projects.told(remote.enable(input.id, input.served_by)?)
+    }
+    fn rotate_secret(id: str) -> remote.Address fails { kit.Error } { projects.need_length(id, 80, "id")?; projects.told(remote.rotate_secret(id)?) }
+    fn regenerate(id: str) -> remote.Address fails { kit.Error } { projects.need_length(id, 80, "id")?; projects.told(remote.regenerate(id, .None)?) }
+    fn disable(id: str) -> projects.Id fails { kit.Error } {
+        projects.need_length(id, 80, "id")?
+        remote.disable(id)?
+        projects.told(projects.Id { id: id.clone() })
+    }
+}
+
+// What the operations take and answer
+
+namespace projects
+
+@derive(std.Json)
+pub struct Id { pub id: str }
+/// The project a file operation was for.
+@derive(std.Json)
+pub struct Of { pub project: str }
+/// Text, or null for none. Leaving it out is a mistake, which an `Option` would take for none.
+@derive(std.Json)
+@std.Json(transparent: true)
+pub struct OrNull { pub text: Option<str> }
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Profile { pub project: str, pub profile: OrNull }
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Setup { pub project: str, pub command: OrNull }
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct Endpoint { pub id: str, @std.Json(omit_empty: true) pub served_by: Option<str> }
+@derive(std.Json)
+pub struct Mirrored { pub checkouts: Vec<str> }
+@derive(std.Json)
+pub struct Repo { pub repo: str, pub path: str }
+@derive(std.Json)
+pub struct Scanned { pub repos: Vec<Repo> }
+
+fn need_length(s: str, max: u64, path: str) fails { kit.Error } { protocol.need(!s.is_empty() && protocol.units(s) <= max, path, "must have 1 to $max characters")? }
+fn canonical(project: str) -> str needs { db.Db } fails { kit.Error } {
+    protocol.need(protocol.is_project_id(project), "project", "$project is not a project")?
+    store.canonical_project(project)?
+}
+/// Has the endpoints follow a change now, before the change feed asks for it: the caller sees its own at once.
+fn told<T>(move done: T) -> T needs { work.Queue } { work.soon(.ReconcileEndpoints); done }
+
+/// Shares or stops sharing a repository's own skills in every checkout of it here.
+fn mirror(project: str, on: bool) -> Vec<str> needs { skills.All } fails { kit.Error } {
+    let wanted = std.text.lower(canonical(project)?)
+    let found = [path.clone() for (path, repo) in skills.registered_checkouts()?.entries() if std.text.lower(repo) == wanted]
+    if found.is_empty() { fail kit.user("No checkout of $project on this machine; scan its folder or open a session in it first") }
+    skills.set_mirroring(found, on)?
+    found
+}
+/// Registers every repository directly inside a folder.
+fn scan(dir: str) -> Vec<Repo> needs { skills.All } fails { kit.Error } {
+    need_length(dir, 4096, "dir")?
+    let folder = home.expand(dir)
+    let found = git.scan_repos(folder) catch { kit.Error.Cancelled => fail kit.Error.Cancelled, _ => fail kit.user("Cannot read the folder $folder") }
+    // Registering starts git, which finds a worktree's main checkout; a main checkout already registered for its
+    // repository needs none.
+    let registered = skills.registered_checkouts()?
+    let fresh: Vec<git.Found> = []
+    for r in found {
+        let known: Option<str> = if r.worktree { .None } else { registered.lookup(disk.real(r.path) ?? "") }
+        if !(known is .Some(p) && std.text.lower(p) == std.text.lower(store.canonical_project(r.repo)?)) { fresh.push(r.clone()) }
+    }
+    skills.register_all(fresh)?
+    [Repo { repo: r.repo.clone(), path: r.path.clone() } for r in found]
+}
+
+/// What a file operation acts on.
+enum Place {
+    /// A checkout's root folder, its project, and the paths it was given relative to that folder.
+    Checkout { top: str, project: str, paths: Vec<str> }
+    Project(str)
+}
+fn place_of(project: Option<str>, cwd: Option<str>, paths: Vec<str>) -> Place needs { kit.Machine, db.Db } fails { kit.Error } {
+    protocol.need(project.is_some() != cwd.is_some(), "", "Name a project or a folder")?
+    protocol.need(!paths.is_empty() && paths.len() <= 100, "paths", "must name 1 to 100 files")?
+    for p in paths { need_length(p, 4096, "paths")? }
+    let .Some(dir) = cwd else {
+        let id = project ?? ""
+        protocol.need(protocol.is_project_id(id), "project", "$id is not a project")?
+        return .Project(id.clone())
+    }
+    need_length(dir, 4096, "cwd")?
+    let top = disk.real(git.output(dir, ["rev-parse", "--show-toplevel"]) ?? fail kit.user("$dir is not in a checkout of a repository"))?
+    let here = disk.real(dir)?
+    .Checkout { project: checkout.project_at(top)?.project, paths: [std.path.relative(top, std.path.normalize(std.path.join(here, p))) for p in paths], top }
+}

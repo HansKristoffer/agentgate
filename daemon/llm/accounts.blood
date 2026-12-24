@@ -1,0 +1,334 @@
+/// The pooled accounts as the CLI and the app manage them (`credentials` keeps their logins, `pool` spends them).
+namespace control
+
+// `accounts claude-code login|cancel|finish` signs in this machine's own Claude Code, and is not about the pool.
+@derive(ops.Family)
+pub shareable service Accounts {
+    /// change the name an account is shown with
+    @ops.op(usage: "accounts rename <id> <name>")
+    fn rename(id: str, label: str, revision: Option<str>) -> accounts.Edited fails { kit.Error }
+
+    /// higher is tried first (default 0)
+    @ops.op(usage: "accounts priority <id> <n>")
+    fn prioritize(id: str, priority: f64, revision: Option<str>) -> accounts.Edited fails { kit.Error }
+
+    /// the account's retry limit and the models it may or may not serve
+    @ops.op(usage: "accounts policy <id> --file policy.json")
+    fn set_policy(id: str, policy: protocol.ModelPolicy, revision: Option<str>) -> accounts.Edited fails { kit.Error }
+
+    /// let sessions use an account again
+    @ops.op(usage: "accounts enable <id>")
+    fn enable(id: str) -> accounts.Edited fails { kit.Error }
+
+    /// keep sessions off an account without removing it
+    @ops.op(usage: "accounts disable <id>")
+    fn disable(id: str) -> accounts.Edited fails { kit.Error }
+
+    /// prefer an account while it has room, instead of choosing automatically
+    @ops.op(usage: "accounts pin <id>")
+    fn pin(id: str) -> accounts.Edited fails { kit.Error }
+
+    /// go back to choosing the account automatically
+    @ops.op(usage: "accounts unpin <id>")
+    fn unpin(id: str) -> accounts.Edited fails { kit.Error }
+
+    /// remove an account and its login from every machine
+    @ops.op(usage: "accounts rm <id>")
+    fn remove(id: str) -> accounts.Id fails { kit.Error }
+
+    /// treat an account as out of quota for a while (for testing)
+    @ops.op(usage: "accounts exhaust <id> [minutes]")
+    fn exhaust(id: str, minutes: f64) -> accounts.Exhausted fails { kit.Error }
+
+    // Local: it reads a login folder on this machine.
+    /// take over an existing login
+    @ops.op(usage: "import claude|codex|cursor --from <dir> [--label work]", local: true)
+    fn take_over(provider: protocol.Provider, dir: str, label: Option<str>) -> accounts.Id fails { kit.Error }
+
+    /// start a browser sign-in for a new or signed-out account
+    @ops.op(usage: "accounts login start", app: true, daemon: true)
+    fn start_login(provider: protocol.Provider, label: Option<str>, email: Option<str>) -> sign_in.Started fails { kit.Error }
+
+    /// finish a browser sign-in with the code the provider showed
+    @ops.op(usage: "accounts login finish", app: true, daemon: true)
+    fn finish_login(state: str, code: Option<str>) -> sign_in.Finished fails { kit.Error }
+
+    /// forget a browser sign-in that was not finished
+    @ops.op(usage: "accounts login cancel", app: true, daemon: true)
+    fn cancel_login(state: str) fails { kit.Error }
+
+    // `agentgate login` runs the provider's own sign-in in the terminal, so it saves the account from the CLI's process.
+    // The daemon keeps each account's backoff and session routing in memory, which that process cannot reach: this makes
+    // it try the account again at once.
+    /// an account signed in again outside the daemon: forget its backoff and session routing
+    @ops.op(usage: "accounts signed-in", app: true, daemon: true)
+    fn signed_in(id: str) fails { kit.Error }
+}
+
+pub layer Accounts.Live: Accounts needs { kit.Machine, store.Writes, http.Client, cooldown.Timers, routing.Sessions, sign_in.Attempts, std.sys.Random } {
+    fn rename(id: str, label: str, revision: Option<str>) -> accounts.Edited fails { kit.Error } {
+        let name = sign_in.label(label)?
+        accounts.edit(id, revision, { a => a.label = name.clone() })?
+    }
+    fn prioritize(id: str, priority: f64, revision: Option<str>) -> accounts.Edited fails { kit.Error } {
+        accounts.edit(id, revision, { a => a.priority = priority })?
+    }
+    fn set_policy(id: str, policy: protocol.ModelPolicy, revision: Option<str>) -> accounts.Edited fails { kit.Error } {
+        policy.check()?
+        accounts.edit(id, revision, { a => a.policy = .Some(policy.clone()) })?
+    }
+    fn enable(id: str) -> accounts.Edited fails { kit.Error } { accounts.edit(id, .None, { a => a.enabled = true })? }
+    fn disable(id: str) -> accounts.Edited fails { kit.Error } { accounts.edit(id, .None, { a => a.enabled = false })? }
+    fn pin(id: str) -> accounts.Edited fails { kit.Error } { accounts.edit(id, .None, { a => a.pinned = .Some(true) })? }
+    fn unpin(id: str) -> accounts.Edited fails { kit.Error } { accounts.edit(id, .None, { a => a.pinned = .Some(false) })? }
+    fn remove(id: str) -> accounts.Id fails { kit.Error } { accounts.remove(id)?; accounts.Id { id: id.clone() } }
+    fn exhaust(id: str, minutes: f64) -> accounts.Exhausted fails { kit.Error } {
+        protocol.need(minutes > 0.0 && minutes <= 10_080.0, "minutes", "must be 1 to 10080")?
+        let _ = accounts.existing(id)?
+        // The pool skips the account as if it had hit its quota, until a usage refresh or the time runs out.
+        quota.record(id, llm.Observation { windows: [], status: .Exhausted }, .Some(kit.now() + (minutes * 60_000.0).to_i64()), .Manual)?
+        accounts.Exhausted { id: id.clone(), minutes }
+    }
+    fn take_over(provider: protocol.Provider, dir: str, label: Option<str>) -> accounts.Id fails { kit.Error } {
+        accounts.Id { id: sign_in.take_over(provider, dir, label)? }
+    }
+    fn start_login(provider: protocol.Provider, label: Option<str>, email: Option<str>) -> sign_in.Started fails { kit.Error } {
+        sign_in.start(provider, label, email)?
+    }
+    fn finish_login(state: str, code: Option<str>) -> sign_in.Finished fails { kit.Error } { sign_in.finish(state, code)? }
+    fn cancel_login(state: str) fails { kit.Error } { sign_in.cancel(state) }
+    fn signed_in(id: str) fails { kit.Error } { credentials.forget_account(id)? }
+}
+
+namespace accounts
+
+@derive(std.Json)
+pub struct Id { pub id: str }
+/// An account as an edit left it, with the revision a next edit can name to be refused if someone else was first.
+@derive(std.Json)
+pub struct Edited { @std.Json(flatten: true) pub account: protocol.Account, pub revision: str }
+@derive(std.Json)
+pub struct Exhausted { pub id: str, pub minutes: f64 }
+
+pub fn existing(id: str) -> protocol.Account needs { db.Db } fails { kit.Error } {
+    store.get<protocol.Account>(id)? ?? fail kit.user("No account $id")
+}
+/// Changes an account; refused when `seen` is given and someone else changed it since.
+@inline
+pub fn edit(id: str, seen: Option<str>, change: (mut protocol.Account) -> () from { change }) -> Edited
+    needs { store.Writes } fails { kit.Error }
+{
+    db.tx({ =>
+        let a = existing(id)?
+        if seen is .Some(revision) { store.check_revision(.Account, id, revision)? }
+        change(mut a)
+        if a.is_pinned() { unpin_others(a)? }
+        Edited { account: store.put(a)?, revision: store.revision(.Account, id)? }
+    })?
+}
+/// One pinned account per provider.
+priv fn unpin_others(a: protocol.Account) needs { store.Writes } fails { kit.Error } {
+    for o in store.list<protocol.Account>()? {
+        if o.is_pinned() && o.provider == a.provider && o.id != a.id { let _ = store.put(protocol.Account { pinned: .Some(false), ..o.clone() })? }
+    }
+}
+/// Removes the account, its login and usage from every machine, and this machine's state about it.
+pub fn remove(id: str) needs { store.Writes, cooldown.Timers, routing.Sessions } fails { kit.Error } {
+    db.tx({ =>
+        let a = existing(id)?
+        for kind in [store.Kind.Account, store.Kind.Credential, store.Kind.Usage] { store.del(kind, id)? }
+        store.del(.RefreshRequest, "credential:$id")?
+        credentials.forget_account(id, true)?
+        if routing.active(a.provider).get()? == .Some(id.clone()) { llm.tell(routing.active(a.provider).set(.None)?) }
+    })?
+}
+
+// At the terminal
+
+namespace cli
+
+/// `agentgate accounts <verb> ...` and `agentgate import ...`: the words after the operation's name.
+pub fn accounts(name: str, args: Vec<str>) -> u8 needs { control.Accounts, std.sys.Fs, std.sys.Stdio } fails { kit.Error } {
+    say(match name {
+        "accounts rename" => {
+            if args.len() < 2 { fail ops.usage() }
+            let a = control.Accounts.rename(args[0], std.text.join(args.slice(1, args.len()), " "), .None)?.account
+            "${a.id} is now called ${a.label}"
+        }
+        "accounts priority" => {
+            if args.len() != 2 { fail ops.usage() }
+            let a = control.Accounts.prioritize(args[0], decimal(args[1]) ?? fail ops.usage("The priority is a number, such as 10, not ${args[1]}"), .None)?.account
+            "${a.id} has priority ${js.number(a.priority)}"
+        }
+        "accounts policy" => {
+            let w = ops.words(args, [ops.Flag { name: "file" }], name)?
+            let file = w.value("file") ?? fail ops.usage()
+            let id = one(w.args)?
+            let json = files.json<std.json.Value>(file) ?? fail ops.usage("Couldn't read $file as JSON")
+            let policy = std.json.decode<protocol.ModelPolicy>(json.encode()) catch {
+                b => fail protocol.bad("policy${if b.path() is .Some(at) { ".$at" } else { "" }}", "expected ${b.expected}")
+            }
+            let _ = control.Accounts.set_policy(id, policy, .None)?
+            "Policy saved; synchronizes to paired machines"
+        }
+        "accounts enable" => "${control.Accounts.enable(one(args)?)?.account.id} is enabled"
+        "accounts disable" => "${control.Accounts.disable(one(args)?)?.account.id} is disabled"
+        "accounts pin" => "${control.Accounts.pin(one(args)?)?.account.id} is pinned"
+        "accounts unpin" => "${control.Accounts.unpin(one(args)?)?.account.id} is no longer pinned"
+        "accounts rm" => "${control.Accounts.remove(one(args)?)?.id} deleted"
+        "accounts exhaust" => {
+            let minutes: str = args.get_cloned(1) ?? "60"
+            if args.is_empty() || args.len() > 2 || !protocol.all(minutes, 9, { b => protocol.is_digit(b) }) { fail ops.usage() }
+            let done = control.Accounts.exhaust(args[0], std.num.parse_f64(minutes) ?? 0.0)?
+            "${done.id} counts as exhausted for ${js.number(done.minutes)} minutes"
+        }
+        _ => {
+            let w = ops.words(args, [ops.Flag { name: "from" }, ops.Flag { name: "label" }], name)?
+            let by = protocol.Provider.from_id(one(w.args)?) ?? fail ops.usage()
+            let from = w.value("from") ?? fail ops.usage("--from <dir> is required")
+            // The daemon has another working folder.
+            let dir = if from.starts_with("~") { from } else { std.path.normalize(std.path.join(std.sys.Fs.resolve(".") ?? ".", from)) }
+            let id = control.Accounts.take_over(by, dir, w.value("label"))?.id
+            "imported $id\n\nWARNING: agentgate now owns this login. Stop using $dir directly: its CLI would refresh the token and log agentgate out."
+        }
+    })
+    0
+}
+/// A number as people write one: `-1.5`, not `1e3`.
+priv fn decimal(s: str) -> Option<f64> {
+    let (whole, part) = kit.split_once(std.text.strip_prefix(s, "-") ?? s.clone(), ".") ?? (std.text.strip_prefix(s, "-") ?? s.clone(), "0")
+    let digits = protocol.all(whole, 300, { b => protocol.is_digit(b) }) && protocol.all(part, 300, { b => protocol.is_digit(b) })
+    if digits { (try std.num.parse_f64(s)).ok() } else { .None }
+}
+
+/// The commands that are not operations: signing in here, the account list and checks, and what the proxy did.
+namespace ops.accounts
+
+const REQUEST_FILTERS: [str; 10] = ["provider", "account", "model", "outcome", "failure", "search", "since", "until", "limit", "cursor"]
+
+pub fn commands() -> Vec<ops.Command> {
+    [
+        ops.Command {
+            name: "login", flags: [ops.Flag { name: "label" }],
+            help: [("login claude|codex|cursor [--label work]", "log in in a temporary dir and import it (cursor: browser sign-in)")],
+        },
+        ops.Command {
+            name: "accounts", flags: [ops.Flag { name: "probe", takes_value: false }, ops.Flag { name: "model" }],
+            subs: [llm.word(a) for a in checks.ACTIONS],
+            help: [
+                ("accounts", "list the pooled accounts"),
+                ("accounts quota|verify|models|refresh|reset-cooldown <id> [...]", "(daemon operations)"),
+                ("accounts verify <id> --probe --model <model>", "quota-consuming inference check"),
+            ],
+        },
+        ops.Command {
+            name: "proxy", flags: [ops.Flag { name: "model" }],
+            help: [
+                ("proxy route <claude|codex|cursor> [--model <id>]", "explain selection without sending traffic"),
+                ("proxy capabilities", "daemon version and provider features"),
+            ],
+        },
+        ops.Command { name: "tokens", help: [("tokens [today|7d|30d|all]", "tokens used per model on this machine (default: today)")] },
+        ops.Command {
+            name: "requests", flags: [ops.Flag { name: f.clone() } for f in REQUEST_FILTERS],
+            help: [(
+                "requests [<request-id>|export] [--provider|--account|--model|--outcome|--failure|--search|--since|--until|--limit|--cursor <value>]",
+                "structured local request diagnostics",
+            )],
+        },
+    ]
+}
+
+pub fn command(name: str, w: ops.Words) -> u8
+    needs { kit.Machine, store.Writes, http.Client, control.Accounts, cooldown.Timers, routing.Sessions, std.sys.Random, std.sys.Stdio } fails { kit.Error }
+{
+    let sub: str = w.args.get_cloned(0) ?? ""
+    match name {
+        "login" => log_in(sub, w.value("label"))?
+        "accounts" => if sub.is_empty() { list()? } else { check(sub, w)? }
+        "proxy" => explain(sub, w)?
+        "tokens" => show(cli.api("GET", "/proxy/tokens?since=${since(sub)?}", .None)?)
+        _ => requests(sub, w)?
+    }
+    0
+}
+/// Prints a result as indented JSON.
+priv fn show(v: std.json.Value) needs { std.sys.Stdio } {
+    let compact = v.encode()
+    cli.say(std.json.format_pretty(compact) ?? compact)
+}
+priv fn segment(s: str) -> str { let out: str = ""; std.enc.push_percent(mut out, s, .Component); out }
+
+priv fn log_in(tool: str, label: Option<str>)
+    needs { kit.Machine, store.Writes, http.Client, control.Accounts, cooldown.Timers, routing.Sessions, std.sys.Random, std.sys.Stdio } fails { kit.Error }
+{
+    let by = protocol.Provider.from_id(tool) ?? fail kit.user("login claude|codex|cursor [--label work]")
+    // The provider's own sign-in needs this terminal, so it runs and saves here rather than in the daemon.
+    let id = provider.login(by, label)?
+    cli.say("added $id")
+    let told = try control.Accounts.signed_in(id)
+    if told is .Err(e) && e != cli.no_daemon() { std.sys.Stdio.eprintln("The running daemon may skip $id until its backoff ends: ${llm.why(e)}") }
+}
+priv fn list() needs { db.Db, std.sys.Stdio } fails { kit.Error } {
+    for a in store.list<protocol.Account>()? {
+        let notes = "${if a.enabled { "" } else { " (disabled)" }}${if a.is_pinned() { " (pinned)" } else { "" }}"
+        cli.say("${cli.pad(a.id, 24)} ${cli.pad(a.provider.id(), 7)} ${a.label}$notes  priority ${js.number(a.priority)}")
+    }
+}
+priv fn check(action: str, w: ops.Words) needs { home.Home, http.Client, std.sys.Stdio } fails { kit.Error } {
+    let ids = w.args.slice(1, w.args.len())
+    if ids.is_empty() { fail kit.user("accounts $action <id>") }
+    if action == "verify" && w.has("probe") {
+        let model = w.value("model") ?? fail kit.user("--model is required for an inference probe")
+        show(cli.api("POST", "/accounts/${segment(ids[0])}/verify", .Some(std.json.encode(checks.Verify { probe: true, model: .Some(model) })))?)
+        return
+    }
+    let batch = checks.Batch { ids, action: llm.from_word<checks.Action>(action) ?? fail ops.usage() }
+    show(cli.api("POST", "/accounts/batch", .Some(std.json.encode(batch)))?)
+}
+priv fn explain(sub: str, w: ops.Words) needs { home.Home, http.Client, std.sys.Stdio } fails { kit.Error } {
+    if sub == "capabilities" {
+        show(cli.api("GET", "/status", .None)?.get("daemon") ?? .Null)
+        return
+    }
+    let by: str = w.args.get_cloned(1) ?? ""
+    if sub != "route" || protocol.Provider.from_id(by) is .None { fail kit.user("proxy route claude|codex|cursor [--model <id>]") }
+    let q: Vec<(str, str)> = [("provider", by)]
+    if w.value("model") is .Some(m) && !m.is_empty() { q.push(("model", m)) }
+    show(cli.api("GET", "/proxy/route?${web.query(q)}", .None)?)
+}
+/// The start of the range a word names: midnight here for today.
+priv fn since(word: str) -> i64 needs { std.sys.Clock } fails { kit.Error } {
+    let now = kit.now()
+    match word {
+        "all" => 0
+        "7d" => now - 7 * 86_400_000
+        "30d" => now - 30 * 86_400_000
+        "" | "today" => {
+            let shift = offset_ms(now)
+            let midnight = (now + shift) / 86_400_000 * 86_400_000
+            midnight - offset_ms(midnight - shift)
+        }
+        _ => fail kit.user("tokens [today|7d|30d|all]")
+    }
+}
+/// How far this machine's own time is ahead of UTC then.
+priv fn offset_ms(at: i64) -> i64 needs { std.sys.Clock } {
+    (std.sys.Clock.zone_offset(std.time.Timestamp { ns: at * 1_000_000 }) ?? 0) * 1000
+}
+
+/// One request, a page of them, or every one that matches (`export`), one line each.
+priv fn requests(sub: str, w: ops.Words) needs { home.Home, http.Client, std.sys.Stdio } fails { kit.Error } {
+    let is_export = sub == "export"
+    if !sub.is_empty() && !is_export { show(cli.api("GET", "/requests/${segment(sub)}", .None)?); return }
+    let q = [(f.clone(), w.value(f) ?? "") for f in REQUEST_FILTERS if (w.value(f) ?? "") != "" && !(is_export && f == "limit")]
+    if !is_export { show(cli.api("GET", "/requests?${web.query(q)}", .None)?); return }
+    q.push(("limit", "100"))
+    for _ in 0..1000 {
+        let page = cli.api("GET", "/requests?${web.query(q)}", .None)?
+        for r in llm.list_in(page, "requests") ?? [] { cli.say(cli.api("GET", "/requests/${segment(store.str_in(r, "id") ?? "")}", .None)?.encode()) }
+        let next = store.str_in(page, "nextCursor") ?? return
+        q.retain({ p => p.0 != "cursor" })
+        q.push(("cursor", next))
+    }
+}

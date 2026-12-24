@@ -1,0 +1,42 @@
+/// The control API that no single area owns: status, the change feed, backups, and control operations.
+namespace api
+
+/// A request's JSON body. The content type is what keeps a web page's plain form post out.
+pub fn body(x: web.Exchange) -> std.json.Value fails { kit.Error } {
+    let kind = (x.req.header("Content-Type") ?? "").split(";")[0].trim().clone()
+    if kind != "application/json" { fail kit.Error.Status { status: 415, message: "Send application/json" } }
+    std.json.Value.parse_bytes(x.req.body) catch { _ => fail kit.user("Invalid JSON") }
+}
+/// Refuses the tailnet, whose callers hold the admin token but are not on this machine.
+pub fn local_only(x: web.Exchange) fails { kit.Error } {
+    if x.req.listener != .Loopback { fail kit.Error.Status { status: 403, message: "This operation requires a local connection" } }
+}
+
+/// Answers a path of these, or returns false.
+pub fn route(mut x: web.Exchange) -> bool
+    needs { control.All, kit.Machine, store.Writes, web.Sockets, store.Changes, cooldown.Timers, lag.Lag, logins.Machine, logins.Memory, remote.Endpoints, skills.Memory } fails { kit.Error }
+{
+    if x.req.method == "POST" && web.matches("/api/ops/:name", x.req.path) is .Some(m) {
+        let f = cli.op_named(m[0]) ?? fail kit.not_found("operation")
+        if f.op.local { local_only(x)? }
+        x.json(200, f.answer(body(x)?)?.encode())
+        return true
+    }
+    match "${x.req.method} ${x.req.path}" {
+        // A CLI up to 0.57 has the daemon read its words, such as a global npm install that PATH still finds first.
+        "POST /api/ops-terminal" => fail kit.user("This agentgate is older than the daemon, which runs ${update.VERSION}. Run agentgate update, or npm install -g @hanskristoffer/agentpool@${update.VERSION} for a copy from npm.")
+        "GET /api/status" => x.json(200, std.json.encode(status.read()?))
+        "GET /api/changes" => changes(mut x)
+        "GET /api/backup" => { local_only(x)?; x.json_bytes(200, store.export_backup_json(x.req.param("secrets") == .Some("true"))?) }
+        "POST /api/backup" => { local_only(x)?; x.json(200, std.json.encode(store.import_backup(js.input<store.Backup>(body(x)?)?)?)) }
+        _ => return false
+    }
+    true
+}
+
+/// The app waits here and refreshes when something changed. At most 25 s, which is also what it is without `wait`.
+fn changes(mut x: web.Exchange) needs { web.Sockets, store.Changes } {
+    let seconds = std.num.parse_f64(x.req.param("wait") ?? "25") ?? 0.0
+    store.Changes.wait(x.req.param("after") ?? "", (std.num.clamp(seconds, 0.0, 25.0) * 1000.0).to_u64(), false)
+    x.json(200, std.json.encode(store.Changes.snapshot(false)))
+}

@@ -1,0 +1,109 @@
+/// Draws the real app without a screen and saves pictures of it, driven by a script, so that a change can be looked at
+/// on a machine with no display. `shots <script>`; each line of the script is one step:
+///
+///     size 1120 760      before the window opens
+///     dark | light
+///     go Accounts        opens the page with this title
+///     wait 500           milliseconds, for reads and animations
+///     move 600 300 | click 600 300 | wheel 400
+///     press Add account  clicks the last thing drawn that says so
+///     type some text | key Enter | cmd a
+///     set field value    writes a field's value without typing
+///     shot /tmp/a.png
+namespace shots
+
+fn page(name: str) -> app.Page {
+    for p in [app.Page.Overview, app.Page.Accounts, app.Page.Servers, app.Page.Skills, app.Page.Projects, app.Page.Machines, app.Page.T3, app.Page.Factory, app.Page.Activity, app.Page.Settings] { if views.title(p) == name { return p } }
+    .Overview
+}
+fn key_code(name: str) -> i64 {
+    match name { "Tab" => 9, "Enter" => 13, "Escape" => 27, "Space" => 32, "Backspace" => 127, "Up" => 0xf700, "Down" => 0xf701, "Left" => 0xf702, "Right" => 0xf703, _ => name.byte(0).to_i64() }
+}
+
+struct Driver { steps: Vec<Vec<str>>, at: u64 = 0, until: u64 = 0, x: i64 = 0, y: i64 = 0 }
+
+fn num(s: Vec<str>, i: u64) -> i64 { if i < s.len() { std.num.parse_i64(s[i]) ?? 0 } else { 0 } }
+/// The rest of the line from word `i` on.
+fn rest(s: Vec<str>, i: u64) -> str { std.text.join(s.slice(std.num.min(i, s.len()), s.len()), " ") }
+
+/// Takes steps until one has to wait. False once the script is over.
+fn drive(mut d: Driver, mut m: app.Model, mut r: ui.app.Runner<ui.app.Main, app.Msg>) -> bool needs { std.sys.Clock, std.sys.Stdio, ui.WindowHost } {
+    let host = r.window_handle(ui.app.MAIN)
+    let now = std.sys.Clock.now()
+    // Without a screen nothing asks for the next frame of an animation, so every turn does.
+    if host == 0 || now < d.until { std.sys.Clock.sleep(std.time.millis(8)); r.wake_now(); r.invalidate_all(); return true }
+    if d.at >= d.steps.len() { return false }
+    let s = d.steps[d.at].clone()
+    d.at += 1
+    // Every step gets a moment, so the frame after it has what it did.
+    d.until = now + 60_000_000
+    let post = ui.engine.EV_MOVE
+    match s[0] {
+        "wait" => d.until = now + num(s, 1).to_u64() * 1_000_000
+        "go" => send(mut m, mut r, .Go(page(rest(s, 1))))
+        "set" => send(mut m, mut r, .Input { key: s[1].clone(), value: rest(s, 2) })
+        "dark" => { m.look = look.dark(); r.invalidate_all() }
+        "light" => { m.look = look.light(); r.invalidate_all() }
+        "move" | "click" => {
+            d.x = num(s, 1) * 16
+            d.y = num(s, 2) * 16
+            event(host, post, 0, d.x, d.y)
+            if s[0] == "click" {
+                event(host, ui.engine.EV_DOWN, 0, d.x, d.y)
+                event(host, ui.engine.EV_UP, 0, d.x, d.y)
+            }
+        }
+        "press" => if place(mut r, rest(s, 1)) is .Some(at) {
+            d.x = (at.x + std.num.min(at.w, 40.0) / 2.0).to_i64() * 16
+            d.y = (at.y + at.h / 2.0).to_i64() * 16
+            event(host, post, 0, d.x, d.y)
+            event(host, ui.engine.EV_DOWN, 0, d.x, d.y)
+            event(host, ui.engine.EV_UP, 0, d.x, d.y)
+        } else { std.sys.Stdio.eprintln("nothing says ${rest(s, 1)}") }
+        "wheel" => event(host, ui.engine.EV_SCROLL, 0, 0, 0 - num(s, 1) * 16)
+        "type" => for c in rest(s, 1).chars() { event(host, ui.engine.EV_TEXT, 0, 0, c.to_i64()) }
+        "key" => event(host, ui.engine.EV_KEY, 0, key_code(s[1]), 0)
+        "cmd" => event(host, ui.engine.EV_KEY, 1, key_code(s[1]), 0)
+        "shot" => if ui.WindowHost.screenshot(host, s[1]) != 1 { std.sys.Stdio.eprintln("no picture for ${s[1]}") }
+        "state" => std.sys.Stdio.eprintln("page ${m.page} dialog ${m.dialog is .Some(_)} popup ${m.popup is .Some(_)} question ${m.question is .Some(_)} focused ${m.focused} pending ${std.text.join(m.pending, ",")} toasts ${m.toasts.len()}")
+        "form" => m.form.for_each { k, v => std.sys.Stdio.eprintln("$k=$v") }
+        _ => std.sys.Stdio.eprintln("unknown step ${s[0]}")
+    }
+    r.wake_now()
+    true
+}
+/// Where the text `words` was last drawn. The topmost is drawn last.
+fn place(mut r: ui.app.Runner<ui.app.Main, app.Msg>, words: str) -> Option<ui.Rect> {
+    let found: Option<ui.Rect> = .None
+    if r.find_slot(ui.app.MAIN) is .Some(slot) && move r.take_slot(slot) is .Some(w) {
+        let d = w.session.scene.slab.v.decl
+        for i in 0..d.len() {
+            let from = d.text_at[i].to_u64()
+            let to = from + d.text_len[i].to_u64()
+            if to > from && std.text.from_utf8_lossy(d.bytes.view_of()[from..to]) == words && w.session.scene.rect_of(d.id[i]) is .Some(at) { found = .Some(at) }
+        }
+        r.restore_slot(slot, move w)
+    }
+    found
+}
+fn event(host: u64, kind: u32, mods: u64, a: i64, b: i64) needs { ui.WindowHost } { let _ = ui.WindowHost.post_event(host, kind.to_u64(), mods, a, b) }
+fn send(mut m: app.Model, mut r: ui.app.Runner<ui.app.Main, app.Msg>, move msg: app.Msg) needs { ui.WindowHost } {
+    let _ = r.send(mut m, ui.app.MAIN, move msg, { mut m, move msg, mut c => app.turn(mut m, move msg, mut c) })
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, std.sys.ProcSys, ui.WindowHost, ui.desktop.Host.Live, native.Sys, work.Post } {
+        let args = std.os.args()
+        if args.is_empty() { std.sys.Stdio.eprintln("usage: shots <script>"); return 2 }
+        let text = std.sys.Fs.read_text(args[0]) catch { _ => { std.sys.Stdio.eprintln("cannot read ${args[0]}"); return 2 } }
+        let d = Driver { steps: [[w.clone() for w in l.trim().split(" ")] for l in text.lines() if !l.trim().is_empty() && !l.trim().starts_with("#")] }
+        let m = app.prepare()
+        m.look = look.light()
+        for s in d.steps { if s[0] == "size" { m.memory.width = num(s, 1).to_f64(); m.memory.height = num(s, 2).to_f64() } }
+        d.steps.retain { s => s[0] != "size" }
+        let facts = m.facts.clone()
+        provide { std.tasks.PoolTasks, http.DnsLookup, local.Machine.Of(move facts), work.Wake.Window } {
+            provide { http.Client.Reactor(app.client()) } { app.run(mut m, ui.app.Runner.open_headless<ui.app.Main, app.Msg>(.Retina2x), { mut m, mut r => drive(mut d, mut m, mut r) }) }
+        }
+    }
+}

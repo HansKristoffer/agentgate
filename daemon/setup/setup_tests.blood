@@ -1,0 +1,334 @@
+namespace setup
+
+priv struct Installed { codex: bool = false, cursor: bool = false, antigravity: bool = false }
+
+/// Temporary stand-ins for ~/.claude, ~/.codex, ~/.cursor and ~/.gemini; all but Claude's exist only when asked.
+priv fn tools_in(root: str, name: str, i: Installed) -> Dirs needs { ag.All } fails { kit.Error } {
+    let dir = "$root/$name"
+    let d = Dirs {
+        claude: "$dir/claude", codex: "$dir/codex", cursor: "$dir/cursor/mcp.json",
+        antigravity: "$dir/gemini/config/mcp_config.json", t3_antigravity: "$dir/t3",
+    }
+    files.make_dirs(d.claude)?
+    if i.codex { files.make_dirs(d.codex)? }
+    if i.cursor { files.make_dirs("$dir/cursor")? }
+    if i.antigravity { files.make_dirs("$dir/gemini/config")? }
+    routing_choice().clear()?
+    mcp_choice().clear()?
+    restored_at().clear()?
+    d
+}
+priv fn write(path: str, text: str) needs { ag.All } fails { kit.Error } { files.write(path, text)? }
+priv fn read(path: str) -> std.json.Value needs { ag.All } { js.parse(files.text(path) ?? "{}") ?? .Null }
+priv fn env_of(d: Dirs) -> std.json.Value needs { ag.All } { part(read(settings_file(d.claude)), "env") }
+priv fn claude_entry(d: Dirs) -> bool needs { ag.All } { is_set(part(read("${d.claude}/.claude.json"), "mcpServers"), "agentgate") }
+priv fn codex_of(d: Dirs) -> toml.Value needs { ag.All } fails { kit.Error } { toml_of(files.text("${d.codex}/config.toml") ?? "")? }
+/// Takes agentgate's server out as Claude Code does when it writes back a stale copy.
+priv fn drop_entry(d: Dirs) needs { ag.All } fails { kit.Error } {
+    let file = "${d.claude}/.claude.json"
+    let cfg = read(file)
+    let left = with(cfg, "mcpServers", store.without(part(cfg, "mcpServers"), ["agentgate"]))
+    write(file, with(left, "projects", part(js.parse("{\"p\":{\"/code\":{}}}") ?? .Null, "p")).encode())?
+}
+/// A `claude` on the PATH that reports this version; empty for none.
+priv fn claude_version(version: str) needs { ag.All } fails { kit.Error } {
+    let bin = "${home.Home.config().user}/bin/claude"
+    if version.is_empty() { std.sys.Fs.remove(bin) ?? () } else { files.write(bin, "#!/bin/sh\necho '$version (Claude Code)'\n", 0o755)? }
+}
+
+priv fn text_limit(root: str) needs { ag.All } fails { kit.Error } {
+    let d = tools_in(root, "limit", Installed {})?
+    claude_version("2.1.279")?
+    let _ = primary(true, d.claude)?
+    assert store.str_in(env_of(d), MCP_TEXT_LIMIT) is .None
+    claude_version("2.1.280")?
+    let _ = primary(true, d.claude)?
+    assert store.str_in(env_of(d), MCP_TEXT_LIMIT) == .Some("16384")
+    let _ = primary(false, d.claude)?
+    assert store.str_in(env_of(d), MCP_TEXT_LIMIT) is .None
+    // The user's own value stays.
+    write(settings_file(d.claude), "{\"env\":{\"$MCP_TEXT_LIMIT\":\"9000\"}}")?
+    let _ = primary(true, d.claude)?
+    let _ = primary(false, d.claude)?
+    assert store.str_in(env_of(d), MCP_TEXT_LIMIT) == .Some("9000")
+    claude_version("")?
+}
+
+priv fn separate_folders(root: str) needs { ag.All } fails { kit.Error } {
+    let d = tools_in(root, "separate", Installed { codex: true })?
+    write("${d.codex}/config.toml", "model = \"gpt-5\"\nmodel_provider = \"old\"\n[features]\nfoo = true\n[mcp_servers.other]\ncommand = \"other\"\n")?
+    write(settings_file(d.claude), "{\"theme\":\"dark\",\"env\":{\"OTHER\":\"keep\"}}")?
+    let _ = separate(d.claude, d.codex)?
+    let once = files.text("${d.codex}/config.toml")
+    let _ = separate(d.claude, d.codex)?
+    assert files.text("${d.codex}/config.toml") == once
+    let c = codex_of(d)?
+    assert c.get_str("model") == .Some("gpt-5") && c.get_str("model_provider") == .Some("agentgate")
+    assert c.get_table("features").is_some() && c.get_table("mcp_servers") is .Some(m) && m.get_table("other") is .Some(o) && o.get_str("command") == .Some("other")
+    assert store.str_in(env_of(d), "OTHER") == .Some("keep") && store.str_in(env_of(d), "ANTHROPIC_AUTH_TOKEN") == .Some("agentgate")
+    assert files.text("${settings_file(d.claude)}.before-agentgate") == .Some("{\"theme\":\"dark\",\"env\":{\"OTHER\":\"keep\"}}")
+}
+
+priv fn undoes_claude(root: str) needs { ag.All } fails { kit.Error } {
+    let d = tools_in(root, "undo", Installed {})?
+    let file = settings_file(d.claude)
+    write(file, "{\"env\":{\"ANTHROPIC_BASE_URL\":\"https://original\"}}")?
+    let _ = primary(true, d.claude)?
+    let _ = primary(true, d.claude)?
+    write(file, with(read(file), "theme", .Str("new")).encode())?
+    assert claude_entry(d)
+    let _ = primary(false, d.claude)?
+    assert !claude_entry(d)
+    assert store.str_in(env_of(d), "ANTHROPIC_BASE_URL") == .Some("https://original") && store.str_in(read(file), "theme") == .Some("new")
+    assert primary(false, d.claude)?.starts_with("No agentgate setup change")
+}
+
+priv fn placeholder(root: str) needs { ag.All } fails { kit.Error } {
+    // Any auth token makes Claude Code turn off the claude.ai connectors of a signed-in user.
+    let cases: Vec<(str, bool, Option<str>)> = [
+        ("{}", false, .Some("agentgate")), ("{}", true, .None), ("{\"ANTHROPIC_AUTH_TOKEN\":\"own\"}", false, .Some("own")), ("{\"ANTHROPIC_API_KEY\":\"own\"}", false, .None),
+    ]
+    let n: u64 = 0
+    for (env, signed_in, want) in cases {
+        n += 1
+        let d = tools_in(root, "auth$n", Installed {})?
+        if signed_in { write("${d.claude}/.claude.json", "{\"oauthAccount\":{\"emailAddress\":\"me@example.com\"}}")? }
+        write(settings_file(d.claude), "{\"env\":$env}")?
+        let _ = primary(true, d.claude)?
+        assert store.str_in(env_of(d), "ANTHROPIC_AUTH_TOKEN") == want
+        let _ = primary(false, d.claude)?
+        assert env_of(d).encode() == env
+        assert read("${d.claude}/.claude.json").get_view("oauthAccount").is_some() == signed_in
+    }
+}
+
+priv fn ended_login(root: str) needs { ag.All } fails { kit.Error } {
+    let d = tools_in(root, "ended", Installed {})?
+    let credentials = "${d.claude}/.credentials.json"
+    write("${d.claude}/.claude.json", "{\"oauthAccount\":{\"emailAddress\":\"me@example.com\"}}")?
+    write(credentials, "{\"claudeAiOauth\":{\"loginEnded\":\"lineage_expired\"}}")?
+    let _ = primary(true, d.claude)?
+    assert store.str_in(env_of(d), "ANTHROPIC_AUTH_TOKEN") == .Some("agentgate")
+    // A fresh login restores native auth, including the user's Claude connectors.
+    write(credentials, "{\"claudeAiOauth\":{\"expiresAt\":0,\"refreshTokenExpiresAt\":${kit.now() + 3_600_000}}}")?
+    let _ = keep(d)?
+    assert store.str_in(env_of(d), "ANTHROPIC_AUTH_TOKEN") is .None
+    // Maintenance also catches a refresh expiry that Claude Code wrote no marker for.
+    let expired = "{\"claudeAiOauth\":{\"refreshTokenExpiresAt\":${kit.now() - 1}}}"
+    write(credentials, expired)?
+    let _ = keep(d)?
+    assert store.str_in(env_of(d), "ANTHROPIC_AUTH_TOKEN") == .Some("agentgate") && files.text(credentials) == .Some(expired)
+}
+
+priv fn codex_round_trip(root: str) needs { ag.All } fails { kit.Error } {
+    let d = tools_in(root, "codex", Installed { codex: true })?
+    let file = "${d.codex}/config.toml"
+    write(file, "model = \"gpt-5\"\nmodel_provider = \"openai\"\n[mcp_servers.mine]\ncommand = \"mine\"\n")?
+    let _ = primary_codex(true, d.codex)?
+    let _ = primary_codex(true, d.codex)?
+    let on = codex_of(d)?
+    let provider = on.get_table("model_providers").and_then({ move t => t.get_table("agentgate") })
+    assert on.get_str("model_provider") == .Some("agentgate") && provider is .Some(p) && p.get_bool("requires_openai_auth") == .Some(true)
+    // No login of its own: a placeholder key keeps `codex login status` happy, and goes away with the setup.
+    assert files.text("${d.codex}/auth.json") == .Some(PLACEHOLDER_AUTH)
+    let _ = primary_codex(false, d.codex)?
+    assert !files.exists("${d.codex}/auth.json")
+    assert files.text(file) == .Some("model_provider = \"openai\"\nmodel = \"gpt-5\"\n[mcp_servers.mine]\ncommand = \"mine\"\n")
+    write("${d.codex}/auth.json", "{\"tokens\":{}}")?
+    let _ = primary_codex(true, d.codex)?
+    let _ = primary_codex(false, d.codex)?
+    assert files.text("${d.codex}/auth.json") == .Some("{\"tokens\":{}}")
+}
+
+priv fn mcp_only(root: str) needs { ag.All } fails { kit.Error } {
+    let d = tools_in(root, "mcp", Installed { cursor: true })?
+    write("${d.claude}/.claude.json", "{\"mcpServers\":{\"other\":{\"command\":\"x\"}},\"keep\":1}")?
+    assert !tools(d).mcp && !tools(d).claude
+    let _ = claude_mcp(true, d.claude)?
+    let cfg = read("${d.claude}/.claude.json")
+    assert part(cfg, "mcpServers") is .Object { keys, .. } && keys.get(0) == "other" && keys.get(1) == "agentgate" && is_set(cfg, "keep")
+    assert tools(d).mcp && !tools(d).claude
+    let _ = primary(true, d.claude)?
+    let _ = claude_mcp(false, d.claude)?
+    assert !tools(d).mcp && tools(d).claude
+    assert claude_mcp(false, d.claude)?.starts_with("No agentgate MCP server")
+
+    write(d.cursor, "{\"keep\":true,\"mcpServers\":{\"grafana\":{\"command\":\"grafana\"}}}\n")?
+    assert tools(d).cursor_mcp == .Some(false)
+    let _ = cursor_mcp(true, d)?
+    let on = part(part(read(d.cursor), "mcpServers"), "agentgate")
+    assert on.get_view("type") is .None && part(on, "args").encode() == "[\"mcp\"]" && store.str_in(part(on, "env"), "AGENTGATE_HOME") == .Some(home.dir())
+    assert tools(d).cursor_mcp == .Some(true)
+    assert cursor_mcp(false, d)?.starts_with("Removed") && cursor_mcp(false, d)?.starts_with("No agentgate MCP server")
+    assert read(d.cursor).encode() == "{\"mcpServers\":{\"grafana\":{\"command\":\"grafana\"}},\"keep\":true}"
+    assert tools(Dirs { cursor: "$root/no-cursor/mcp.json", ..d.clone() }).cursor_mcp is .None
+    write(d.cursor, "{\"mcpServers\":[]}\n")?
+    assert (try cursor_mcp(true, d)) == .Err(kit.user("${d.cursor}: mcpServers must be an object"))
+}
+
+priv fn first_install(root: str) needs { ag.All } fails { kit.Error } {
+    let d = tools_in(root, "first", Installed { codex: true })?
+    choose(routing_choice(), .Pending)?
+    assert (first_route(true, d)? ?? "").contains("skipped Cursor")
+    assert store.str_in(env_of(d), "ANTHROPIC_BASE_URL") == .Some(claude_url()) && claude_entry(d)
+    assert codex_of(d)?.get_str("model_provider") == .Some("agentgate") && !files.exists(folder(d.cursor))
+    assert chosen(routing_choice())? == .Some(.On)
+
+    // One that fails partway says what it changed, and a later service install never retries it.
+    let bad = tools_in(root, "partway", Installed { codex: true, cursor: true })?
+    write("${bad.codex}/config.toml", "not = [valid toml")?
+    choose(routing_choice(), .Pending)?
+    let message = first_route(true, bad)? ?? ""
+    for part in ["Could not route Codex", "New Claude sessions in ${bad.claude} use agentgate", "Left Cursor and Antigravity unchanged.", "agentgate setup --primary"] {
+        assert message.contains(part)
+    }
+    assert !files.exists(bad.cursor) && chosen(routing_choice())? == .Some(.On)
+    write("${bad.codex}/config.toml", "")?
+    assert first_route(true, bad)? is .None && !files.exists(bad.cursor)
+
+    let left = tools_in(root, "left", Installed { codex: true, cursor: true })?
+    assert first_route(true, left)? is .None
+    choose(routing_choice(), .Pending)?
+    assert (first_route(false, left)? ?? "").contains("agentgate setup --primary")
+    assert first_route(true, left)? is .None && chosen(routing_choice())? == .Some(.Off) && !files.exists(settings_file(left.claude))
+}
+
+priv fn puts_back(root: str) needs { ag.All } fails { kit.Error } {
+    let d = tools_in(root, "back", Installed { cursor: true })?
+    let file = "${d.claude}/.claude.json"
+    let _ = route(true, d)?
+    assert keep(d)?.is_empty()
+    drop_entry(d)?
+    assert keep(d)? == ["Put back agentgate's MCP server in $file"]
+    assert claude_entry(d) && part(read(file), "projects").get_view("/code").is_some() && restored_at().get()?.is_some()
+    let _ = add_mcp(false, d)?
+    assert restored_at().get()? is .None && tools(d).cursor_mcp == .Some(false)
+    assert keep(d)?.is_empty() && !claude_entry(d)
+    // Before the choice was recorded, routing being on is what counts.
+    let _ = add_mcp(true, d)?
+    drop_entry(d)?
+    mcp_choice().clear()?
+    assert keep(d)?.len() == 1
+    let _ = primary(false, d.claude)?
+    mcp_choice().clear()?
+    let _ = cursor_mcp(false, d)?
+    assert keep(d)?.is_empty()
+    std.sys.Fs.remove(file) ?? ()
+    choose(mcp_choice(), .On)?
+    let _ = keep(d)?
+    assert !files.exists(file)
+}
+
+priv fn keeps_auth(root: str) needs { ag.All } fails { kit.Error } {
+    let d = tools_in(root, "keeps", Installed {})?
+    let _ = route(true, d)?
+    let _ = add_mcp(false, d)?
+    assert store.str_in(env_of(d), "ANTHROPIC_AUTH_TOKEN") == .Some("agentgate") && keep(d)?.is_empty()
+    write("${d.claude}/.credentials.json", "{}")?
+    assert keep(d)? == ["Updated agentgate's Claude proxy authentication in ${settings_file(d.claude)}"]
+    assert env_of(d).encode() == "{\"ANTHROPIC_BASE_URL\":\"${claude_url()}\"}" && !claude_entry(d) && keep(d)?.is_empty()
+    let _ = primary(false, d.claude)?
+    assert keep(d)?.is_empty() && read(settings_file(d.claude)).get_view("env") is .None
+    write(settings_file(d.claude), "{\"env\":{\"ANTHROPIC_BASE_URL\":\"https://other.example\"}}")?
+    assert keep(d)?.is_empty() && store.str_in(env_of(d), "ANTHROPIC_AUTH_TOKEN") is .None
+}
+
+priv fn moved(root: str) needs { ag.All } fails { kit.Error } {
+    let d = tools_in(root, "moved", Installed { codex: true, cursor: true })?
+    let _ = route(true, d)?
+    let exe = home.Home.config().exe
+    for file in ["${d.claude}/.claude.json", "${d.codex}/config.toml"] { write(file, std.text.replace(files.text(file) ?? "", exe, "/old/agentgate"))? }
+    let cursor = std.text.replace(files.text(d.cursor) ?? "", "\"AGENTGATE_PORT\": \"1\"", "\"AGENTGATE_PORT\": \"2\"")
+    write(d.cursor, std.text.replace(cursor, "\"mcpServers\": {", "\"mcpServers\": {\"other\":{\"command\":\"/other\",\"args\":[\"mcp\"],\"env\":{\"AGENTGATE_HOME\":\"/elsewhere\"}},"))?
+    assert keep(d)?.len() == 3
+    for file in ["${d.claude}/.claude.json", "${d.codex}/config.toml", d.cursor.clone()] { assert !(files.text(file) ?? "").contains("/old/agentgate") }
+    assert (files.text("${d.codex}/config.toml") ?? "").contains("requires_openai_auth = true")
+    assert (files.text(d.cursor) ?? "").contains("\"AGENTGATE_PORT\": \"1\"") && (files.text(d.cursor) ?? "").contains("\"/other\"")
+    assert restored_at().get()? is .None && keep(d)?.is_empty()
+    // Codex switched to another provider by hand is not taken back, even with an outdated entry.
+    let by_hand = std.text.replace(files.text("${d.codex}/config.toml") ?? "", "model_provider = \"agentgate\"", "model_provider = \"openai\"")
+    write("${d.codex}/config.toml", std.text.replace(by_hand, exe, "/old/agentgate"))?
+    assert keep(d)?.is_empty()
+}
+
+priv fn antigravity(root: str) needs { ag.All } fails { kit.Error } {
+    let d = tools_in(root, "agy", Installed { antigravity: true })?
+    let one = "${d.t3_antigravity}/hash-one/config/mcp_config.json"
+    let two = "${d.t3_antigravity}/hash-two/config/mcp_config.json"
+    // As agy and T3 Code ship it.
+    write(d.antigravity, "")?
+    write(one, "")?
+    assert tools(d).antigravity_mcp == .Some(false)
+    assert route(true, d)?.contains("New Antigravity sessions")
+    assert is_routed_by_us(d.antigravity) && is_routed_by_us(one) && tools(d).antigravity_mcp == .Some(true)
+    write(two, "{\"mcpServers\":{\"other\":{\"command\":\"other\"}}}\n")?
+    assert tools(d).antigravity_mcp == .Some(false)
+    assert keep(d)? == ["Added agentgate's MCP server in $two"] && tools(d).antigravity_mcp == .Some(true)
+    let _ = add_mcp(false, d)?
+    assert !is_routed_by_us(d.antigravity) && !is_routed_by_us(one) && (files.text(two) ?? "").contains("\"command\": \"other\"")
+    // Another install's entry is not ours.
+    write(d.antigravity, "{\"mcpServers\":{\"agentgate\":{\"command\":\"/x\",\"args\":[\"mcp\"],\"env\":{\"AGENTGATE_HOME\":\"/elsewhere\"}}}}")?
+    assert !is_routed_by_us(d.antigravity)
+    let old = tools_in(root, "agy-old", Installed { antigravity: true })?
+    let _ = primary(true, old.claude)?
+    assert keep(old)? == ["Added agentgate's MCP server in ${old.antigravity}"]
+}
+
+priv fn refuses_checkout() needs { ag.All } fails { kit.Error } {
+    for tried in [try route_here(true), try mcp_here(true), try claude_mcp(true, primary_claude_dir()), try primary_codex(true, primary_codex_dir()),
+        try cursor_mcp(true, own()), try antigravity_mcp(true, own())] {
+        assert tried is .Err(.User(m)) && m.contains("real setup")
+    }
+    assert (try keep_current()) is .Err(_) && (try service.Action.Install.take()) is .Err(_) && (try update.update_self()) is .Err(_)
+    assert !files.exists(primary_claude_dir())
+}
+
+priv fn stable(root: str) needs { ag.All } fails { kit.Error } {
+    write("$root/_npx/abc/agentgate", "binary")?
+    assert stable_binary("$root/agentgate", "$root/stable")? == "$root/agentgate"
+    assert stable_binary("$root/_npx/abc/agentgate", "$root/stable")? == "$root/stable/agentgate"
+    assert files.text("$root/stable/agentgate") == .Some("binary") && proc.which("$root/stable/agentgate").is_some()
+}
+
+priv fn all(root: str) needs { ag.All } fails { kit.Error } {
+    store.prepare()?
+    store.set_local("node", "me")?
+    text_limit(root)?
+    separate_folders(root)?
+    undoes_claude(root)?
+    placeholder(root)?
+    ended_login(root)?
+    codex_round_trip(root)?
+    mcp_only(root)?
+    first_install(root)?
+    puts_back(root)?
+    keeps_auth(root)?
+    moved(root)?
+    antigravity(root)?
+    refuses_checkout()?
+    stable(root)?
+}
+test "setup writes, keeps and undoes the tools' configs" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
+        let d = db.open(":memory:")?
+        provide { db.Db.Live(move d) } {
+            let t = std.r#test.TempDir.with_prefix("ag")?
+            let c = kit.test_home(t.path())
+            c.env.insert("PATH", "${t.path()}/bin:/usr/bin:/bin")
+            c.exe = "/opt/agentgate"
+            let r = provide { home.Home.Of(move c), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh } { try all(t.path()) }
+            std.r#test.TempDir.close(move t)?
+            if r is .Err(e) { fail e }
+        }
+    }
+}
+
+test "TOML outside our tables stays: multiline values, quoted and array tables, stray triple quotes" {
+    let sources = [
+        "description = \"\"\"\n[mcp_servers.agentgate]\nordinary text\n\"\"\"\n[model_providers.\"agentgate\"]\nname = \"replace me\"\n[[plugins]]\nname = \"keep me\"\n",
+        "# A comment mentioning \"\"\"\nexample = '\"\"\"'\n[mcp_servers.agentgate]\ncommand = \"old\"\n",
+    ]
+    assert without_agentgate(sources[0])? == "description = \"\"\"\n[mcp_servers.agentgate]\nordinary text\n\"\"\"\n[[plugins]]\nname = \"keep me\""
+    assert without_agentgate(sources[1])? == "# A comment mentioning \"\"\"\nexample = '\"\"\"'"
+    assert (try without_agentgate("a = [")) is .Err(_)
+}

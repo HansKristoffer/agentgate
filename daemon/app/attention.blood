@@ -1,0 +1,217 @@
+/// What the user has to fix by hand, from `/api/status`: the list `agentgate status` prints and the app shows first.
+namespace attention
+
+// What is read of a status, whose daemon may be of another version: what it leaves out has a default.
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Status {
+    pub api_version: u64 = 0
+    pub node: str
+    @std.Json(omit_empty: true) pub daemon: Option<Daemon>
+    /// A `claude_local.Login`, read by `known`.
+    @std.Json(omit_empty: true) pub local_claude_login: Option<std.json.Value>
+    @std.Json(default: true) pub accounts: Vec<Account>
+    @std.Json(default: true) pub servers: Vec<Server>
+    @std.Json(omit_empty: true) pub skill_health: Option<skill_links.Health>
+    @std.Json(default: true) pub skill_conflicts: Vec<str>
+    @std.Json(default: true) pub skill_repos: Vec<Repo>
+    @std.Json(default: true) pub file_errors: Map<str, str>
+    @std.Json(default: true) pub projects: Vec<Project>
+    @std.Json(default: true) pub nodes: Vec<Node>
+    @std.Json(omit_empty: true) pub shell_vars: Option<ShellVars>
+    @std.Json(default: true) pub logins: Vec<Login>
+    @std.Json(omit_empty: true) pub relay: Option<Relay>
+}
+@derive(std.Json)
+pub struct Daemon { @std.Json(omit_empty: true) pub lag: Option<lag.Reading> }
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Account {
+    pub account: Named
+    /// As the daemon derived it: `Account.standing` reads it.
+    @std.Json(omit_empty: true) pub state: Option<std.json.Value>
+    @std.Json(default: true) pub windows: Vec<Window>
+    pub active: bool = false
+    pub exhausted: bool = false
+    @std.Json(omit_empty: true) pub exhausted_until: Option<i64>
+    pub needs_login: bool = false
+    pub expired: bool = false
+    @std.Json(omit_empty: true) pub holder: Option<str>
+    @std.Json(omit_empty: true) pub expires_at: Option<i64>
+    @std.Json(omit_empty: true) pub waiting_for: Option<str>
+    @std.Json(omit_empty: true) pub refresh_error: Option<str>
+}
+@derive(std.Json)
+pub struct Named { pub id: str, pub provider: str = "", pub label: str, pub enabled: bool, pub pinned: bool = false }
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Window { pub name: str, pub used_pct: f64, @std.Json(omit_empty: true) pub resets_at: Option<i64> }
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Server {
+    pub id: str
+    @std.Json(omit_empty: true) pub label: Option<str>
+    pub needs_login: bool = false
+    @std.Json(omit_empty: true) pub available: Option<bool>
+    @std.Json(omit_empty: true) pub refresh_error: Option<str>
+}
+@derive(std.Json)
+pub struct Repo { pub url: str, @std.Json(omit_empty: true) pub error: Option<str> }
+@derive(std.Json)
+pub struct Project { pub id: str }
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Node {
+    pub id: str
+    pub online: bool = false
+    pub version: str = ""
+    pub protocol: u64 = 0
+    @std.Json(omit_empty: true) pub sync_error: Option<str>
+    /// An `update.State`, read by `known`.
+    @std.Json(omit_empty: true) pub update: Option<std.json.Value>
+    @std.Json(omit_empty: true) pub t3: Option<bool>
+}
+@derive(std.Json)
+pub struct ShellVars { pub setup: ShellSetup }
+@derive(std.Json)
+pub struct ShellSetup { @std.Json(default: true) pub restart: Vec<str> }
+@derive(std.Json)
+pub struct Login {
+    /// Perhaps one this version does not share yet.
+    pub id: str
+    pub account: str
+    @std.Json(default: true) pub problems: Vec<logins.Problem>
+    @std.Json(default: true) pub profiles: Vec<Profile>
+}
+@derive(std.Json)
+pub struct Profile { pub name: str, @std.Json(omit_empty: true) pub problem: Option<str> }
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Relay { @std.Json(omit_empty: true) pub push_error: Option<str>, @std.Json(omit_empty: true) pub pull_error: Option<str> }
+
+/// What a newer daemon says in a way this version does not know reads as absent, and leaves the rest readable.
+fn known<T: std.Json>(v: Option<std.json.Value>) -> Option<T> {
+    let given = v.clone()?
+    (try std.json.decode<T>(given.encode())).ok()
+}
+/// The account's state as the daemon derived it, or for one it does not send or this version does not know, what its
+/// flags say.
+pub fn Account.standing(a: Account) -> pool.AccountState {
+    if known<pool.AccountState>(a.state) is .Some(s) { return s }
+    if a.waiting_for is .Some(holder) { .WaitingForHolder(holder.clone()) }
+        else if a.needs_login || a.expired { .NeedsLogin }
+        else if a.refresh_error.is_some() { .RefreshFailed }
+        else if !a.account.enabled { .Disabled }
+        else if a.exhausted { .Exhausted(a.exhausted_until) } else { .Ready }
+}
+
+// The problems
+
+@derive(Eq)
+pub struct Problem { pub title: str, pub detail: str = "" }
+
+fn joined(xs: Vec<str>) -> str { std.text.join(xs, ", ") }
+fn counted(n: u64, one: str) -> str { if n == 1 { "1 $one" } else { "$n ${one}s" } }
+
+/// States that clear on their own (a reached limit, an offline laptop, an expired login a machine refreshes by itself)
+/// or that the user chose (a disabled account) are left out.
+pub fn problems(status: Status) -> Vec<Problem> {
+    let out: Vec<Problem> = []
+    if known<claude_local.Login>(status.local_claude_login) is .Some(l) && l.state == .NeedsLogin {
+        let who = if l.email is .Some(e) { "$e: " } else { "" }
+        out.push(Problem { title: "Sign in to Claude Code on this machine", detail: "${who}run agentgate accounts claude-code login, then start a new thread" })
+    }
+    for a in status.accounts {
+        if !a.account.enabled { continue }
+        match a.standing() {
+            .NeedsLogin => out.push(Problem { title: "Sign in to ${a.account.label} again" })
+            .RefreshFailed => out.push(Problem { title: "${a.account.label} couldn't refresh its login", detail: a.refresh_error.clone() ?? "" })
+            _ => ()
+        }
+    }
+    for s in status.servers {
+        let name = s.label ?? s.id
+        if s.needs_login { out.push(Problem { title: "Sign in to $name" }) }
+        else if s.available == .Some(false) || s.refresh_error.is_some() { out.push(Problem { title: "$name can't connect", detail: s.refresh_error.clone() ?? "" }) }
+    }
+
+    let unlinked = if status.skill_health is .Some(h) { [e.path.clone() for e in h.errors] } else { [] }
+    unlinked.append_cloned(status.skill_conflicts)
+    if !unlinked.is_empty() { out.push(Problem { title: "${counted(unlinked.len(), "skill")} couldn't be linked", detail: joined(unlinked) }) }
+    for r in status.skill_repos {
+        if r.error is .Some(e) { out.push(Problem { title: "${std.text.replace(r.url, "https://github.com/", "")} couldn't sync", detail: e.clone() }) }
+    }
+    for (project, why) in status.file_errors.entries() { out.push(Problem { title: "Env files for $project aren't syncing", detail: why.clone() }) }
+    versions(status, mut out)
+
+    // A running service keeps the environment it started with: only a restart gives its agent sessions the variables.
+    if status.shell_vars is .Some(v) {
+        for name in v.setup.restart {
+            out.push(Problem { title: "$name on ${status.node} started before the shell variables, so its agent sessions miss them", detail: "Restart it: systemctl --user restart $name" })
+        }
+    }
+    for n in status.nodes {
+        if known<update.State>(n.update) is .Some(.Failed { error, .. }) { out.push(Problem { title: "Update failed on ${n.id}", detail: error.clone() }) }
+        // An offline machine fails to sync until it is back, which is expected.
+        else if n.online && n.sync_error is .Some(e) { out.push(Problem { title: "${n.id} isn't syncing", detail: e.clone() }) }
+    }
+    for l in status.logins { login(l, mut out) }
+
+    // Without it a machine neither shares nor receives T3 projects, and its threads can't be handed off.
+    let no_t3 = [n.id.clone() for n in status.nodes if n.t3 == .Some(false)]
+    if !no_t3.is_empty() {
+        out.push(Problem {
+            title: "T3 Code isn't connected on ${joined(no_t3)}",
+            detail: "Projects there don't sync with your other machines, and threads there can't be handed off. Connect it from T3 Code → Machines, or run agentgate t3 connect --node ${if no_t3.len() == 1 { no_t3[0].clone() } else { "<node>" }}.",
+        })
+    }
+    if status.relay is .Some(r) && (r.push_error.is_some() || r.pull_error.is_some()) {
+        out.push(Problem { title: "The relay isn't syncing", detail: r.push_error.clone() ?? (r.pull_error.clone() ?? "") })
+    }
+    out
+}
+
+/// Older peers do not block editing. This names the ones where a group's assignments won't take effect yet.
+fn versions(status: Status, mut out: Vec<Problem>) {
+    let newest = ""
+    for n in status.nodes { if update.compare_versions(n.version, newest) > 0 { newest = n.version.clone() } }
+    // One that reports none predates reporting, so it is older too.
+    let behind = [n.id.clone() for n in status.nodes if update.compare_versions(n.version, newest) < 0]
+    let grouped = status.projects.any({ p => protocol.is_group(p.id) })
+    let skipping = [n.id.clone() for n in status.nodes if grouped && n.id != status.node && n.protocol < protocol.PROJECT_GROUP_PROTOCOL]
+    if !skipping.is_empty() {
+        behind.retain({ id => !skipping.contains(id) })
+        let also = if behind.is_empty() { "" } else { " Also on an older version · ${joined(behind)}." }
+        out.push(Problem {
+            title: "Update Agentgate to use project groups on every machine",
+            detail: "Project groups will take effect on ${joined(skipping)} after you update Agentgate there.$also",
+        })
+    } else if !behind.is_empty() {
+        out.push(Problem { title: "${counted(behind.len(), "machine")} on an older version", detail: "${joined(behind)}. Paired machines work best on the same release." })
+    }
+}
+
+/// One in place but not working, such as a shared Infisical session that expired on every machine at once.
+fn login(l: Login, mut out: Vec<Problem>) {
+    if l.problems.is_empty() { return }
+    let reasons = protocol.unique([p.problem.clone() for p in l.problems])
+    // One reason reads once; differing reasons are listed per machine.
+    let why = if reasons.len() == 1 { reasons[0].clone() } else { std.text.join(["${p.node}: ${p.problem}" for p in l.problems], "; ") }
+    // Infisical names its profiles that need a sign-in here, rather than every profile's reason on every machine.
+    let expired = [p.name.clone() for p in l.profiles if p.problem.is_some()]
+    let name = if protocol.LoginId.from_id(l.id) is .Some(known) { known.name() } else { l.id.clone() }
+    out.push(Problem {
+        title: "The $name login doesn't work on ${joined([p.node.clone() for p in l.problems])}",
+        detail: if expired.is_empty() { "${l.account}: $why" } else { "${joined(expired)} ${if expired.len() == 1 { "needs" } else { "need" }} a new sign-in" },
+    })
+}
+
+/// The "needs attention" block, or nothing when all is well.
+pub fn lines(status: Status) -> Vec<str> {
+    let found = problems(status)
+    if found.is_empty() { return [] }
+    let out: Vec<str> = ["", "needs attention"]
+    for p in found { out.push(if p.detail.is_empty() { "  ${p.title}" } else { "  ${p.title}: ${p.detail}" }) }
+    out
+}

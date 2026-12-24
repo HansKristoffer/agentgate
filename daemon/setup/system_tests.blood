@@ -1,0 +1,38 @@
+namespace ops.system
+
+priv fn change(input: str) -> str needs { ag.All, control.All } fails { kit.Error } { cli.answered("settings set", input)? }
+priv fn patches() needs { ag.All, control.All } fails { kit.Error } {
+    store.prepare()?
+    store.set_local("node", "me")?
+    let saved = change("{\"patch\":{\"threshold\":90}}")?
+    let revision = store.revision(.Setting, "settings")?
+    assert store.settings()?.threshold == 90.0 && saved.contains("\"threshold\":90") && saved.ends_with("\"revision\":\"$revision\"}")
+    // Several keys are a draft of the whole form, which needs the revision it started from.
+    let conflict = "409 ${kit.conflict().shown() ?? ""}"
+    assert change("{\"patch\":{\"threshold\":91,\"retryLimit\":1}}")? == conflict
+    assert change("{\"revision\":\"${std.text.repeat("0", 64)}\",\"patch\":{\"threshold\":91}}")? == conflict
+    let _ = change("{\"revision\":\"$revision\",\"patch\":{\"retryLimit\":1,\"strategy\":\"priority\"}}")?
+    assert store.settings()?.threshold == 90.0 && store.settings()?.retry_limit == 1
+    for (patch, field) in [("{\"threshold\":\"NaN\"}", "patch.threshold"), ("{\"threshold\":900}", "patch.threshold"), ("{\"nope\":1}", "patch.nope"), ("{\"retryLimit\":-1}", "patch.retryLimit")] {
+        assert change("{\"patch\":$patch}")?.starts_with("400 $field: ")
+    }
+    assert change("{\"patch\":{\"threshold\":90},\"more\":1}")?.starts_with("400 more: ") && change("null")?.starts_with("400 ")
+    assert store.settings()?.threshold == 90.0
+    // As typed, from a file.
+    let file = "${home.dir()}/patch.json"
+    files.write(file, "{\"threshold\":80,\"retryLimit\":2}")?
+    assert cli.typed("settings set --file $file")?.contains("\"threshold\": 80,") && store.settings()?.retry_limit == 2
+    assert cli.typed("settings show")?.starts_with("{|  \"threshold\": 80,|")
+}
+test "one setting changes without a revision, several need the one they were read at" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
+        let d = db.open(":memory:")?
+        provide { db.Db.Live(move d) } {
+            let t = std.r#test.TempDir.with_prefix("ag")?
+            let c = kit.test_home(t.path())
+            let r = provide { home.Home.Of(move c), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh, control.Live } { try patches() }
+            std.r#test.TempDir.close(move t)?
+            if r is .Err(e) { fail e }
+        }
+    }
+}

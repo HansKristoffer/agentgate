@@ -1,0 +1,311 @@
+/// A server that runs here as a child process and speaks over its stdin and stdout.
+namespace stdio
+
+/// The child and our ends of its three streams.
+pub linear struct Child { pub pid: i32, input: std.os.Fd, output: std.os.Fd, errors: std.os.Fd }
+
+/// Starts and signals children: what `kit.proc` does not offer is a child that stays, and a gentle end for its group.
+pub shareable service Spawner {
+    /// Starts `argv` (`argv[0]` is a path) in `cwd`, in a process group of its own.
+    fn start(argv: Vec<str>, env: Vec<str>, cwd: str) -> Child fails { kit.Error }
+    /// Signals the child and everything it started, such as the node behind npx.
+    fn signal_group(pid: i32, signal: i32)
+    /// Whether the child is over. Once it is, its pid is no longer ours.
+    fn has_exited(pid: i32) -> bool
+}
+
+const SIGTERM: i32 = 15
+/// How long a child gets after each step of its end.
+const GRACE_NS: u64 = 2_000_000_000
+const LAST_WORDS_NS: u64 = 200_000_000
+/// A server that writes more than this without a line break is broken.
+const MAX_LINE: u64 = 67_108_864
+const READ: u64 = 65_536
+
+priv fn unstartable(argv: Vec<str>) -> kit.Error { kit.Error.Io { path: argv[0].clone(), why: "could not be started" } }
+
+priv fn spawn(argv: Vec<str>, env: Vec<str>, fds: [i32; 3]) -> i32 needs { std.sys.ProcSys } fails { kit.Error } {
+    let actions = std.sys.SpawnActions { words: [0; 12] }
+    let attrs = std.sys.SpawnAttrs { words: [0; 48] }
+    let pipe_default = std.sys.SigSet { words: [0; 16] }
+    pipe_default.words[0] = 1u64 << (std.sys.SIGPIPE - 1).to_u64()
+    let failed = std.sys.ProcSys.actions_init(mut actions)
+    if failed == 0 { failed = std.sys.ProcSys.attrs_init(mut attrs) }
+    for i in 0..3 { if failed == 0 { failed = std.sys.ProcSys.actions_dup(mut actions, fds[i], i.to_i32()) } }
+    if failed == 0 { failed = std.sys.ProcSys.attrs_flags(mut attrs, std.sys.SPAWN_SETPGROUP | std.sys.SPAWN_SETSIGDEF) }
+    if failed == 0 { failed = std.sys.ProcSys.attrs_pgroup(mut attrs, 0) }
+    if failed == 0 { failed = std.sys.ProcSys.attrs_sigdefault(mut attrs, mut pipe_default) }
+    let pid = std.sys.SpawnPid { value: 0 }
+    if failed == 0 {
+        failed = try { std.sys.ProcSys.spawn_attrs(mut pid, argv[0], .Some(actions), .Some(attrs), argv, env)? } catch { std.os.Errno { code } => code }
+    }
+    let _ = std.sys.ProcSys.attrs_destroy(mut attrs)
+    let _ = std.sys.ProcSys.actions_destroy(mut actions)
+    if failed != 0 { fail unstartable(argv) }
+    pid.value
+}
+
+pub layer Spawner.Live: Spawner needs { std.os.Libc, std.sys.ProcSys } {
+    fn start(argv: Vec<str>, env: Vec<str>, cwd: str) -> Child fails { kit.Error } {
+        // `posix_spawn` has no portable way to choose the folder, so a shell goes there and becomes the program.
+        let line: Vec<str> = if cwd.is_empty() { [] } else { ["/bin/sh", "-c", "cd \"$$0\" && exec \"$$@\"", cwd.clone()] }
+        line.append_cloned(argv)
+        // Socket pairs, as Node makes for its children: a write to one that is gone fails instead of raising SIGPIPE.
+        let (input, their_input) = std.os.unix_pair() catch { _ => fail unstartable(argv) }
+        errdefer std.os.close_quiet(move input)
+        defer std.os.close_quiet(move their_input)
+        let (output, their_output) = std.os.unix_pair() catch { _ => fail unstartable(argv) }
+        errdefer std.os.close_quiet(move output)
+        defer std.os.close_quiet(move their_output)
+        let (errors, their_errors) = std.os.unix_pair() catch { _ => fail unstartable(argv) }
+        errdefer std.os.close_quiet(move errors)
+        defer std.os.close_quiet(move their_errors)
+        for fd in [input.borrow().raw_fd(), output.borrow().raw_fd(), errors.borrow().raw_fd()] { std.os.fcntl_nonblocking(fd, true) ?? () }
+        let pid = spawn(line, env, [their_input.borrow().raw_fd(), their_output.borrow().raw_fd(), their_errors.borrow().raw_fd()])?
+        Child { pid, input: move input, output: move output, errors: move errors }
+    }
+    fn signal_group(pid: i32, signal: i32) { let _ = std.sys.ProcSys.kill(-pid, signal) }
+    fn has_exited(pid: i32) -> bool {
+        let status = std.sys.SpawnStatus { value: 0 }
+        let got: i32 = try { std.sys.ProcSys.wait(pid, mut status, std.sys.WNOHANG)? } catch { std.os.Errno { .. } => -1 }
+        got != 0
+    }
+}
+
+priv fn watch(mut p: std.sys.Poller, fd: std.os.Fd, token: u64, for_what: std.sys.InterestFlag) needs { std.sys.Poll } {
+    std.sys.Poll.register_fd(mut p, fd.borrow(), std.sys.Token { raw: token }, std.sys.Interest.of(for_what)) ?? ()
+}
+/// Reads what is there. False at the end of the stream.
+priv fn take(fd: std.os.Fd, mut into: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    match (try std.sys.Net.recv_upto(fd, mut into, READ)) {
+        .Ok(n) => n > 0,
+        .Err(e) => e.kind is std.sys.IoKind.WouldBlock || e.is_interrupted(),
+    }
+}
+
+/// What an event of the poller is about: a child's number and one of these. Token 0 is the waker's.
+const INPUT: u64 = 1
+const OUTPUT: u64 = 2
+const ERRORS: u64 = 3
+const EACH: u64 = 4
+
+/// Where a child stands. After `Open` every stage has an end (`Pipe.until`).
+@derive(Copy, Eq)
+priv enum Stage {
+    Open,
+    /// Its output ended. What it said on stderr usually says why, and the connect failure quotes it.
+    LastWords,
+    /// Its end, with a while after each step: its stdin is closed, it got SIGTERM, it got SIGKILL.
+    Closed, Terminated, Killed,
+}
+
+priv linear struct Stdin { fd: std.os.Fd }
+priv fn close_stdin(move i: Stdin) needs { std.sys.Net } {
+    let Stdin { fd } = move i
+    std.sys.Net.close_quiet(move fd)
+}
+/// A child on its connection, and what is on its way between the two.
+pub linear struct Pipe {
+    n: u64
+    pid: i32
+    /// Empty once it is closed.
+    input: Vec<Stdin>
+    output: std.os.Fd
+    errors: std.os.Fd
+    desk: std.sync.Channel<link.Command>
+    rx: std.bytes.Bytes
+    /// How much of `rx` holds no line break.
+    scanned: u64
+    tx: std.bytes.Bytes
+    sent: u64
+    /// Its stdin is full, and watched.
+    writes: bool
+    errors_open: bool
+    stage: Stage
+    until: u64
+}
+pub fn Pipe.new(n: u64, move c: Child, move desk: std.sync.Channel<link.Command>) -> Pipe {
+    let Child { pid, input, output, errors } = move c
+    let ins = Vec.new_linear<Stdin>()
+    ins.push_linear(Stdin { fd: move input })
+    Pipe {
+        n, pid, input: move ins, output: move output, errors: move errors, desk: move desk, rx: std.bytes.Bytes.new(), scanned: 0,
+        tx: std.bytes.Bytes.new(), sent: 0, writes: false, errors_open: true, stage: .Open, until: 0,
+    }
+}
+pub fn drop_pipe(move p: Pipe) needs { std.sys.Net } {
+    let Pipe { input, output, errors, desk, .. } = move p
+    Vec.drain_with(move input) { move i => close_stdin(move i) }
+    std.sys.Net.close_quiet(move output)
+    std.sys.Net.close_quiet(move errors)
+    std.sync.Channel.release(move desk)
+}
+priv fn Pipe.token(p: Pipe, about: u64) -> u64 { p.n * EACH + about }
+priv fn Pipe.enter(mut p: Pipe, stage: Stage, for_ns: u64)
+    needs { std.sys.Clock } { p.stage = stage; p.until = std.sys.Clock.now() + for_ns }
+
+/// Passes messages both ways for every child handed over with `Links.hand_over` until each has ended, on one thread: 60
+/// sessions with four servers of their own would need every thread there is. With `alone` it is about those only, for a
+/// caller that waits for their end.
+pub fn pump(move alone: Vec<Pipe>) needs { link.All, web.Sockets, Spawner } {
+    let pipes = move alone
+    let shared = pipes.len_linear() == 0
+    if (try run(mut pipes, shared)) is .Err(e) { kit.log("mcp: the servers' pipes: ${e.kind}") }
+    // Without a poller nothing can pass, so what is there ends.
+    if shared {
+        loop {
+            let .Some(p) = move link.Links.arrived() else { break }
+            pipes.push_linear(move p)
+        }
+    }
+    Vec.drain_with(move pipes) { move p => end(move p) }
+}
+/// Ends a child without waiting for its messages.
+priv fn end(move p: Pipe) needs { link.Links, Spawner, std.sys.Clock, std.sys.Net } {
+    p.terminate()
+    while !p.is_over() { std.sys.Clock.sleep(std.time.millis(5)) }
+    bury(move p)
+}
+priv fn run(mut pipes: Vec<Pipe>, shared: bool) needs { link.All, web.Sockets, Spawner } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    let waker = poller.waker(std.sys.Token { raw: 0 })?
+    defer std.sys.Waker.release(move waker)
+    for i in 0..pipes.len_linear() { pipes[i].join(mut poller, waker) }
+    if shared { link.Links.hang(0, waker.share()) }
+    defer { if shared { link.Links.unhang(0) } }
+    let events: Vec<std.sys.PollEvent> = []
+    // The first children may still be on their way.
+    let stay_until = std.sys.Clock.now() + 1_000_000_000
+    loop {
+        if shared {
+            loop {
+                let .Some(p) = move link.Links.arrived() else { break }
+                p.join(mut poller, waker)
+                pipes.push_linear(move p)
+            }
+        }
+        let ending = false
+        let i: u64 = 0
+        while i < pipes.len_linear() {
+            pipes[i].obey()
+            if pipes[i].stage == .Open { pipes[i].flush(mut poller) }
+            if pipes[i].stage != .Open { ending = true }
+            if pipes[i].is_over() { bury(move (pipes.swap_remove(i) ?? { assert false })) } else { i += 1 }
+        }
+        let wait: Option<u64> = .None
+        if ending { wait = .Some(5_000_000) } else if pipes.len_linear() == 0 {
+            let now = std.sys.Clock.now()
+            if !shared || now >= stay_until || work.Queue.is_stopping() { return }
+            wait = .Some(stay_until - now)
+        }
+        let _ = std.sys.Poll.wait(mut poller, mut events, wait)?
+        for e in events {
+            for i in 0..pipes.len_linear() { if pipes[i].n == e.token.raw / EACH { pipes[i].hear(mut poller, e.token.raw % EACH) } }
+        }
+    }
+}
+
+priv fn Pipe.join(mut p: Pipe, mut poller: std.sys.Poller, waker: std.sys.Waker) needs { link.Links, std.sys.Poll } {
+    link.Links.hang(p.n, waker.share())
+    watch(mut poller, p.output, p.token(OUTPUT), .Readable)
+    watch(mut poller, p.errors, p.token(ERRORS), .Readable)
+}
+/// Writes from `sent` on until the child takes no more, and returns how far it came.
+priv fn Stdin.give(mut i: Stdin, tx: std.bytes.Bytes, sent: u64) -> u64 needs { std.sys.Net } {
+    let at = sent
+    while at < tx.len() {
+        match (try std.sys.Net.send_from(i.fd, tx, at)) {
+            .Ok(k) => { at += k },
+            // A child that no longer reads is noticed when its output ends.
+            .Err(e) => return if e.kind is std.sys.IoKind.WouldBlock { at } else { tx.len() },
+        }
+    }
+    at
+}
+/// Does what the desk says.
+priv fn Pipe.obey(mut p: Pipe) needs { link.Links, Spawner, std.sys.Clock, std.sys.Net } {
+    while p.stage == .Open && p.desk.try_recv() is .Ok(command) {
+        match command {
+            .Send(line) => { p.tx.push_str(line); p.tx.push_byte('\n') },
+            .Close { now } => { link.Links.gone(p.n); if now { p.terminate() } else { p.close() } },
+        }
+    }
+}
+/// Writes what there is to write, and comes back once a full stdin takes more.
+priv fn Pipe.flush(mut p: Pipe, mut poller: std.sys.Poller) needs { web.Sockets } {
+    p.sent = p.input[0].give(p.tx, p.sent)
+    if p.sent == p.tx.len() { p.tx = std.bytes.Bytes.new(); p.sent = 0 }
+    let full = p.tx.len() > 0
+    if full != p.writes { p.input[0].heed(mut poller, p.token(INPUT), full) }
+    p.writes = full
+}
+priv fn Stdin.heed(mut i: Stdin, mut poller: std.sys.Poller, token: u64, on: bool) needs { std.sys.Poll } {
+    if on { watch(mut poller, i.fd, token, .Writable) } else { std.sys.Poll.deregister_fd(mut poller, i.fd.borrow()) ?? () }
+}
+/// Takes what arrived. What a child writes while it ends is taken so that it can finish, and dropped.
+priv fn Pipe.hear(mut p: Pipe, mut poller: std.sys.Poller, about: u64) needs { link.All, web.Sockets } {
+    if about == ERRORS {
+        let text = std.bytes.Bytes.new()
+        if !take(p.errors, mut text) { p.errors_open = false; std.sys.Poll.deregister_fd(mut poller, p.errors.borrow()) ?? () }
+        if p.stage is .Open | .LastWords { link.Links.wrote(p.n, std.text.from_utf8_lossy(text)) }
+    } else if about == OUTPUT {
+        let open = take(p.output, mut p.rx)
+        if !open { std.sys.Poll.deregister_fd(mut poller, p.output.borrow()) ?? () }
+        if p.stage != .Open { p.rx.clear(); return }
+        p.lines()
+        if !open || p.rx.len() > MAX_LINE { p.enter(.LastWords, LAST_WORDS_NS) }
+    }
+}
+/// Hands on every whole line there is.
+priv fn Pipe.lines(mut p: Pipe) needs { link.All } {
+    let from: u64 = 0
+    loop {
+        let end = std.bytes.find_byte(p.rx, std.num.max(from, p.scanned), p.rx.len(), '\n')
+        if end == p.rx.len() { break }
+        link.Client { n: p.n, hosted: .None }.receive(std.text.from_utf8_lossy(p.rx.view_range(from, end)))
+        from = end + 1
+    }
+    // What a large message took is given back, as the connection may last for days.
+    if from == p.rx.len() { p.rx = std.bytes.Bytes.new() } else { p.rx.consume(from) }
+    p.scanned = p.rx.len()
+}
+
+priv fn Pipe.close(mut p: Pipe) needs { std.sys.Clock, std.sys.Net } {
+    if move (try p.input.pop_linear()) is .Ok(i) { close_stdin(move i) }
+    p.enter(.Closed, GRACE_NS)
+}
+/// A server may ignore a closed stdin.
+priv fn Pipe.terminate(mut p: Pipe) needs { Spawner, std.sys.Clock, std.sys.Net } {
+    p.close()
+    Spawner.signal_group(p.pid, SIGTERM)
+    p.enter(.Terminated, GRACE_NS)
+}
+/// Takes the child's end one step on when it is time to. Whether it is over.
+priv fn Pipe.is_over(mut p: Pipe) -> bool needs { link.Links, Spawner, std.sys.Clock, std.sys.Net } {
+    if p.stage == .Open { return false }
+    let late = std.sys.Clock.now() >= p.until || std.tasks.scope_cancelled()
+    if p.stage == .LastWords {
+        if p.errors_open && !late { return false }
+        link.Links.gone(p.n)
+        p.close()
+        late = std.tasks.scope_cancelled()
+    }
+    if Spawner.has_exited(p.pid) { return true }
+    if late {
+        match p.stage {
+            .Closed => p.terminate(),
+            .Terminated => { Spawner.signal_group(p.pid, std.sys.SIGKILL); p.enter(.Killed, GRACE_NS) },
+            _ => (),
+        }
+    }
+    false
+}
+priv fn bury(move p: Pipe) needs { link.Links, Spawner, std.sys.Net } {
+    // Even after the server exited: what it started may still run.
+    Spawner.signal_group(p.pid, std.sys.SIGKILL)
+    link.Links.gone(p.n)
+    let n = p.n
+    drop_pipe(move p)
+    link.Links.over(n)
+}

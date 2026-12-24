@@ -1,0 +1,134 @@
+namespace handoff.history
+
+const NOW: str = "2026-10-15T08:00:00.000Z"
+fn said(user: bool, text: str, at: str) -> Message { Message { user, text: text.clone(), created_at: at.clone() } }
+
+fn records(dir: str) needs { std.sys.Fs, std.sys.Random } fails { kit.Error } {
+    let before = "{\"type\":\"user\",\"message\":{\"content\":\"earlier\"}}\n"
+    let after = """
+    {"type":"user","timestamp":"2026-10-14T21:46:04.425Z","message":{"content":"Context handoff (manual_context):\\nProvider context handoff. Thread: x.\\n\\nUser message:\\nThis thread just moved here."}}
+    {"type":"assistant","timestamp":"2026-10-14T21:46:05.000Z","message":{"content":[{"type":"thinking","thinking":"hm"},{"type":"text","text":" Ready "}]}}
+    {"type":"user","message":{"content":[{"type":"tool_result","content":"ok"}]}}
+    {"type":"user","isMeta":true,"message":{"content":"<command-name>/clear</command-name>"}}
+    {"type":"assistant","isSidechain":true,"message":{"content":[{"type":"text","text":"subagent"}]}}
+    {"type":"summary","summary":"a title"}
+    {"type":"user","timestamp":"not a time","message":{"content":"Skriv ready igen!"}}
+
+    """
+    files.write("$dir/before", before)?
+    files.write("$dir/all", "$before$after")?
+    assert session_lines("$dir/before")? == 1
+    assert session_messages("$dir/all", 1, NOW, .ClaudeAgent)? == .Some([
+        said(true, "This thread just moved here.", "2026-10-14T21:46:04.425Z"), said(false, "Ready", "2026-10-14T21:46:05.000Z"), said(true, "Skriv ready igen!", NOW),
+    ])
+    assert session_messages("$dir/all", session_lines("$dir/all")?, NOW, .ClaudeAgent)? == .Some([])
+    // Fewer records than counted: the file was rewritten, so what is new is unknown.
+    assert session_messages("$dir/before", 2, NOW, .ClaudeAgent)? is .None
+    // Only the newest 200 are kept.
+    files.write("$dir/many", std.text.repeat(before, 205))?
+    assert (session_messages("$dir/many", 0, NOW, .ClaudeAgent)? ?? []).len() == 200
+}
+
+fn item(role: str, text: str, turn: str) -> str {
+    let kind = if role == "user" { "input_text" } else { "output_text" }
+    let more = if turn.is_empty() { "" } else { ",\"internal_chat_message_metadata_passthrough\":{\"turn_id\":\"$turn\"}" }
+    "{\"type\":\"response_item\",\"timestamp\":\"2026-10-14T21:46:04.000Z\",\"payload\":{\"type\":\"message\",\"role\":\"$role\",\"content\":[{\"type\":\"$kind\",\"text\":\"$text\"}]$more}}\n"
+}
+fn typed(text: str) -> str { "{\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"$text\"}}\n" }
+fn codex_records(dir: str) needs { std.sys.Fs, std.sys.Random } fails { kit.Error } {
+    let at = "2026-10-14T21:46:04.000Z"
+    files.write("$dir/codex", std.text.join([
+        "{\"type\":\"session_meta\",\"payload\":{\"id\":\"s\",\"cwd\":\"/a\"}}\n",
+        // Turn 1: Codex's own AGENTS.md item shares the turn id of a typed message, so neither of its items is shown.
+        item("user", "# AGENTS.md instructions for /a", "t1"), item("user", "fix it", "t1"), typed("fix it"),
+        "{\"type\":\"event_msg\",\"payload\":{\"type\":\"agent_message\",\"message\":\"On it.\"}}\n", item("assistant", "Done.", ""),
+        // Turn 2: a delegated prompt is only an item; the event that follows an item says the same, so one shows.
+        item("user", "Act as the reviewer.", ""), item("assistant", "Reviewed.", ""),
+        item("user", "and again", ""), typed("and again"), item("assistant", "Again.", ""),
+        // Turn 3: an item after an event that says the same is the same message.
+        typed("once"), item("user", "once", ""),
+    ], ""))?
+    assert session_messages("$dir/codex", 1, NOW, .Codex)? == .Some([
+        said(true, "fix it", NOW), said(false, "Done.", at), said(true, "Act as the reviewer.", at), said(false, "Reviewed.", at),
+        said(true, "and again", NOW), said(false, "Again.", at), said(true, "once", NOW),
+    ])
+}
+
+const T3_SCHEMA: [str; 9] = [
+    "CREATE TABLE orchestration_events (sequence INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL UNIQUE, aggregate_kind TEXT NOT NULL, stream_id TEXT NOT NULL, stream_version INTEGER NOT NULL, event_type TEXT NOT NULL, occurred_at TEXT NOT NULL, command_id TEXT, causation_event_id TEXT, correlation_id TEXT, actor_kind TEXT NOT NULL, payload_json TEXT NOT NULL, metadata_json TEXT NOT NULL, application_event_version INTEGER NOT NULL DEFAULT 1)",
+    "CREATE UNIQUE INDEX idx_orch_events_stream_version ON orchestration_events(aggregate_kind, stream_id, stream_version)",
+    "CREATE TABLE orchestration_v2_projection_messages (message_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, run_id TEXT, node_id TEXT, role TEXT NOT NULL, streaming INTEGER NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, payload_json TEXT NOT NULL)",
+    "CREATE TABLE orchestration_v2_projection_turn_items (turn_item_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, run_id TEXT, node_id TEXT, provider_thread_id TEXT, provider_turn_id TEXT, parent_item_id TEXT, ordinal INTEGER NOT NULL, type TEXT NOT NULL, status TEXT NOT NULL, updated_at TEXT NOT NULL, payload_json TEXT NOT NULL)",
+    "CREATE TABLE orchestration_v2_turn_item_positions (thread_id TEXT NOT NULL, turn_item_id TEXT NOT NULL, ordinal INTEGER NOT NULL, PRIMARY KEY (thread_id, turn_item_id), UNIQUE (thread_id, ordinal))",
+    "CREATE TABLE orchestration_v2_projection_metadata (projection_name TEXT PRIMARY KEY, schema_version INTEGER NOT NULL, last_sequence INTEGER NOT NULL, updated_at TEXT NOT NULL)",
+    "CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, title TEXT NOT NULL, deleted_at TEXT)",
+    "INSERT INTO orchestration_v2_projection_metadata VALUES ('thread-projections', 2, 1, '2026-10-01T00:00:00.000Z')",
+    "INSERT INTO orchestration_v2_projection_threads VALUES ('thread-1', 'Fix the bug', NULL)",
+]
+/// A T3 Code state folder for port 3773, whose `thread-1` has one finished run's item.
+fn t3_state(dir: str) needs { std.sys.Fs, std.sys.Random } fails { kit.Error } {
+    files.write("$dir/server-runtime.json", "{\"version\":1,\"port\":3773}")?
+    let sql: Vec<str> = ["PRAGMA journal_mode = WAL"]
+    for s in T3_SCHEMA { sql.push(s.clone()) }
+    sql.push("INSERT INTO orchestration_events VALUES (1, 'e', 'thread', 'thread-1', 0, 'turn-item.updated', 'x', NULL, NULL, NULL, 'provider', '{}', '{}', 2)")
+    sql.push("INSERT INTO orchestration_v2_projection_turn_items VALUES ('i', 'thread-1', 'run-1', NULL, NULL, NULL, NULL, 1000001, 'assistant_message', 'completed', 'x', '{\"text\":\"earlier\"}')")
+    sql.push("INSERT INTO orchestration_v2_turn_item_positions VALUES ('thread-1', 'i', 1000001)")
+    change("$dir/statev2.sqlite", sql)?
+}
+fn change(path: str, sql: Vec<str>) needs { std.sys.Fs } fails { kit.Error } {
+    let d = bsqlite.Database.open_rw(path) catch { _ => fail kit.user("no database") }
+    let r = try each_of(mut d, sql)
+    bsqlite.Database.close(move d)
+    if r is .Err(e) { fail e }
+}
+fn each_of(mut d: bsqlite.Database, sql: Vec<str>) needs { std.sys.Fs } fails { kit.Error } { for s in sql { let _ = ask(mut d, s, [])? } }
+fn column(path: str, sql: str) -> Vec<str> needs { std.sys.Fs } fails { kit.Error } {
+    let d = bsqlite.Database.open_rw(path) catch { _ => fail kit.user("no database") }
+    let r = try ask(mut d, sql, [])
+    bsqlite.Database.close(move d)
+    match r { .Ok(rows) => [store.str_at(rows, i, 0) for i in 0..rows.len()], .Err(e) => fail e }
+}
+const TIMELINE: str = "SELECT ordinal || ' ' || type || ' ' || json_extract(payload_json, '$.text') FROM orchestration_v2_projection_turn_items ORDER BY ordinal"
+
+fn appends(dir: str) needs { std.sys.Fs, std.sys.Random } fails { kit.Error } {
+    t3_state(dir)?
+    let path = t3_database(dir, .Some("http://127.0.0.1:3773"))?
+    let two: Vec<Message> = [said(true, "what's next?", NOW), said(false, "Tests.", NOW)]
+    assert append_to_thread(path, "thread-1", "job-1", two, NOW)? == 2
+    assert append_to_thread(path, "thread-1", "job-1", two, NOW)? == 0
+    assert append_to_thread(path, "thread-1", "job-2", [said(true, "and again", NOW)], NOW)? == 1
+    assert column(path, TIMELINE)? == [
+        "1000001 assistant_message earlier", "1000002 user_message what's next?", "1000003 assistant_message Tests.", "1000004 user_message and again",
+    ]
+    // What T3 checks at startup: the projections are at its latest event, and every item has its position.
+    assert column(path, "SELECT last_sequence || '/' || (SELECT MAX(sequence) || '/' || COUNT(*) || '/' || MAX(stream_version) FROM orchestration_events) FROM orchestration_v2_projection_metadata")? == ["7/7/7/6"]
+    assert column(path, "SELECT CAST(ordinal AS TEXT) FROM orchestration_v2_turn_item_positions ORDER BY ordinal")? == ["1000001", "1000002", "1000003", "1000004"]
+}
+
+fn why(r: Result<u64, kit.Error>) -> str { if r is .Err(e) { e.logged() } else { "written" } }
+fn refuses(dir: str) needs { std.sys.Fs, std.sys.Random } fails { kit.Error } {
+    t3_state(dir)?
+    let path = "$dir/statev2.sqlite"
+    let one: Vec<Message> = [said(true, "hi", NOW)]
+    assert why(try append_to_thread(path, "no-such-thread", "job", one, NOW)) == "the thread is not in T3 Code's database"
+    change(path, ["UPDATE orchestration_v2_projection_metadata SET last_sequence = last_sequence - 1"])?
+    assert why(try append_to_thread(path, "thread-1", "job", one, NOW)) == "T3 Code's thread projections are behind its events"
+    change(path, ["UPDATE orchestration_v2_projection_metadata SET schema_version = 3"])?
+    assert why(try append_to_thread(path, "thread-1", "job", one, NOW)) == "T3 Code's thread projections have changed"
+    change(path, ["ALTER TABLE orchestration_v2_projection_messages DROP COLUMN node_id"])?
+    assert why(try append_to_thread(path, "thread-1", "job", one, NOW)) == "T3 Code's orchestration_v2_projection_messages table has changed"
+    assert column(path, TIMELINE)?.len() == 1
+    // A missing database is not made, and the state folder must belong to the T3 Code agentgate is connected to.
+    assert why(try append_to_thread("$dir/none.sqlite", "thread-1", "job", one, NOW)).contains("could not be opened") && !files.exists("$dir/none.sqlite")
+    assert (try t3_database(dir, .Some("http://127.0.0.1:3774"))) is .Err(_) && (try t3_database("$dir/missing", .Some("http://127.0.0.1:3773"))) is .Err(_)
+}
+
+test "the records added after a count become the messages T3 Code's import would show" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys } { let dir = handoff.testing.folder()?; defer { std.sys.Fs.remove_tree(dir) ?? () }; records(dir)?; codex_records(dir)? }
+}
+test "messages are appended after the thread's last item, once per key" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys } { let dir = handoff.testing.folder()?; defer { std.sys.Fs.remove_tree(dir) ?? () }; appends(dir)? }
+}
+test "a T3 Code whose state is not as expected gets nothing written" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys } { let dir = handoff.testing.folder()?; defer { std.sys.Fs.remove_tree(dir) ?? () }; refuses(dir)? }
+}

@@ -1,0 +1,98 @@
+/// Claude Desktop as a program and as files on disk: its undocumented storage, kept here and in `cookies.blood`
+/// (docs/internals/claude-desktop.md). Cookie and token values are encrypted with this Mac's Keychain key; they are
+/// copied as they are, never decrypted.
+namespace desktop
+
+const APP: str = "/Applications/Claude.app"
+/// The signed-in profile.
+fn data(name: str) -> str needs { home.Home } { home.under("Library/Application Support/Claude/$name") }
+/// The third-party ("gateway") profile Desktop switches to with deploymentMode 3p.
+fn data_3p(name: str) -> str needs { home.Home } { home.under("Library/Application Support/Claude-3p/$name") }
+fn backups() -> str needs { home.Home } { "${home.dir()}/desktop-backup" }
+fn cookies_file() -> str needs { home.Home } { data("Cookies") }
+fn config_file() -> str needs { home.Home } { data("config.json") }
+fn gateway_file() -> str needs { home.Home } { data_3p("claude_desktop_config.json") }
+fn library(name: str) -> str needs { home.Home } { data_3p("configLibrary/$name") }
+
+/// The keys in config.json that belong to a login.
+const TOKEN_KEYS: [str; 2] = ["oauth:tokenCache", "oauth:tokenCacheV2"]
+const ACCOUNT_KEY: str = "lastKnownAccountUuid"
+
+/// Process control, and the writes to Desktop's files so a test can fail one. It lends itself to a fake.
+pub shareable service App {
+    fn installed() -> bool
+    fn running() -> bool
+    /// Quits Desktop, or fails when it would not. Never forced: it may be asking about unsaved work.
+    fn quit() fails { kit.Error }
+    fn open()
+    fn version() -> Option<str>
+    fn write(path: str, text: str) fails { kit.Error }
+}
+
+/// Desktop's version while its Info.plist has not changed. Status is read every 2 s, and a stat is far cheaper than
+/// plutil.
+priv struct Version { stamp: str, value: Option<str> }
+priv fn version_new() -> Mutex<Version> { Mutex.new(Version { stamp: "", value: .None }) }
+const QUIT_MS: u64 = 15_000
+
+/// pgrep exits with 1 when nothing has the name. Without its answer Desktop counts as running, since its files may only be
+/// replaced while it is not.
+fn is_up() -> bool needs { kit.Machine } {
+    !((try proc.run(["/usr/bin/pgrep", "-x", "Claude"], proc.Options { timeout_ms: 5_000 })) is .Ok(r) && r.code == .Some(1))
+}
+
+pub layer App.Live: App needs { kit.Machine, std.sys.Random } {
+    let known: Mutex<Version> = version_new()
+
+    fn installed() -> bool { std.os.target() is .MacOs && files.exists(APP) }
+    fn running() -> bool { is_up() }
+    fn quit() fails { kit.Error } {
+        // AppleScript waits for Desktop's answer, up to two minutes when it asks about unsaved work.
+        let c = proc.command(["/usr/bin/osascript", "-e", "quit app \"Claude\""], proc.Options { timeout_ms: QUIT_MS })
+        let ask = std.sys.spawn_io(c, silent()) catch { e => fail kit.io(e) }
+        let until = std.sys.Clock.now() + QUIT_MS * 1_000_000
+        let left = false
+        while !left && std.sys.Clock.now() < until && !std.tasks.scope_cancelled() {
+            left = !is_up()
+            if !left { std.sys.Clock.sleep(std.time.millis(250)) }
+        }
+        std.sys.IoChild.abort(move ask)
+        if !left { fail kit.user("Claude Desktop did not quit. Quit it yourself and try again.") }
+    }
+    fn open() {
+        // `open` hands the caller's environment to the app; give Desktop a clean one so no agent or session variables
+        // leak into it.
+        let c = std.sys.command("/usr/bin/open")
+        c.args = ["-a", APP]
+        c.env = .Some(["HOME=${home.Home.config().user}", "USER=${home.env("USER") ?? "unknown"}", "PATH=/usr/bin:/bin:/usr/sbin:/sbin"])
+        if (try std.sys.spawn_io(c, silent())) is .Ok(child) {
+            let _ = try child.wait_within(10_000_000_000)
+            std.sys.IoChild.abort(move child)
+        }
+    }
+    fn version() -> Option<str> {
+        let plist = "$APP/Contents/Info.plist"
+        let at = (try std.sys.Fs.stat(plist)).ok()
+        let stamp = if at is .Some(s) { "${s.modified.ns}:${s.len}" } else { "none" }
+        let before = known.with { mut k => if k.stamp == stamp { Option<Option<str>>.Some(k.value.clone()) } else { Option<Option<str>>.None } }
+        if before is .Some(v) { return v.clone() }
+        let r = try proc.run(["/usr/bin/plutil", "-extract", "CFBundleShortVersionString", "raw", plist], proc.Options { timeout_ms: 5_000 })
+        let value: Option<str> = if r is .Ok(p) && p.ok { .Some(p.out.trim()) } else { .None }
+        known.with { mut k => k.stamp = stamp.clone(); k.value = value.clone() }
+        value
+    }
+    fn write(path: str, text: str) fails { kit.Error } { files.write(path, text)? }
+}
+priv fn silent() -> std.sys.SpawnOptions { std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true } }
+
+fn read_json(path: str) -> std.json.Value needs { std.sys.Fs } fails { kit.Error } {
+    if !files.exists(path) { return std.json.object().finish() }
+    let text = files.text(path) ?? fail kit.Error.Io { path: path.clone(), why: "could not be read" }
+    let v = std.json.Value.parse(text) catch { _ => fail kit.user("$path is not valid JSON; fix or remove it, then try again") }
+    if !v.is_object() { fail kit.user("$path: expected an object") }
+    v
+}
+fn write_json(path: str, v: std.json.Value) needs { App } fails { kit.Error } {
+    let text = v.encode()
+    App.write(path, std.json.format_pretty(text) ?? text)?
+}

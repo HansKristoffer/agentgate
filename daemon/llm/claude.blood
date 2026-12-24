@@ -1,0 +1,264 @@
+/// Claude: Anthropic's API with a claude.ai subscription.
+namespace claude
+
+// Undocumented upstream details, kept in one place.
+const API: str = "https://api.anthropic.com"
+const TOKEN_URL: str = "https://platform.claude.com/v1/oauth/token"
+const AUTHORIZE_URL: str = "https://claude.com/cai/oauth/authorize"
+const REDIRECT_URI: str = "https://platform.claude.com/oauth/code/callback"
+const CLIENT_ID: str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
+const SCOPES: str = "org:create_api_key user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload user:plugins"
+const OAUTH_BETA: str = "oauth-2025-04-20"
+const QUOTA: str = "anthropic-ratelimit-unified-"
+
+/// Claude Code's session id inside `metadata.user_id`, which is either JSON or `user_…_account_<uuid>_session_<id>`.
+pub fn session_in(p: Option<body.Peek>) -> Option<str> {
+    let .Some(said) = p else { return .None }
+    let .Some(user) = said.user_id.clone() else { return .None }
+    if (try std.json.Value.parse(user.text)) is .Ok(v) { if store.str_in(v, "session_id") is .Some(id) { return .Some(id) } }
+    let from: u64 = 0
+    while (try std.text.find_from(user.text, "_session_", from)) is .Ok(at) {
+        let id = user.text[at + 9..].clone()
+        if protocol.all(id, 128, { b => protocol.is_alnum(b) || b == '_' || b == '-' }) { return .Some(id) }
+        from = at + 1
+    }
+    .None
+}
+
+/// Claude Code puts the account uuid in `metadata.user_id`, in the same two forms.
+priv fn with_account(user_id: str, uuid: str) -> str {
+    if (try std.json.Value.parse(user_id)) is .Ok(v) {
+        if v.get_view("account_uuid") is .Some(_) {
+            return llm.with_fields(v, { key, value => if key == "account_uuid" { .Str(uuid.clone()) } else { value.clone() } }).encode()
+        }
+    }
+    let from: u64 = 0
+    while (try std.text.find_from(user_id, "account_", from)) is .Ok(at) {
+        let end = at + 8
+        while end < user_id.len() && is_uuid_part(user_id.byte(end)) { end += 1 }
+        if end < user_id.len() && user_id.byte(end) == '_' { return "${user_id[..at]}account_${uuid}${user_id[end..]}" }
+        from = at + 8
+    }
+    user_id.clone()
+}
+
+priv fn is_uuid_part(b: u8) -> bool { protocol.is_digit(b) || (b >= 'a' && b <= 'f') || b == '-' }
+
+pub fn prepare(mut out: provider.Prepared, path: str, sent: [u8], c: protocol.Credential, said: Option<body.Peek>) fails { kit.Error } {
+    out.url = "$API$path"
+    let betas: Vec<str> = []
+    for line in out.headers.get_all("anthropic-beta") { for b in line.split(",") { if !b.trim().is_empty() { betas.push(b.trim()) } } }
+    if !betas.contains(OAUTH_BETA) {
+        betas.push(OAUTH_BETA.clone())
+        provider.set(mut out.headers, "anthropic-beta", std.text.join(betas, ","))?
+    }
+    let is_json = (out.headers.get("content-type") ?? "").contains("json")
+    if c.account_uuid is .Some(uuid) && said is .Some(p) && is_json {
+        if p.user_id is .Some(user) {
+            let next = with_account(user.text, uuid)
+            if next != user.text { out.body = .Some(body.replace(sent, user, next)) }
+        }
+    }
+}
+
+pub fn usage(h: http.ClientHeaders) -> Option<llm.Observation> {
+    let windows: Vec<protocol.QuotaWindow> = []
+    for e in h.entries() {
+        let name = std.text.lower(e.name)
+        let rest = std.text.strip_prefix(name, QUOTA) ?? continue
+        let w = std.text.strip_suffix(rest, "-utilization") ?? continue
+        let family = std.text.strip_prefix(w, "7d_") ?? ""
+        if w != "5h" && w != "7d" && !protocol.all(family, 128, { b => protocol.is_lower(b) || protocol.is_digit(b) }) { continue }
+        let used = llm.number(h.get(name)) ?? continue
+        if used < 0.0 { continue }
+        windows.push(protocol.QuotaWindow {
+            name: std.text.replace(w, "_", ":"),
+            used_pct: if h.get("$QUOTA$w-status") == .Some("rejected") { 100.0 } else { std.f64.min(100.0, used * 100.0) },
+            resets_at: llm.seconds(llm.number(h.get("$QUOTA$w-reset")) ?? 0.0),
+        })
+    }
+    let status = h.get("${QUOTA}status") ?? ""
+    if windows.is_empty() && status.is_empty() { return .None }
+    .Some(llm.Observation { windows, status: if status == "rejected" { .Exhausted } else if status == "allowed_warning" { .Limited } else { .Ok } })
+}
+/// Whether a 429 is about the subscription's quota rather than a burst.
+pub fn is_quota(h: http.ClientHeaders) -> bool { h.get("${QUOTA}status") == .Some("rejected") }
+
+pub fn refresh(token: str) -> llm.Tokens needs { http.Client, std.sys.Clock } fails { kit.Error } {
+    let ask: Vec<(str, str)> = [("grant_type", "refresh_token"), ("refresh_token", token.clone()), ("client_id", CLIENT_ID)]
+    let t = credentials.token_request(TOKEN_URL, ask, false)?
+    issued(t, token)
+}
+/// The tokens in a token endpoint's answer. One without a new refresh token keeps `refresh`.
+priv fn issued(t: std.json.Value, refresh: str) -> llm.Tokens needs { std.sys.Clock } {
+    llm.tokens(llm.text_in(t, "access_token") ?? "", llm.text_in(t, "refresh_token") ?? refresh, llm.number_in(t, "expires_in"))
+}
+
+priv fn get(path: str) -> http.ClientRequest {
+    http.ClientRequest { method: .Get, url: "$API$path", headers: web.headers([("anthropic-beta", OAUTH_BETA), ("anthropic-version", "2023-06-01")]) }
+}
+/// Claude Code's `/usage` endpoint: the same windows as the quota headers, without spending quota.
+pub fn fetch_quota(c: protocol.Credential) -> Option<llm.Observation> needs { http.Client } fails { kit.Error } {
+    parse_usage(llm.read_json(get("/api/oauth/usage"), c.access_token, "usage request failed (#)")?)
+}
+const USAGE_WINDOWS: [(str, str); 4] = [("five_hour", "5h"), ("seven_day", "7d"), ("seven_day_opus", "7d:opus"), ("seven_day_sonnet", "7d:sonnet")]
+pub fn parse_usage(answer: std.json.Value) -> Option<llm.Observation> {
+    let windows: Vec<protocol.QuotaWindow> = []
+    for (key, name) in USAGE_WINDOWS {
+        let .Some(w) = llm.object_in(answer, key) else { continue }
+        let used = llm.number_in(w, "utilization") ?? continue
+        // A locked window counts as full, so the pool skips the account (for that window's models) until it resets.
+        let locked = llm.is_truthy(w, "locked_reason")
+        windows.push(protocol.QuotaWindow {
+            name: name.clone(), used_pct: if locked { 100.0 } else { std.f64.clamp(used, 0.0, 100.0) },
+            resets_at: llm.time_in(w, "resets_at"),
+        })
+    }
+    llm.Observation.of(windows)
+}
+pub fn discover_models(c: protocol.Credential) -> Vec<str> needs { http.Client } fails { kit.Error } {
+    let answer = llm.read_json(get("/v1/models?limit=1000"), c.access_token, "Model discovery failed")?
+    let .Some(list) = llm.list_in(answer, "data") else { fail kit.user("Unrecognized model response") }
+    [store.str_in(m, "id") ?? continue for m in list]
+}
+
+// Signing in
+
+pub fn authorize_url(challenge: str, state: str, email: Option<str>) -> str {
+    let q: Vec<(str, str)> = [
+        ("code", "true"), ("client_id", CLIENT_ID), ("response_type", "code"), ("redirect_uri", REDIRECT_URI), ("scope", SCOPES),
+        ("code_challenge", challenge.clone()), ("code_challenge_method", "S256"), ("state", state.clone()),
+    ]
+    if email is .Some(e) { q.push(("login_hint", e.clone())) }
+    "$AUTHORIZE_URL?${web.query(q)}"
+}
+
+/// Finishes the browser sign-in: the callback page shows `code#state`, which the user pastes back.
+pub fn exchange(pasted: str, verifier: str, label: Option<str>, expected: str) -> str
+    needs { store.Writes, http.Client, cooldown.Timers, routing.Sessions, std.sys.Random } fails { kit.Error }
+{
+    let parts = pasted.trim().split("#")
+    let state: str = parts.get_cloned(1) ?? ""
+    if parts[0].is_empty() || state != expected { fail kit.user("login state does not match; start again") }
+    let t = credentials.token_request(TOKEN_URL, [
+        ("grant_type", "authorization_code"), ("code", parts[0].clone()), ("state", state), ("client_id", CLIENT_ID),
+        ("redirect_uri", REDIRECT_URI), ("code_verifier", verifier.clone()),
+    ], false) catch { e => fail sign_in.refused(e) }
+    let account = llm.object_in(t, "account") ?? .Null
+    let organization = llm.object_in(t, "organization") ?? .Null
+    let id = save(issued(t, ""), sign_in.Who {
+        label: label.clone(), email: llm.text_in(account, "email_address"), account_uuid: llm.text_in(account, "uuid"),
+        organization_uuid: llm.text_in(organization, "uuid"),
+    }, llm.text_in(organization, "name"))?
+    enrich(id)?
+    id
+}
+
+/// One person signs in to each of their organizations (their own plan, a Team or Enterprise seat) with the same account
+/// uuid, so an account is a person in an organization: `claude-<account>-<organization>`. Accounts saved before the
+/// organization was recorded are `claude-<account>`, and keep that id for logins to their own organization.
+priv fn account_id(who: sign_in.Who) -> str needs { db.Db, http.Client, std.sys.Random } fails { kit.Error } {
+    let base = "claude-${start_of(who.account_uuid ?? kit.uuid())}"
+    let .Some(org) = who.organization_uuid.clone() else { return base }
+    let scoped = "$base-${start_of(org)}"
+    if store.has(.Account, scoped)? || !store.has(.Account, base)? { return scoped }
+    let .Some(legacy) = store.get<protocol.Credential>(base)? else { return base }
+    let known = legacy.organization_uuid.clone()
+    if known is .None { known = (profile(legacy.access_token) ?? sign_in.Who {}).organization_uuid }
+    // An organization that cannot be told is the same one only when that login is gone anyway: signing in again must not
+    // add a second account, and must never replace a working login to another organization.
+    if known == .Some(org) || (known is .None && legacy.is_dead()) { base } else { scoped }
+}
+priv fn start_of(id: str) -> str { id[..id.floor_char_boundary(std.num.min(8, id.len()))].clone() }
+
+priv fn save(t: llm.Tokens, move who: sign_in.Who, organization: Option<str>) -> str
+    needs { store.Writes, http.Client, cooldown.Timers, routing.Sessions, std.sys.Random } fails { kit.Error }
+{
+    if t.refresh.is_empty() { fail kit.user("login did not issue a refresh token") }
+    let id = account_id(who)?
+    // Two organizations of one person share the e-mail, so the organization tells their default labels apart.
+    if who.label is .None && who.organization_uuid is .Some(org) && who.email is .Some(email) && organization is .Some(name) {
+        if id.ends_with(start_of(org)) && !store.has(.Account, id)? { who.label = .Some("$email ($name)") }
+    }
+    sign_in.save(.Claude, id, who, t)?
+}
+
+priv fn profile(access: str) -> sign_in.Who needs { http.Client } fails { kit.Error } {
+    let p = llm.read_json(get("/api/oauth/profile"), access, "profile request failed (#)", 5000)?
+    let account = llm.object_in(p, "account") ?? .Null
+    let organization = llm.object_in(p, "organization") ?? .Null
+    sign_in.Who {
+        email: llm.text_in(account, "email"), plan: llm.text_in(organization, "organization_type"), account_uuid: llm.text_in(account, "uuid"),
+        organization_uuid: llm.text_in(organization, "uuid"),
+    }
+}
+/// The profile only fills in what identifies the account: a login without it still saves.
+priv fn enrich(id: str) needs { store.Writes, http.Client } fails { kit.Error } {
+    let .Some(c) = store.get<protocol.Credential>(id)? else { return }
+    let who = profile(c.access_token) ?? return
+    db.tx({ =>
+        if store.get<protocol.Credential>(id)? is .Some(now_held) && store.get<protocol.Account>(id)? is .Some(a) {
+            if now_held.access_token == c.access_token {
+                if who.account_uuid is .Some(_) { now_held.account_uuid = who.account_uuid.clone() }
+                if who.organization_uuid is .Some(_) { now_held.organization_uuid = who.organization_uuid.clone() }
+                if who.email is .Some(_) { a.email = who.email.clone() }
+                if who.plan is .Some(_) { a.plan = who.plan.clone() }
+                let _ = store.put(now_held)?
+                let _ = store.put(a)?
+            }
+        }
+    })?
+}
+
+/// Who Claude Code itself is signed in as on this machine. Never its Keychain entry or tokens.
+pub fn detect(dir: str) -> Option<provider.Detected> needs { home.Home, std.sys.Fs } {
+    let a = claude_local.account(dir)?
+    .Some(provider.Detected { email: store.str_in(a, "emailAddress")?, plan: store.str_in(a, "organizationType") })
+}
+
+/// Takes over a Claude Code login from a config folder: `.credentials.json`, or the macOS Keychain, whose entry goes
+/// too when `forget_keychain`.
+pub fn import_from(dir: str, label: Option<str>, forget_keychain: bool) -> str
+    needs { kit.Machine, store.Writes, http.Client, cooldown.Timers, routing.Sessions, std.sys.Random } fails { kit.Error }
+{
+    let raw = files.text(std.path.join(dir, ".credentials.json"))
+    let entry: Option<str> = .None
+    let user = home.env("USER") ?? home.env("LOGNAME") ?? ""
+    if raw is .None && std.os.target() is .MacOs {
+        for name in claude_local.keychain_names(dir) {
+            // Up to 10 s: the Keychain may ask the user to allow the read.
+            let ask: Vec<str> = ["security", "find-generic-password", "-s", name.clone(), "-a", user.clone(), "-w"]
+            let r = proc.run(ask, proc.Options { timeout_ms: 10_000 }) ?? continue
+            if r.ok { raw = .Some(r.out.trim()); entry = .Some(name.clone()); break }
+        }
+    }
+    let saved = llm.object_in(std.json.Value.parse(raw ?? "") ?? .Null, "claudeAiOauth") ?? .Null
+    let refresh = llm.text_in(saved, "refreshToken") ?? fail kit.user("no Claude login found in $dir")
+    let t = llm.Tokens { access: llm.text_in(saved, "accessToken") ?? "", refresh, expires_at: std.num.clamp((llm.number_in(saved, "expiresAt") ?? 0.0).to_i64(), 0, llm.FAR) }
+    // Account info lives in .claude.json: inside the folder when CLAUDE_CONFIG_DIR is set, next to ~/.claude otherwise.
+    let who = sign_in.Who { label: label.clone() }
+    let organization: Option<str> = .None
+    for at in [std.path.join(dir, ".claude.json"), std.path.join(std.path.parent(dir) ?? dir, ".claude.json")] {
+        let .Some(known) = files.json<std.json.Value>(at) else { continue }
+        let .Some(a) = llm.object_in(known, "oauthAccount") else { continue }
+        if llm.text_in(a, "accountUuid") is .None { continue }
+        who = sign_in.Who {
+            label: label.clone(), email: llm.text_in(a, "emailAddress"), plan: llm.text_in(saved, "subscriptionType"),
+            account_uuid: llm.text_in(a, "accountUuid"), organization_uuid: llm.text_in(a, "organizationUuid"),
+        }
+        organization = llm.text_in(a, "organizationName")
+        break
+    }
+    let id = save(t, who.clone(), organization)?
+    if forget_keychain && entry is .Some(name) {
+        let _ = try proc.run(["security", "delete-generic-password", "-a", user, "-s", name.clone()], proc.Options { timeout_ms: 10_000 })
+    }
+    if who.account_uuid is .None { enrich(id)? }
+    id
+}
+/// The official sign-in in a throwaway config folder, whose Keychain copy goes with it.
+pub fn login(label: Option<str>) -> str
+    needs { kit.Machine, store.Writes, http.Client, cooldown.Timers, routing.Sessions, std.sys.Random } fails { kit.Error }
+{
+    sign_in.in_folder("claude", ["claude", "auth", "login"], "CLAUDE_CONFIG_DIR", .None, { dir => try import_from(dir, label, true) })?
+}

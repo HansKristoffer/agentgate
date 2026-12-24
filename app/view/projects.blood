@@ -1,0 +1,392 @@
+/// Repositories, the groups they are in, the global defaults, and virtual projects with their public endpoints: which MCP
+/// servers and skills each gets, and what else is kept for a repository on every machine.
+namespace view.projects
+
+/// A row of the page, worked out once per status rather than on every frame: there can be many repositories in many groups.
+struct Repo { id: str, groups: str, servers: Vec<str>, skills: Vec<str>, words: str }
+@derive(std.Json)
+struct Preview {
+    name: str
+    @std.Json(omit_empty: true) description: Option<str>
+    @std.Json(omit_empty: true) error: Option<str>
+    /// Letters of the definition an agent loads to call the tool. A server that failed, or runs per session, has none.
+    @std.Json(omit_empty: true) chars: Option<f64>
+}
+@derive(std.Json)
+struct Checkout { repo: str, path: str }
+@derive(std.Json)
+struct Scan { repos: Vec<Checkout> }
+pub struct State {
+    repos: Vec<Repo> = []
+    pub form: view.project_form.State = view.project_form.State {}
+    pub files: view.project_files.State = view.project_files.State {}
+    pub endpoint: view.endpoint.State = view.endpoint.State {}
+    /// The repository the profile or setup command dialog is for.
+    about: str = ""
+    found: Option<Vec<Checkout>> = .None
+    tools: Vec<Preview> = []
+}
+pub enum Msg {
+    Form(view.project_form.Msg)
+    Files(view.project_files.Msg)
+    Endpoint(view.endpoint.Msg)
+    New(view.project_form.Kind)
+    Edit(str)
+    Scan
+    Scanned
+    PickFolder
+    Folder
+    Choose(str)
+    Tools(str)
+    ToolsRead
+    Profile(str)
+    Setup(str)
+}
+
+const SEARCH: str = "projects.search"
+const HOW: str = "project.how"
+const DIR: str = "project.dir"
+const FOUND: str = "project.found"
+const PROFILE: str = "project.profile"
+const COMMAND: str = "project.command"
+/// A tool definition past this many letters (about 2,000 tokens) is flagged: an agent loads all of it to call the tool.
+const LARGE: f64 = 8_000.0
+
+pub fn reads(m: app.Model) -> Vec<feed.Read> { view.endpoint.reads(m) }
+pub fn arrived(mut m: app.Model, key: str, text: str) -> bool { view.endpoint.arrived(mut m, key, text) }
+pub fn status(mut m: app.Model) {
+    view.endpoint.status(mut m)
+    let d = m.status.clone() ?? return
+    let groups = [p.clone() for p in d.projects if assign.is_group(p.id)]
+    let repos: Vec<Repo> = []
+    for p in d.projects {
+        if !assign.is_repository(p.id) { continue }
+        let from = assign.groups_for(groups, p.id)
+        let mcp = assign.servers_of(p.mcp, [assign.mapping(g) for g in from])
+        let skills = p.skills.clone()
+        for g in from { for s in g.skills { if !skills.contains(s) { skills.push(s.clone()) } } }
+        let said: Vec<str> = [p.id.clone()]
+        for g in from { said.push(g.id.clone()) }
+        for (prefix, id) in mcp.entries() { said.push(prefix.clone()); said.push(view.project_form.server_name(d, id)) }
+        for s in skills { said.push(s.clone()) }
+        repos.push(Repo { id: p.id.clone(), groups: words.joined([assign.group_name(g.id) for g in from]), servers: tags(d, mcp), skills, words: std.text.join(said, " ") })
+    }
+    m.projects.repos = repos
+}
+/// Servers by the name the app shows, with the tool prefix when it differs.
+fn tags(d: data.Status, mcp: Map<str, str>) -> Vec<str> { [if prefix == id { view.project_form.server_name(d, id) } else { "${view.project_form.server_name(d, id)} as $prefix" } for (prefix, id) in mcp.entries()] }
+
+pub fn typed(mut m: app.Model, key: str) { view.project_form.typed(mut m, key); view.project_files.typed(mut m, key); view.endpoint.typed(mut m, key) }
+pub fn closed(mut m: app.Model, _name: str) { view.project_files.forget(mut m); m.projects.tools = [] }
+pub fn left(mut m: app.Model) {
+    closed(mut m, "")
+    view.endpoint.forget(mut m)
+}
+
+fn found(m: app.Model, id: str) -> Option<data.Project> {
+    if m.status is .Some(d) { for p in d.projects { if p.id == id { return .Some(p.clone()) } } }
+    .None
+}
+/// The Infisical profile a repository's checkouts use on every machine; empty for the default one.
+fn profile_of(d: data.Status, id: str) -> str {
+    let out = ""
+    for l in d.logins { if l.id == "infisical" { l.repos.for_each { repo, name => if std.text.lower(repo) == std.text.lower(id) { out = name.clone() } } } }
+    out
+}
+fn profiles(d: data.Status) -> Vec<data.LoginProfile> {
+    for l in d.logins { if l.id == "infisical" { return l.profiles.clone() ?? [] } }
+    []
+}
+fn kind_of(id: str) -> view.project_form.Kind { if id == "*" { .Defaults } else if assign.is_group(id) { .Group } else if assign.is_virtual(id) { .Virtual } else { .Repository } }
+
+pub fn update(mut m: app.Model, move msg: Msg) {
+    match move msg {
+        .Form(it) => view.project_form.update(mut m, it)
+        .Files(it) => view.project_files.update(mut m, it)
+        .Endpoint(it) => view.endpoint.update(mut m, it)
+        .New(kind) => {
+            m.set(HOW, "type")
+            view.project_form.open(mut m, kind, view.project_form.blank(""), "")
+            m.open("project", "project.name")
+        }
+        .Edit(id) => {
+            m.set(HOW, "type")
+            let from = found(m, id) ?? view.project_form.blank(id)
+            view.project_form.open(mut m, kind_of(id), from, "")
+            m.open("project")
+        }
+        .Scan => m.act(app.Act { job: work.op("project scan", [work.s("dir", m.val(DIR).trim())]), then: [.Projects(.Scanned)] })
+        .Scanned => {
+            if (try std.json.decode<Scan>(m.reply)) is .Ok(s) { m.projects.found = .Some(s.repos.clone()) } else { m.wrong("The daemon answered with something this version of the app can't read.") }
+            m.set(FOUND, "")
+        }
+        .PickFolder => m.asks.push(.Pick { kind: .Folder, name: "", then: [.Projects(.Folder)] })
+        .Folder => { let path = m.reply.clone(); m.set(DIR, path); update(mut m, .Scan) }
+        .Choose(repo) => {
+            m.set(HOW, "type")
+            view.project_form.open(mut m, .Repository, view.project_form.blank(""), repo)
+        }
+        .Tools(id) => m.act(app.Act { job: work.op("project tools", [work.s("id", id)]), then: [.Projects(.ToolsRead)] })
+        .ToolsRead => if (try std.json.decode<Vec<Preview>>(m.reply)) is .Ok(t) { m.projects.tools = t.clone(); m.open("tools") } else { m.wrong("The daemon answered with something this version of the app can't read.") }
+        .Profile(id) => {
+            let now = if m.status is .Some(d) { profile_of(d, id) } else { "" }
+            m.set(PROFILE, now)
+            m.projects.about = id
+            m.open("profile")
+        }
+        .Setup(id) => {
+            let now = if found(m, id) is .Some(p) { p.setup_script.clone() ?? "" } else { "" }
+            m.set(COMMAND, now)
+            m.projects.about = id
+            m.open("setup", COMMAND)
+        }
+    }
+}
+
+// The page
+
+fn send(move msg: Msg) -> app.Msg { .Projects(msg) }
+pub fn actions(m: app.Model, _d: data.Status, mut v: ui.View<app.Msg>) { part.button(m, mut v, "add", "Add project", part.Button { kind: .Primary, icon: .Some(.Plus) }, send(.New(.Repository))) }
+
+/// The room a row has for its tags: beside its icon, and the two buttons at its end.
+fn room(m: app.Model, v: ui.View<app.Msg>) -> f32 { shell.page_width(m, v) - 28.0 - 42.0 - 88.0 }
+/// A project's servers and skills, each kind behind its icon.
+fn uses(m: app.Model, mut v: ui.View<app.Msg>, servers: Vec<str>, skills: Vec<str>) {
+    if servers.is_empty() && skills.is_empty() { part.small(m, mut v, "none", "No MCP servers or skills of its own"); return }
+    let width = room(m, v)
+    if !servers.is_empty() { part.tags(m, mut v, "servers", .Boxes, "MCP servers", servers, width) }
+    if !skills.is_empty() { part.tags(m, mut v, "skills", .Sparkles, "Skills", skills, width) }
+}
+fn pencil(m: app.Model, mut v: ui.View<app.Msg>, name: str, id: str) { part.icon_button(m, mut v, "edit", "Edit $name", .Pencil, part.Button { kind: .Ghost }, send(.Edit(id.clone()))) }
+fn delete(name: str, id: str, label: str, say: str) -> app.Item { app.Item { label: label.clone(), danger: true, send: [views.confirm_delete(name, app.Act { job: work.op("project rm", [work.s("id", id)]), say: say.clone() })] } }
+
+pub fn page(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
+    groups(m, d, mut v)
+    repositories(m, d, mut v)
+    virtuals(m, d, mut v)
+}
+
+fn groups(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
+    let all = [p.clone() for p in d.projects if assign.is_group(p.id)]
+    let can = assign.supports_groups(d)
+    v.col("groups", ui.Box { gap: 8.0 }) { mut v =>
+        part.panel_with(m, mut v, "panel", "Project groups", "", { mut v => if can { part.button(m, mut v, "new", "New group", part.Button { icon: .Some(.Plus) }, send(.New(.Group))) } }) { mut v =>
+            if all.is_empty() {
+                part.item(m, mut v, "none") { mut v =>
+                    part.machine_tile(m, mut v, .Layers)
+                    part.label(m, mut v, "Share MCP servers and skills across repositories", if can { "Repositories you add later get the same tools and skills automatically." } else { "Update Agentgate on ${d.node} to use project groups." })
+                }
+            }
+            for g in all {
+                let name = assign.group_name(g.id)
+                part.item(m, mut v, g.id) { mut v =>
+                    part.machine_tile(m, mut v, .Layers)
+                    part.grow(mut v, "about") { mut v =>
+                        part.strong(m, mut v, "name", name)
+                        part.two_lines(m, mut v, "members", assign.members_label(g.members.clone() ?? []), room(m, v))
+                        uses(m, mut v, tags(d, g.mcp), g.skills)
+                    }
+                    pencil(m, mut v, name, g.id)
+                    part.menu(m, mut v, "More for $name") { => [delete(g.id, g.id, "Delete group", "Group removed")] }
+                }
+            }
+        }
+        if !all.is_empty() && !fixes.group_notice(d).is_empty() { part.foot(m, mut v, "foot", fixes.group_notice(d)) }
+    }
+}
+
+fn repositories(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
+    let all = m.projects.repos
+    let searching = !m.val(SEARCH).trim().is_empty()
+    let shown = [r.clone() for r in all if part.matches(m, SEARCH, r.words)]
+    part.panel(m, mut v, "repositories", "Repositories", "MCP servers and skills assigned directly or through a group") { mut v =>
+        if all.len() > 6 || !m.val(SEARCH).is_empty() { part.search_row(m, mut v, SEARCH, "Search repositories", "Search repositories, groups, servers or skills") }
+        if !searching {
+            part.item(m, mut v, "*") { mut v =>
+                part.machine_tile(m, mut v, .Globe)
+                part.grow(mut v, "about") { mut v =>
+                    part.strong(m, mut v, "name", "Global defaults")
+                    part.small(m, mut v, "what", "Servers every repository includes unless opted out, and skills for every session.")
+                    let p = found(m, "*") ?? view.project_form.blank("*")
+                    uses(m, mut v, tags(d, p.mcp), p.skills)
+                }
+                pencil(m, mut v, "Global defaults", "*")
+            }
+        }
+        for r in shown { if found(m, r.id) is .Some(p) { repository(m, d, r, p, mut v) } }
+        if searching && shown.is_empty() { part.no_match(m, mut v, SEARCH) }
+        if all.is_empty() { part.nothing(m, mut v, "none", .FolderGit2, "Give your repositories their own tools", "Add owner/repo identifiers, or scan a local folder. Sessions also discover repositories automatically.") }
+    }
+}
+fn repository(m: app.Model, d: data.Status, r: Repo, p: data.Project, mut v: ui.View<app.Msg>) {
+    part.item(m, mut v, r.id) { mut v =>
+        part.machine_tile(m, mut v, .FolderGit2)
+        part.grow(mut v, "about") { mut v =>
+            if p.inherit_defaults { part.strong(m, mut v, "name", r.id) } else {
+                v.row("name", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    part.word(mut v, "id", r.id, part.style(m.look.ink, 13.0, ui.FACE_MEDIUM))
+                    part.badge(m, mut v, "alone", "Without global servers")
+                }
+            }
+            if !r.groups.is_empty() { part.small(m, mut v, "groups", "Groups · ${r.groups}") }
+            uses(m, mut v, r.servers, r.skills)
+            let files = [f.path.clone() for f in p.files.clone() ?? []]
+            if !files.is_empty() { part.small(m, mut v, "files", "${if files.len() == 1 { "Env file" } else { "Env files" }} ${words.joined(files)}") }
+            if d.file_errors.lookup(r.id) is .Some(why) { part.wrong(m, mut v, "why", "Env files not syncing: $why") }
+            let profile = profile_of(d, r.id)
+            if !profile.is_empty() { part.small(m, mut v, "profile", "Infisical profile $profile") }
+            if p.setup_script is .Some(command) { part.two_lines(m, mut v, "setup", "Setup command $command", room(m, v)) }
+        }
+        pencil(m, mut v, r.id, r.id)
+        part.menu(m, mut v, "More for ${r.id}") { => more(m, d, r.id) }
+    }
+}
+fn more(m: app.Model, d: data.Status, id: str) -> Vec<app.Item> {
+    let items: Vec<app.Item> = [app.Item { label: "Preview tools", send: [send(.Tools(id.clone()))] }, app.Item { label: "Env files", send: [send(.Files(.Open(id.clone())))] }]
+    // Only once Infisical shares its profiles; a single default profile leaves nothing to choose.
+    if !profiles(d).is_empty() { items.push(app.Item { label: "Infisical profile", send: [send(.Profile(id.clone()))] }) }
+    items.push(app.Item { label: "Setup command", send: [send(.Setup(id.clone()))] })
+    // Links a repository's own skills between .claude/skills and .agents/skills, so Claude and Codex both see them. It
+    // writes into this machine's checkouts, so only this machine's app offers it.
+    let mine = [c.clone() for c in d.checkouts if std.text.lower(c.project) == std.text.lower(id)]
+    if m.is_local() && !mine.is_empty() {
+        let on = mine.any({ c => c.mirror })
+        items.push(app.Item { label: if on { "Stop sharing repo skills between Claude and Codex" } else { "Share repo skills between Claude and Codex" }, send: [.Act(app.Act {
+            job: work.op("project mirroring", [work.s("project", id), work.b("on", !on)]), say: if on { "Repository skills no longer shared" } else { "Repository skills shared between Claude and Codex" }
+        })] })
+    }
+    items.push(delete(id, id, "Delete", "Project removed"))
+    items
+}
+
+fn virtuals(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
+    let all = [p.clone() for p in d.projects if assign.is_virtual(p.id)]
+    let about = "Expose a set of MCP servers and skills at a secret URL for remote clients like Grok"
+    v.col("virtual", ui.Box { gap: 8.0 }) { mut v =>
+        part.panel_with(m, mut v, "first", "Virtual projects", about, { mut v => part.button(m, mut v, "new", "New virtual project", part.Button { icon: .Some(.Plus) }, send(.New(.Virtual))) }) { mut v =>
+            if all.is_empty() { part.nothing(m, mut v, "none", .Bot, "Use your MCP servers and skills in Grok", "Create a virtual project, pick its servers and skills, then paste its URL and secret into Grok.") }
+            else { virtual_project(m, d, all[0], mut v) }
+        }
+        // Each has a card of its own, or its endpoint's rows would read as the next one's.
+        for i in 1..std.num.max(1u64, all.len()) { part.card(m, mut v, "${all[i].id}:card") { mut v => virtual_project(m, d, all[i], mut v) } }
+    }
+}
+fn virtual_project(m: app.Model, d: data.Status, p: data.Project, mut v: ui.View<app.Msg>) {
+    part.item(m, mut v, p.id) { mut v =>
+        part.machine_tile(m, mut v, .Bot)
+        part.grow(mut v, "about") { mut v =>
+            part.strong(m, mut v, "name", p.id)
+            uses(m, mut v, tags(d, p.mcp), p.skills)
+        }
+        pencil(m, mut v, p.id, p.id)
+        part.menu(m, mut v, "More for ${p.id}") { => [delete(p.id, p.id, "Delete", "Virtual project removed")] }
+    }
+    view.endpoint.rows(m, d, p, mut v)
+}
+
+// Dialogs
+
+const WIDTH: f32 = 460.0
+pub fn dialog(m: app.Model, d: data.Status, name: str, mut v: ui.View<app.Msg>) {
+    match name {
+        "project" => project(m, d, mut v)
+        "files" => view.project_files.dialog(m, d, mut v)
+        "tools" => tools(m, mut v)
+        "profile" => profile(m, d, mut v)
+        "setup" => setup(m, mut v)
+        _ => ()
+    }
+}
+fn title(m: app.Model) -> str {
+    let id = view.project_form.saved_id(m)
+    match m.projects.form.kind {
+        .Defaults => "Global defaults"
+        .Group => if id.is_empty() { "New project group" } else { "Edit group · ${assign.group_name(id)}" }
+        .Virtual => if id.is_empty() { "New virtual project" } else { id }
+        .Repository => if id.is_empty() { "Add project" } else { id }
+    }
+}
+fn project(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
+    let new_repository = m.is_local() && view.project_form.is_new(m) && m.projects.form.kind is .Repository
+    shell.modal(m, mut v, title(m), view.project_form.WIDTH) { mut v =>
+        if new_repository { part.segmented(m, mut v, HOW, "How to choose the repository", [("type", "Repository"), ("find", "Find on this machine")]) }
+        if new_repository && m.val(HOW) == "find" { find(m, d, mut v) } else { view.project_form.draw(m, d, mut v) }
+    }
+}
+fn find(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
+    let scan = app.Msg.Submit { required: [DIR], then: [send(.Scan)] }
+    v.key(.Enter, ui.Mods {}, scan.clone())
+    part.labelled(m, mut v, DIR, "", "") { mut v =>
+        v.row("folder", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.col("path", ui.Box {}) { mut v => part.input(m, mut v, DIR, "Folder of repositories", "~/Documents/GitHub") }
+            part.icon_button(m, mut v, "choose", "Choose folder", .FolderOpen, part.Button {}, send(.PickFolder))
+            part.button(m, mut v, "scan", "Scan", part.Button {}, scan.clone())
+        }
+    }
+    let repos = m.projects.found.clone() ?? return
+    if !repos.is_empty() { part.search(m, mut v, FOUND, "Search repositories", "Search ${repos.len()} repositories") }
+    let shown = [r.clone() for r in repos if part.matches(m, FOUND, "${r.repo} ${r.path}")]
+    part.tall_card(m, mut v, "found", 360.0) { mut v =>
+        for r in shown {
+            let added = d.projects.any({ p => std.text.lower(p.id) == std.text.lower(r.repo) })
+            part.item(m, mut v, r.path) { mut v =>
+                part.grow(mut v, "about") { mut v =>
+                    part.text(mut v, "repo", r.repo, part.style(m.look.ink, 12.5, ui.FACE_MONO))
+                    part.small(m, mut v, "path", r.path)
+                }
+                part.button(m, mut v, "choose", if added { "Added" } else { "Choose" }, part.Button { kind: .Ghost, off: added }, send(.Choose(r.repo.clone())))
+            }
+        }
+        if shown.is_empty() { part.empty(m, mut v, "none", "", if repos.is_empty() { "No repositories found in this folder." } else { "No repositories match \"${m.val(FOUND)}\"." }) }
+    }
+}
+
+/// `1.2 KB`, `42 KB`.
+fn size(chars: f64) -> str { "${if chars < 10_000.0 { words.fixed(chars / 1000.0, 1) } else { "${words.round(chars / 1000.0)}" }} KB" }
+fn tools(m: app.Model, mut v: ui.View<app.Msg>) {
+    let all = m.projects.tools
+    shell.modal(m, mut v, "Tools visible to this project", 600.0) { mut v =>
+        let n: u64 = 0
+        let sum: f64 = 0.0
+        for t in all { if t.chars is .Some(c) { n += 1; sum += c } }
+        if n > 0 { part.small(m, mut v, "total", "${words.count(n, "tool", "tools")} · ${size(sum)} of definitions") }
+        part.card(m, mut v, "tools") { mut v =>
+            for i in 0..all.len() {
+                let t = all[i]
+                // A tool can have the same name as another server's.
+                part.item_stack(m, mut v, "$i") { mut v =>
+                    part.grow(mut v, "about") { mut v =>
+                        v.row("name", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                            part.word(mut v, "text", t.name, part.style(m.look.ink, 12.5, ui.FACE_MONO))
+                            if (t.chars ?? 0.0) > LARGE { part.badge(m, mut v, "large", "${size(t.chars ?? 0.0)} definition", .Warn) }
+                        }
+                        if t.error is .Some(why) { part.wrong(m, mut v, "why", why) } else { part.small(m, mut v, "what", t.description.clone() ?? "") }
+                    }
+                }
+            }
+            if all.is_empty() { part.empty(m, mut v, "none", "", "No tools mapped to this project.") }
+        }
+    }
+}
+fn profile(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
+    let id = m.projects.about.clone()
+    shell.modal(m, mut v, "Infisical profile for $id", WIDTH) { mut v =>
+        part.para(m, mut v, "about", "Every machine's checkouts and worktrees of this repository use the profile, so infisical there needs no --profile. A checkout you bound yourself with infisical profile bind keeps its own.")
+        let options: Vec<(str, str)> = [("", "Default (the Infisical CLI's own)")]
+        for p in profiles(d) { options.push((p.name.clone(), if p.organization is .Some(o) { "${p.name} · $o" } else { p.name.clone() })) }
+        part.choice(m, mut v, PROFILE, "Profile", "", options)
+        let to = m.val(PROFILE)
+        let job = work.op("project infisical", [work.s("project", id), work.v("profile", if to.is_empty() { .Null } else { .Str(to.clone()) })])
+        shell.submit(m, mut v, "Save", [], [.Act(app.Act { job, say: if to.is_empty() { "$id uses the default profile again" } else { "$id uses $to on every machine" }, then: [.CloseDialog] })])
+    }
+}
+fn setup(m: app.Model, mut v: ui.View<app.Msg>) {
+    let id = m.projects.about.clone()
+    shell.modal(m, mut v, "Setup command for $id", WIDTH) { mut v =>
+        part.para(m, mut v, "about", "T3 Code runs it in each new worktree of this repository on every machine, instead of its default project script. Leave it empty to use T3 Code's own scripts again.")
+        part.field(m, mut v, COMMAND, "Command", "", "pnpm install")
+        let to = m.val(COMMAND).trim().clone()
+        let job = work.op("project setup", [work.s("project", id), work.v("command", if to.is_empty() { .Null } else { .Str(to.clone()) })])
+        shell.submit(m, mut v, "Save", [], [.Act(app.Act { job, say: if to.is_empty() { "$id has no setup command" } else { "New worktrees of $id run $to" }, then: [.CloseDialog] })])
+    }
+}

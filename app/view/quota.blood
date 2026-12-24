@@ -1,0 +1,70 @@
+/// An account's limits, on Overview and Accounts.
+namespace view.quota
+
+const NAME: f32 = 62.0
+const BAR: f32 = 88.0
+const USED: f32 = 34.0
+const RESET: f32 = 92.0
+
+/// Each limit as a small bar with when it resets. Usage that is out of date gets a warning, which reads it again when
+/// `refresh` is set.
+pub fn bars(m: app.Model, mut v: ui.View<app.Msg>, a: data.AccountStatus, refresh: Option<app.Msg>) {
+    let t = m.look
+    let updated = if a.observed_at is .Some(at) { "Updated ${words.ago(at, m.now)}" } else { "Usage unknown" }
+    let stale = a.quota_state == .Some("stale") && !a.windows.is_empty()
+    v.row("quota", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
+        if m.is_pending("quota:${a.account.id}") { part.spinner(mut v, "state", 14.0, t.muted) } else if stale {
+            let note = "Usage is out of date. $updated.${if refresh is .Some(_) { " Click to refresh." } else { "" }}"
+            v.row("state", ui.Box { w: .Fixed(18.0), h: .Fixed(18.0), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 5.0, hover_bg: if refresh is .Some(_) { .Some(t.fill) } else { .None } }) }) { mut v =>
+                if refresh is .Some(send) { v.on_click(send.clone()) }
+                v.describe(0, note)
+                part.icon(mut v, "icon", .TriangleAlert, 13.0, t.warning)
+            }
+            part.tip(m, mut v, note)
+        }
+        if a.windows.is_empty() {
+            v.text_box("none", "No usage data yet", .Fixed(NAME + BAR + USED + RESET + 24.0), .Hug, v.style(part.style(t.muted, 12.0)))
+        } else {
+            v.col("limits", ui.Box { w: .Hug, gap: 3.0 }) { mut v =>
+                for i in 0..a.windows.len() {
+                    let w = a.windows[i]
+                    let model = if w.scope is .Some(s) && s.kind == "model" { " · ${s.model.clone() ?? ""}" } else { "" }
+                    let name = "${words.window(w.name)}$model"
+                    let quiet = part.style(t.muted, 11.0)
+                    v.row_ix(i, ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        v.describe(0, "$name limit, ${words.round(w.used_pct)}% used")
+                        v.col("name", ui.Box { w: .Fixed(NAME), style: v.style(ui.Style { clip_children: true }) }) { mut v => part.word(mut v, "text", name, quiet) }
+                        part.quota(m, mut v, "bar", w.used_pct, BAR)
+                        v.text_box("used", "${words.round(w.used_pct)}%", .Fixed(USED), .Hug, v.style(ui.Style { text_align: .Some(.Right), ..quiet }))
+                        v.text_box("reset", words.reset_in(w.resets_at, m.now), .Fixed(RESET), .Hug, v.style(quiet))
+                    }
+                    part.tip(m, mut v, if w.resets_at is .Some(at) { "$name resets ${m.zone.short(at)}${if w.inferred_reset { " (estimated)" } else { "" }}. $updated." } else { "$name: reset time unknown. $updated." })
+                }
+            }
+        }
+    }
+}
+
+fn reason(c: data.Cooldown) -> str { match c.reason { "rate" => "Rate limited", "model" => "Model unavailable", _ => "Upstream backoff" } }
+/// What the bars can't show: usage that could not be read, and backoffs with their countdown. Nothing when all is well.
+pub fn notes(m: app.Model, mut v: ui.View<app.Msg>, a: data.AccountStatus) {
+    let waits = [c.clone() for c in a.cooldowns if c.retry_at > m.now]
+    let why = if a.quota_health is .Some(h) { h.error.clone() ?? "" } else { "" }
+    if why.is_empty() && a.model_error is .None && waits.is_empty() { return }
+    v.col("notes", ui.Box { gap: 8.0, style: v.style(ui.Style { pad: ui.Insets { left: 42.0, top: 0.0, right: 0.0, bottom: 0.0 } }) }) { mut v =>
+        part.small(m, mut v, "quota", why)
+        part.small(m, mut v, "models", a.model_error.clone() ?? "")
+        for i in 0..waits.len() {
+            let c = waits[i]
+            v.row_ix(i, ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                part.badge(m, mut v, "why", reason(c))
+                part.small(m, mut v, "left", "${c.model.clone() ?? "All models"} · retry in ${std.num.max(1i64, (c.retry_at - m.now + 999) / 1000)} s")
+            }
+        }
+    }
+}
+
+pub fn problem_badge(m: app.Model, mut v: ui.View<app.Msg>, problem: str) {
+    // A failed refresh is the one that needs fixing now.
+    part.badge(m, mut v, "problem", problem, match problem { "Refresh failed" => .Bad, "Disabled" => .Plain, _ => .Warn })
+}

@@ -1,0 +1,80 @@
+/// One call to a provider while its client is watched: a client that leaves ends the call, and what arrives is passed on
+/// at once. The call runs in a task of its own and hands over what it reads through a channel; the caller's thread,
+/// which alone may touch the client's connection, waits on both.
+namespace upstream
+
+pub enum Part { Head { status: u16, headers: http.ClientHeaders }, Bytes(Vec<u8>), End, Broken }
+/// What waiting for the next part came to.
+pub enum Next {
+    Got(Part),
+    /// Nothing came in time.
+    Late,
+    /// The client left, or the daemon is stopping.
+    Gone,
+}
+
+/// The most read at once. A read returns as soon as anything is there.
+const READ: u64 = 65_536
+/// How many parts may wait for a slow client before the provider is held back too.
+pub const AHEAD: u64 = 16
+/// How often a silent client is checked for having left.
+const LOOK_NS: u64 = 200_000_000
+
+/// Sends `req` and passes on its answer until it ends, breaks, or nobody listens. Follows no redirect.
+pub fn pump(req: http.ClientRequest, out: std.sync.Channel<Part>) needs { http.Client } {
+    let ended = try {
+        let (status, headers, body) = http.OpenedResponse.into_parts(http.Client.open(req)?)
+        let told = out.send(.Head { status, headers }) is .Ok(_)
+        let whole = told && pour(mut body, out)
+        http.Client.close_body_quiet(move body)
+        whole
+    }
+    let _ = out.send(if ended is .Ok(true) { .End } else { .Broken })
+}
+/// Whether the body came to its own end.
+priv fn pour(mut body: http.BodyHandle, out: std.sync.Channel<Part>) -> bool needs { http.Client } {
+    loop {
+        let chunk = http.Client.read_body(mut body, READ) catch { _ => return false }
+        let done = chunk.done
+        if !chunk.data.is_empty() { if out.send(.Bytes(chunk.data)) is .Err(_) { return false } }
+        if done { return true }
+    }
+}
+
+/// The next part, waiting until `until_ns` on the clock at most.
+pub fn next(mut x: web.Exchange, parts: std.sync.Channel<Part>, until_ns: u64) -> Next needs { std.sys.Clock, std.sys.Net } {
+    loop {
+        if std.tasks.scope_cancelled() { return .Gone }
+        let got = parts.recv_timeout(LOOK_NS)
+        if got is .Err(.Closed) { return .Got(.Broken) }
+        if got is .Ok(_) {
+            let .Ok(part) = move got else { return .Got(.Broken) }
+            return .Got(part)
+        }
+        if !x.alive() { return .Gone }
+        if std.sys.Clock.now() >= until_ns { return .Late }
+    }
+}
+/// Waits without losing sight of the client. False when it left.
+pub fn pause(mut x: web.Exchange, ms: i64) -> bool needs { std.sys.Clock, std.sys.Net } {
+    let until = kit.now() + ms
+    loop {
+        if std.tasks.scope_cancelled() || !x.alive() { return false }
+        let left = until - kit.now()
+        if left <= 0 { return true }
+        std.sys.Clock.sleep(std.time.millis(std.num.min(left, 200)))
+    }
+}
+/// The rest of a body, up to `most` bytes. None when there is more, or it broke, or time ran out.
+pub fn rest(mut x: web.Exchange, parts: std.sync.Channel<Part>, until_ns: u64, most: u64) -> Option<Vec<u8>>
+    needs { std.sys.Clock, std.sys.Net }
+{
+    let out: Vec<u8> = []
+    loop {
+        match next(mut x, parts, until_ns) {
+            .Got(.Bytes(b)) => { if out.len() + b.len() > most { return .None }; out.push_bytes(b) },
+            .Got(.End) => return .Some(out),
+            _ => return .None,
+        }
+    }
+}

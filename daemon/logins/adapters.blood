@@ -1,0 +1,73 @@
+/// Logins of one machine, shared with every paired machine so a new server clones, reads secrets and reaches the same
+/// models and clouds as the user. `protocol.LOGIN_IDS` lists them. Nothing is shared until `agentgate logins share` runs
+/// on a machine that has the login. The sharing node re-reads it each round, so a refreshed or replaced login follows;
+/// every other node signs in with it whenever it changes.
+///
+/// Each login has an adapter in `tools/`. What is asked of all of them is one `match` here (and `sign_in`) that names every
+/// login, so a new one does not compile until each question has its answer.
+namespace logins
+
+/// This machine's login, or `kit.Error.User` with why it has none to share.
+fn read(id: protocol.LoginId) -> protocol.Login
+    needs { kit.Machine, db.Db, http.Client, flights.Flights, Machine, std.tasks.Tasks } fails { kit.Error }
+{
+    match id {
+        .Github => logins.github.read()?
+        .Infisical => logins.infisical.read()?
+        .InfisicalIdentity => fail kit.Error.Internal("the machine identity is entered, not read")
+        .Opencode => logins.opencode.read()?
+        .Antigravity => logins.antigravity.read()?
+        .Vercel => logins.vercel.read()?
+        .Gcloud => gcloud.read()?
+    }
+}
+/// Signs this machine in with a shared login.
+fn apply(l: protocol.Login) needs { kit.Machine, db.Db, http.Client, Machine, std.sys.Random } fails { kit.Error } {
+    match l {
+        .Github { token, .. } => logins.github.apply(token)?
+        .Infisical { account, config, keyring, sessions, .. } => logins.infisical.apply(config, logins.infisical.sessions_of(account, config, keyring, sessions))?
+        .InfisicalIdentity { account, client_secret, site_url, .. } => logins.identity.apply(account, client_secret, site_url)?
+        .Opencode { credentials, .. } => logins.opencode.apply(credentials)?
+        .Antigravity { refresh_token, auth_method, saved, .. } => logins.antigravity.apply(refresh_token, auth_method, saved ?? Map.new())?
+        .Vercel { from, token, expires_at, .. } => logins.vercel.apply(from, token, expires_at)?
+        .Gcloud { credentials, .. } => gcloud.apply(credentials)?
+    }
+}
+/// The tool undid or changed the login here, so it is applied again although the record did not change, on the sharing
+/// machine too.
+fn is_stale(l: protocol.Login) -> bool needs { home.Home, db.Db, Machine, std.sys.Fs } fails { kit.Error } {
+    match l {
+        .Antigravity { refresh_token, auth_method, saved, .. } => logins.antigravity.is_stale(refresh_token, auth_method, saved ?? Map.new())
+        .Vercel { from, token, refresh_token, .. } => logins.vercel.is_stale(from, token, refresh_token.is_some())?
+        .Github { .. } | .Infisical { .. } | .InfisicalIdentity { .. } | .Opencode { .. } | .Gcloud { .. } => false
+    }
+}
+/// Why a login in place does not work, and for Infisical, which of its profiles need a new sign-in and why.
+pub struct Health { pub problem: Option<str> = .None, pub expired: Option<Map<str, str>> = .None }
+/// Asked of the service itself; nothing when the login works or there is no telling. Never holds a token.
+fn check(l: protocol.Login) -> Health needs { kit.Machine, db.Db, http.Client, flights.Flights, std.tasks.Tasks } fails { kit.Error } {
+    match l {
+        .Github { from, token, .. } => Health { problem: logins.github.check(from, token) }
+        .Infisical { account, sessions, .. } => logins.infisical.check(account, sessions)?
+        .Vercel { from, expires_at, holder, needs_login, .. } => Health { problem: logins.vercel.check(from, expires_at, holder, needs_login == .Some(true)) }
+        .Gcloud { credentials, .. } => Health { problem: gcloud.check(credentials)? }
+        .InfisicalIdentity { .. } | .Opencode { .. } | .Antigravity { .. } => Health {}
+    }
+}
+/// After every round and once a login is forgotten: `here` says whether it is still shared.
+fn tidy(id: protocol.LoginId, here: bool) needs { home.Home, db.Db, store.Watcher, std.sys.Fs, std.sys.Random } fails { kit.Error } {
+    match id {
+        .Infisical => logins.infisical.bind_checkouts()?
+        .InfisicalIdentity => if !here { logins.identity.tidy()? }
+        .Github | .Opencode | .Antigravity | .Vercel | .Gcloud => ()
+    }
+}
+/// Who a login signs in as.
+fn shown_account(l: protocol.Login) -> str {
+    if l is .Infisical { account, config, sessions: .Some(all), .. } { logins.infisical.shown_account(account, config, all) } else { l.account() }
+}
+/// The node that refreshes a login for every machine, when it has a refresh token.
+fn holder_of(l: protocol.Login) -> Option<str> { if l is .Vercel { refresh_token: .Some(_), holder, .. } { holder.clone() } else { .None } }
+
+pub fn get(id: protocol.LoginId) -> Option<protocol.Login> needs { db.Db } fails { kit.Error } { store.get<protocol.Login>(id.id())? }
+pub fn revision(id: protocol.LoginId) -> str needs { db.Db } fails { kit.Error } { store.revision(.Login, id.id())? }

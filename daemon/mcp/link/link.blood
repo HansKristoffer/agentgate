@@ -1,0 +1,156 @@
+/// A connection to an MCP server: what it is, and how the rest of the daemon gets one. A job makes each and sees it to
+/// its end (`connect.blood`), `Links` knows them all, and `client.blood` has what is said over one.
+namespace link
+
+/// What a connection to a server can take: its login too.
+pub bundle All = { credentials.Renewal, google.Tokens, Links, mcp.Sessions, std.sys.Fs }
+
+/// Whose connection it is. Each has one at a time.
+@derive(Eq)
+pub enum Owner {
+    /// The one to this server that every session shares.
+    Shared { server: str }
+    /// A session's own server, under the tool prefix it has there.
+    Session { id: str, alias: str }
+    /// For one look at a server's tools.
+    Once { look: str }
+}
+
+/// Where a session runs: its folder, and the environment its coding tool gave `agentgate mcp`.
+@derive(Eq)
+pub struct Place { pub cwd: str, pub env: Map<str, str> }
+
+pub struct Spec {
+    pub owner: Owner
+    pub inst: protocol.Mcp
+    /// What the connection depends on (`mcp.binding`): another value is another connection.
+    pub config: str
+    /// Where it runs, for a session's own.
+    pub place: Option<Place> = .None
+}
+pub fn Spec.shared(m: protocol.Mcp) -> Spec needs { db.Db } fails { kit.Error } {
+    Spec { owner: .Shared(m.id.clone()), inst: m.clone(), config: mcp.binding(m.id)? ?? "" }
+}
+
+/// Why a server gave nothing.
+@derive(Eq)
+pub enum Failure {
+    /// A login would fix it. Only the OAuth flow or an HTTP 401 or 403 says so, never a server's own text.
+    Login(str)
+    /// The server refused over HTTP. What it wrote is never kept: it may quote a credential.
+    Http(u16)
+    /// The server answered with this JSON-RPC error object.
+    Rpc(str)
+    TimedOut
+    /// It failed a moment ago, and is not tried again for so many seconds.
+    Resting(i64)
+    /// The connection ended first.
+    Closed
+    Cancelled
+    /// In our words.
+    Broken(str)
+}
+/// A failed call of ours, as a connection's failure.
+pub fn Failure.of(e: kit.Error) -> Failure {
+    if e is .Cancelled { return .Cancelled }
+    if e.status() == 401 { .Login(e.shown() ?? "") } else { .Broken(e.logged()) }
+}
+pub fn Failure.needs_login(f: Failure) -> bool { f is .Login(_) | .Http(401) | .Http(403) }
+/// For the log, still to be redacted: it can hold a server's own words.
+pub fn Failure.text(f: Failure) -> str {
+    match f {
+        .Login(m) | .Broken(m) => m.clone()
+        .Http(status) => "HTTP $status"
+        .Rpc(e) => rpc.text_at(e, ["message"])
+        .TimedOut => "Request timed out"
+        .Resting(s) => "unavailable, next try in $s s"
+        .Closed => "Connection closed"
+        .Cancelled => "cancelled"
+    }
+}
+/// The JSON-RPC error a local client gets. A server's own error is for it; the rest is in our words.
+pub fn Failure.error(f: Failure) -> str { if f is .Rpc(e) { e.clone() } else { rpc.error_of(rpc.INTERNAL_ERROR, f.text()) } }
+
+/// A connection as its callers hold it.
+pub struct Client {
+    pub n: u64
+    /// None for a program here.
+    pub hosted: Option<Hosted>
+    /// The version the handshake settled on, empty before it.
+    pub protocol: str = ""
+    pub instructions: str = ""
+    pub has_tools: bool = false
+    /// It may have notifications for us on a stream of its own.
+    pub notifies: bool = false
+}
+
+/// A tool as its server listed it.
+@derive(Eq)
+pub struct Listed {
+    pub name: str
+    pub description: Option<str>
+    /// The definition's other members as JSON text, without the output schema.
+    pub members: str
+    /// The size of what an agent loads to call it: name, description and input schema.
+    pub chars: u64
+}
+
+/// The connection for `spec`, which a job makes when there is none.
+pub fn connected(spec: Spec) -> Client needs { work.Queue, Links, std.sys.Clock } fails { Failure } {
+    match Links.claim(spec, kit.now(), false) {
+        .Ready(c) => c.clone()
+        .Resting(s) => fail Failure.Resting(s)
+        .Starting { n, fresh } => { if fresh { work.soon(.McpLink(n)) }; arrival(n, 0)? }
+    }
+}
+/// Waits `wait_ms` at most for the connection `n` to be made (0: as long as it takes). One that takes longer goes on for
+/// whoever asks next.
+pub fn arrival(n: u64, wait_ms: u64) -> Client needs { work.Queue, Links, std.sys.Clock } fails { Failure } {
+    let until = std.sys.Clock.now() + wait_ms * 1_000_000
+    loop {
+        match Links.look(n) {
+            .Ready(c) => return c.clone()
+            .Failed(f) => fail f.clone()
+            .Gone => fail Failure.Broken("MCP configuration changed. List tools again.")
+            .Starting => ()
+        }
+        if wait_ms != 0 && std.sys.Clock.now() >= until { fail Failure.TimedOut }
+        if std.tasks.scope_cancelled() || work.Queue.is_stopping() { fail Failure.Cancelled }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+/// A shared server's tools, listed once per connection and kept until it says they changed or `fresh` asks again:
+/// asking every server on each listing cost a session 650-800 ms, bound by the slowest one. A failed listing is not kept,
+/// and whoever asks while one runs shares its result.
+pub fn Client.tools(c: Client, fresh: bool) -> Vec<Listed> needs { All } fails { Failure } {
+    let turn = Links.list_turn(c.n, fresh)
+    loop {
+        match turn {
+            .Kept(t) => return t.clone()
+            .Failed(f) => fail f.clone()
+            .Gone => fail Failure.Closed
+            .Changed => { turn = Links.list_turn(c.n, false) }
+            .Mine(_) => {
+                let got = try c.list_tools()
+                Links.list_done(c.n, got.clone())
+                match got { .Ok(t) => return t, .Err(f) => fail f }
+            }
+            .Busy(t) => {
+                if std.tasks.scope_cancelled() { fail Failure.Cancelled }
+                std.sys.Clock.sleep(std.time.millis(1))
+                turn = Links.list_look(c.n, t)
+            }
+        }
+    }
+}
+
+/// Connects, lists the tools and disconnects, in the calling task: also for the CLI's own process, which runs no jobs.
+pub fn look_once(m: protocol.Mcp) -> Vec<Listed> needs { All, web.Sockets, stdio.Spawner } fails { Failure } {
+    let spec = Spec { owner: .Once(kit.uuid()), inst: m.clone(), config: (mcp.binding(m.id) ?? .None) ?? "" }
+    let .Starting { n, .. } = Links.claim(spec, kit.now(), false) else { fail Failure.Closed }
+    serve(n)
+    let got = Links.list_look(n, 0)
+    Links.over(n)
+    match got { .Kept(t) => t.clone(), .Failed(f) => fail f.clone(), _ => fail Failure.Closed }
+}

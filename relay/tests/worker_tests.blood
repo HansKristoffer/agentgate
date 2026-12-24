@@ -1,0 +1,47 @@
+namespace relayt
+
+const GROUP: str = "0123456789abcdef0123456789abcdef"
+
+fn asked(settings: str, method: str, path: str, headers: str) -> str needs { core.Sql } {
+    let o = Object { settings: settings.clone(), ..object("app") }
+    o.go("\"kind\":\"request\",\"method\":\"$method\",\"url\":\"https://relay.test$path\",\"headers\":{$headers}", "")
+}
+fn token() -> str { "\"authorization\":\"Bearer ${std.text.repeat("A", 43)}\"" }
+
+test "requests go to their object, with a hash of the token and the address" { provide { std.sys.Host, core.Sql.Memory } { routes() } }
+fn routes() needs { core.Sql } {
+    let group = asked("{}", "POST", "/g/$GROUP/push", token())
+    let auth = core.sha256_hex(std.text.repeat("A", 43))
+    let unknown = core.sha256_hex("agentgate-relay-ip/unknown")
+    assert has(group, ["\"object\":\"GROUPS\"", "\"name\":\"$GROUP\"", "\"limit\":\"$unknown\"", "\"op\":\"push\"", "\"authHash\":\"$auth\"", "\"max\":8388608"])
+    assert !group.contains("AAAAAAAA")
+    assert has(asked("{}", "GET", "/g/$GROUP/changes?since=1&node=b#x", token()), ["\"op\":\"changes\"", "\"query\":\"since=1&node=b\""])
+    let key = std.text.repeat("k", 22)
+    assert has(asked("{}", "POST", "/mcp/$key", ""), ["\"object\":\"ENDPOINTS\"", "[\"x-agentgate-op\",\"mcp\"]"])
+    assert has(asked("{}", "GET", "/g/$GROUP/n/a%2Fb/connect", token()), ["\"object\":\"CHANNELS\"", "[\"x-agentgate-node\",\"a/b\"]"])
+}
+
+test "a caller cannot say what only the Worker may" { provide { std.sys.Host, core.Sql.Memory } { forgeries() } }
+fn forgeries() needs { core.Sql } {
+    let key = std.text.repeat("k", 22)
+    let forged = "\"x-agentgate-op\":\"delete\",\"x-agentgate-key\":\"other\",\"x-agentgate-ip\":\"forged\",\"x-agentgate-node\":\"srv\""
+    let mcp = asked("{}", "POST", "/mcp/$key", forged)
+    assert !mcp.contains("forged") && !mcp.contains("other") && !mcp.contains("delete") && !mcp.contains("srv")
+    assert asked("{}", "GET", "/e/$key/connect", forged).contains("[\"x-agentgate-node\",\"srv\"]")
+}
+
+test "refusals before any object is asked" { provide { std.sys.Host, core.Sql.Memory } { refusals() } }
+fn refusals() needs { core.Sql } {
+    for path in ["/nope", "/g", "/g/", "/g/$GROUP/", "/g/$GROUP/n//call", "/e/short", "/mcp/short/x", ""] {
+        assert has(asked("{}", "POST", path, token()), ["\"status\":404"])
+    }
+    assert has(asked("{}", "GET", "/mcp/x", ""), ["\"status\":405", "[\"allow\",\"POST\"]"])
+    assert has(asked("{}", "GET", "/g/${std.text.repeat("G", 32)}/nodes", token()), ["\"status\":400", "invalid group"])
+    assert has(asked("{}", "GET", "/g/$GROUP/nodes", ""), ["\"status\":401"])
+    let locked = "{\"RELAY_KEY\":\"service-key\"}"
+    assert has(asked(locked, "GET", "/g/$GROUP/nodes", token()), ["\"status\":401", "relayKey"])
+    assert has(asked(locked, "GET", "/g/$GROUP/nodes", "${token()},\"x-relay-key\":\"service-kex\""), ["\"status\":401"])
+    assert has(asked(locked, "GET", "/g/$GROUP/nodes", "${token()},\"x-relay-key\":\"service-key\""), ["\"kind\":\"pass\""])
+    // Clients like Grok cannot send it.
+    assert has(asked(locked, "POST", "/mcp/${std.text.repeat("k", 22)}", ""), ["\"kind\":\"pass\""])
+}

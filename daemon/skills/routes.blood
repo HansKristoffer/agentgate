@@ -1,0 +1,69 @@
+/// What this area answers beside its operations: the app's reads, its part of `/api/status`, and reported checkouts.
+namespace skills
+
+pub fn route(mut x: web.Exchange) -> bool needs { All, web.Sockets, work.Queue, http.Client } fails { kit.Error } {
+    let path = x.req.path.clone()
+    if x.req.method == "POST" && path == "/api/checkout" {
+        x.json(200, std.json.encode(take_report(js.input<Reported>(api.body(x)?)?)?))
+        return true
+    }
+    if x.req.method != "GET" { return false }
+    if path == "/api/skills/search" {
+        let q = (x.req.param("q") ?? "").trim()
+        protocol.need(protocol.units(q) >= 2 && protocol.units(q) <= 200, "q", "must have 2 to 200 characters")?
+        let found = skill_import.search(q) catch {
+            _ => fail kit.Error.Status { status: 502, message: "skills.sh search is unavailable; add a skill by its source instead" }
+        }
+        x.json(200, std.json.encode(found))
+        return true
+    }
+    let at = web.matches("/api/skills/:id", path) ?? return false
+    x.json(200, std.json.encode(detail(at[0])? ?? fail kit.not_found("skill")))
+    true
+}
+
+/// What `/api/status` shows of skills and projects, under the names it has there.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Status {
+    pub projects: Vec<projects.Shown>
+    pub skills: Vec<Summary>
+    pub skill_conflicts: Vec<str>
+    pub skill_kept: Vec<str>
+    pub agents_md_path: str
+    pub skill_health: skill_links.Health
+    pub skill_repos: Vec<RepoSummary>
+    pub file_errors: Map<str, str>
+    pub checkouts: Vec<CheckoutStatus>
+}
+@derive(Eq, std.Json)
+pub struct CheckoutStatus { pub path: str, pub project: str, pub skills: Vec<str>, pub mirror: bool }
+pub fn status() -> Status needs { home.Home, db.Db, remote.Endpoints, Memory, std.sys.Fs, std.sys.Clock } fails { kit.Error } {
+    let gen = db.Db.cache_gen()
+    let have = summaries()?
+    let (shown, repos): (Vec<projects.Shown>, Vec<RepoSummary>) = if gen > 0 && memory({ mut k => k.status_cache.clone() }) is .Some(sc) && sc.gen == gen {
+        let list = sc.shown.clone()
+        for (idx, p) in sc.remote_projects { list[idx].remote = remote.summary(p)? }
+        (list, sc.repos.clone())
+    } else {
+        let ps = store.list<protocol.Project>()?
+        let list: Vec<projects.Shown> = []
+        let remotes: Vec<(u64, protocol.Project)> = []
+        for i in 0..ps.len() {
+            let p = ps[i].clone()
+            if p.remote.is_some() { remotes.push((i, p.clone())) }
+            list.push(projects.shown(p)?)
+        }
+        let rs = repo_summaries_of(ps, have)?
+        if gen > 0 {
+            memory { mut k => k.status_cache = .Some(StatusCache { gen, shown: list.clone(), remote_projects: remotes.clone(), repos: rs.clone() }) }
+        }
+        (list, rs)
+    }
+    Status {
+        projects: shown, skills: have, skill_conflicts: skill_links.conflicts()?,
+        skill_kept: skill_links.kept()?, agents_md_path: agents_md_path(), skill_health: skill_links.health()?, skill_repos: repos,
+        file_errors: checkout.errors()?,
+        checkouts: [CheckoutStatus { path: path.clone(), project: project.clone(), skills: carried(path), mirror: is_mirroring(path)? } for (path, project) in registered_checkouts()?.entries()],
+    }
+}

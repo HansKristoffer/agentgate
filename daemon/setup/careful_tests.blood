@@ -1,0 +1,91 @@
+/// The configs `setup` edits are the user's own: what it cannot read stays as it is, and two edits at once both land.
+namespace setup
+
+priv fn put_bytes(path: str, data: [u8]) needs { ag.All } fails { kit.Error } { files.write(path, data)? }
+priv fn bytes(path: str) -> Vec<u8> needs { ag.All } { std.sys.Fs.read(path) ?? [] }
+
+priv fn unreadable(root: str) needs { ag.All } fails { kit.Error } {
+    let d = tools_in(root, "latin", Installed { codex: true, cursor: true })?
+    // A name in Latin-1, as an old editor saves it.
+    let toml = b"# Jos\xe9\nmodel = \"gpt-5\"\n"
+    let json = b"{\"name\":\"Jos\xe9\",\"projects\":{\"/code\":{}},\"mcpServers\":{\"mine\":{\"command\":\"x\"}}}"
+    put_bytes("${d.codex}/config.toml", toml)?
+    put_bytes("${d.claude}/.claude.json", json)?
+    put_bytes(d.cursor, json)?
+    assert (try primary_codex(true, d.codex)) is .Err(.User(_))
+    assert (try claude_mcp(true, d.claude)) is .Err(.User(_))
+    assert (try cursor_mcp(true, d)) is .Err(.User(_))
+    assert (try separate(d.claude, d.codex)) is .Err(.User(_))
+    let _ = try keep(d)
+    assert std.bytes.eq(bytes("${d.codex}/config.toml"), toml) && std.bytes.eq(bytes("${d.claude}/.claude.json"), json) && std.bytes.eq(bytes(d.cursor), json)
+}
+
+priv fn edit_many(root: str, n: u64) needs { ag.All } {
+    for i in 0u64..40 { edit_claude_env(root, [("V${n}_$i", "x")], []) ?? () }
+}
+priv fn toggle(d: Dirs) needs { ag.All } {
+    for _ in 0..10 { let _ = primary(true, d.claude) ?? ""; let _ = keep(d) ?? []; let _ = primary(false, d.claude) ?? "" }
+}
+priv fn at_once(root: str) needs { ag.All } fails { kit.Error } {
+    let d = tools_in(root, "race", Installed {})?
+    let dir = d.claude.clone()
+    write(settings_file(dir), "{\"theme\":\"dark\"}")?
+    scope {
+        let a = fork { edit_many(dir, 1) }
+        let b = fork { edit_many(dir, 2) }
+        let c = fork { toggle(d) }
+        std.tasks.Task.join_ok(move a)
+        std.tasks.Task.join_ok(move b)
+        std.tasks.Task.join_ok(move c)
+    }
+    let env = env_of(d)
+    let kept: u64 = 0
+    for n in 1u64..3 { for i in 0u64..40 { if env.get_view("V${n}_$i").is_some() { kept += 1 } } }
+    assert kept == 80 && store.str_in(read(settings_file(dir)), "theme") == .Some("dark")
+}
+
+/// `setup --primary off` while the minute's `keep` runs: the entry the user took out stays out.
+priv fn off_wins(root: str) needs { ag.All } fails { kit.Error } {
+    let d = tools_in(root, "off", Installed { cursor: true })?
+    let back: u64 = 0
+    for _ in 0..25 {
+        let _ = route(true, d)?
+        scope {
+            let a = fork { again(d) }
+            let b = fork { again(d) }
+            let _ = try route(false, d)
+            std.tasks.Task.join_ok(move a)
+            std.tasks.Task.join_ok(move b)
+        }
+        if claude_entry(d) || tools(d).cursor_mcp == .Some(true) { back += 1 }
+    }
+    assert back == 0
+}
+priv fn again(d: Dirs) needs { ag.All } { for _ in 0..6 { let _ = keep(d) ?? [] } }
+
+priv fn in_store(root: str, which: u64) needs { ag.All } fails { kit.Error } {
+    store.prepare()?
+    store.set_local("node", "me")?
+    if which == 0 { unreadable(root)? } else if which == 1 { at_once(root)? } else { off_wins(root)? }
+}
+priv fn careful(which: u64) needs { kit.Sys, std.sys.Env } fails { kit.Error, std.sys.IoError } {
+    let d = db.open(":memory:")?
+    provide { db.Db.Live(move d) } {
+        let t = std.r#test.TempDir.with_prefix("ag")?
+        let c = kit.test_home(t.path())
+        c.env.insert("PATH", "${t.path()}/bin:/usr/bin:/bin")
+        c.exe = "/opt/agentgate"
+        let r = provide { home.Home.Of(move c), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh } { try in_store(t.path(), which) }
+        std.r#test.TempDir.close(move t)?
+        if r is .Err(e) { fail e }
+    }
+}
+test "a config that is not UTF-8 is refused, never taken for an empty one" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } { careful(0)? }
+}
+test "edits of one config at the same time all land" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } { careful(1)? }
+}
+test "an MCP entry taken out while the minute's check runs stays out" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } { careful(2)? }
+}

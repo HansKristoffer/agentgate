@@ -1,0 +1,91 @@
+namespace logins
+
+priv fn environment() needs { ag.All, control.All } fails { kit.Error } {
+    boot(16)?
+    assert cli.typed("env ls")? == "No shell variables. Add one with: agentgate env set NAME||This machine's shells don't read them yet. Run: agentgate env setup"
+    assert cli.typed("env")? == cli.typed("env ls")? && cli.typed("env ls x")? == "2 usage: agentgate env ls"
+    assert cli.typed("env set A=1", "x")? == "2 Give the value on stdin, not the command line|usage: agentgate env set NAME < value"
+    assert cli.typed("env set A", "\n")?.contains("so A was left as it was")
+    assert cli.typed("env set A", "one\r\n")? == "A set on every machine" && cli.typed("env get A")? == "one"
+    assert cli.typed("env set PATH", "x")?.starts_with("failed: PATH is set by your system")
+    assert cli.typed("env get B")? == "1 No shell variable B" && cli.typed("env get")? == "2 usage: agentgate env get NAME"
+    assert cli.typed("env ls")?.starts_with("A                                    set on a, 20")
+    assert cli.typed("env setup --undo")? == "Nothing to undo" && cli.typed("env setup --und")? == "2 usage: agentgate env setup [--undo]"
+    assert cli.typed("env ls")?.ends_with("||You stopped loading them on this machine. Turn it back on with: agentgate env setup")
+    assert cli.typed("env rm A B")? == "A, B removed from every machine"
+    assert cli.answered("env rm", "{\"names\":[]}")? == "400 names: name at least one variable" && cli.answered("env nope", "{}")? == "no such operation"
+}
+priv fn shared_logins() needs { ag.All, control.All } fails { kit.Error } {
+    fake("gh", GH)?
+    put_file("gh.token", "gho_x")?
+    assert cli.typed("logins")?.starts_with("No shared logins. Share this machine's GitHub, Infisical, OpenCode, Antigravity, Vercel, Google Cloud")
+    assert cli.typed("logins share github")? == "github     shared (octocat); every machine signs in with it"
+    assert cli.typed("logins")? == "github     octocat                      from a            shared from here"
+    assert cli.typed("logins share vercel")? == "vercel     not shared: the Vercel CLI is not logged in (vercel login)"
+    assert cli.typed("logins forget github")? == "ok; machines already signed in stay signed in"
+    assert cli.typed("logins forget nope")?.starts_with("failed: nope: expected github, infisical, infisical-identity")
+    // The secret comes from stdin and shows nowhere; nothing answers here.
+    let said = cli.typed("logins identity --client-id c --site https://eu.infisical.com", "s3cret\n")?
+    assert said == "failed: Infisical at https://eu.infisical.com is not reachable"
+    assert cli.typed("logins identity --client-id c", " \n")?.starts_with("failed: logins identity --client-id <id>")
+    assert cli.typed("logins signin github")? == "failed: logins signin infisical|gcloud" && cli.typed("logins signin infisical --new")? == "failed: logins signin infisical <profile> --new"
+
+    // The app's calls. What does not fit is refused by its field, before anything runs.
+    assert cli.answered("logins share", "{\"id\":\"x\"}")?.starts_with("400 id: expected") && cli.answered("logins share", "{\"nope\":1}")?.starts_with("400 nope: ")
+    assert cli.answered("logins remove", "{\"profile\":\"\"}")? == "400 profile: must have 1 to 320 characters"
+    assert cli.answered("logins identity", "{\"clientId\":\"c\",\"clientSecret\":\"s\",\"siteUrl\":\"nope\"}")? == "400 siteUrl: is not a URL"
+    assert cli.answered("logins forget", "{\"id\":\"github\"}")? == "400 github is not shared"
+    assert cli.answered("logins signin", "{\"id\":\"github\"}")? == "400 github has no browser sign-in"
+}
+priv fn claude_and_desktop() needs { ag.All, control.All } fails { kit.Error } {
+    assert cli.typed("accounts claude-code finish now", "code")? == "2 usage: agentgate accounts claude-code finish < code.txt"
+    assert cli.typed("accounts claude-code finish", " \n")? == "2 usage: agentgate accounts claude-code finish < code.txt"
+    assert cli.typed("accounts claude-code finish", "code\n")? == "failed: agentgate is not running (agentgate serve or service start)"
+    assert cli.answered("accounts claude-code cancel", "{}")? == "null" && cli.answered("accounts claude-code cancel", "{\"x\":1}")?.starts_with("400 x: ")
+    assert cli.answered("accounts claude-code finish", "{\"code\":\"  \"}")? == "400 code: must have 1 to 8192 characters"
+    assert cli.answered("desktop use", "{\"accountUuid\":\"\"}")? == "400 accountUuid: must have 1 to 64 characters"
+    assert cli.answered("desktop capture", "{\"x\":1}")?.starts_with("400 x: ")
+    assert cli.typed("desktop")? == "failed: Claude Desktop is not installed on this Mac."
+    for f in [areas.Family.Logins, areas.Family.Desktop, areas.Family.ClaudeCode] { for o in f.operations() { assert o.local || o.name == "logins forget" } }
+}
+test "the shell variable, login, Claude Code and Desktop operations read their words, check their input and print" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
+        let t = std.r#test.TempDir.with_prefix("ag")?
+        let r = try {
+            let a = Box { dir: t.path(), name: "a" }
+            let d = a.store()?
+            provide { home.Home.Of(a.config()), db.Db.Live(move d), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh, control.Live } {
+                environment()?
+                shared_logins()?
+                claude_and_desktop()?
+                cli.desktop_shows()?
+            }
+        }
+        std.r#test.TempDir.close(move t)?
+        if r is .Err(e) { fail e }
+    }
+}
+
+namespace cli
+
+fn desktop_shows() needs { ag.All } fails { kit.Error } {
+    let now = kit.now()
+    let row = desktop.Login { account_uuid: "aaaaaaaa-1", known: desktop.Known { id: .Some("work"), label: .Some("Work") }, captured_at: 1, session_expires_at: .Some(now + 3 * 86_400_000), expired: false, problem: .None }
+    let old = desktop.Login { account_uuid: "bbbbbbbb-1", known: desktop.Known {}, captured_at: 1, session_expires_at: .Some(1), expired: true, problem: .Some("Saved with X") }
+    let st = desktop.Status {
+        tools: desktop.Tools { mcp: .Some(true), cursor_mcp: .Some(false) }, available: true, version: .Some("2.1"),
+        current: .Some(desktop.Current { account_uuid: "aaaaaaaa-1", known: desktop.Known { label: .Some("Work") }, saved: false }), logins: [row, old],
+    }
+    let window = protocol.QuotaWindow { name: "5h", used_pct: 41.5, resets_at: .Some(now + 60_000), duration_ms: .None, scope: .None, inferred_reset: .None }
+    let reset = protocol.QuotaWindow { name: "7d", used_pct: 90.0, resets_at: .Some(now - 1), duration_ms: .None, scope: .None, inferred_reset: .None }
+    let family = protocol.QuotaWindow { name: "7d:opus", used_pct: 99.0, resets_at: .None, duration_ms: .None, scope: .None, inferred_reset: .None }
+    let _ = store.put(protocol.Usage { account_id: "work", observed_at: 1, observed_by: "a", windows: [window, reset, family], status: .Ok, exhausted_until: .None, source: .None })?
+    assert desktop_lines(st)? == [
+        "Claude Desktop 2.1 (not running)", "mode: signed in as Work (not saved: agentgate desktop capture)",
+        "  * Work                         42% used  login valid 3 days", "    bbbbbbbb                     not in the pool  LOGIN EXPIRED  Saved with X",
+        "MCP servers in Claude Code / Desktop's Code tab: on", "MCP servers in Cursor: off (agentgate setup --mcp)",
+    ]
+    assert login_named(st, "use", .Some("Work"))?.account_uuid == "aaaaaaaa-1" && login_named(st, "use", .Some("bbbb"))?.account_uuid == "bbbbbbbb-1"
+    assert logins.why(try login_named(st, "use", .Some("zz"))) == "No saved Claude Desktop login matches zz. Saved: Work, bbbbbbbb"
+    assert logins.why(try login_named(st, "use", .None)) == "desktop use <account>"
+}

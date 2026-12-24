@@ -1,0 +1,32 @@
+namespace updater
+
+fn packed(kind: str, id: str, rest: [u8]) -> str {
+    let out: Vec<u8> = [b for b in std.bytes.of_str("$kind$id")]
+    for b in rest { out.push(b) }
+    std.enc.base64_str(out, .Standard)
+}
+/// A signature file as minisign writes it, in base64 as Tauri's signer hands it on.
+fn signature(content: [u8], seed: [u8; 32], comment: str) -> str {
+    let first = std.crypto.ed25519_sign_bytes(seed, blake2b(content))
+    let whole: Vec<u8> = [b for b in first]
+    for b in std.bytes.of_str(comment) { whole.push(b) }
+    let second = std.crypto.ed25519_sign_bytes(seed, whole)
+    let file = "untrusted comment: x\n${packed("ED", "12345678", first)}\ntrusted comment: $comment\n${std.enc.base64_str(second, .Standard)}\n"
+    std.enc.base64_str(std.bytes.of_str(file), .Standard)
+}
+
+test "an update is taken only with the release key's signature over exactly its bytes" {
+    let seed: [u8; 32] = [7; 32]
+    let key = packed("Ed", "12345678", std.crypto.ed25519_public(seed))
+    let good = signature("the app", seed, "file:Agentgate.app.tar.gz")
+    assert is_signed("the app", good, key)
+    assert !is_signed("the apq", good, key)
+    assert !is_signed("the app", signature("the app", [8; 32], "file:Agentgate.app.tar.gz"), key)
+    assert !is_signed("the app", good, packed("Ed", "87654321", std.crypto.ed25519_public(seed)))
+    assert !is_signed("the app", good, PUBLIC_KEY)
+    assert !is_signed("the app", "", key) && !is_signed("the app", "bm90IGEgc2lnbmF0dXJl", key)
+}
+test "only a later release is offered" {
+    assert is_newer("0.58.0", "0.57.2") && is_newer("v0.57.10", "0.57.9") && is_newer("1.0.0", "0.99.99")
+    assert !is_newer("0.57.2", "0.57.2") && !is_newer("0.57.1", "0.57.2") && !is_newer("", "0.57.2")
+}

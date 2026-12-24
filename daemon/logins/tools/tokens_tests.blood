@@ -1,0 +1,202 @@
+/// The logins whose tokens agentgate handles itself: Vercel and gcloud.
+namespace logins
+
+// Vercel
+
+const AUTH: str = ".local/share/com.vercel.cli/auth.json"
+priv fn vercel_shares() -> Vec<store.Rec> needs { ag.All } fails { kit.Error } {
+    boot(16)?
+    // Even whoami can rotate an expiring login; the pair it left on disk is the one to hand over.
+    fake("vercel", "printf '{\"token\":\"access2\",\"refreshToken\":\"refresh2\",\"expiresAt\":4102444800}' > \"$$HOME/$AUTH\"; echo note; echo user")?
+    put_file(AUTH, "{\"token\":\"access1\",\"refreshToken\":\"refresh1\"}")?
+    assert share(.Some(.Vercel))?[0].account == .Some("user")
+    assert shared(.Vercel)? == json("{\"id\":\"vercel\",\"from\":\"a\",\"account\":\"user\",\"token\":\"access2\",\"expiresAt\":4102444800000,\"refreshToken\":\"refresh2\",\"holder\":\"a\"}")
+    // Sharing without a daemon leaves the CLI the access token alone.
+    assert get_file(AUTH) == "{\n  \"// Note\": \"This is your Vercel credentials file. DO NOT SHARE!\",\n  \"// Docs\": \"https://vercel.com/docs/projects/project-configuration/global-configuration#auth.json\",\n  \"token\": \"access2\",\n  \"expiresAt\": 4102444800\n}\n"
+    // The held login stays while the CLI has no newer one, and its refreshed token goes in.
+    let _ = store.put<protocol.Login>(.Vercel { from: "a", account: "user", token: "t3", expires_at: .None, refresh_token: .Some("r3"), holder: .Some("a"), needs_login: .None })?
+    sync_all([.Vercel])?
+    assert store.str_in(value_at(AUTH), "token") == .Some("t3") && list()?[0].holder == .Some("a")
+    // `vercel login` here again is a new login, which agentgate takes over.
+    put_file(AUTH, "{\"token\":\"t9\",\"refreshToken\":\"r9\",\"cachedUser\":{\"username\":\"kp\"}}")?
+    sync_all([.Vercel])?
+    assert store.str_in(shared(.Vercel)?, "refreshToken") == .Some("r9") && store.str_in(shared(.Vercel)?, "account") == .Some("kp")
+    assert !get_file(AUTH).contains("r9")
+    let rs = records()?
+    put_file(".local/share/com.vercel.cli/config.json", "{\"credStorage\":\"keyring\"}")?
+    assert (share(.Some(.Vercel))?[0].skipped ?? "").contains("\"credStorage\": \"file\"")
+    rs
+}
+priv fn vercel_receives(rs: Vec<store.Rec>) needs { ag.All } fails { kit.Error } {
+    boot(16)?
+    take(rs)?
+    sync_all([.Vercel])?
+    assert store.str_in(value_at(AUTH), "token") == .Some("t9") && !get_file(AUTH).contains("r9")
+    // A login of this machine's own is kept, and it says why it does not use the shared one.
+    put_file(AUTH, "{\"token\":\"own\",\"refreshToken\":\"own-refresh\"}")?
+    state_slot(.Vercel).clear()?
+    sync_all([.Vercel])?
+    assert store.str_in(value_at(AUTH), "token") == .Some("own") && (list()?[0].error ?? "").contains("has a login of its own")
+    // `vercel logout`: the shared login comes back.
+    files.remove(home.under(AUTH))?
+    sync_all([.Vercel])?
+    assert store.str_in(value_at(AUTH), "token") == .Some("t9")
+    let expired: protocol.Login = .Vercel { from: "a", account: "kp", token: "t9", expires_at: .Some(1_700_000_000_000), refresh_token: .Some("r9"), holder: .Some("a"), needs_login: .None }
+    let _ = store.put(expired)?
+    sync_all([.Vercel])?
+    assert list()?[0].problems[0].problem == "the shared Vercel token expired; a refreshes it once it is online"
+    let _ = store.put<protocol.Login>(.Vercel { from: "a", account: "kp", token: "t9", expires_at: .None, refresh_token: .Some("r9"), holder: .Some("a"), needs_login: .Some(true) })?
+    sync_all([.Vercel])?
+    assert list()?[0].problems[0].problem.contains("run vercel login on one machine")
+}
+priv fn vercel_mac() needs { ag.All } fails { kit.Error } {
+    boot(16)?
+    fake("vercel", "exit 1")?
+    let auth = "Library/Application Support/com.vercel.cli/auth.json"
+    // An older login without a refresh token is shared as it is, and left in place.
+    put_file(auth, "{\"token\":\"plain\",\"cachedUser\":{\"username\":\"kp\"},\"more\":1}")?
+    assert share(.Some(.Vercel))?[0].account == .Some("kp") && !list()?[0].holder.is_some()
+    sync_all([.Vercel])?
+    assert get_file(auth).contains("\"more\":1")
+}
+/// The daemon renewed a login whose spent refresh token is still in auth.json, as after a write there that failed.
+priv fn vercel_spent() needs { ag.All, http.ClientStubCtrl } fails { kit.Error } {
+    boot(16)?
+    let soon = kit.now() + 60_000
+    let _ = store.put<protocol.Login>(.Vercel { from: "a", account: "kp", token: "t1", expires_at: .Some(soon), refresh_token: .Some("r1"), holder: .Some("a"), needs_login: .None })?
+    put_file(AUTH, "{\"token\":\"t1\",\"refreshToken\":\"r1\",\"cachedUser\":{\"username\":\"kp\"}}")?
+    // A lifetime past the end of any clock must not end the daemon, which has the only copy of the new token.
+    http.ClientStubCtrl.on_post("/login/oauth/token", 200, "{\"access_token\":\"t2\",\"refresh_token\":\"r2\",\"expires_in\":1e300}")
+    refresh("vercel")?
+    assert store.str_in(shared(.Vercel)?, "refreshToken") == .Some("r2")
+    // It is no new `vercel login`: taking it would lose the only working one.
+    sync_all([.Vercel])?
+    assert store.str_in(shared(.Vercel)?, "refreshToken") == .Some("r2")
+    assert store.str_in(value_at(AUTH), "token") == .Some("t2") && !get_file(AUTH).contains("r1")
+}
+
+// gcloud
+
+const ADC: str = ".config/gcloud/application_default_credentials.json"
+priv fn adc(refresh: str) -> str { "{\"type\":\"authorized_user\",\"client_id\":\"c&d\",\"client_secret\":\"s\",\"refresh_token\":\"$refresh\",\"account\":\"\",\"universe_domain\":\"googleapis.com\"}" }
+priv fn gcloud_shares() -> Vec<store.Rec> needs { ag.All, http.ClientStubCtrl } fails { kit.Error } {
+    boot(16)?
+    http.ClientStubCtrl.on_post("/token", 200, "{\"access_token\":\"ya29.r1\",\"expires_in\":3599}")
+    http.ClientStubCtrl.on_get("/v1/userinfo", 200, "{\"email\":\"hk@example.com\"}")
+    put_file(ADC, adc("1//r1"))?
+    assert share(.Some(.Gcloud))?[0].account == .Some("hk@example.com")
+    let sent = http.ClientStubCtrl.requests()
+    assert sent[0].body is .Text(b) && b == "client_id=c%26d&client_secret=s&refresh_token=1%2F%2Fr1&grant_type=refresh_token"
+    assert sent[1].headers.get("Authorization") == .Some("Bearer ya29.r1")
+    // The account of a known login is not looked up again.
+    let _ = share(.Some(.Gcloud))?
+    assert http.ClientStubCtrl.requests().len() == 2
+    assert gcloud.local_adc()? is .Some(c) && c.refresh_token == "1//r1"
+    records()?
+}
+priv fn gcloud_receives(rs: Vec<store.Rec>) needs { ag.All, http.ClientStubCtrl } fails { kit.Error } {
+    boot(16)?
+    http.ClientStubCtrl.on_post("/token", 400, "{\"error\":\"invalid_grant\"}")
+    // This machine's own file is kept aside the first time.
+    put_file(ADC, adc("1//mine"))?
+    take(rs)?
+    sync_all([.Gcloud])?
+    assert get_file(ADC) == adc("1//r1") && get_file("$ADC.before-agentgate") == adc("1//mine")
+    let row = list()?[0].clone()
+    assert row.signed_in && row.problems.len() == 1 && row.problems[0].problem.contains("agentgate logins signin gcloud")
+    // Refused for good: it is never sent again, after a restart neither.
+    let n = http.ClientStubCtrl.requests().len()
+    sync_all([.Gcloud])?
+    assert http.ClientStubCtrl.requests().len() == n
+    assert gcloud.local_adc()? is .Some(c) && gcloud.is_refused(c)? && gcloud.token(c)?.refused
+}
+priv fn gcloud_signs_in(bad: Vec<store.Rec>) needs { ag.All, http.ClientStubCtrl } fails { kit.Error } {
+    http.ClientStubCtrl.on_post("/token", 200, "{\"access_token\":\"ya29.r2\",\"expires_in\":-1e300}")
+    http.ClientStubCtrl.on_get("/v1/userinfo", 200, "{\"email\":\"hk@example.com\"}")
+    take(bad)?
+    assert list()?[0].problems.len() == 1 && list()?[0].problems[0].node == "b"
+    put_file("next.json", adc("1//r2"))?
+    fake("gcloud", "printf 'Your browser has been opened to visit:\\n\\n    https://accounts.google.com/o/oauth2/auth?x=1\\n' >&2; cp \"$$HOME/next.json\" \"$$HOME/$ADC\"")?
+    let f = Memory.begin(.SignIn { id: .Gcloud, which: .Default })
+    assert sign_in(.Gcloud, .Default, .App(f.n))? == "hk@example.com"
+    // No lifetime Google sends can overflow the sums made with it.
+    assert gcloud.local_adc()? is .Some(c) && gcloud.token(c)?.expires_in == .Some(0)
+    assert Memory.look(f.n) is .Some(x) && x.url == .Some("https://accounts.google.com/o/oauth2/auth?x=1")
+    assert log_of("gcloud") == "auth application-default login\n"
+    // b's problem was with the old login, so until b checks the new one it is waiting, not broken.
+    assert list()?[0].problems.is_empty() && list()?[0].waiting == ["b"]
+    fake("gcloud", "exit 1")?
+    assert why(try sign_in(.Gcloud, .Default, .App(0))) == "the gcloud login did not finish"
+}
+priv fn gcloud_dev() needs { ag.All } fails { kit.Error } {
+    boot(16)?
+    put_file(ADC, adc("1//real"))?
+    assert gcloud.local_adc()? is .None
+    let _ = store.put<protocol.Login>(.Gcloud { from: "x", account: "", credentials: adc("1//record") })?
+    assert gcloud.local_adc()? is .Some(c) && c.refresh_token == "1//record"
+}
+
+test "Vercel's refresh token goes to agentgate and no machine's CLI keeps it" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
+        let t = std.r#test.TempDir.with_prefix("ag")?
+        let r = try {
+            let (a, b, c) = (Box { dir: t.path(), name: "a" }, Box { dir: t.path(), name: "b" }, Box { dir: t.path(), name: "c" })
+            let rs: Vec<store.Rec> = []
+            let d = a.store()?
+            provide { home.Home.Of(a.config()), db.Db.Live(move d), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } {
+                provide { Machine.Linux } { rs = vercel_shares()? }
+            }
+            let e = b.store()?
+            provide { home.Home.Of(b.config()), db.Db.Live(move e), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } {
+                provide { Machine.Linux } { vercel_receives(rs)? }
+            }
+            let f = c.store()?
+            provide { home.Home.Of(c.config()), db.Db.Live(move f), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } {
+                provide { Machine.Mac } { vercel_mac()? }
+            }
+        }
+        std.r#test.TempDir.close(move t)?
+        if r is .Err(e) { fail e }
+    }
+}
+test "a refresh token Vercel already replaced is not taken for a new login" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup } {
+        let t = std.r#test.TempDir.with_prefix("ag")?
+        let r = try {
+            let a = Box { dir: t.path(), name: "a" }
+            let d = a.store()?
+            provide { home.Home.Of(a.config()), db.Db.Live(move d), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } {
+                provide { http.Client.Stub(.empty()), Machine.Linux } { vercel_spent()? }
+            }
+        }
+        std.r#test.TempDir.close(move t)?
+        if r is .Err(e) { fail e }
+    }
+}
+test "gcloud's application-default login reaches every machine, shows when Google ends it, and signing in shares a new one" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup } {
+        let t = std.r#test.TempDir.with_prefix("ag")?
+        let r = try {
+            let (a, b, c) = (Box { dir: t.path(), name: "a" }, Box { dir: t.path(), name: "b" }, Box { dir: t.path(), name: "c" })
+            let rs: Vec<store.Rec> = []
+            let d = a.store()?
+            provide { home.Home.Of(a.config()), db.Db.Live(move d), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } {
+                provide { http.Client.Stub(.empty()) } { rs = gcloud_shares()? }
+            }
+            let e = b.store()?
+            provide { home.Home.Of(b.config()), db.Db.Live(move e), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } {
+                provide { http.Client.Stub(.empty()) } { gcloud_receives(rs)?; rs = records()? }
+            }
+            let g = a.store()?
+            provide { home.Home.Of(a.config()), db.Db.Live(move g), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } {
+                provide { http.Client.Stub(.empty()) } { gcloud_signs_in(rs)? }
+            }
+            let f = c.store()?
+            provide { home.Home.Of(c.dev()), db.Db.Live(move f), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } {
+                provide { http.Client.Stub(.empty()) } { gcloud_dev()? }
+            }
+        }
+        std.r#test.TempDir.close(move t)?
+        if r is .Err(e) { fail e }
+    }
+}

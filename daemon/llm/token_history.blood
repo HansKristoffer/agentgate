@@ -1,0 +1,222 @@
+/// Token counts per hour: from before the proxy counted them, from Antigravity, and on to the other machines.
+/// `token_totals` sums them.
+namespace token_history
+
+const HOUR: i64 = 3_600_000
+const DAY: i64 = 86_400_000
+
+@derive(Eq)
+pub struct HourRow { pub hour: i64, pub model: str, pub counts: llm.Counts }
+/// Totals per hour and model.
+pub struct Hours { priv at: Map<str, u64>, priv all: Vec<HourRow> }
+pub fn Hours.new() -> Hours { Hours { at: Map.new(), all: [] } }
+pub fn Hours.rows(h: Hours) -> Vec<HourRow> { h.all.clone() }
+/// Adds to the total of `model` in the hour `at` falls in. No tokens add no row.
+pub fn Hours.add(mut h: Hours, at: i64, model: str, c: llm.Counts) {
+    if c.total() == 0 { return }
+    let hour = at - at % HOUR
+    let i = h.at.ensure("$hour:$model", h.all.len())
+    let n = h.at.values_view()[i]
+    if n == h.all.len() { h.all.push(HourRow { hour, model: model.clone(), counts: llm.Counts {} }) }
+    h.all[n].counts = h.all[n].counts.plus(c)
+}
+/// The four counts of a row, in the order every table here has them.
+priv fn counts_at(r: bsqlite.RowSet, row: u64, col: u64) -> llm.Counts {
+    llm.Counts {
+        input: store.int_at(r, row, col), output: store.int_at(r, row, col + 1), cache_read: store.int_at(r, row, col + 2),
+        cache_write: store.int_at(r, row, col + 3),
+    }
+}
+
+/// Adds hourly counts to this node's own.
+pub fn add_usage(by: protocol.Provider, rows: Vec<HourRow>) needs { db.Db } fails { kit.Error } {
+    for h in rows {
+        let _ = db.Db.run("""
+            insert into token_usage values (?,?,?,?,?,?,?)
+            on conflict(hour, provider, model) do update set input=input+excluded.input, output=output+excluded.output,
+              cache_read=cache_read+excluded.cache_read, cache_write=cache_write+excluded.cache_write
+            """, [
+            store.int(h.hour), store.text(by.id()), store.text(h.model), store.int(h.counts.input), store.int(h.counts.output),
+            store.int(h.counts.cache_read), store.int(h.counts.cache_write),
+        ])?
+    }
+}
+
+/// The homes whose session logs hold this machine's usage: the user's own, and agentgate's.
+pub struct LogDirs { pub claude: Vec<str>, pub codex: Vec<str> }
+pub fn log_dirs() -> LogDirs needs { home.Home } {
+    LogDirs {
+        claude: protocol.unique([setup.primary_claude_dir(), setup.claude_dir()]),
+        codex: protocol.unique([setup.primary_codex_dir(), setup.codex_dir()]),
+    }
+}
+/// Antigravity's data folders: the desktop app's, and the CLI's (agy), which keeps its own.
+pub fn antigravity_dirs() -> Vec<str> needs { home.Home } { [home.under(".gemini/antigravity"), home.under(".gemini/antigravity-cli")] }
+
+/// Once, when the daemon starts. The proxy counts tokens from the hour this node started counting them; usage from
+/// before that is read once from the session logs, so the history goes back as far as the logs do.
+pub fn backfill(dirs: LogDirs) needs { db.Db, work.Queue, std.sys.Fs, std.sys.Clock } fails { kit.Error } {
+    backfill_from(.Claude, dirs.claude)?
+    backfill_from(.Codex, dirs.codex)?
+}
+priv fn backfill_from(by: protocol.Provider, dirs: Vec<str>) needs { db.Db, work.Queue, std.sys.Fs, std.sys.Clock } fails { kit.Error } {
+    // Up to when it was read; kept once that is done.
+    let done: store.Slot<i64> = store.Slot.at("tokens:backfill:${by.id()}")
+    if done.get()? is .Some(_) { return }
+    let first = db.Db.query("select min(hour) from token_usage where provider = ?", [store.text(by.id())])?
+    let counted: Option<i64> = if first.cell(0, 0) is .Some(c) { c.as_i64() } else { .None }
+    let before = counted ?? (kit.now() - kit.now() % HOUR)
+    let hours = Hours.new()
+    // The same session can sit in both homes. Eight bytes of a hash keep this small over millions of messages.
+    let seen: Set<u64> = Set.new()
+    for dir in dirs {
+        for path in session_logs.files_under(std.path.join(dir, if by == .Claude { "projects" } else { "sessions" })) {
+            if work.Queue.is_stopping() { return }
+            // A log that cannot be read is left out, whatever else is.
+            let turns = (if by == .Claude { try session_logs.claude(path) } else { try session_logs.codex(path) }).ok() ?? continue
+            for t in turns {
+                if t.at >= before { continue }
+                if t.key is .Some(key) && !seen.insert(std.bytes.load_u64_le(kit.sha256(key), 0)) { continue }
+                hours.add(t.at, t.model, t.counts)
+            }
+        }
+    }
+    db.tx({ =>
+        add_usage(by, hours.rows())?
+        let _ = done.put(before)?
+        // Without the marker `publish` sends the backfilled hours too.
+        PUBLISHED.clear()?
+    })?
+}
+
+/// When each of Antigravity's conversations last changed, as last read. One left out is read next time.
+priv const CONVERSATIONS: store.Slot<Map<str, f64>> = store.Slot.at("tokens:antigravity")
+/// Every five minutes. Antigravity's model calls never pass the proxy, so its usage comes only from its conversations. One
+/// that changed is read again whole and its hours replaced: agy's rewind drops calls, which an incremental read would
+/// count twice. Rows of a deleted conversation stay, as history. Changed hours older than what was last published send
+/// the history again.
+pub fn collect_antigravity(dirs: Vec<str>) needs { db.Db, work.Queue, http.Client, std.sys.Fs, std.sys.Process } fails { kit.Error } {
+    let seen = CONVERSATIONS.get()? ?? Map.new()
+    let next: Map<str, f64> = Map.new()
+    let oldest: Option<i64> = .None
+    for dir in dirs {
+        for path in antigravity.conversations(dir) {
+            if work.Queue.is_stopping() { return }
+            let changed = antigravity.changed_at(path) ?? continue
+            let before = seen.lookup(path)
+            if before == .Some(changed) { next.insert(path.clone(), changed); continue }
+            let .Some(turns) = antigravity.read(path, changed) else { if before is .Some(b) { next.insert(path.clone(), b) }; continue }
+            let hours = Hours.new()
+            for t in turns { hours.add(t.at, t.model, t.counts) }
+            let from = replace_conversation(path, hours.rows())?
+            if from is .Some(h) && h < (oldest ?? h + 1) { oldest = from }
+            next.insert(path.clone(), changed)
+        }
+    }
+    let _ = CONVERSATIONS.put(next)?
+    if oldest is .Some(h) && h < (PUBLISHED.get()? ?? 0) { PUBLISHED.clear()? }
+}
+/// Returns the oldest hour that was there or is now.
+priv fn replace_conversation(path: str, rows: Vec<HourRow>) -> Option<i64> needs { db.Db } fails { kit.Error } {
+    let hours: Vec<i64> = [h.hour for h in rows]
+    db.tx({ =>
+        let old = db.Db.query("select hour from antigravity_tokens where file = ?", [store.text(path)])?
+        for i in 0..old.len() { hours.push(store.int_at(old, i, 0)) }
+        let _ = db.Db.run("delete from antigravity_tokens where file = ?", [store.text(path)])?
+        for h in rows {
+            let _ = db.Db.run("insert into antigravity_tokens values (?,?,?,?,?,?,?)", [
+                store.text(path), store.int(h.hour), store.text(h.model), store.int(h.counts.input), store.int(h.counts.output),
+                store.int(h.counts.cache_read), store.int(h.counts.cache_write),
+            ])?
+        }
+    })?
+    hours.sort_by { a, b => a.cmp(b) }
+    hours.get_cloned(0)
+}
+/// From which hour on `publish` still has to look. None: from the first.
+priv const PUBLISHED: store.Slot<i64> = store.Slot.at("tokens:published")
+
+const FOLD_AFTER: i64 = 90 * DAY
+/// Well under the 1 MiB record limit of older relays and daemons; a month heavier than this stays in days.
+const MAX_MONTH: u64 = 524_288
+
+/// The month a day (`2026-06-10`) is in: the id of its last day, and when it ends.
+priv fn month_of(day: str) -> Option<(str, i64)> {
+    let d = std.time.parse_date(day) ?? return .None
+    let first = std.time.Date { year: d.year, month: d.month, day: 1 }
+    let last = std.time.days_from_civil(std.time.add_months(first, 1)) - 1
+    .Some((kit.iso(last * DAY)[..10].clone(), (last + 1) * DAY))
+}
+/// Days older than 90 fold into one record per month, so the synced history stops growing by a record a day. A month
+/// folds once all of it is that old, under the id of its last day: that id then never belongs to a live day record, and a
+/// node on the previous version, which skips records whose date is before the range it reads, still reads the month for
+/// any range that reaches into it. The month's rows are its days' rows, so the totals do not change; the days become
+/// tombstones.
+priv fn fold(me: str) needs { store.Writes } fails { kit.Error } {
+    let months: std.OrderedMap<str, Vec<protocol.Tokens>> = std.OrderedMap.new()
+    for r in store.list<protocol.Tokens>()? {
+        let day = std.text.strip_prefix(r.id, "$me:") ?? continue
+        let .Some((last, ends)) = month_of(day) else { continue }
+        if ends > kit.now() - FOLD_AFTER { continue }
+        let days: Vec<protocol.Tokens> = months.get_cloned(last) ?? []
+        days.push(r.clone())
+        months.insert(last, days)
+    }
+    for (last, days) in months.entries() {
+        let id = "$me:$last"
+        if days.len() == 1 && days[0].id == id { continue }
+        // Keyed, so a row in both the month and a day counts once. The month's own record sorts last and is read first: a
+        // day that a full republish rewrote is newer.
+        let rows: std.OrderedMap<str, protocol.TokenRow> = std.OrderedMap.new()
+        for i in 0..days.len() {
+            for row in days[days.len() - 1 - i].rows { rows.insert("${row.hour}:${row.provider}:${row.account ?? ""}:${row.model}", row.clone()) }
+        }
+        let all = rows.values()
+        all.sort_by { a, b => a.hour.cmp(b.hour) }
+        let month = protocol.Tokens { id: id.clone(), node: me.clone(), rows: all }
+        if std.json.encode(month).len() > MAX_MONTH { continue }
+        db.tx({ =>
+            let _ = store.put(month)?
+            for d in days { if d.id != id { store.del(.Tokens, d.id)? } }
+        })?
+    }
+}
+
+/// Every fifteen minutes, after the backfill. Each node publishes its own hourly totals, one `tokens` record per UTC day
+/// and later per month, so every machine can show all of them. Cursor rows carry their account: its history is
+/// account-wide, and whichever node holds the login reads it.
+pub fn publish() needs { store.Writes } fails { kit.Error } {
+    let me = store.node_id()?
+    if !store.has(.Node, me)? { return }
+    let r = db.Db.query("""
+        select hour, provider, model, null as account, input, output, cache_read, cache_write from token_usage where hour >= ?1
+        union all select hour, 'cursor', model, account, input, output, cache_read, cache_write from cursor_tokens where hour >= ?1
+        union all select hour, 'antigravity', model, null, sum(input), sum(output), sum(cache_read), sum(cache_write)
+          from antigravity_tokens where hour >= ?1 group by hour, model
+        order by hour, provider, model, account
+        """, [store.int(PUBLISHED.get()? ?? 0)])?
+    // The rows come by the hour, so each day's are together.
+    let day: Vec<protocol.TokenRow> = []
+    for i in 0..r.len() {
+        let row = protocol.TokenRow {
+            hour: store.int_at(r, i, 0), provider: store.str_at(r, i, 1), model: store.str_at(r, i, 2), account: store.opt_at(r, i, 3),
+            input: store.int_at(r, i, 4), output: store.int_at(r, i, 5), cache_read: store.int_at(r, i, 6), cache_write: store.int_at(r, i, 7),
+        }
+        if !day.is_empty() && day[0].hour / DAY != row.hour / DAY {
+            put_day(me, day)?
+            day = []
+        }
+        day.push(row)
+    }
+    if !day.is_empty() { put_day(me, day)? }
+    // Recheck the last week each time: Cursor publishes some usage late.
+    let recheck = kit.now() - 8 * DAY
+    let _ = PUBLISHED.put(recheck - recheck % DAY)?
+    // After publishing: a full republish (after a backfill) rewrites folded months as days, which this folds again.
+    fold(me)?
+}
+priv fn put_day(me: str, rows: Vec<protocol.TokenRow>) needs { store.Writes } fails { kit.Error } {
+    let id = "$me:${kit.iso(rows[0].hour)[..10]}"
+    let next = protocol.Tokens { id: id.clone(), node: me.clone(), rows: rows.clone() }
+    if store.get<protocol.Tokens>(id)? != .Some(next.clone()) { let _ = store.put(next)? }
+}

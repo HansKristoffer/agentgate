@@ -1,0 +1,19 @@
+namespace flights
+
+priv fn slowly(count: Atomic<u64>) -> bool needs { Flights, std.tasks.Tasks } {
+    let landed = once(.ReadUsage("a"), { =>
+        std.tasks.sleep(std.time.millis(60)) ?? ()
+        // Only the first run did anything.
+        .Ok(.Did(count.fetch_add(1, .AcqRel) == 0))
+    }) ?? return false
+    landed.did()
+}
+priv fn together() needs { Flights, std.tasks.Tasks } {
+    let count: Atomic<u64> = Atomic.new(0u64)
+    let (a, b, c) = all { slowly(count), slowly(count), slowly(count) }
+    assert a && b && c && count.load(.Acquire) == 1
+    assert !slowly(count) && count.load(.Acquire) == 2
+}
+test "whoever asks while it runs gets that run's outcome, and the next one runs again" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, Flights.Live } { together() }
+}

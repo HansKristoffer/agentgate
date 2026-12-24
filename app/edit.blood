@@ -1,0 +1,204 @@
+/// Editing text in the fields `ui` has none for: several lines, and hidden ones. The text itself is in `Model.form`; this
+/// keeps the cursor. Letters are drawn in a fixed width, so a line, a column and a byte offset convert without measuring.
+namespace edit
+
+pub struct Cursor {
+    pub anchor: u64 = 0
+    pub caret: u64 = 0
+    /// The first line shown.
+    pub top: u64 = 0
+    /// The user scrolled away from the caret; the next key brings it back.
+    pub away: bool = false
+    /// The column Up and Down try to keep.
+    goal: Option<u64> = .None
+    undo: Vec<(str, u64)> = []
+    redo: Vec<(str, u64)> = []
+    /// When the last letter was typed: one run of typing is one step to undo.
+    typed: i64 = 0
+}
+pub fn Cursor.from(c: Cursor) -> u64 { std.num.min(c.anchor, c.caret) }
+pub fn Cursor.to(c: Cursor) -> u64 { std.num.max(c.anchor, c.caret) }
+
+/// What a key or the mouse does. `cols` is how many letters fit on a line, 0 when lines are never broken.
+pub enum Change {
+    Insert(str)
+    /// From the clipboard. A view can take it as more than text (`env_rows.pasted`).
+    Pasted(str)
+    Back { word: bool }
+    Delete
+    /// Moves the caret, and with `keep` the selection's other end stays.
+    Move { way: Way, keep: bool, cols: u64 }
+    Place { at: u64, keep: bool }
+    All
+    Copy
+    Cut
+    Paste
+    Undo
+    Redo
+    Scroll { lines: i64, cols: u64, rows: u64 }
+}
+@derive(Copy, Eq, Show)
+pub enum Way { Left, Right, Up, Down, LineStart, LineEnd, Start, End, WordLeft, WordRight }
+
+/// The byte range of each line as shown: broken at line ends, and after `cols` letters, at a space when there is one.
+pub fn lines(text: str, cols: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let start: u64 = 0
+    let n: u64 = 0
+    let space: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == '\n' {
+            out.push((start, i))
+            i += 1
+            start = i
+            n = 0
+            space = 0
+            continue
+        }
+        if cols > 0 && n == cols {
+            let at = if space > start { space } else { i }
+            out.push((start, at))
+            start = at
+            n = letters(text, at, i)
+            space = 0
+        }
+        let blank = text.byte(i) == ' '
+        i = after(text, i)
+        n += 1
+        if blank { space = i }
+    }
+    out.push((start, text.len()))
+    out
+}
+/// The offset after the letter at `i`, and before it.
+pub fn after(text: str, i: u64) -> u64 {
+    if i >= text.len() { return text.len() }
+    let j = i + 1
+    while j < text.len() && !text.is_char_boundary(j) { j += 1 }
+    j
+}
+pub fn before(text: str, i: u64) -> u64 {
+    if i == 0 { return 0 }
+    let j = i - 1
+    while !text.is_char_boundary(j) { j -= 1 }
+    j
+}
+pub fn letters(text: str, from: u64, to: u64) -> u64 {
+    let n: u64 = 0
+    let i = from
+    while i < to { i = after(text, i); n += 1 }
+    n
+}
+/// The offset `col` letters into a line, or its end.
+pub fn at_column(text: str, line: (u64, u64), col: u64) -> u64 {
+    let i = line.0
+    for _ in 0..col { if i < line.1 { i = after(text, i) } }
+    i
+}
+/// The line the offset is on.
+pub fn line_of(all: Vec<(u64, u64)>, at: u64) -> u64 {
+    let i: u64 = 0
+    while i + 1 < all.len() && all[i + 1].0 <= at { i += 1 }
+    i
+}
+fn is_word(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' || b >= 128 }
+
+fn target(text: str, c: Cursor, way: Way, cols: u64) -> u64 {
+    let at = c.caret
+    let all = lines(text, cols)
+    let row = line_of(all, at)
+    match way {
+        .Left => before(text, at)
+        .Right => after(text, at)
+        .WordLeft => {
+            let i = at
+            while i > 0 && !is_word(text.byte(i - 1)) { i -= 1 }
+            while i > 0 && is_word(text.byte(i - 1)) { i -= 1 }
+            i
+        }
+        .WordRight => {
+            let i = at
+            while i < text.len() && !is_word(text.byte(i)) { i += 1 }
+            while i < text.len() && is_word(text.byte(i)) { i += 1 }
+            i
+        }
+        .LineStart => all[row].0
+        .LineEnd => all[row].1
+        .Start => 0
+        .End => text.len()
+        .Up => if row == 0 { 0 } else { at_column(text, all[row - 1], c.goal ?? letters(text, all[row].0, at)) }
+        .Down => if row + 1 == all.len() { text.len() } else { at_column(text, all[row + 1], c.goal ?? letters(text, all[row].0, at)) }
+    }
+}
+
+/// Starts a field over with this text: the cursor at its beginning, and nothing of an earlier text to undo to.
+pub fn begin(mut m: app.Model, key: str, text: str) {
+    let _ = m.edits.remove(key)
+    m.set(key, text)
+}
+/// Applies a change to the field `key`. True when its text changed.
+pub fn apply(mut m: app.Model, key: str, change: Change) -> bool {
+    let text = m.val(key)
+    let c = m.edits.lookup(key) ?? Cursor {}
+    // The text may have been set from elsewhere since.
+    c.anchor = std.num.min(c.anchor, text.len())
+    c.caret = std.num.min(c.caret, text.len())
+    if !text.is_char_boundary(c.anchor) || !text.is_char_boundary(c.caret) { c.anchor = text.len(); c.caret = text.len() }
+    let next: Option<str> = .None
+    let goal: Option<u64> = .None
+    match change {
+        .Insert(s) | .Pasted(s) => next = put(text, mut c, s)
+        .Back { word } => {
+            if c.from() == c.to() { c.anchor = target(text, c, if word { .WordLeft } else { .Left }, 0) }
+            next = put(text, mut c, "")
+        }
+        .Delete => {
+            if c.from() == c.to() { c.anchor = after(text, c.caret) }
+            next = put(text, mut c, "")
+        }
+        .Cut => {
+            if c.from() < c.to() { m.asks.push(.Copy(text[c.from()..c.to()].clone())); next = put(text, mut c, "") }
+        }
+        .Copy => if c.from() < c.to() { m.asks.push(.Copy(text[c.from()..c.to()].clone())) }
+        .Paste => m.asks.push(.Paste(key.clone()))
+        .Move { way, keep, cols } => {
+            let edge = !keep && c.from() < c.to()
+            let to = if edge && way is .Left { c.from() } else if edge && way is .Right { c.to() } else { target(text, c, way, cols) }
+            if way is .Up | .Down { goal = .Some(c.goal ?? { let all = lines(text, cols); letters(text, all[line_of(all, c.caret)].0, c.caret) }) }
+            c.caret = to
+            if !keep { c.anchor = to }
+        }
+        .Place { at, keep } => { c.caret = at; if !keep { c.anchor = at } }
+        .All => { c.anchor = 0; c.caret = text.len() }
+        .Undo => if (try c.undo.pop()).ok() is .Some(was) { c.redo.push((text.clone(), c.caret)); c.anchor = was.1; c.caret = was.1; next = .Some(was.0.clone()) }
+        .Redo => if (try c.redo.pop()).ok() is .Some(was) { c.undo.push((text.clone(), c.caret)); c.anchor = was.1; c.caret = was.1; next = .Some(was.0.clone()) }
+        .Scroll { lines: by, cols, rows } => {
+            let last = lines(text, cols).len()
+            let most = if last > rows { last - rows } else { 0 }
+            c.top = std.num.min(most.to_i64(), std.num.max(0i64, c.top.to_i64() + by)).to_u64()
+        }
+    }
+    c.goal = goal
+    c.away = change is .Scroll { .. }
+    let changed = next is .Some(n) && n != text
+    if changed && !(change is .Undo | .Redo) {
+        let typing = change is .Insert(s) && s.len() == 1 && m.now - c.typed < 1000
+        if !typing { c.undo.push((text.clone(), c.caret)); if c.undo.len() > 200 { let _ = try c.undo.remove(0) } }
+        c.redo = []
+        c.typed = if change is .Insert(_) { m.now } else { 0 }
+    }
+    m.edits.insert(key.clone(), move c)
+    if next is .Some(n) { m.set(key, n) }
+    changed
+}
+/// The text with the selection replaced, and the caret after what replaced it.
+fn put(text: str, mut c: Cursor, s: str) -> Option<str> {
+    let from = c.from()
+    let out = "${text[0..from]}$s${text[c.to()..]}"
+    c.caret = from + s.len()
+    c.anchor = c.caret
+    .Some(out)
+}
+/// The first line to show so that the caret is in view.
+pub fn top(c: Cursor, row: u64, rows: u64) -> u64 { if c.away { c.top } else if row < c.top { row } else if row >= c.top + rows { row + 1 - rows } else { c.top } }

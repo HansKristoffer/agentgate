@@ -1,0 +1,74 @@
+namespace shim
+
+fn text(b: std.bytes.Bytes) -> str { b.to_str() ?? "not text" }
+
+/// `whole` in pieces of `size`, and what came of it.
+fn fed(whole: str, size: u64) -> Response {
+    let r = Response.new()
+    let bytes: [u8] = whole
+    let at: u64 = 0
+    while at < bytes.len() {
+        let to = std.num.min(at + size, bytes.len())
+        r.feed(bytes[at..to])
+        at = to
+    }
+    r
+}
+
+test "a response, however it is cut up" {
+    for size in 1..=80 {
+        let sized = fed("HTTP/1.1 200 OK\r\nMcp-Session-Id: s-1\r\nContent-Length: 5\r\n\r\nhello", size)
+        assert sized.status == 200 && sized.is_whole() && sized.session == "s-1" && text(sized.body) == "hello"
+        let chunked = fed("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\nA;x=1\r\n 123456789\r\n0\r\nT: 1\r\n\r\n", size)
+        assert chunked.is_whole() && text(chunked.body) == "hello 123456789"
+        let events = fed("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n: hi\n\nevent: message\ndata: {\"a\":1}\n\nid: 4\r\ndata:{\r\ndata: }\r\n\r\ndata: half", size)
+        assert events.is_events
+        assert text(events.next_event() ?? std.bytes.Bytes.new()) == "{\"a\":1}"
+        assert text(events.next_event() ?? std.bytes.Bytes.new()) == "{ }"
+        assert events.next_event() is .None
+        assert !events.is_whole()
+    }
+}
+
+test "an event is found however it is cut up" {
+    for size in 1..=40 {
+        let r = Response.new()
+        r.feed(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
+        let whole: [u8] = "data: one\r\n\r\nevent: message\ndata: two\n\n"
+        let got: Vec<str> = []
+        let at: u64 = 0
+        while at < whole.len() {
+            let to = std.num.min(at + size, whole.len())
+            r.feed(whole[at..to])
+            at = to
+            while r.next_event() is .Some(e) { got.push(text(e)) }
+        }
+        assert got == ["one", "two"]
+    }
+}
+
+test "a response that ends early is broken" {
+    let r = fed("HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\nhello", 100)
+    r.close()
+    assert r.is_broken() && !r.is_whole()
+    let head = fed("HTTP/1.1 200 OK\r\n", 100)
+    head.close()
+    assert head.is_broken()
+    let open = fed("HTTP/1.1 200 OK\r\n\r\nall", 100)
+    open.close()
+    assert open.is_whole() && text(open.body) == "all"
+    assert fed("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nxyz\r\n", 100).is_broken()
+}
+
+fn bytes(b: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b)
+    out
+}
+
+fn entry(key: [u8], value: [u8]) -> std.sys.EnvEntryBytes { std.sys.EnvEntryBytes { key: bytes(key), value: bytes(value) } }
+
+test "where we run, for the daemon" {
+    assert text(describe("/a \"b\"", [entry(b"A", b"1\n"), entry(b"B", b"\xff"), entry(b"C", b"")]))
+        == "\"cwd\":\"/a \\\"b\\\"\",\"env\":{\"A\":\"1\\n\",\"C\":\"\"}"
+}

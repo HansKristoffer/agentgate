@@ -1,0 +1,67 @@
+/// Copies of agentgate that npm or bun installed on PATH beside this one: an old one there is what `agentgate` runs.
+namespace update
+
+/// What to tell someone whose CLI is not the release the daemon runs. A global npm or bun install earlier on PATH than
+/// the installed binary is the usual stale copy.
+pub fn version_notice(daemon: str, mine: str, exe: str) -> str {
+    let fix = if compare_versions(mine, daemon) >= 0 { "restart it with agentgate service restart, or update the copy it runs" }
+        else if exe.contains("/.bun/install/global/") { "update this copy with bun add -g $NPM@$daemon" }
+        else if exe.contains("/node_modules/") { "update this copy with npm install -g $NPM@$daemon" }
+        else { "update this copy with agentgate update" }
+    "this agentgate is $mine ($exe) but the daemon runs $daemon; $fix"
+}
+
+/// Where a global npm or bun install puts our launcher.
+const LAUNCHER: str = "/node_modules/@hanskristoffer/agentpool/bin/agentpool.js"
+/// A global npm or bun install of agentgate that PATH finds, and its version when its package.json says.
+@derive(Eq)
+pub struct Copy { pub path: str, pub script: str, pub version: Option<str> }
+pub fn copy_at(path: str) -> Option<Copy> needs { std.sys.Fs } {
+    let script = std.sys.Fs.resolve(path) ?? return .None
+    if !script.ends_with(LAUNCHER) { return .None }
+    let package = files.json<std.json.Value>("${script[0..script.len() - "/bin/agentpool.js".len()]}/package.json")
+    .Some(Copy { path: path.clone(), version: if package is .Some(p) { store.str_in(p, "version") } else { .None }, script })
+}
+/// The command that installs `version` over it.
+pub fn Copy.install(c: Copy, version: str) -> Vec<str> {
+    if c.script.contains("/.bun/install/global/") { ["bun", "add", "-g", "$NPM@$version"] } else { ["npm", "install", "-g", "$NPM@$version"] }
+}
+
+/// Where a global npm or bun install puts its commands, which a service's PATH can lack.
+fn global_path() -> str needs { home.Home } {
+    let dirs: Vec<str> = [home.env("PATH") ?? "", home.under(".bun/bin"), home.under(".local/bin"), "/opt/homebrew/bin", "/usr/local/bin"]
+    dirs.retain({ d => !d.is_empty() })
+    std.text.join(dirs, ":")
+}
+
+/// The app keeps its own copy current, and `agentgate update` refuses to touch it, so nothing updated a global npm or
+/// bun install of agentgate on PATH: it stayed on an old CLI. The app's daemon brings every such copy to its own
+/// release when it starts. Every PATH folder is looked at, as the service's PATH puts the app's own bin folder first.
+/// Returns whether every copy is now on this release.
+fn refresh_copies(path: str) -> bool needs { kit.Machine, std.sys.Stdio } {
+    let own = std.path.join(home.dir(), "bin")
+    let seen: Set<str> = Set.new()
+    let current = true
+    for dir in path.split(":") {
+        if dir.is_empty() || std.path.normalize(dir) == own { continue }
+        let .Some(copy) = copy_at(std.path.join(dir, "agentgate")) else { continue }
+        if !seen.insert(copy.script.clone()) || copy.version == .Some(VERSION) { continue }
+        let command = copy.install(VERSION)
+        // npm and bun can start children of their own, which go with them at the deadline.
+        let ran = try proc.run(command, proc.Options { timeout_ms: 3 * 60_000, env: [("PATH", path.clone())] })
+        let ok = ran is .Ok(r) && r.ok
+        if !ok { current = false }
+        let from = copy.version.clone() ?? "(unknown)"
+        kit.log(if ok { "updated ${copy.path} from agentgate $from to $VERSION" }
+            else { "${copy.path} is agentgate $from, and updating it failed; run ${std.text.join(command, " ")}" })
+    }
+    current
+}
+
+/// Minutes between the tries: the app updates from GitHub Releases, often before npm has the release.
+const RETRIES: [u64; 5] = [0, 2, 5, 15, 60]
+/// Brings the global installs on PATH along, `attempt` tries having failed. Tries again later, a bounded number of times.
+pub fn refresh_all_copies(attempt: u64) needs { kit.Machine, work.Queue, std.sys.Stdio } {
+    let next = attempt + 1
+    if !refresh_copies(global_path()) && next < RETRIES.len() { work.Queue.later(.RefreshCopies(next), RETRIES[next] * 60_000) }
+}

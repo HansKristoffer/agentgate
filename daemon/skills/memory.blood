@@ -1,0 +1,88 @@
+/// What this area keeps in memory only, behind one mutex, and the turns that let one task at a time change the disk.
+namespace skills
+
+/// What fetching, saving and linking skills takes.
+pub bundle All = { store.Writes, kit.Machine, Memory, std.sys.Random, std.sys.Stdio }
+
+/// A file of a skill as its copy on disk should be. `seen` is the modification time it was last read at: the contents
+/// are only hashed again when that moved.
+pub struct Printed { pub path: str, pub size: u64, pub executable: bool, pub digest: str, pub seen: i64 = 0 }
+/// What a skill folder should hold, so a pass does not read megabytes of records again to find nothing changed.
+pub struct Manifest { pub rev: str, pub files: Vec<Printed> }
+/// Every skill without its files, and the state of the store it was read from.
+pub struct Listed { pub stamp: str, pub skills: Vec<Summary>, pub gen: u64 = 0 }
+/// A source whose background sync failed.
+pub struct Failure { pub times: u64, pub retry_at: i64, pub error: str }
+/// The skills a repository itself carries in a checkout, read again when its folders change or after a while.
+pub struct Carried { pub stamp: str, pub at: i64, pub skills: Vec<str> }
+
+/// Cached `/api/status` project & repo summaries, keyed on `db.Db.cache_gen()`.
+pub struct StatusCache {
+    pub gen: u64
+    pub shown: Vec<projects.Shown>
+    pub remote_projects: Vec<(u64, protocol.Project)>
+    pub repos: Vec<RepoSummary>
+}
+
+pub struct Kept {
+    pub manifests: Map<str, Manifest>
+    /// Worktrees that get no skills and hold none of ours, by path, with their skill folders' stamp when last read.
+    pub idle: Map<str, str>
+    /// The Git folders whose new worktrees should be noticed at once, and the ones that could not be watched.
+    pub watched: Vec<str>
+    pub unwatchable: Vec<str>
+    pub listed: Option<Listed>
+    pub status_cache: Option<StatusCache>
+    pub failures: Map<str, Failure>
+    pub carried: Map<str, Carried>
+    pub previews: Vec<skill_import.Preview>
+    pub importing: u64
+    /// Worktrees of T3 Code already handled, by path.
+    pub reported: Set<str>
+}
+
+/// The two parts of the disk this area writes: skill links, and the file stores of repositories.
+@derive(Copy, Eq)
+pub enum Turn { Links, Files }
+
+pub shareable service Memory {
+    fn handle() -> Shared<Mutex<Kept>>
+    /// Waits until nobody else has the turn. Never inside a transaction: whoever has it needs the database.
+    fn begin(t: Turn)
+    fn end(t: Turn)
+}
+
+priv fn fresh() -> Shared<Mutex<Kept>> {
+    Shared.new_mutex(Kept {
+        manifests: Map.new(), idle: Map.new(), watched: [], unwatchable: [], listed: .None, status_cache: .None, failures: Map.new(), carried: Map.new(),
+        previews: [], importing: 0, reported: Set.new(),
+    })
+}
+priv fn turn() -> std.sync.Semaphore { std.sync.Semaphore.new(1) }
+
+pub layer Memory.Live: Memory {
+    let kept: Shared<Mutex<Kept>> = fresh()
+    let links: std.sync.Semaphore = turn()
+    let stores: std.sync.Semaphore = turn()
+    fn handle() -> Shared<Mutex<Kept>> { kept.share() }
+    fn begin(t: Turn) { match t { .Links => links.acquire(1), .Files => stores.acquire(1) } }
+    fn end(t: Turn) { match t { .Links => links.release(1), .Files => stores.release(1) } }
+}
+
+/// Reads or changes it. Never call a service from `body`: it holds the mutex.
+@inline
+pub fn memory<R>(body: (mut Kept) -> R from { body }) -> R needs { Memory } {
+    let h = Memory.handle()
+    defer Shared.release_mutex(move h)
+    h.with_mutex(body)
+}
+
+/// Remembers something `/api/status` shows, or with none forgets it, so the app reads the status again when it changed.
+pub fn keep<T: std.Json>(slot: store.Slot<T>, value: Option<T>) needs { db.Db, store.Watcher } fails { kit.Error } {
+    if slot.set(value)? { store.Watcher.changed(.Status) }
+}
+/// A list to keep: an empty one is not kept.
+pub fn some(all: Vec<str>) -> Option<Vec<str>> { if all.is_empty() { .None } else { .Some(all.clone()) } }
+
+/// Why something failed, for state and logs a person reads.
+pub fn why(e: kit.Error) -> str { e.shown() ?? e.logged() }

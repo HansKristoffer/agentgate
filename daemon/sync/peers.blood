@@ -1,0 +1,124 @@
+/// Machines paired over Tailscale: who they are, and how two become a pair. Each keeps the other's address and the one
+/// token both know.
+namespace sync
+
+/// 4: byte-bounded pages with explicit continuation, plus validated skill bundles.
+pub const SYNC_PROTOCOL: u64 = 5
+
+/// `cursor` is the sequence of its change feed that this node has read, `last_seen` when it last answered.
+pub struct Peer { pub node: str, pub url: str, pub token: str, pub cursor: i64, pub last_seen: i64 }
+
+pub fn peers() -> Vec<Peer> needs { db.Db } fails { kit.Error } {
+    let r = db.Db.query("select node, url, token, cursor, last_seen from peers order by rowid", [])?
+    [Peer {
+        node: store.str_at(r, i, 0), url: store.str_at(r, i, 1), token: store.str_at(r, i, 2), cursor: store.int_at(r, i, 3),
+        last_seen: store.int_at(r, i, 4),
+    } for i in 0..r.len()]
+}
+pub fn peer(node: str) -> Option<Peer> needs { db.Db } fails { kit.Error } { peers()?.find({ p => p.node == node }) }
+/// A request with the token that tells the peer who is asking.
+priv fn signed(req: http.ClientRequest, p: Peer) -> http.ClientRequest fails { kit.Error } {
+    req.clone().with_bearer(p.token) catch { _ => fail kit.Error.Call { reason: "invalid token for ${p.node}", status: 0 } }
+}
+
+/// A random number below `n`.
+pub fn random_below(n: u64) -> u64 needs { std.sys.Random } { std.bytes.load_u32_le(kit.random_bytes(4), 0).to_u64() % n }
+
+// Pairing
+
+/// The code `agentgate pair` shows, for one machine, until it expires.
+const CODE: store.Note = store.Note.at("pair:code")
+const CODE_EXPIRES: store.Slot<i64> = store.Slot.at("pair:expires")
+const CODE_TTL: i64 = 600_000
+/// The code that paired last, and whom.
+const CODE_USED: store.Slot<Used> = store.Slot.at("pair:used")
+@derive(std.Json)
+priv struct Used { code: str, node: str, expires: i64 }
+
+const WORDS: str = "amber anchor apple arrow basil beacon birch bison cable canyon cedar cobalt comet coral delta dune ember falcon fern fjord flint gecko glacier harbor hazel heron indigo ivory jasper juniper kelp lagoon lantern lemon lilac lotus maple meadow mesa nectar nimbus oak onyx orbit otter pebble pine plume quartz raven reef saffron sequoia sierra slate sparrow spruce tango thistle tundra velvet walnut willow zephyr"
+
+/// `agentgate pair`: a one-time 7-word code, stored so the daemon can check it.
+pub fn pair_code() -> str needs { db.Db, std.sys.Clock, std.sys.Random } fails { kit.Error } {
+    let words = WORDS.split(" ")
+    let code = std.text.join([words[random_below(words.len())].clone() for _ in 0u64..7], "-")
+    db.tx({ =>
+        CODE.put(code)?
+        let _ = CODE_EXPIRES.put(kit.now() + CODE_TTL)?
+    })?
+    code
+}
+
+@derive(std.Json)
+priv struct Joining { code: str, node: str, url: str, protocol: u64 }
+@derive(std.Json)
+priv struct Joined { node: str, token: str, protocol: u64 }
+
+/// Whether `url` is an origin only: a path or query would let a caller aim `$url/peer/…` at any route, such as this
+/// daemon's own API.
+priv fn is_origin(url: str) -> bool {
+    let u = (try std.url.parse(url)).ok() ?? return false
+    (u.scheme == "http" || u.scheme == "https") && u.userinfo.is_empty() && u.path == "/" && (u.query ?? "").is_empty() && (u.fragment ?? "").is_empty()
+}
+priv fn save_peer(node: str, url: str, token: str) needs { store.Writes } fails { kit.Error } {
+    let _ = db.Db.run("insert or replace into peers values (?, ?, ?, 0, ?)", [store.text(node), store.text(url), store.text(token), store.int(kit.now())])?
+    store.Watcher.changed(.Status)
+}
+
+/// `agentgate join <url> <code>`, on the machine that joins. Returns the node it paired with.
+pub fn join(at: str, code: str, self_url: str) -> str
+    needs { store.Writes, work.Queue, http.Client, Memory, std.sys.Stdio } fails { kit.Error }
+{
+    let url = at[0..std.text.rskip_bytes(at, at.len(), { b => b == '/' })].clone()
+    if !is_origin(url) || !is_origin(self_url) { fail protocol.bad("", "peer URL must be an HTTP or HTTPS origin, without a path or query") }
+    let ask = Joining { code: code.clone(), node: store.node_id()?, url: self_url.clone(), protocol: SYNC_PROTOCOL }
+    let got: Joined = web.fetch_json(http.ClientRequest.post("$url/peer/join").with_json(ask).with_timeout(web.within(10_000)).with_max_response_bytes(1_048_576))?
+    if got.protocol != SYNC_PROTOCOL || got.node.is_empty() || got.token.len() < 32 { fail kit.Error.Call { reason: "unreadable response", status: 0 } }
+    save_peer(got.node, url, got.token)?
+    let _ = pull(got.node)?
+    got.node
+}
+
+priv fn is_same(a: str, b: str) -> bool { std.crypto.ct_eq(a, b) }
+priv fn refusal(status: u16, why: str) -> kit.Error { kit.Error.Status { status, message: why.clone() } }
+const OTHER_PROTOCOL: str = "invalid pairing request; both nodes must use the current agentgate sync protocol"
+
+/// `POST /peer/join`, on the machine that shows the code: pairs one machine with it, once.
+priv fn accept(body: [u8]) -> Joined needs { store.Writes, std.sys.Random } fails { kit.Error } {
+    let given = std.json.Value.parse(std.text.from_utf8_lossy(body)) catch { _ => fail refusal(400, "invalid JSON") }
+    let j = store.decoded<Joining>(given.encode()) ?? fail refusal(400, OTHER_PROTOCOL)
+    if j.protocol != SYNC_PROTOCOL || j.code.is_empty() || j.node.is_empty() || j.node.len() > 512 || !is_origin(j.url) { fail refusal(400, OTHER_PROTOCOL) }
+    let me = store.node_id()?
+    let token = db.tx({ =>
+        let now = kit.now()
+        let known = peer(j.node)?
+        let code = CODE.get()? ?? ""
+        let expires = CODE_EXPIRES.get()? ?? 0
+        if CODE_USED.get()? is .Some(u) && is_same(u.code, j.code) && now <= u.expires {
+            // A joiner whose answer was lost retries with the same code. Until the code would have expired, the node
+            // that used it, from the same URL, gets its token again; anyone else is refused as before.
+            if known is .Some(p) && u.node == j.node && p.url == j.url { p.token.clone() } else { fail refusal(403, "bad or expired code") }
+        } else if code.is_empty() || !is_same(j.code, code) || now > expires {
+            fail refusal(403, "bad or expired code")
+        } else if j.node == me {
+            fail refusal(409, "node name clashes with this node; run init --name")
+        } else if known is .Some(_) {
+            fail refusal(409, "node is already paired; unpair it before pairing again")
+        } else {
+            let made = std.enc.hex_str(kit.random_bytes(32))
+            CODE.clear()?
+            let _ = CODE_USED.put(Used { code: j.code.clone(), node: j.node.clone(), expires })?
+            save_peer(j.node, j.url, made)?
+            made
+        }
+    })?
+    Joined { node: me, token, protocol: SYNC_PROTOCOL }
+}
+
+pub fn unpair(node: str) needs { db.Db, store.Watcher } fails { kit.Error } {
+    db.tx({ =>
+        let _ = db.Db.run("delete from peers where node = ?", [store.text(node)])?
+        HEARD_OF.of(node).clear()?
+        note_failure(node, .None)?
+    })?
+    store.Watcher.changed(.Status)
+}

@@ -1,0 +1,10 @@
+namespace agentgate
+
+priv fn from_few() -> bool needs { Limits, std.os.Libc } {
+    let files: i32 = if std.os.target() is .Linux { 7 } else { 8 }
+    let l = Limit { soft: 0, hard: 0 }
+    if (try Limits.getrlimit(files, mut l)) is .Err(_) || (try Limits.setrlimit(files, Limit { soft: 256, hard: l.hard })) is .Err(_) { return false }
+    allow_files()
+    std.os.nofile_soft_limit() >= std.num.min(l.hard, 10_240)
+}
+test "the daemon may open more files than launchd and systemd give it" { provide { Limits, std.os.Libc } { assert from_few() } }

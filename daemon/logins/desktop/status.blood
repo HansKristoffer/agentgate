@@ -1,0 +1,99 @@
+/// What Claude Desktop is doing, for the app's panel and `agentgate desktop`.
+namespace desktop
+
+/// What the pool knows of a Claude account; nothing when it is not in it.
+@derive(Eq, std.Json)
+pub struct Known {
+    @std.Json(rename: "accountId", omit_empty: true) pub id: Option<str> = .None
+    @std.Json(omit_empty: true) pub label: Option<str> = .None
+    @std.Json(omit_empty: true) pub email: Option<str> = .None
+}
+/// The name the user knows the account by.
+pub fn Known.name(k: Known, uuid: str) -> str { k.label.clone() ?? (k.email.clone() ?? protocol.first_units(uuid, 8)) }
+fn known(uuid: str) -> Known needs { db.Db } fails { kit.Error } {
+    // By the credential, which has Claude's id for the account.
+    let c = store.list<protocol.Credential>()?.find({ c => c.account_uuid == .Some(uuid.clone()) }) ?? return Known {}
+    let a = store.get<protocol.Account>(c.account_id)? ?? return Known {}
+    Known { id: .Some(a.id.clone()), label: .Some(a.label.clone()), email: a.email.clone() }
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Current { pub account_uuid: str, @std.Json(flatten: true) pub known: Known, pub saved: bool }
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Login {
+    pub account_uuid: str
+    @std.Json(flatten: true) pub known: Known
+    pub captured_at: i64
+    @std.Json(omit_empty: true) pub session_expires_at: Option<i64>
+    pub expired: bool
+    @std.Json(omit_empty: true) pub problem: Option<str>
+}
+@derive(Eq, std.Json)
+pub struct Waiting { pub since: i64, @std.Json(omit_empty: true) pub expected: Option<str> }
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Other { pub expected: str, pub account_uuid: str, @std.Json(flatten: true) pub known: Known }
+/// The coding tools' routing and MCP state, which rides along for the Settings view.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Tools {
+    @std.Json(omit_empty: true) pub routing: Option<bool> = .None
+    @std.Json(omit_empty: true) pub mcp: Option<bool> = .None
+    @std.Json(omit_empty: true) pub cursor_mcp: Option<bool> = .None
+    @std.Json(omit_empty: true) pub antigravity_mcp: Option<bool> = .None
+}
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Status {
+    @std.Json(flatten: true) pub tools: Tools
+    pub available: bool = false
+    @std.Json(omit_empty: true) pub version: Option<str> = .None
+    pub running: bool = false
+    pub mode: Mode = .SignedIn
+    @std.Json(omit_empty: true) pub current: Option<Current> = .None
+    pub logins: Vec<Login> = []
+    @std.Json(omit_empty: true) pub pending_add: Option<Waiting> = .None
+    @std.Json(omit_empty: true) pub add_mismatch: Option<Other> = .None
+    /// Desktop was on an account agentgate put there and now has none: the user signed out in Desktop.
+    pub signed_out: bool = false
+}
+pub fn status() -> Status needs { home.Home, db.Db, App, std.sys.Fs, std.sys.Clock } fails { kit.Error } {
+    let t = setup.tools_state()
+    Status { tools: Tools { routing: .Some(t.claude), mcp: .Some(t.mcp), cursor_mcp: t.cursor_mcp, antigravity_mcp: t.antigravity_mcp }, ..own_status()? }
+}
+/// Without the coding tools, which the daemon's 2 s poll has no need to read.
+pub fn own_status() -> Status needs { home.Home, db.Db, App, std.sys.Fs, std.sys.Clock } fails { kit.Error } {
+    if !App.installed() { return Status { tools: Tools {} } }
+    let version = App.version()
+    // Without a cookie store, Desktop shows as signed out, and saved logins show no compatibility problem.
+    let jar = (try read_jar()).ok()
+    let s = Status {
+        tools: Tools {}, available: true, version: version.clone(), running: App.running()
+        // An unreadable gateway profile is shown as the default mode.
+        mode: mode() ?? .SignedIn
+        logins: [Login {
+            account_uuid: l.account_uuid.clone(), known: known(l.account_uuid)?, captured_at: l.captured_at, session_expires_at: l.session_expires_at,
+            expired: l.is_expired(), problem: if jar is .Some(j) && !j.schema.is_empty() { incompatible(l, j.schema, version) } else { .None },
+        } for l in saved_logins()?]
+    }
+    // Unreadable files leave the current account unknown.
+    if jar is .Some(j) && (try read_json(config_file())) is .Ok(config) && signed_in(config, j) is .Some(now) {
+        s.current = .Some(Current { account_uuid: now.uuid.clone(), known: known(now.uuid)?, saved: s.logins.any({ l => l.account_uuid == now.uuid }) })
+    }
+    if pending().get()? is .Some(p) { s.pending_add = .Some(Waiting { since: p.since, expected: p.expected.clone() }) }
+    if mismatch().get()? is .Some(m) { s.add_mismatch = .Some(Other { expected: m.expected.clone(), known: known(m.account_uuid)?, account_uuid: m.account_uuid.clone() }) }
+    s.signed_out = s.mode == .SignedIn && s.current is .None && s.pending_add is .None && current().get()? is .Some(_)
+    s
+}
+
+/// Every 2 s: saves a sign-in that was waited for, and tells the app when what it shows moved, since the user signs in
+/// and quits Desktop behind the daemon.
+pub fn poll()
+    needs { store.Writes, home.Home, App, logins.Machine, logins.Memory, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { kit.Error }
+{
+    if !logins.Machine.is_mac() { return }
+    let _ = poll_login()?
+    if logins.Memory.has_moved(own_status()?) { store.Watcher.changed(.Desktop) }
+}

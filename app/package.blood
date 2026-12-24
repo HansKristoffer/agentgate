@@ -1,0 +1,17 @@
+Package {
+    name: "app"
+    version: "0.57.2" // x-release-please-version
+    entry: "app.main"
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    ffi: Ffi {
+        symbols: ["agentgate_*", "blood_ui_post_event", "blood_ui_clipboard_write"]
+        macos: Link { c_sources: ["native/mac.m", "native/darwin_x64.m"], c_flags: ["-std=c23", "-fobjc-arc", "-Wall", "-Wextra"], frameworks: ["AppKit"] }
+        linux: Link { c_sources: ["native/linux.c"], c_flags: ["-std=c11", "-Wall", "-Wextra"] }
+    }
+}

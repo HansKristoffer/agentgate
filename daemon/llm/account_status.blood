@@ -1,0 +1,118 @@
+/// The pool's accounts as `/status` shows them.
+namespace pool
+
+/// The one reading of an account's flags that the app and the CLI label it by.
+@derive(Eq, std.Json)
+@std.Json(tag: "kind", rename_all: "kebab-case")
+pub enum AccountState {
+    Ready,
+    NeedsLogin,
+    /// This machine's copy expired; the machine holding the login refreshes it and sync brings it here.
+    WaitingForHolder { holder: str },
+    RefreshFailed,
+    /// Expired, and this machine holds the login, so it refreshes on the next request.
+    Refreshing,
+    Disabled,
+    Exhausted { @std.Json(omit_empty: true) until: Option<i64> },
+    /// Benched as a whole after an upstream rejection, until `until`.
+    Cooling { until: i64, reason: llm.Failure },
+}
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum QuotaState { Unknown, Stale, Fresh }
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct AccountStatus {
+    pub state: AccountState
+    pub account: protocol.Account
+    pub windows: Vec<protocol.QuotaWindow>
+    pub exhausted: bool
+    @std.Json(omit_empty: true) pub exhausted_until: Option<i64> = .None
+    @std.Json(omit_empty: true) pub observed_at: Option<i64> = .None
+    @std.Json(omit_empty: true) pub observed_by: Option<str> = .None
+    @std.Json(omit_empty: true) pub observation_source: Option<protocol.UsageSource> = .None
+    pub active: bool
+    pub needs_login: bool
+    @std.Json(omit_empty: true) pub holder: Option<str> = .None
+    @std.Json(omit_empty: true) pub expires_at: Option<i64> = .None
+    pub expired: bool
+    /// This machine's copy has expired, and the machine holding the login refreshes it; nothing to sign in to.
+    @std.Json(omit_empty: true) pub waiting_for: Option<str> = .None
+    @std.Json(omit_empty: true) pub refresh_error: Option<str> = .None
+    pub revision: str
+    pub quota_state: QuotaState
+    pub quota_health: quota.Health
+    pub cooldowns: Vec<cooldown.Cooldown>
+    @std.Json(omit_empty: true) pub models: Option<routing.Models> = .None
+    @std.Json(omit_empty: true) pub model_error: Option<str> = .None
+}
+
+/// Since when a provider that reports quota in its replies' headers has not. The app shows the time as this text.
+pub fn quota_unknown(by: protocol.Provider) -> store.Note { store.Note.at("quotaUnknown:${by.id()}") }
+/// `/status`'s `unknownQuota`.
+pub fn unknown_quota() -> Map<str, str> needs { db.Db } fails { kit.Error } {
+    let out: Map<str, str> = Map.new()
+    for by in protocol.PROVIDERS { if quota_unknown(by).get()? is .Some(at) { out.insert(by.id(), at) } }
+    out
+}
+
+/// A login this machine holds refreshes itself on the next request, and a cooldown benches the account even while its
+/// quota has room.
+priv fn state_of(a: protocol.Account, c: Option<protocol.Credential>, u: Option<protocol.Usage>, failed: bool, cooling: Vec<cooldown.Cooldown>,
+    me: str, now: i64) -> AccountState
+{
+    let .Some(held) = c else { return .NeedsLogin }
+    if held.is_dead() { return .NeedsLogin }
+    let expired = held.expires_at <= now
+    if expired && held.holder != me { return .WaitingForHolder(held.holder.clone()) }
+    if failed { return .RefreshFailed }
+    if expired { return .Refreshing }
+    if !a.enabled { return .Disabled }
+    if quota.is_exhausted(u, .None, now) {
+        let until: i64 = if u is .Some(usage) { usage.exhausted_until ?? 0 } else { 0 }
+        for w in quota.relevant(u, .None, now) { if w.used_pct >= 100.0 { until = std.num.max(until, w.resets_at ?? 0) } }
+        return .Exhausted(if until > now { .Some(until) } else { .None })
+    }
+    let out: AccountState = .Ready
+    let longest: i64 = 0
+    for each in cooling {
+        if each.scope != .Account || each.retry_at <= longest { continue }
+        longest = each.retry_at
+        out = .Cooling { until: each.retry_at, reason: each.reason }
+    }
+    out
+}
+
+pub fn account_status(a: protocol.Account) -> AccountStatus needs { db.Db, cooldown.Timers, std.sys.Clock } fails { kit.Error } {
+    let now = kit.now()
+    let me = store.node_id()?
+    let u = store.get<protocol.Usage>(a.id)?
+    let c = store.get<protocol.Credential>(a.id)?
+    let failed = credentials.refresh_failure(.Credential, a.id)? is .Some(_)
+    let cooling = cooldown.list(a.id)
+    let out = AccountStatus {
+        state: state_of(a, c, u, failed, cooling, me, now), account: a.clone(), windows: [], exhausted: quota.is_exhausted(u, .None, now),
+        active: routing.active(a.provider).get()? == .Some(a.id.clone()), needs_login: true, expired: false,
+        refresh_error: if failed { .Some("token refresh failed") } else { .None }, revision: store.revision(.Account, a.id)?,
+        quota_state: .Unknown, quota_health: quota.health(a.id).get()? ?? quota.Health {}, cooldowns: cooling,
+        models: routing.models(a.id).get()?, model_error: checks.model_error(a.id).get()?,
+    }
+    if u is .Some(usage) {
+        out.windows = [protocol.QuotaWindow {
+            inferred_reset: .Some(w.inferred_reset == .Some(true) || quota.is_over(w, now)), ..quota.normalized(w)
+        } for w in usage.windows]
+        if (usage.exhausted_until ?? 0) > now { out.exhausted_until = usage.exhausted_until }
+        out.observed_at = .Some(usage.observed_at)
+        out.observed_by = .Some(usage.observed_by.clone())
+        out.observation_source = usage.source
+        out.quota_state = if now - usage.observed_at >= quota.STALE_MS { .Stale } else { .Fresh }
+    }
+    if c is .Some(held) {
+        out.needs_login = held.is_dead()
+        out.holder = .Some(held.holder.clone())
+        out.expires_at = .Some(held.expires_at)
+        out.expired = held.expires_at <= now
+        if out.expired && !held.is_dead() && held.holder != me { out.waiting_for = .Some(held.holder.clone()) }
+    }
+    out
+}

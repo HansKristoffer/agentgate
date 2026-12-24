@@ -1,0 +1,328 @@
+namespace desktop
+
+/// A Claude Desktop that only runs or not (`up` in the home), with a log of what was asked of it. `full` makes writes to
+/// the file it names fail, and `stolen` hands the switch lock to another process while Desktop quits.
+pub layer App.Fake: App needs { home.Home, std.sys.Fs, std.sys.Random, db.Db } {
+    fn installed() -> bool { true }
+    fn running() -> bool { files.exists(home.under("up")) }
+    fn quit() fails { kit.Error } {
+        files.write(home.under("events"), "${files.text(home.under("events")) ?? ""}quit ")?
+        files.remove(home.under("up"))?
+        if files.text(home.under("stolen")) is .Some(lease) { store.set_local(LEASE, lease)? }
+    }
+    fn open() { files.write(home.under("events"), "${files.text(home.under("events")) ?? ""}open ") ?? (); files.write(home.under("up"), "") ?? () }
+    fn version() -> Option<str> { .Some("2.19675.0") }
+    fn write(path: str, text: str) fails { kit.Error } {
+        if files.text(home.under("full")) is .Some(name) && path.ends_with("/$name") { fail kit.user("disk full") }
+        files.write(path, text)?
+    }
+}
+
+// Chromium's cookie schema as Claude Desktop 2.19675 ships it (structure only; the values below are fake).
+const COLUMNS: str = "creation_utc INTEGER NOT NULL,host_key TEXT NOT NULL,top_frame_site_key TEXT NOT NULL,name TEXT NOT NULL,value TEXT NOT NULL,encrypted_value BLOB NOT NULL,path TEXT NOT NULL,expires_utc INTEGER NOT NULL,is_secure INTEGER NOT NULL,is_httponly INTEGER NOT NULL,last_access_utc INTEGER NOT NULL,has_expires INTEGER NOT NULL,is_persistent INTEGER NOT NULL,priority INTEGER NOT NULL,samesite INTEGER NOT NULL,source_scheme INTEGER NOT NULL,source_port INTEGER NOT NULL,last_update_utc INTEGER NOT NULL,source_type INTEGER NOT NULL,has_cross_site_ancestor INTEGER NOT NULL"
+const SCHEMA: str = "create table if not exists meta(key LONGVARCHAR NOT NULL UNIQUE PRIMARY KEY, value LONGVARCHAR); create table if not exists cookies($COLUMNS); create unique index if not exists cookies_unique_index on cookies(host_key, top_frame_site_key, has_cross_site_ancestor, name, path, source_scheme, source_port); insert or replace into meta values ('version', '24')"
+priv fn cookies(sqls: Vec<str>) needs { ag.All } fails { kit.Error } {
+    files.make_dirs(data(""))?
+    let d = bsqlite.Database.open_rw(cookies_file()) catch { e => fail sql(e) }
+    defer bsqlite.Database.close(move d)
+    for s in sqls { let _ = d.exec(s) catch { e => fail sql(e) } }
+}
+priv fn cookie(host: str, name: str, value: str) -> str {
+    let expires: i64 = (4_102_444_800_000 + 11_644_473_600_000) * 1000
+    "insert or replace into cookies values (0, '$host', '', '$name', '', x'${std.enc.hex_str(std.bytes.of_str(value))}', '/', $expires, 1, 1, 0, 1, 1, 1, 0, 2, 443, 0, 0, 0)"
+}
+/// The user signs in to Desktop as `uuid`; `extra` is one more cookie.
+priv fn signs_in(uuid: str, extra: str = "") needs { ag.All } fails { kit.Error } {
+    let sqls: Vec<str> = [SCHEMA, cookie(".claude.ai", "sessionKey", uuid), cookie("claude.ai", "lastActiveOrg", uuid), cookie(".example.com", "keep", "other site"), cookie("notclaude.ai", "near", "x")]
+    if !extra.is_empty() { sqls.push(cookie(".claude.ai", extra, "1")) }
+    cookies(sqls)?
+    has_config("{\"locale\":\"da\",\"lastKnownAccountUuid\":\"$uuid\",\"oauth:tokenCacheV2\":\"token:$uuid\"}")?
+}
+priv fn has_config(text: str) needs { ag.All } fails { kit.Error } { files.write(config_file(), text)? }
+priv fn in_config(key: str) -> str needs { ag.All } { store.str_in(logins.json(files.text(config_file()) ?? ""), key) ?? "-" }
+priv fn names() -> str needs { ag.All } fails { kit.Error } {
+    let d = open_cookies(false)?
+    defer bsqlite.Database.close(move d)
+    let r = d.query("select name from cookies order by name") catch { e => fail sql(e) }
+    std.text.join([store.str_at(r, i, 0) for i in 0..r.len()], " ")
+}
+priv fn events() -> str needs { ag.All } { let e = logins.get_file("events"); files.remove(home.under("events")) ?? (); e }
+priv fn uuids() -> Vec<str> needs { ag.All } fails { kit.Error } { own_status()?.logins.map({ l => l.account_uuid.clone() }) }
+priv fn fresh() needs { ag.All } fails { kit.Error } {
+    logins.boot(16)?
+    files.write(home.under("up"), "")?
+    files.write(gateway_file(), "{\"enterpriseConfig\":{},\"other\":1}")?
+}
+
+priv fn switches() needs { ag.All, control.All } fails { kit.Error } {
+    fresh()?
+    assert logins.why(try capture()).contains("has no cookie store yet") == false
+    signs_in("aaaa", "extraA")?
+    assert capture()? == "aaaa"
+    add(.None)?
+    // Signed out on this Mac only; other sites and settings are untouched.
+    assert read_login()? is .None && names()? == "keep near" && in_config("locale") == "da" && poll_login()? is .None
+    signs_in("bbbb")?
+    assert poll_login()? == .Some("bbbb") && !is_adding()? && added_since(0)? == .Some("bbbb") && added_since(kit.now() + 1)? is .None
+    let _ = events()
+    assert cli.typed("desktop use nobody")? == "failed: No saved Claude Desktop login matches nobody. Saved: aaaa, bbbb"
+    assert cli.typed("desktop use aa")? == "switched; Claude Desktop is restarting"
+    assert events() == "quit open " && in_config("lastKnownAccountUuid") == "aaaa" && in_config("oauth:tokenCacheV2") == "token:aaaa"
+    assert names()? == "extraA keep lastActiveOrg near sessionKey"
+    // Switching away saved bbbb's latest login, so going back works.
+    use("bbbb")?
+    assert in_config("lastKnownAccountUuid") == "bbbb" && !names()?.contains("extraA") && uuids()? == ["aaaa", "bbbb"]
+    let st = own_status()?
+    assert st.current is .Some(c) && c.account_uuid == "bbbb" && c.saved && !st.signed_out
+    assert st.logins[0].session_expires_at == .Some(4_102_444_800_000) && !std.json.encode(status()?).contains("token:")
+    // On the account Desktop already uses, its login on disk is the newest and stays.
+    signs_in("bbbb", "refreshed")?
+    has_config("{\"lastKnownAccountUuid\":\"bbbb\",\"oauth:tokenCacheV2\":\"newer\"}")?
+    use("bbbb")?
+    assert in_config("oauth:tokenCacheV2") == "newer" && names()?.contains("refreshed")
+    assert saved("bbbb").get()? is .Some(s) && store.str_in(s.config, "oauth:tokenCacheV2") == .Some("newer")
+    // Signed out in Desktop itself.
+    has_config("{}")?
+    assert own_status()?.signed_out
+    signs_in("cccc")?
+    assert own_status()?.current is .Some(c) && c.account_uuid == "cccc" && !c.saved
+    assert cli.typed("desktop")?.contains("|mode: signed in as cccc (not saved: agentgate desktop capture)|    aaaa ")
+    assert cli.answered("desktop capture", "{}")? == "{\"accountUuid\":\"cccc\"}" && cli.typed("desktop capture")? == "saved cccc"
+    assert cli.typed("desktop forget cccc")? == "ok" && uuids()? == ["aaaa", "bbbb"]
+    assert cli.typed("desktop gateway on")?.starts_with("Claude Desktop's Code tab now uses the pool") && own_status()?.mode == .Pool
+}
+priv fn refuses() needs { ag.All } fails { kit.Error } {
+    fresh()?
+    signs_in("aaaa")?
+    let _ = capture()?
+    let .Some(good) = saved("aaaa").get()? else { fail kit.Error.Cancelled }
+    let old = good.clone(); old.account_uuid = "old"; old.session_expires_at = .Some(1)
+    let _ = saved("old").put(old)?
+    let schema = good.clone(); schema.account_uuid = "schema"; schema.cookie_schema = "99"
+    let _ = saved("schema").put(schema)?
+    let major = good.clone(); major.account_uuid = "major"; major.desktop_version = .Some("1.9.0")
+    let _ = saved("major").put(major)?
+    let patch = good.clone(); patch.account_uuid = "patch"; patch.desktop_version = .Some("2.1.0")
+    let _ = saved("patch").put(patch)?
+    // Checked before quitting Desktop.
+    assert logins.why(try use("old")).contains("expired") && logins.why(try use("schema")).contains("stores logins differently")
+    assert logins.why(try use("major")).contains("Claude Desktop 1.9.0") && logins.why(try use("missing")).starts_with("No saved")
+    assert events().is_empty() && in_config("lastKnownAccountUuid") == "aaaa"
+    assert own_status()?.logins.map({ l => l.problem.is_some() }) == [false, true, false, false, true]
+    forget("old")?
+    assert logins.why(try forget("old")).starts_with("No saved")
+
+    // A sign-in that cannot be read is never erased.
+    signs_in("bbbb")?
+    has_config("{\"oauth:tokenCacheV2\":\"token:bbbb\"}")?
+    assert logins.why(try use("aaaa")).contains("can't read yet") && logins.why(try add(.None)).contains("can't read yet")
+    assert names()?.contains("sessionKey") && in_config("oauth:tokenCacheV2") == "token:bbbb" && events().ends_with("open ")
+
+    // A failed config write puts the old cookies back, so Desktop never mixes two accounts.
+    signs_in("bbbb", "extraB")?
+    logins.put_file("full", "config.json")?
+    assert logins.why(try use("aaaa")) == "disk full" && in_config("lastKnownAccountUuid") == "bbbb" && names()?.contains("extraB")
+    assert switching().get()? is .None
+    files.remove(home.under("full"))?
+
+    // Another process takes the lock over while Desktop quits: nothing changes, and Desktop is its to open.
+    let _ = events()
+    logins.put_file("stolen", "{\"owner\":\"other\",\"expires\":${kit.now() + 60_000}}")?
+    assert logins.why(try use("aaaa")).contains("started meanwhile") && events() == "quit " && in_config("lastKnownAccountUuid") == "bbbb"
+    assert logins.why(try use("aaaa")).contains("is in progress") && logins.why(try capture()).contains("is in progress")
+}
+priv fn recovers() needs { ag.All } fails { kit.Error } {
+    fresh()?
+    signs_in("aaaa")?
+    let _ = capture()?
+    signs_in("bbbb", "extraB")?
+    let _ = capture()?
+    // A crash halfway from bbbb to aaaa: aaaa's cookies are in, config.json is still bbbb's.
+    cookies(["delete from cookies where name = 'extraB'"])?
+    signs_in("aaaa")?
+    has_config("{\"locale\":\"da\",\"lastKnownAccountUuid\":\"bbbb\",\"oauth:tokenCacheV2\":\"token:bbbb\"}")?
+    let _ = switching().put(Switching { target: .Some("aaaa") })?
+    let _ = pending().put(Pending { since: kit.now(), expected: .None, previous: .None })?
+    assert logins.why(try capture()).contains("was interrupted") && poll_login()? is .None
+    // A recovery that cannot finish keeps the record, so a mixed login is never saved.
+    let config = files.text(config_file()) ?? ""
+    has_config("{ half-written")?
+    assert logins.why(try use("bbbb")).contains("config.json is not valid JSON; fix or remove it") && switching().get()? is .Some(_)
+    has_config(config)?
+    use("bbbb")?
+    assert switching().get()? is .None && in_config("oauth:tokenCacheV2") == "token:bbbb" && names()?.contains("extraB")
+    assert saved("aaaa").get()? is .Some(a) && store.str_in(a.config, "oauth:tokenCacheV2") == .Some("token:aaaa")
+}
+priv fn adds() needs { ag.All } fails { kit.Error } {
+    fresh()?
+    for (id, uuid) in [("work", "aaaa"), ("home", "bbbb")] {
+        let _ = store.put(protocol.Account { id: id.clone(), provider: .Claude, label: id.clone(), email: .Some("$id@example.com"), plan: .None, pinned: .None, policy: .None })?
+        let _ = store.put(protocol.Credential {
+            account_id: id.clone(), access_token: "t", refresh_token: "r", expires_at: kit.now(), account_uuid: .Some(uuid.clone()), organization_uuid: .None,
+            chatgpt_account_id: .None, holder: "a", needs_login: .None,
+        })?
+    }
+    signs_in("cccc")?
+    add(.Some("Work@example.com"))?
+    let folder = backup().get()? ?? ""
+    assert (files.text("$folder/config.json") ?? "").contains("cccc") && files.exists("$folder/Claude-3p/claude_desktop_config.json")
+    // Another process is switching: the sign-in waits.
+    signs_in("bbbb")?
+    store.set_local(LEASE, "{\"owner\":\"other\",\"expires\":${kit.now() + 60_000}}")?
+    assert poll_login()? is .None && is_adding()?
+    store.drop_local(LEASE)?
+    // Another account than asked for is kept, and said so.
+    assert poll_login()? == .Some("bbbb")
+    assert own_status()?.add_mismatch is .Some(m) && m.expected == "Work@example.com" && m.known.email == .Some("home@example.com") && m.known.id == .Some("home")
+    cancel_add()?
+    assert own_status()?.add_mismatch is .None && in_config("lastKnownAccountUuid") == "bbbb"
+    add(.Some("work@example.com"))?
+    assert own_status()?.pending_add is .Some(p) && p.expected == .Some("work@example.com") && !std.json.encode(own_status()?).contains("previous")
+    signs_in("aaaa")?
+    assert poll_login()? == .Some("aaaa") && own_status()?.add_mismatch is .None
+    // Cancelled, or nobody signed in: Desktop goes back to the account it had.
+    add(.None)?
+    cancel_add()?
+    assert in_config("lastKnownAccountUuid") == "aaaa" && !own_status()?.signed_out && !is_adding()?
+    add(.None)?
+    let _ = pending().put(Pending { since: kit.now() - 11 * 60_000, expected: .None, previous: .Some("aaaa") })?
+    assert poll_login()? is .None && !is_adding()? && in_config("lastKnownAccountUuid") == "aaaa"
+    // Its login is gone, so Desktop shows as signed out instead of silently staying that way.
+    add(.None)?
+    forget("aaaa")?
+    cancel_add()?
+    assert read_login()? is .None && own_status()?.signed_out && backup().get()? == .Some(folder)
+}
+priv fn gateways() needs { ag.All } fails { kit.Error } {
+    fresh()?
+    let theirs = "{\"appliedId\":\"theirs\",\"entries\":[{\"id\":\"theirs\",\"name\":\"Work gateway\"}],\"extra\":true}"
+    files.write(library("_meta.json"), theirs)?
+    files.write(library("theirs.json"), "{\"inferenceGatewayBaseUrl\":\"https://gw.example.com\"}")?
+    assert mode()? == .SignedIn
+    // The first backup folds in cookie changes that are still in the write-ahead log, as after a crash.
+    cookies([SCHEMA])?
+    let live = bsqlite.Database.open_rw(cookies_file()) catch { e => fail sql(e) }
+    let wrote = try { let _ = live.query("pragma journal_mode = wal")?; let _ = live.exec(cookie(".claude.ai", "inWal", "x"))? }
+    let copied = try { for end in ["", "-wal"] { let _ = std.sys.Fs.copy_file("${cookies_file()}$end", home.under("crash$end"))? } }
+    bsqlite.Database.close(move live)
+    assert wrote is .Ok(_) && copied is .Ok(_)
+    for end in ["", "-wal"] { std.sys.Fs.rename(home.under("crash$end"), "${cookies_file()}$end") ?? () }
+
+    gateway(true)?
+    let folder = backup().get()? ?? ""
+    let kept = bsqlite.Database.open("$folder/Cookies") catch { e => fail sql(e) }
+    let rows = try kept.query("select name from cookies")
+    bsqlite.Database.close(move kept)
+    assert rows is .Ok(r) && r.len() == 1 && store.str_at(r, 0, 0) == "inWal"
+    assert !files.exists("$folder/Cookies-wal")
+
+    assert mode()? == .Pool && files.text(gateway_file()) == .Some("{\n  \"enterpriseConfig\": {},\n  \"other\": 1,\n  \"deploymentMode\": \"3p\"\n}")
+    let meta = logins.json(files.text(library("_meta.json")) ?? "")
+    let id = store.str_in(meta, "appliedId") ?? ""
+    assert meta.get_view("extra") is .Some(.Bool(true)) && foreign.items(meta, "entries").map({ e => store.str_in(e, "name") ?? "" }) == ["Work gateway", "Agentgate"]
+    assert (files.text(library("$id.json")) ?? "").contains("\"inferenceGatewayBaseUrl\": \"http://127.0.0.1:7999/anthropic\"")
+    // Repeatable: one entry, the same id. Off again, the other entries stay.
+    gateway(true)?
+    assert logins.json(files.text(library("_meta.json")) ?? "") == meta
+    gateway(false)?
+    assert mode()? == .SignedIn && (files.text(gateway_file()) ?? "").contains("\"1p\"")
+
+    // A failed change keeps the user's own gateway selected.
+    files.write(library("_meta.json"), theirs)?
+    files.write(gateway_file(), "{\"deploymentMode\":\"3p\"}")?
+    assert mode()? == .OtherGateway
+    logins.put_file("full", "claude_desktop_config.json")?
+    assert logins.why(try gateway(true)) == "disk full" && files.text(library("_meta.json")) == .Some(theirs.clone()) && gateway_before().get()? is .None
+    files.remove(home.under("full"))?
+    // A crash after selecting agentgate: the next change puts the user's gateway back first.
+    let _ = gateway_before().put([.Some("{\"deploymentMode\":\"3p\"}"), .Some(theirs.clone())])?
+    files.write(library("_meta.json"), "{\"appliedId\":\"ours\"}")?
+    gateway(false)?
+    assert files.text(library("_meta.json")) == .Some(theirs.clone()) && gateway_before().get()? is .None
+}
+priv fn in_a_checkout() needs { ag.All } fails { kit.Error } {
+    fresh()?
+    assert logins.why(try gateway(true)).starts_with("Changing Claude Desktop would change this machine's real setup") && events().is_empty()
+}
+priv fn elsewhere() needs { ag.All } fails { kit.Error } {
+    logins.boot(16)?
+    assert std.json.encode(own_status()?) == "{\"available\":false,\"running\":false,\"mode\":\"signed-in\",\"logins\":[],\"signedOut\":false}"
+    let x = web.call("GET", "/api/desktop", "")
+    assert (try route(mut x)) is .Ok(true)
+    assert web.reply_of(move x) == (200, "{\"routing\":false,\"mcp\":false,\"available\":false,\"running\":false,\"mode\":\"signed-in\",\"logins\":[],\"signedOut\":false}")
+    let y = web.call("GET", "/api/desktop", "", .Tailnet)
+    let r = try route(mut y)
+    let _ = web.reply_of(move y)
+    assert r is .Err(e) && e.status() == 403
+    assert logins.why(try use("x")).starts_with("No saved") && logins.why(try gateway(true)) == "Claude Desktop is not installed on this Mac"
+}
+
+test "capture, add, sign in and use switch Desktop between accounts and keep everything else" { provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } { runs(0)? } }
+test "a login that cannot go in, a sign-in that cannot be read and a failed write leave Desktop as it was" { provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } { runs(1)? } }
+test "a switch cut short by a crash is never saved mixed, and the next one finishes it" { provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } { runs(2)? } }
+test "an add keeps whoever signed in, and puts Desktop back when nobody did" { provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } { runs(3)? } }
+test "gateway mode selects the pool and back, keeps other gateways, and the first change backs everything up" { provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } { runs(4)? } }
+test "a checkout's daemon never changes Desktop" { provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } { runs(5)? } }
+
+priv fn runs(which: u64) needs { kit.Sys, std.sys.Env } fails { kit.Error, std.sys.IoError } {
+    let t = std.r#test.TempDir.with_prefix("ag")?
+    let r = try {
+        let a = logins.Box { dir: t.path(), name: "a" }
+        let d = a.store()?
+        provide { home.Home.Of(if which == 5 { a.dev() } else { a.config() }), db.Db.Live(move d), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } {
+            provide { App.Fake, logins.Machine.Mac, control.Live } {
+                match which { 0 => switches()?, 1 => refuses()?, 2 => recovers()?, 3 => adds()?, 4 => gateways()?, _ => in_a_checkout()? }
+            }
+        }
+    }
+    std.r#test.TempDir.close(move t)?
+    if r is .Err(e) { fail e }
+}
+test "without Claude Desktop its status says so, and only this machine may ask" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
+        let t = std.r#test.TempDir.with_prefix("ag")?
+        let r = try {
+            let a = logins.Box { dir: t.path(), name: "a" }
+            let d = a.store()?
+            provide { home.Home.Of(a.config()), db.Db.Live(move d), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } { elsewhere()? }
+        }
+        std.r#test.TempDir.close(move t)?
+        if r is .Err(e) { fail e }
+    }
+}
+/// The daemon stops while a switch looks whether Desktop has quit.
+priv fn asked_while_stopping() -> bool needs { ag.All } {
+    let up = false
+    scope {
+        std.tasks.scope_token().cancel()
+        up = is_up()
+    }
+    up
+}
+priv fn vercel_while_stopping() -> bool needs { ag.All } {
+    let ok = false
+    scope {
+        std.tasks.scope_token().cancel()
+        ok = (try programs.vercel(["whoami"])) is .Ok(.Some(r)) && r.ok
+    }
+    ok
+}
+priv fn stopping() needs { ag.All } fails { kit.Error } {
+    // Without an answer Desktop counts as running: replacing its cookies while it does would lose a login.
+    assert asked_while_stopping()
+    // The CLI may hold the only copy of a token Vercel just rotated, so it is let finish.
+    files.write(home.under(".local/bin/vercel"), "#!/bin/sh\nsleep 0.2\necho me\n", 0o755)?
+    assert vercel_while_stopping()
+}
+test "a daemon that stops neither takes Desktop for closed nor cuts off the Vercel CLI" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
+        let t = std.r#test.TempDir.with_prefix("ag")?
+        let r = try {
+            let a = logins.Box { dir: t.path(), name: "a" }
+            let d = a.store()?
+            provide { home.Home.Of(a.config()), db.Db.Live(move d), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } { stopping()? }
+        }
+        std.r#test.TempDir.close(move t)?
+        if r is .Err(e) { fail e }
+    }
+}

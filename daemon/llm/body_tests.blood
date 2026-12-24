@@ -1,0 +1,24 @@
+namespace body
+
+priv fn model_of(text: str) -> str {
+    if peek(text) is .Some(p) { if p.model is .Some(m) { m.text.clone() } else { "none" } } else { "unread" }
+}
+
+test "a body's own words are found, and replaced where they stand" {
+    let raw = "{ \"model\" : \"a\\u002db\",\n \"messages\": [{\"model\":\"not this\",\"x\":[1,{}]}], \"metadata\": { \"n\": 1, \"user_id\": \"u_1\" }, \"stream\": true }"
+    let .Some(p) = peek(raw) else { assert false }
+    assert p.model is .Some(m) && m.text == "a-b"
+    assert p.user_id is .Some(u) && u.text == "u_1"
+    assert p.streams && p.previous is .None && p.conversation is .None
+    let .Some(user) = p.user_id.clone() else { assert false }
+    let next = replace(raw, user, "it's \"me\"")
+    assert std.text.from_utf8_lossy(next) == std.text.replace(raw, "\"u_1\"", "\"it's \\\"me\\\"\"")
+    let .Some(model) = p.model.clone() else { assert false }
+    assert std.text.from_utf8_lossy(replace(raw, model, "c")).starts_with("{ \"model\" : \"c\",\n")
+}
+test "what is no JSON object says nothing, and the last of two equal keys counts" {
+    assert model_of("") == "unread" && model_of("[1]") == "unread" && model_of("{\"model\":\"a\"") == "unread" && model_of("{\"model\":\"a\"} x") == "unread"
+    assert model_of("{\"model\":\"a\",\"model\":\"b\"}") == "b" && model_of("{\"model\":\"a\",\"model\":1}") == "none" && model_of("{\"model\":\"\"}") == "none"
+    // Claude Code can cut an emoji in half, which JavaScript reads as text all the same.
+    assert model_of("{\"t\":\"\\ud83d\",\"model\":\"a\"}") == "a"
+}

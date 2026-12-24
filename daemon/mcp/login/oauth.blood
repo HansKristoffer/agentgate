@@ -1,0 +1,191 @@
+/// The logins to hosted MCP servers: which one a request goes out with, their renewal through `credentials`, and the
+/// sign-ins people start in a browser.
+namespace oauth
+
+const SESSION_TTL_MS: i64 = 600_000
+const FLOW_MS: u64 = 30_000
+
+fn needs_login(id: str) -> kit.Error { credentials.needs_login("$id: needs a login") }
+fn unavailable(message: str) -> kit.Error { kit.Error.Call { reason: message.clone(), status: 0 } }
+fn access_token(c: protocol.McpCredential) -> str { store.str_in(c.tokens ?? .Null, "access_token") ?? "" }
+
+/// A server's sign-in as of some moment, and the address it was for. What was begun with one never goes on with another:
+/// a retired connection's 401 must not switch identities, nor a code from the browser reach another URL.
+@derive(Eq)
+pub struct Login {
+    pub id: str
+    /// A digest of the server's URL, or empty without one.
+    pub target: str
+    /// Which sign-in, or none before the first.
+    pub sign_in: Option<str>
+}
+pub fn login_of(id: str) -> Login needs { db.Db } fails { kit.Error } { login_with(id, store.get<protocol.McpCredential>(id)?)? }
+priv fn login_with(id: str, c: Option<protocol.McpCredential>) -> Login needs { db.Db } fails { kit.Error } {
+    let url = if store.get<protocol.Mcp>(id)? is .Some(m) { templates.resolve(m).url } else { "" }
+    Login { id: id.clone(), target: if url.is_empty() { "" } else { kit.sha256_hex(url) }, sign_in: if c is .Some(v) { v.login_id.clone() } else { .None } }
+}
+/// The tokens and all, as long as this is still the login there is.
+priv fn Login.credential(l: Login) -> Option<protocol.McpCredential> needs { db.Db } fails { kit.Error } {
+    let c = store.get<protocol.McpCredential>(l.id)?
+    if login_with(l.id, c)? != l { fail unavailable("MCP configuration changed. List tools again.") }
+    c
+}
+priv fn send(req: http.ClientRequest, token: str) -> http.OpenedResponse needs { http.Client } fails { kit.Error } {
+    let r = req.clone()
+    if !token.is_empty() { r.headers.set("Authorization", "Bearer $token") catch { _ => fail unavailable("the server's access token is not valid") } }
+    wire.open(r)?
+}
+/// Sends a request with the login the connection was made with, renewed first when it must be.
+pub fn open(req: http.ClientRequest, l: Login) -> http.OpenedResponse needs { credentials.Renewal } fails { kit.Error } {
+    let .Some(c) = l.credential()? else { return send(req, "")? }
+    if c.tokens is .None { return send(req, "")? }
+    let token = access_token(refresh(l.id, false)?)
+    let _ = l.credential()?
+    let answer = send(req, token)?
+    if answer.status != 401 { return move answer }
+    http.OpenedResponse.close_quiet(move answer)
+    let unchanged = l.credential()? is .Some(now) && access_token(now) == token
+    let next = refresh(l.id, unchanged)?
+    if next.tokens is .None || next.needs_login == .Some(true) { fail needs_login(l.id) }
+    // The same token back means the renewal is backing off after a failure, not that the login is gone.
+    if access_token(next) == token { fail unavailable("${l.id}: token refresh failed") }
+    let _ = l.credential()?
+    // A 401 guarantees that the operation was not accepted, so it may be sent once more.
+    send(req, access_token(next))?
+}
+
+/// The server's login with a token that works, renewed first when it must be.
+/// `background`: nobody here waits for it.
+pub fn refresh(id: str, force: bool, background: bool = false) -> protocol.McpCredential needs { credentials.Renewal } fails { kit.Error } {
+    let .Some(before) = store.get<protocol.McpCredential>(id)? else { fail needs_login(id) }
+    if before.tokens is .None || before.needs_login == .Some(true) { fail needs_login(id) }
+    let asked = store.get<protocol.RefreshRequest>("mcpCredential:$id")?
+    let requested = asked is .Some(r) && r.token_hash == kit.sha256_hex(access_token(before))
+    let is_valid = (before.expires_at ?? std.i64.MAX) > kit.now()
+    if !force && is_valid && !(requested && before.holder == store.node_id()?) && !credentials.may_refresh(.Mcp(before.clone()))? { return before }
+    let h = credentials.refresh_with(.McpCredential, id, credentials.Options { force: force || requested, background }, { h => try exchange_held(h) })?
+    let .Mcp(after) = h else { fail needs_login(id) }
+    if after.needs_login == .Some(true) { fail needs_login(id) }
+    // Only a committed renewal can fix a failed sign-in. A healthy connection stays healthy across renewals.
+    if after.login_id == before.login_id && access_token(after) != access_token(before) { mcp.forget_needed_login(id)? }
+    after
+}
+fn exchange_held(h: credentials.Held) -> credentials.Held needs { db.Db, http.Client, std.sys.Clock } fails { kit.Error } {
+    let .Mcp(c) = h else { fail kit.Error.Internal("not a server's login") }
+    .Mcp(exchange(c)?)
+}
+/// Renews a login at its server, under the lease `credentials.refresh_with` holds. It saves what this returns.
+/// Fails with `credentials.invalid_grant` when the server refuses the login for good, and with
+/// `credentials.needs_login` when there is nothing to renew it with.
+pub fn exchange(c: protocol.McpCredential) -> protocol.McpCredential needs { db.Db, http.Client, std.sys.Clock } fails { kit.Error } {
+    let .Some(m) = store.get<protocol.Mcp>(c.instance_id)? else { fail needs_login(c.instance_id) }
+    let url = templates.resolve(m).url
+    let tokens = c.tokens.clone() ?? .Null
+    if url.is_empty() || store.str_in(tokens, "refresh_token") is .None { fail needs_login(c.instance_id) }
+    let next = authorize.renew(url, c.client, tokens, authorize.Deadline.of(FLOW_MS))?
+    let out = c.clone()
+    out.expires_at = expiry(next)
+    out.tokens = .Some(next)
+    out.needs_login = .Some(false)
+    out
+}
+fn expiry(tokens: std.json.Value) -> Option<i64> needs { std.sys.Clock } {
+    if authorize.lifetime(tokens) is .Some(s) { .Some(kit.now() + s * 1000) } else { .None }
+}
+/// Renews the logins that are about to expire, and takes over those of machines that sleep.
+pub fn tick() needs { credentials.Renewal } fails { kit.Error } {
+    for c in store.list<protocol.McpCredential>()? {
+        if work.Queue.is_stopping() { break }
+        if c.needs_login == .Some(true) || c.tokens is .None { continue }
+        credentials.reclaim_holder(.McpCredential, c.instance_id)?
+        // Its failure is the store's to remember, and the next use's to report.
+        let _ = try refresh(c.instance_id, false, true)
+    }
+}
+
+/// A sign-in started here and not finished yet, per OAuth `state`. The new client and redirect stay with it until it
+/// finishes; the stored login keeps working.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Pending {
+    id: str
+    login_id: str
+    /// The `Login` it started from: another one since, or another address, ends it.
+    target: str
+    @std.Json(omit_empty: true) base: Option<str>
+    redirect_uri: str
+    client: std.json.Value
+    expires_at: i64
+    verifier: str
+    discovery: authorize.Discovery
+}
+priv fn Pending.is_current(p: Pending) -> bool needs { db.Db } fails { kit.Error } {
+    login_of(p.id)? == Login { id: p.id.clone(), target: p.target.clone(), sign_in: p.base.clone() }
+}
+priv const PENDING: str = "oauth-state:"
+priv fn pending(state: str) -> store.Slot<Pending> { store.Slot.at("$PENDING$state") }
+/// Drops the sign-ins that expired, and those of `replaced`: a newer one replaces the ones started here before it.
+pub fn expire_logins(replaced: str = "") needs { db.Db, std.sys.Clock } fails { kit.Error } {
+    for state in store.Notes.at(PENDING).ids()? {
+        let keeps = pending(state).get()? is .Some(p) && p.expires_at > kit.now() && p.id != replaced
+        if !keeps { pending(state).clear()? }
+    }
+}
+
+/// Starts a sign-in that comes back to `callback`, and returns the address to open. Its failures name the server and
+/// why, never the server's text.
+///
+/// Every sign-in registers a new client. A server may delete a registration (unused ones are swept, a revoked app's goes
+/// with it), and its login page then shows invalid_client in the browser instead of telling us, so a kept client id
+/// would fail every later sign-in the same way. Nothing is stored until the sign-in finishes: one abandoned in the
+/// browser must not sign the server out on every machine.
+pub fn start_login(id: str, callback: str) -> str
+    needs { db.Db, http.Client, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { kit.Error }
+{
+    let .Some(m) = store.get<protocol.Mcp>(id)? else { fail kit.user("$id is not an HTTP server") }
+    if (m.url ?? "").is_empty() { fail kit.user("$id is not an HTTP server") }
+    if google.is_used_by(m) { fail kit.user("$id uses the gcloud login: sign in under Shared logins (${google.SIGN_IN})") }
+    expire_logins(id)?
+    let from = login_of(id)?
+    let url = templates.resolve(m).url
+    let d = authorize.Deadline.of(FLOW_MS)
+    let state = kit.uuid()
+    try {
+        let found = authorize.discover(url, d)?
+        let client = found.register(callback, d)?
+        let page = found.start(client, url, callback, state)?
+        let _ = pending(state).put(Pending {
+            id: id.clone(), login_id: kit.uuid(), target: from.target, base: from.sign_in, redirect_uri: callback.clone(), client,
+            expires_at: kit.now() + SESSION_TTL_MS, verifier: page.verifier, discovery: found,
+        })?
+        page.url
+    } catch { e => {
+        mcp.event(id, "sign-in failed: ${e.logged()}")
+        fail kit.user(sign_in_failure(id, e))
+    } }
+}
+priv fn sign_in_failure(id: str, e: kit.Error) -> str {
+    if e == authorize.registration_refused() { return "$id does not let agentgate register for a sign-in. If it takes an API key, add it as a header." }
+    let is_unreachable = e is .Call { reason, status: 0 } && (reason == "timed out" || reason == "network error")
+    if is_unreachable { return "Could not reach $id. Check that the server is running and its URL is right." }
+    "$id did not start a sign-in. If it takes an API key, add it as a header."
+}
+
+/// Finishes the sign-in `state` with the code the browser brought, and returns the server's id. Even a refused callback
+/// uses the state up.
+pub fn finish_login(state: str, code: str, iss: Option<str>) -> str needs { store.Writes, http.Client } fails { kit.Error } {
+    let found = db.tx({ => let p = pending(state).get()?; pending(state).clear()?; p })?
+    let .Some(p) = found else { fail kit.user("Unknown or expired login. Start it again.") }
+    if p.expires_at <= kit.now() || !p.is_current()? { fail kit.user("The login expired. Start it again.") }
+    let .Some(m) = store.get<protocol.Mcp>(p.id)? else { fail kit.user("no MCP instance ${p.id}") }
+    let tokens = p.discovery.redeem(p.client, templates.resolve(m).url, p.redirect_uri, code, p.verifier, iss, authorize.Deadline.of(FLOW_MS))?
+    db.tx({ =>
+        if !p.is_current()? { fail kit.user("login replaced or server deleted; start again") }
+        let _ = store.put(protocol.McpCredential {
+            redirect_uri: .Some(p.redirect_uri.clone()), client: .Some(p.client.clone()), expires_at: expiry(tokens), tokens: .Some(tokens.clone()),
+            instance_id: p.id.clone(), holder: store.node_id()?, needs_login: .Some(false), login_id: .Some(p.login_id.clone()),
+        })?
+        mcp.forget_health(p.id)?
+    })?
+    p.id.clone()
+}

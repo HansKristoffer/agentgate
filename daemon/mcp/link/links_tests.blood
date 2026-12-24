@@ -1,0 +1,125 @@
+namespace link
+
+priv fn server(id: str) -> protocol.Mcp fails { kit.Error } { templates.hosted_server(id, "https://example.com/mcp")? }
+priv fn spec_of(config: str) -> Spec fails { kit.Error } {
+    Spec { owner: .Shared("a"), inst: server("a")?, config: config.clone() }
+}
+priv fn number(c: Claim) -> (u64, bool) { if c is .Starting { n, fresh } { (n, fresh) } else { (0, false) } }
+priv fn client_of(n: u64) -> Client { Client { n, hosted: .None } }
+
+priv fn registry() needs { Links } fails { kit.Error } {
+    let (one, fresh) = number(Links.claim(spec_of("x")?, 0, false))
+    assert fresh
+    // Everyone else waits for the same one.
+    assert number(Links.claim(spec_of("x")?, 0, false)) == (one, false)
+    let ch: std.sync.Channel<Command> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move ch)
+    assert Links.seat(one, ch.sink())
+    let ev: std.sync.Channel<Event> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move ev)
+    let first = Links.expect(one, ev.sink()) ?? 0
+    Links.deliver(one, first, .Progress("{}"))
+    Links.deliver(one, first, .Answer("1"))
+    // A second answer finds nobody.
+    Links.deliver(one, first, .Answer("2"))
+    assert (try ev.recv()) is .Ok(.Progress(_))
+    assert (try ev.recv()) is .Ok(.Answer("1"))
+    assert (try ev.recv()) is .Err(_)
+    Links.ready(one, client_of(one), 0)
+    assert Links.claim(spec_of("x")?, 0, false) is .Ready(_)
+
+    // Other settings make another connection, and the old one closes only after its last call.
+    assert Links.begin_call(one, "x", 0)
+    let (two, _) = number(Links.claim(spec_of("y")?, 0, false))
+    assert two != one && ch.try_recv() is .Err(_)
+    assert !Links.begin_call(one, "x", 0)
+    Links.end_call(one, 0)
+    assert ch.try_recv() is .Ok(.Close { now: false })
+    Links.gone(one)
+    Links.over(one)
+
+    // A failed connect waits, longer each time, unless asked to try now or the settings changed.
+    Links.failed(two, .TimedOut, 1000, 30_000)
+    assert Links.look(two) is .Failed(.TimedOut)
+    Links.over(two)
+    assert Links.claim(spec_of("y")?, 1000, false) is .Resting(30)
+    let (three, _) = number(Links.claim(spec_of("y")?, 31_000, false))
+    Links.failed(three, .Closed, 31_000, 30_000)
+    Links.over(three)
+    assert Links.claim(spec_of("y")?, 31_000, false) is .Resting(60)
+    assert number(Links.claim(spec_of("y")?, 31_000, true)).1
+}
+
+priv fn listing() needs { Links } fails { kit.Error } {
+    let (n, _) = number(Links.claim(spec_of("x")?, 0, false))
+    let one: Vec<Listed> = [Listed { name: "t", description: .None, members: "", chars: 1 }]
+    assert Links.list_turn(n, false) is .Mine(1)
+    assert Links.list_turn(n, false) is .Busy(1)
+    Links.list_done(n, .Ok(one.clone()))
+    assert Links.list_look(n, 1) is .Kept(_)
+    assert Links.list_turn(n, false) is .Kept(_)
+    // A change while it is asked for is asked for again.
+    assert Links.list_turn(n, true) is .Mine(2)
+    Links.list_changed(n)
+    Links.list_done(n, .Ok(one.clone()))
+    assert Links.list_turn(n, false) is .Mine(3)
+    Links.list_done(n, .Err(.TimedOut))
+    assert Links.list_look(n, 3) is .Failed(.TimedOut)
+}
+priv fn own(session: str, alias: str) -> Spec fails { kit.Error } {
+    Spec { owner: .Session { id: session.clone(), alias: alias.clone() }, inst: server(alias)?, config: "x", place: .Some(Place { cwd: "/work", env: Map.new() }) }
+}
+priv fn endings() needs { Links } fails { kit.Error } {
+    let (a, _) = number(Links.claim(own("s", "a")?, 0, false))
+    let (b, _) = number(Links.claim(own("s", "b")?, 0, false))
+    let (other, _) = number(Links.claim(own("t", "a")?, 0, false))
+    assert Links.spec(a) is .Some(spec) && spec.place is .Some(p) && p.cwd == "/work"
+    Links.retire_others("s", ["a"])
+    assert Links.look(a) is .Starting && Links.look(b) is .Gone
+    // One that starts in its place waits for it to be over.
+    let (next, _) = number(Links.claim(own("s", "b")?, 0, false))
+    assert !Links.is_alone(next)
+    Links.over(b)
+    assert Links.is_alone(next)
+    Links.end_session("s")
+    assert Links.look(a) is .Gone && Links.look(other) is .Starting
+
+    // Only a shared one nobody uses is closed for being idle.
+    let (n, _) = number(Links.claim(spec_of("x")?, 0, false))
+    Links.ready(n, client_of(n), 10)
+    assert Links.begin_call(n, "x", 10)
+    Links.retire_idle(100)
+    assert Links.look(n) is .Ready(_)
+    Links.end_call(n, 20)
+    Links.retire_idle(15)
+    assert Links.look(n) is .Ready(_)
+    Links.retire_idle(100)
+    assert Links.look(n) is .Gone && Links.look(other) is .Starting
+}
+/// So many are made at a time, and at the end only those that were begun are waited for.
+priv fn crowd() needs { Links } fails { kit.Error } {
+    let (a, _) = number(Links.claim(own("s", "a")?, 0, false))
+    let (b, _) = number(Links.claim(own("s", "b")?, 0, false))
+    assert Links.begin(a, 1) && !Links.begin(b, 1)
+    Links.end_all()
+    assert Links.count() == 1 && Links.look(b) is .Gone
+    // Its job and its child's messages both have to be through with it.
+    Links.hold(a)
+    Links.over(a)
+    assert Links.count() == 1
+    Links.over(a)
+    assert Links.count() == 0
+    // One that is up makes room.
+    let (c, _) = number(Links.claim(own("t", "c")?, 0, false))
+    let (d, _) = number(Links.claim(own("t", "d")?, 0, false))
+    assert Links.begin(c, 1)
+    Links.ready(c, client_of(c), 0)
+    assert Links.begin(d, 1)
+}
+test "only so many connections are made at once" { provide { std.sys.Host, Links.Live } { crowd()? } }
+test "sessions end their own servers, and idle connections close" { provide { std.sys.Host, Links.Live } { endings()? } }
+test "one connection per key, retired after its last call, and a pause after a failure" { provide { std.sys.Host, Links.Live } { registry()? } }
+test "one listing at a time, kept until the server says it changed" { provide { std.sys.Host, Links.Live } { listing()? } }
+test "the pause doubles up to five minutes" {
+    assert retry_delay(1, 30_000) == 30_000 && retry_delay(2, 30_000) == 60_000 && retry_delay(9, 30_000) == 300_000
+}

@@ -1,0 +1,326 @@
+/// The first page: what needs fixing, the pool's accounts, and what they were used for.
+namespace view.overview
+
+pub enum Msg { Day(i64), Slice(i64) }
+pub struct State {
+    /// Tokens by hour over the last year, as (hour, tokens).
+    hours: Option<Vec<(i64, f64)>> = .None
+    usage: Map<str, Vec<data.ModelTokens>> = Map.new()
+    /// The day of the calendar and the slice of the ring under the pointer.
+    day: i64 = -1
+    slice: i64 = -1
+}
+
+const RANGE: str = "overview.range"
+fn ranges() -> Vec<(str, str)> { [("today", "Today"), ("7d", "7 days"), ("30d", "30 days"), ("all", "All time")] }
+fn range(m: app.Model) -> str { let r = m.val(RANGE); if r.is_empty() { "today" } else { r } }
+fn since(m: app.Model, range: str) -> i64 {
+    match range { "today" => m.zone.midnight(m.now), "7d" => m.now - 7 * words.DAY, "30d" => m.now - 30 * words.DAY, _ => 0 }
+}
+
+const WEEKS: i64 = 53
+/// Local midnight of the calendar's first day: the Sunday 52 weeks before this week's.
+fn first_day(m: app.Model) -> i64 {
+    let today = m.zone.midnight(m.now)
+    m.zone.add_days(today, 0 - (WEEKS - 1) * 7 - weekday(m, today))
+}
+/// 0 is Sunday. The Unix epoch was a Thursday.
+fn weekday(m: app.Model, midnight: i64) -> i64 { ((midnight + m.zone.offset(midnight)) / words.DAY + 4) % 7 }
+
+pub fn reads(m: app.Model) -> Vec<feed.Read> {
+    if m.status is .Some(d) && d.accounts.is_empty() { return [] }
+    let range = range(m)
+    [
+        feed.Read { key: "hours", job: .Get("/proxy/tokens/hours?since=${first_day(m)}"), topics: [.Activity], every: 60_000, gap: 30_000, fresh: 10_000 },
+        feed.Read { key: "tokens:$range", job: .Get("/proxy/tokens?since=${since(m, range)}"), topics: [.Activity], every: 60_000, gap: 30_000, fresh: 10_000 },
+    ]
+}
+pub fn arrived(mut m: app.Model, key: str, text: str) -> bool {
+    if key == "hours" {
+        let rows = std.json.decode<Vec<Vec<f64>>>(text) ?? return false
+        m.overview.hours = .Some([(r[0].to_i64(), r[1]) for r in rows if r.len() == 2])
+    } else if key.starts_with("tokens:") {
+        m.overview.usage.insert(key[7..].clone(), std.json.decode<Vec<data.ModelTokens>>(text) ?? return false)
+    }
+    true
+}
+pub fn typed(mut m: app.Model, key: str) { if key == RANGE { m.overview.slice = -1 } }
+pub fn update(mut m: app.Model, move msg: Msg) { match msg { .Day(i) => m.overview.day = i, .Slice(i) => m.overview.slice = i } }
+
+pub fn page(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
+    stats(m, d, mut v)
+    attention(m, d, mut v)
+    pool(m, d, mut v)
+    if !d.accounts.is_empty() {
+        calendar(m, mut v)
+        usage(m, mut v)
+    }
+}
+
+fn stats(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
+    let t = m.look
+    let all: Vec<(app.Page, u64, u64, str)> = [
+        (.Accounts, d.accounts.count({ a => a.account.enabled }), d.accounts.len(), "Enabled accounts"),
+        (.Servers, d.servers.len(), d.servers.len(), "MCP servers"),
+        (.Machines, d.nodes.count({ n => n.online }), d.nodes.len(), "Machines online"),
+    ]
+    v.grid("stats", ui.Box { gap: 12.0 }, [.Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v =>
+        for i in 0..3u64 {
+            let (page, value, total, name) = all[i]
+            v.col_ix(i, ui.Box { gap: 2.0, style: v.style(ui.Style { bg: .Some(t.surface), hover_bg: .Some(t.fill), border: .Some(t.border), border_w: 1.0, radius: 10.0, pad: ui.Insets.xy(16.0, 12.0) }) }) { mut v =>
+                v.on_click(.Go(page))
+                v.describe(0, "$name: $value of $total")
+                v.row("top", ui.Box { align: .Center }) { mut v =>
+                    part.icon(mut v, "icon", views.icon(page), 16.0, t.muted)
+                    v.space()
+                    part.icon(mut v, "go", .ArrowRight, 14.0, t.faint)
+                }
+                v.row("value", ui.Box { gap: 3.0, align: .Baseline, style: v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 0.0 } }) }) { mut v =>
+                    part.word(mut v, "n", "$value", part.style(t.ink, 26.0, ui.FACE_SEMIBOLD))
+                    if value != total { part.word(mut v, "of", "/ $total", part.style(t.muted, 16.0)) }
+                }
+                part.text(mut v, "name", name, part.style(t.muted, 13.0))
+            }
+        }
+    }
+}
+
+fn attention(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
+    let found = fixes.problems(d)
+    if found.is_empty() { return }
+    part.panel(m, mut v, "attention", "Needs attention", "Items Agentgate can't resolve on its own") { mut v =>
+        for p in found {
+            part.item(m, mut v, p.key) { mut v =>
+                part.tile(mut v, "tile", .TriangleAlert, m.look.warning, look.soft(m.look.surface, m.look.warning, 0.15))
+                part.label(m, mut v, p.title, p.detail)
+                // The CLI's browser login answers on the daemon's machine, which is this one.
+                if !p.sign_in.is_empty() && m.is_local() { part.button(m, mut v, "fix", "Sign in", part.Button { kind: .Primary }, .Act(view.machines.sign_in(p.sign_in, "", false))) }
+                else { part.button(m, mut v, "fix", views.title(p.page), part.Button { icon: .Some(.ArrowRight), trailing: true }, .Go(p.page)) }
+            }
+        }
+    }
+}
+
+fn pool(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
+    part.panel_with(m, mut v, "pool", "Subscription pool", "Sessions automatically move to the next available account", { mut v =>
+        if !d.accounts.is_empty() { part.button(m, mut v, "manage", "Manage", part.Button { kind: .Ghost, icon: .Some(.ArrowRight), trailing: true }, .Go(.Accounts)) }
+    }) { mut v =>
+        if d.accounts.is_empty() {
+            let names = [p.provider.name() for p in d.detected]
+            let emails: Vec<str> = []
+            for p in d.detected { if !emails.contains(p.email) { emails.push(p.email.clone()) } }
+            if names.is_empty() { part.empty(m, mut v, "empty", "Your pool starts with one account", "Add a Claude, Codex or Cursor login to route your sessions through Agentgate.") }
+            else { part.empty(m, mut v, "empty", "Signed in to ${std.text.join(names, " and ")} on this machine", "${words.joined(emails)}. Add ${if names.len() == 1 { "it" } else { "them" }} to the pool with one browser confirmation each.") }
+            v.row("add", ui.Box { justify: .Center, style: v.style(ui.Style { bg: .Some(m.look.surface), pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 24.0 } }) }) { mut v =>
+                part.button(m, mut v, "go", if names.is_empty() { "Add an account" } else { "Add to pool" }, part.Button { icon: .Some(.ArrowRight), trailing: true }, .Go(.Accounts))
+            }
+        }
+        for a in d.accounts {
+            part.item(m, mut v, a.account.id) { mut v =>
+                part.provider(m, mut v, a.account.provider)
+                part.label(m, mut v, a.account.label, "${a.account.provider.name()} · ${a.account.email.clone() ?? (a.account.plan.clone() ?? "Subscription")}")
+                let problem = fixes.account_problem(a)
+                if !problem.is_empty() { view.quota.problem_badge(m, mut v, problem) } else if a.active { part.badge(m, mut v, "active", "In ${a.account.provider.tool()}", .Good) }
+                view.quota.bars(m, mut v, a, .None)
+            }
+        }
+    }
+}
+
+// A year of tokens, one square per day
+
+struct Year { pub values: Vec<f64>, pub levels: Vec<u64>, pub total: f64 }
+/// Levels split the days with any usage into quarters, so one huge day does not wash out the rest.
+fn year(m: app.Model, first: i64, days: i64) -> Year {
+    let values: Vec<f64> = [0.0 for _ in 0..days]
+    let from = (first + m.zone.offset(first)) / words.DAY
+    if m.overview.hours is .Some(hours) {
+        for (hour, tokens) in hours {
+            let day = (hour + m.zone.offset(hour)) / words.DAY - from
+            if day >= 0 && day < days { values[day.to_u64()] += tokens }
+        }
+    }
+    let used = [x for x in values if x > 0.0]
+    used.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let cut = [if used.is_empty() { 0.0 } else { used[(p * (used.len() - 1)) / 4] } for p in 1..4u64]
+    let total = 0.0f64
+    for x in values { total += x }
+    let levels = [if x <= 0.0 { 0u64 } else { 1 + cut.count({ c => x > c }) } for x in values]
+    Year { values: move values, levels, total }
+}
+
+const LEFT: f32 = 28.0
+const TOP: f32 = 16.0
+fn calendar(m: app.Model, mut v: ui.View<app.Msg>) {
+    let t = m.look
+    let first = first_day(m)
+    let today = m.zone.midnight(m.now)
+    let days = (WEEKS - 1) * 7 + weekday(m, today) + 1
+    let y = year(m, first, days)
+    let known = m.overview.hours is .Some(_)
+    let about = if known { "${words.compact(y.total)} tokens in the last year across all machines" } else { "Loading last 12 months…" }
+    part.panel(m, mut v, "calendar", "Token activity", about) { mut v =>
+        let why = m.feed.error("hours")
+        if !why.is_empty() { part.item_wrong(m, mut v, "wrong", why); return }
+        // The squares grow with the page.
+        let k = (shell.page_width(m, v) - 30.0) / (LEFT + WEEKS.to_f32() * 13.0)
+        let step = 13.0 * k
+        let cell = 10.0 * k
+        let quiet = part.style(t.muted, 11.0)
+        v.col("body", ui.Box { gap: 8.0, style: v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.all(14.0) }) }) { mut v =>
+            v.stack("year", ui.Box { h: .Fixed((TOP + 7.0 * 13.0) * k) }) { mut v =>
+                for i in 0..days {
+                    let at = m.zone.local(m.zone.add_days(first, i))
+                    if at.date.day == 1 && i / 7 < WEEKS - 1 { part.put(mut v, "month$i", LEFT * k + (i / 7).to_f32() * step, 0.0, 40.0) { mut v => part.word(mut v, "name", std.time.month_short(at.date.month), quiet) } }
+                }
+                for (row, name) in [(1u64, "Mon"), (3u64, "Wed"), (5u64, "Fri")] { part.put(mut v, name, 0.0, TOP * k + row.to_f32() * step - 2.0, 30.0) { mut v => part.word(mut v, "name", name, quiet) } }
+                part.put(mut v, "days", LEFT * k, TOP * k, WEEKS.to_f32() * step) { mut v =>
+                    v.row("weeks", ui.Box { w: .Hug, gap: step - cell }) { mut v =>
+                        for week in 0..WEEKS {
+                            v.col_ix(week.to_u64(), ui.Box { w: .Fixed(cell), gap: step - cell }) { mut v =>
+                                for day in 0..7i64 {
+                                    let i = week * 7 + day
+                                    if i < days {
+                                        let on = m.overview.day == i
+                                        v.rect("$day", ui.Box { w: .Fixed(cell), h: .Fixed(cell), style: v.style(ui.Style { bg: .Some(t.levels[if known { y.levels[i.to_u64()] } else { 0 }]), radius: 2.0, border: .Some(t.ink.with_alpha(0.5)), border_w: if on { 1.0 } else { 0.0 } }) })
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    v.on_input { move e =>
+                        let at = (e.x / step).to_i64() * 7 + (e.y / step).to_i64()
+                        match e.kind {
+                            .Move => if at == m.overview.day || at >= days || e.y >= 7.0 * step { .Pass } else { .Send(.Overview(.Day(at))) }
+                            .Leave => .Send(.Overview(.Day(-1)))
+                            _ => .Pass
+                        }
+                    }
+                }
+                if m.overview.day >= 0 && m.overview.day < days {
+                    let i = m.overview.day
+                    let n = y.values[i.to_u64()]
+                    let words = "${if n > 0.0 { "${words.compact(n)} tokens" } else { "No tokens" }} on ${m.zone.day(m.zone.add_days(first, i))}"
+                    let font = look.font(12.0)
+                    let w = v.measure_text(words, font) + 18.0
+                    let x = LEFT * k + (i / 7).to_f32() * step + cell / 2.0 - w / 2.0
+                    // Kept inside the panel at either end of the year.
+                    let right = LEFT * k + WEEKS.to_f32() * step - w
+                    part.put(mut v, "tip", std.num.max(0.0, std.num.min(right, x)), std.num.max(0.0, TOP * k + (i % 7).to_f32() * step - 30.0), w) { mut v =>
+                        part.bubble(m, mut v, words)
+                    }
+                }
+            }
+            v.row("legend", ui.Box { gap: 3.0, align: .Center, justify: .End }) { mut v =>
+                let word = ui.Style { pad: ui.Insets.xy(4.0, 0.0), ..part.style(t.muted, 12.0) }
+                part.word(mut v, "less", "Less", word)
+                for i in 0..5u64 { v.rect("$i", ui.Box { w: .Fixed(10.0), h: .Fixed(10.0), style: v.style(ui.Style { bg: .Some(t.levels[i]), radius: 2.0 }) }) }
+                part.word(mut v, "more", "More", word)
+            }
+        }
+        v.describe(0, "${words.compact(y.total)} tokens in the last year")
+    }
+}
+
+// Tokens by model
+
+struct Slice { pub name: str, pub value: f64, pub detail: str }
+/// Slices past this fold into "Other", so a colour always means the same rank.
+const SLICES: u64 = 6
+fn slices(rows: Vec<data.ModelTokens>) -> Vec<Slice> {
+    let out: Vec<Slice> = []
+    let rest = 0.0f64
+    for r in rows {
+        if out.len() >= SLICES { rest += r.total(); continue }
+        // The same model name can appear for Cursor or Antigravity and for its own provider.
+        let whose = match r.provider { "cursor" => " (Cursor)", "antigravity" => " (Antigravity)", _ => "" }
+        out.push(Slice { name: "${r.model}$whose", value: r.total(), detail: "${words.compact(r.input)} in · ${words.compact(r.output)} out · ${words.compact(r.cache_read + r.cache_write)} cache" })
+    }
+    if rest > 0.0 { out.push(Slice { name: "Other", value: rest, detail: "" }) }
+    out
+}
+fn colour(m: app.Model, s: Slice, i: u64) -> ui.Color { m.look.series[if s.detail.is_empty() { 6 } else { i }] }
+
+fn usage(m: app.Model, mut v: ui.View<app.Msg>) {
+    let t = m.look
+    let range = range(m)
+    let rows = m.overview.usage.lookup(range)
+    let all = slices(rows.clone() ?? [])
+    let sum = 0.0f64
+    for s in all { sum += s.value }
+    let lit = m.overview.slice
+    part.panel_with(m, mut v, "usage", "Token usage", "All machines and accounts, by model", { mut v => part.segmented(m, mut v, RANGE, "Time range", ranges()) }) { mut v =>
+        let why = m.feed.error("tokens:$range")
+        if !why.is_empty() { part.item_wrong(m, mut v, "wrong", why); return }
+        if sum <= 0.0 { part.empty(m, mut v, "empty", "", if rows is .Some(_) { "No tokens used in this period." } else { "Loading…" }); return }
+        v.row("body", ui.Box { gap: 24.0, align: .Center, style: v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.xy(14.0, 16.0) }) }) { mut v =>
+            ring(m, mut v, all, sum)
+            v.col("models", ui.Box {}) { mut v =>
+                for i in 0..all.len() {
+                    let s = all[i]
+                    let on = lit == i.to_i64()
+                    v.row_ix(i, ui.Box { gap: 10.0, align: .Center, style: v.style(ui.Style { bg: .Some(if on { t.fill } else { t.surface }), radius: 7.0, pad: ui.Insets.xy(8.0, 5.0), opacity: if lit >= 0 && !on { 0.45 } else { 1.0 } }) }) { mut v =>
+                        v.rect("colour", ui.Box { w: .Fixed(10.0), h: .Fixed(10.0), style: v.style(ui.Style { bg: .Some(colour(m, s, i)), radius: 3.0 }) })
+                        part.grow(mut v, "name") { mut v =>
+                            part.text(mut v, "model", s.name, part.style(t.ink, 13.0, ui.FACE_SEMIBOLD))
+                            part.small(m, mut v, "kinds", s.detail)
+                        }
+                        let number = ui.Style { text_align: .Some(.Right), ..part.style(t.ink, 13.0) }
+                        v.text_box("value", words.compact(s.value), .Fixed(56.0), .Hug, v.style(number))
+                        v.text_box("share", "${words.round(s.value / sum * 100.0)}%", .Fixed(48.0), .Hug, v.style(ui.Style { color: .Some(t.muted), ..number }))
+                    }
+                    v.on_input { move e => match e.kind { .Move => if on { .Pass } else { .Send(.Overview(.Slice(i.to_i64()))) }, .Leave => .Send(.Overview(.Slice(-1))), _ => .Pass } }
+                }
+            }
+        }
+    }
+}
+
+const RING: f32 = 148.0
+fn ring(m: app.Model, mut v: ui.View<app.Msg>, all: Vec<Slice>, sum: f64) {
+    let t = m.look
+    let lit = m.overview.slice
+    v.stack("ring", ui.Box { w: .Fixed(RING), h: .Fixed(RING) }) { mut v =>
+        v.canvas_static("slices", ui.Size { w: RING, h: RING }) { mut c =>
+            let middle = ui.canvas.Pt { x: RING / 2.0, y: RING / 2.0 }
+            let outer = RING / 2.0 - 3.0
+            let inner = outer * 0.62
+            let width = outer - inner
+            let angle: f32 = -1.5707963
+            for i in 0..all.len() {
+                let next = angle + (all[i].value / sum).to_f32() * 6.2831855
+                let ink = colour(m, all[i], i)
+                c.arc(middle, inner + width / 2.0, angle, next, ui.canvas.StrokeStyle { width, ink: if lit >= 0 && lit != i.to_i64() { ink.with_alpha(0.3) } else { ink } })
+                angle = next
+            }
+            // A gap between neighbours, in the card's colour.
+            if all.len() > 1 {
+                let edge: f32 = -1.5707963
+                for s in all {
+                    let (x, y) = (std.f32.cos(edge), std.f32.sin(edge))
+                    c.line(ui.canvas.Pt { x: middle.x + x * (inner - 1.0), y: middle.y + y * (inner - 1.0) }, ui.canvas.Pt { x: middle.x + x * (outer + 1.0), y: middle.y + y * (outer + 1.0) }, ui.canvas.StrokeStyle { width: 2.0, ink: t.surface })
+                    edge += (s.value / sum).to_f32() * 6.2831855
+                }
+            }
+        }
+        let on = lit >= 0 && lit < all.len().to_i64()
+        v.col("total", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            part.centered(mut v, "value", words.compact(if on { all[lit.to_u64()].value } else { sum }), part.style(t.ink, 16.0, ui.FACE_SEMIBOLD), 90.0)
+            part.centered(mut v, "unit", if on { "${words.round(all[lit.to_u64()].value / sum * 100.0)}%" } else { "tokens" }, part.style(t.muted, 11.0), 90.0)
+        }
+        v.describe(0, "${words.compact(sum)} tokens by model")
+    }
+    v.on_input { move e =>
+        let dx = e.x - RING / 2.0
+        let dy = e.y - RING / 2.0
+        let far = std.f32.sqrt(dx * dx + dy * dy)
+        let turn = (std.f32.atan2(dx, 0.0 - dy) / 6.2831855).to_f64()
+        let share = if turn < 0.0 { turn + 1.0 } else { turn }
+        let at: i64 = -1
+        if far > RING * 0.3 && far < RING / 2.0 {
+            let end = 0.0f64
+            for i in 0..all.len() { end += all[i].value / sum; if share < end { at = i.to_i64(); break } }
+        }
+        match e.kind { .Move => if at == lit { .Pass } else { .Send(.Overview(.Slice(at))) }, .Leave => .Send(.Overview(.Slice(-1))), _ => .Pass }
+    }
+}

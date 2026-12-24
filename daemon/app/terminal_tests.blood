@@ -1,0 +1,20 @@
+/// `agentgate` as someone types it, for every area's tests.
+namespace cli
+
+/// Runs `agentgate <line>` in this process, as the CLI does when no daemon answers, with `input` piped in. Returns the
+/// exit status and all it printed, lines joined by `|`; a failure that would go to stderr reads `failed: <its text>`.
+pub fn typed(line: str, input: str = "") -> str needs { ag.All, control.All } fails { kit.Error } { typed_words(line.split(" "), input)? }
+pub fn typed_words(words: Vec<str>, input: str = "") -> str needs { ag.All, control.All } fails { kit.Error } {
+    Alone.set()
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.CaptureControl.feed_text(input)
+        let code = provide { ops.Wire.Daemon } { provide { control.Remote } { try run_argv(words) } }
+        let said = std.text.replace((std.sys.Stdio.CaptureControl.stdout_text() ?? "?").trim_end(), "\n", "|")
+        match code { .Ok(0) => said, .Ok(n) => "$n $said", .Err(e) => "failed: ${e.shown() ?? e.logged()}" }
+    }
+}
+/// What `POST /api/ops/<name>` answers for `input`, or its failure's text.
+pub fn answered(name: str, input: str) -> str needs { ag.All, control.All } fails { kit.Error } {
+    let f = op_named(name) ?? return "no such operation"
+    match (try f.answer(std.json.Value.parse(input) ?? .Null)) { .Ok(v) => v.encode(), .Err(e) => "${e.status()} ${e.shown() ?? e.logged()}" }
+}

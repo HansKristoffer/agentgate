@@ -1,0 +1,88 @@
+/// Runs an object's steps as the shell does, on a database in memory.
+namespace relayt
+
+fn opened() -> Mutex<bsqlite.Database> needs { std.sys.Fs } {
+    let d = bsqlite.Database.open_memory_rw() catch { _ => return opened() }
+    Mutex.new(move d)
+}
+fn shut(move m: Mutex<bsqlite.Database>) needs { std.sys.Fs } { bsqlite.Database.close(Mutex.into_inner(move m)) }
+
+pub layer core.Sql.Memory: core.Sql needs { std.sys.Fs } {
+    let conn: Mutex<bsqlite.Database> = opened()
+    defer shut(move conn)
+    fn exec(query: str, args: [u8]) -> Vec<u8> {
+        let values = unpack(args)
+        let done = conn.with { mut d => if query.starts_with("select") { try d.query_params(query, values) } else { try d.returning_params(query, values) } }
+        match move done {
+            .Ok(rows) => pack(rows)
+            .Err(e) => {
+                // Statements that answer nothing are refused above.
+                let ran = conn.with { mut d => try d.exec_params(query, values) }
+                assert "$query: $e" == "" || ran is .Ok(_)
+                [0, 0, 0, 0]
+            }
+        }
+    }
+}
+fn unpack(args: [u8]) -> Vec<bsqlite.OwnedVal> {
+    let out: Vec<bsqlite.OwnedVal> = []
+    let at: u64 = 0
+    while at < args.len() {
+        if args[at] == 1 {
+            out.push(bsqlite.OwnedVal.Int(std.f64.from_bits(std.bytes.load_u64_le(args, at + 1)).to_i64()))
+            at += 9
+        } else {
+            let to = at + 5 + std.bytes.load_u32_le(args, at + 1).to_u64()
+            out.push(bsqlite.OwnedVal.Text(args[at + 5..to].to_vec()))
+            at = to
+        }
+    }
+    out
+}
+fn pack(rows: bsqlite.RowSet) -> Vec<u8> {
+    let out = core.args()
+    out.b.push_u32_le(rows.len().to_u32())
+    for r in 0..rows.len() {
+        let c: u64 = 0
+        while rows.cell(r, c) is .Some(v) {
+            match v {
+                .Int(n) => out = out.num(n)
+                .Text(t) => out = out.text(t)
+                _ => out.b.push_byte(0)
+            }
+            c += 1
+        }
+    }
+    out.b.into_vec()
+}
+
+/// One object: its state between steps, and the clock.
+pub struct Object { pub name: str, pub now: i64 = 1_798_000_000_000, pub settings: str = "{}", pub state: str = "{}", pub steps: u64 = 0 }
+pub fn object(name: str) -> Object { Object { name: name.clone() } }
+
+/// The outcome of one step as JSON, without the state, and its bytes. `fields` are the event's, without braces.
+pub fn Object.raw(mut o: Object, fields: str, body: [u8]) -> (str, std.bytes.Bytes) needs { core.Sql } {
+    let random: Vec<u64> = [(o.steps + i) % 256 for i in 0u64..48]
+    o.steps += 1
+    let event = "{\"object\":\"${o.name}\",\"now\":${o.now},\"random\":${std.json.encode(random)},\"settings\":${o.settings},\"state\":${o.state},$fields}"
+    let (out, raw) = core.step(event, body)
+    let v = std.json.Value.parse(out) ?? .Null
+    if v.get_view("state") is .Some(s) { o.state = s.encode() }
+    let effects = if v.get_view("effects") is .Some(e) { e.encode() } else { "" }
+    let next = if v.get_view("next") is .Some(n) { n.encode() } else { "" }
+    ("$next $effects", raw)
+}
+pub fn Object.go(mut o: Object, fields: str, body: str) -> str needs { core.Sql } {
+    let (out, raw) = o.raw(fields, body)
+    if raw.is_empty() { out } else { "$out ${std.text.from_utf8_lossy(raw)}" }
+}
+/// Whether `text` has all of `parts`; says so when it does not.
+pub fn has(text: str, parts: Vec<str>) -> bool {
+    for p in parts {
+        if !text.contains(p) {
+            let _ = dbg("$text lacks $p")
+            return false
+        }
+    }
+    true
+}

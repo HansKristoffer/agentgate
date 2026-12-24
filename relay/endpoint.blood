@@ -1,0 +1,200 @@
+/// One remote endpoint: a virtual project's tools, for clients like Grok, at a public POST URL (`/mcp/:key`) behind a
+/// bearer secret, forwarded over the one hibernatable WebSocket its serving node keeps open. Unlike groups, the relay
+/// reads this traffic in the clear.
+namespace endpoint
+
+const REQUEST_BYTES: u64 = 256 * 1024
+const RESPONSE_BYTES: u64 = 4 * core.MIB
+/// Largest frame a node may send: a response body plus JSON escaping and metadata.
+const FRAME_BYTES: u64 = 9 * core.MIB
+const IN_FLIGHT: u64 = 4
+const TIMEOUT_MS: u64 = 600_000
+/// An endpoint's update is a few small fields; anything larger is not one.
+const UPDATE_BYTES: u64 = 4096
+/// A create that stopped between recording the endpoint and reserving its slot is deleted by its alarm after this.
+const PENDING_MS: i64 = 600_000
+/// A node socket sending more frames than this in a minute is closed.
+const FRAMES_PER_MINUTE: f64 = 1200.0
+
+struct Meta { key: str, token: str, secret: str, enabled: bool, last_active: i64, admitted: bool }
+
+fn meta() -> Option<Meta> needs { core.Sql } {
+    if core.query("select 1 from sqlite_master where type = 'table' and name = 'meta'", core.args()).is_empty() { return .None }
+    let r = core.query("select key, tokenHash, secretHash, enabled, lastActive, admitted from meta", core.args())
+    if r.is_empty() { return .None }
+    let (key, token, secret) = (r.text(), r.text(), r.text())
+    let (enabled, last_active, admitted) = (r.num() != 0, r.num(), r.num() != 0)
+    .Some(Meta { key, token, secret, enabled, last_active, admitted })
+}
+/// Only when the node changes the endpoint. Columns are named: an endpoint from the software factory's time (since
+/// removed) has a `kind` column too.
+fn save(m: Meta) needs { core.Sql } {
+    core.run("create table if not exists meta (key text, tokenHash text, secretHash text, enabled integer, lastActive integer, admitted integer)", core.args())
+    core.run("delete from meta", core.args())
+    core.run("insert into meta (key, tokenHash, secretHash, enabled, lastActive, admitted) values (?, ?, ?, ?, ?, ?)",
+        core.args().text(m.key).text(m.token).text(m.secret).num(if m.enabled { 1 } else { 0 }).num(m.last_active).num(if m.admitted { 1 } else { 0 }))
+}
+/// On the request path: one column of the one row.
+fn touch(now: i64) needs { core.Sql } { core.run("update meta set lastActive = ?", core.args().num(now)) }
+
+pub fn step(mut x: core.Step, body: [u8]) -> core.Next needs { core.Sql } {
+    match x.e.kind {
+        "request" => request(mut x, body)
+        "message" => message(mut x, body)
+        "alarm" => alarm(mut x)
+        _ => forward.ended(mut x)
+    }
+}
+
+fn request(mut x: core.Step, body: [u8]) -> core.Next needs { core.Sql } {
+    let op = x.e.headers.op ?? ""
+    if op == "mcp" { return mcp(mut x, body) }
+    // Node operations: the token is checked against the stored hash; the first PUT stores it.
+    let .Some(token) = core.bearer(x.e.headers.authorization) else { return .Reply(core.fault(401, "unauthorized", "")) }
+    let hash = core.sha256_hex(token)
+    if op == "update" { return update(mut x, hash, body) }
+    if x.then("released") {
+        x.effects.push(.Wipe)
+        return .Reply(core.json(200, "{\"ok\":true}"))
+    }
+    let m = meta()
+    let .Some(m) = m else { return .Reply(core.fault(404, "no such endpoint", "")) }
+    if !m.admitted { return .Reply(core.fault(404, "no such endpoint", "")) }
+    if !core.is_same(m.token, hash) { return unauthorized(mut x, core.fault(401, "unauthorized", "")) }
+    match op {
+        "delete" => destroy(mut x, m.key)
+        "connect" => connect(mut x)
+        _ => .Reply(core.fault(400, "unknown operation", ""))
+    }
+}
+fn unauthorized(mut x: core.Step, move refused: core.Reply) -> core.Next {
+    let limited = x.state.failures.hit(x.e.settings.failed_auth(), x.e.now, 1)
+    .Reply(if limited is .Some(s) { core.fault(429, "too many failed attempts", "").retry(s) } else { move refused })
+}
+
+fn update(mut x: core.Step, token: str, body: [u8]) -> core.Next needs { core.Sql } {
+    if x.e.then.is_empty() { return .Read { max: UPDATE_BYTES, then: "body" } }
+    let fixed = core.repaired(body)
+    let text = core.either(fixed, body)
+    let given = core.parse_update(text) catch { std.json.Bad { .. } | core.Shape { .. } => return .Reply(core.fault(400, if core.is_json(text) { "invalid endpoint update" } else { "invalid JSON" }, "")) }
+    let m = meta()
+    let now = x.e.now
+    let admitted = m is .Some(v) && v.admitted
+    if admitted && m is .Some(v) && !core.is_same(v.token, token) { return unauthorized(mut x, core.fault(401, "unauthorized", "")) }
+    let key = x.e.headers.key ?? ""
+    let next = Meta { key: key.clone(), token: token.clone(), secret: given.secret_hash, enabled: given.enabled, last_active: now, admitted: true }
+    if !admitted && !x.then("reserved") {
+        // Record, then reserve: the alarm deletes a create that stopped between the two.
+        x.alarm(now + PENDING_MS)
+        save(Meta { admitted: false, ..next })
+        let caps = x.e.settings.endpoints()
+        let limits = std.json.Value.parse(std.json.encode(caps)) ?? .Null
+        return .Ask {
+            object: "ADMISSION", name: "global", op: "reserve",
+            args: [.Str("e:$key"), .Str((x.e.headers.ip_hash ?? "").clone()), limits], then: "reserved", hold: true,
+        }
+    }
+    if x.then("reserved") && x.e.answer is .Some(a) && !a.is_null() {
+        x.effects.push(.Wipe)
+        let refused = std.json.decode<admission.Refused>(a.encode()) catch { std.json.Bad { .. } => return .Reply(core.fault(500, "relay error", "")) }
+        return .Reply(refused.reply())
+    }
+    save(next)
+    x.alarm(now + x.e.settings.retention())
+    .Reply(core.json(200, "{\"ok\":true}"))
+}
+
+fn connect(mut x: core.Step) -> core.Next needs { core.Sql } {
+    if x.e.headers.upgrade != .Some("websocket") { return .Reply(core.fault(426, "expected a WebSocket upgrade", "")) }
+    let node = (x.e.headers.node ?? "").clone()
+    if !core.is_node(node) { return .Reply(core.fault(400, "invalid node", "")) }
+    let old = x.e.sockets.clone()
+    for s in old { x.close(s.id, 4000, "replaced by a newer connection") }
+    touch(x.e.now)
+    .Accept { node, since: x.e.now }
+}
+
+/// The socket to forward on, or why there is none. Checked before the body is read, and again when it has arrived.
+fn open(x: core.Step, m: Meta) -> Result<u64, core.Reply> {
+    if !m.enabled { return .Err(core.rpc_fault(403, "this endpoint is disabled")) }
+    let .Some(socket) = forward.newest(x.e.sockets, .None) else { return .Err(core.rpc_fault(503, "the machine serving this endpoint is offline").retry(30)) }
+    if forward.in_flight(x.state, socket) >= IN_FLIGHT { return .Err(core.rpc_fault(503, "too many requests in flight").retry(1)) }
+    .Ok(socket)
+}
+fn mcp(mut x: core.Step, body: [u8]) -> core.Next needs { core.Sql } {
+    let .Some(m) = meta() else { return .Reply(core.rpc_fault(404, "no such endpoint")) }
+    if !m.admitted { return .Reply(core.rpc_fault(404, "no such endpoint")) }
+    let first = x.e.then.is_empty()
+    if first && x.state.requests.hit(x.e.settings.endpoint_requests(), x.e.now, 1) is .Some(s) { return .Reply(core.rpc_fault(429, "too many requests").retry(s)) }
+    // Authenticate before reading the body.
+    let secret = core.bearer(x.e.headers.authorization)
+    if !(secret is .Some(s) && core.is_same(m.secret, core.sha256_hex(s))) { return unauthorized(mut x, core.rpc_fault(401, "unauthorized")) }
+    let socket = match open(x, m) { .Ok(s) => s, .Err(r) => return .Reply(r.clone()) }
+    if first { return .Read { max: REQUEST_BYTES, then: "body" } }
+    if x.e.over { return .Reply(core.rpc_fault(413, "request too large")) }
+    let fixed = core.repaired(body)
+    let text = core.either(fixed, body)
+    if is_batch(text) { return .Reply(core.rpc_fault(400, "JSON-RPC batches are not supported")) }
+    let version = x.e.headers.mcp_version ?? ""
+    // ASCII, or the client's request would not have been one.
+    let named = if version.is_empty() || !version.is_ascii() { "{}" } else { "{\"mcp-protocol-version\":${std.json.encode<str>(version[0..std.num.min(version.len(), 64)])}}" }
+    touch(x.e.now)
+    forward.send(mut x, socket, "\"headers\":$named,", text, TIMEOUT_MS)
+}
+fn is_batch(text: [u8]) -> bool {
+    for b in text { if !std.json.is_ws(b) { return b == '[' } }
+    false
+}
+
+fn message(mut x: core.Step, body: [u8]) -> core.Next {
+    let socket = x.e.socket
+    let at = x.state.frames.find_index({ f => f.socket == socket })
+    let i = if at is .Some(i) { i } else {
+        x.state.frames.push(core.Frames { socket, window: core.Window.default() })
+        x.state.frames.len() - 1
+    }
+    if x.state.frames[i].window.hit(FRAMES_PER_MINUTE, x.e.now, 1) is .Some(_) { return shut(mut x, 1008, "too many messages") }
+    if !x.e.text || x.e.units > FRAME_BYTES { return shut(mut x, 1009, "frame too large") }
+    let out = std.bytes.Bytes.new()
+    let a = core.parse_answer(body, RESPONSE_BYTES, true, mut out) catch { std.json.Bad { .. } | core.Shape { .. } => return shut(mut x, 1008, "invalid frame") }
+    if !forward.awaits(x.state, a.id, socket) { return .Done }
+    let headers: Vec<Vec<str>> = [["cache-control", "no-store"]]
+    if !out.is_empty() || a.kind is .Some(_) { headers.push(["content-type", a.kind.clone() ?? "text/plain;charset=UTF-8"]) }
+    if a.retry { headers.push(["retry-after", "1"]) }
+    // These have no body, whatever the node sent.
+    if a.status != 204 && a.status != 205 && a.status != 304 { x.raw = move out }
+    forward.settle(mut x, a.id, core.Reply { status: a.status, headers, raw: true })
+    .Done
+}
+fn shut(mut x: core.Step, code: u16, reason: str) -> core.Next {
+    x.close(x.e.socket, code, reason)
+    .Done
+}
+
+/// Retention counts from the last request or connection; a connected node keeps its endpoint alive.
+fn alarm(mut x: core.Step) -> core.Next needs { core.Sql } {
+    if x.then("released") {
+        x.effects.push(.Wipe)
+        return .Done
+    }
+    let .Some(m) = meta() else { return .Done }
+    if !m.admitted { return destroy(mut x, m.key) }
+    let now = x.e.now
+    let kept = x.e.settings.retention()
+    if forward.newest(x.e.sockets, .None) is .Some(_) {
+        touch(now)
+        x.alarm(now + kept)
+        return .Done
+    }
+    if now >= m.last_active + kept { return destroy(mut x, m.key) }
+    x.alarm(m.last_active + kept)
+    .Done
+}
+fn destroy(mut x: core.Step, key: str) -> core.Next {
+    let open = x.e.sockets.clone()
+    for s in open { x.close(s.id, 4001, "endpoint deleted") }
+    let waiting: Vec<str> = []
+    for p in x.state.pending { waiting.push(p.id.clone()) }
+    for id in waiting { forward.settle(mut x, id, core.rpc_fault(404, "no such endpoint")) }
+    .Ask { object: "ADMISSION", name: "global", op: "release", args: [.Str("e:$key")], then: "released", hold: true }
+}

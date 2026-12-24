@@ -1,0 +1,347 @@
+/// This machine's coding tools, how the pool behaves, the background service, backups, and tools to look into both.
+namespace view.settings
+
+pub struct State {
+    /// The pool settings the draft started from, and the revision a save of it passes.
+    base: Option<(data.Settings, str)> = .None
+    wrong: str = ""
+    /// What the last command printed.
+    output: str = ""
+    route: Option<data.Route> = .None
+    path: str = ""
+}
+pub enum Msg {
+    Reload
+    AddAlias
+    DropAlias(u64)
+    Save
+    Saved
+    Output
+    Import
+    Chosen
+    Restored
+    Export
+    Named
+    Exported
+    Explained
+}
+
+// The pool's draft: one form value per setting
+
+struct Number { pub key: str, pub json: str, pub title: str, pub least: f64, pub most: f64 }
+const NUMBERS: [Number; 7] = [
+    Number { key: "pool.threshold", json: "threshold", title: "Switch threshold", least: 1.0, most: 100.0 },
+    Number { key: "pool.affinity", json: "affinityTtlMs", title: "Session affinity lifetime", least: 1000.0, most: 86_400_000.0 },
+    Number { key: "pool.retries", json: "retryLimit", title: "Rate-limit retries", least: 0.0, most: 10.0 },
+    Number { key: "pool.accounts", json: "maxAccounts", title: "Maximum accounts per request", least: 1.0, most: 1000.0 },
+    Number { key: "pool.startup", json: "bootstrapTimeoutMs", title: "Request startup budget", least: 1000.0, most: 900_000.0 },
+    Number { key: "pool.log", json: "logRetention", title: "Retained requests", least: 100.0, most: 100_000.0 },
+    Number { key: "pool.bytes", json: "logRetentionBytes", title: "Activity storage budget", least: 65_536.0, most: 268_435_456.0 },
+]
+fn number_of(s: data.Settings, key: str) -> f64 {
+    match key {
+        "pool.threshold" => s.threshold, "pool.affinity" => s.affinity_ttl_ms, "pool.retries" => s.retry_limit, "pool.accounts" => s.max_accounts
+        "pool.startup" => s.bootstrap_timeout_ms, "pool.log" => s.log_retention, _ => s.log_retention_bytes,
+    }
+}
+fn flag(on: bool) -> str { if on { "1" } else { "" } }
+fn aliases(m: app.Model) -> Vec<data.Alias> {
+    let n = std.num.parse_u64(m.val("alias.count")) ?? 0
+    [data.Alias { provider: data.Provider.from_id(m.val("alias.$i.provider")) ?? .Claude, alias: m.val("alias.$i.alias").trim().clone(), target: m.val("alias.$i.target").trim().clone() } for i in 0..n]
+}
+fn put_aliases(mut m: app.Model, rows: Vec<data.Alias>) {
+    m.set("alias.count", "${rows.len()}")
+    for i in 0..rows.len() {
+        m.set("alias.$i.provider", rows[i].provider.id())
+        m.set("alias.$i.alias", rows[i].alias)
+        m.set("alias.$i.target", rows[i].target)
+    }
+}
+fn load(mut m: app.Model, s: data.Settings, revision: str) {
+    for n in NUMBERS { m.set(n.key, words.plain(number_of(s, n.key))) }
+    m.set("pool.strategy", s.strategy)
+    m.set("pool.exhausted", s.when_exhausted)
+    m.set("pool.sticky", flag(s.session_affinity))
+    m.set("pool.codex", flag(s.codex_quota_polling))
+    put_aliases(mut m, s.aliases)
+    m.settings.base = .Some((s.clone(), revision.clone()))
+    m.settings.wrong = ""
+}
+fn typed_number(m: app.Model, key: str) -> Option<f64> { (try std.num.parse_f64(m.val(key).trim())).ok() }
+/// What the draft changes, by setting, as the daemon takes it.
+fn changes(m: app.Model, base: data.Settings) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    for n in NUMBERS { let now = typed_number(m, n.key); if now != .Some(number_of(base, n.key)) { out.push(work.v(n.json, std.json.Value.from_f64(now ?? 0.0))) } }
+    if m.val("pool.strategy") != base.strategy { out.push(work.s("strategy", m.val("pool.strategy"))) }
+    if m.val("pool.exhausted") != base.when_exhausted { out.push(work.s("whenExhausted", m.val("pool.exhausted"))) }
+    if m.is_on("pool.sticky") != base.session_affinity { out.push(work.b("sessionAffinity", m.is_on("pool.sticky"))) }
+    if m.is_on("pool.codex") != base.codex_quota_polling { out.push(work.b("codexQuotaPolling", m.is_on("pool.codex"))) }
+    let rows = aliases(m)
+    if rows != base.aliases { out.push(work.v("aliases", std.json.Value.parse(std.json.encode<Vec<data.Alias>>(rows)) ?? .Null)) }
+    out
+}
+/// Why the draft can't be saved; empty when it can.
+fn problem(m: app.Model) -> str {
+    for n in NUMBERS {
+        let ok = typed_number(m, n.key) is .Some(x) && x >= n.least && x <= n.most && (n.json == "threshold" || x == std.f64.floor(x))
+        if !ok { return "${n.title} must be ${words.plain(n.least)} to ${words.plain(n.most)}" }
+    }
+    let rows = aliases(m)
+    for i in 0..rows.len() {
+        let r = rows[i]
+        if !words.is_model(r.alias) || !words.is_model(r.target) { return "Use a model identifier, not a URL or arbitrary text" }
+        for j in 0..i { if rows[j].provider == r.provider && rows[j].alias == r.alias { return "Duplicate alias" } }
+        // Following the names from here must not come back to one already seen.
+        let seen: Vec<str> = []
+        let at = r.alias.clone()
+        loop {
+            if seen.contains(at) { return "Alias cycle" }
+            seen.push(at.clone())
+            let next = rows.find_index({ x => x.provider == r.provider && x.alias == at }) ?? break
+            at = rows[next].target.clone()
+        }
+    }
+    ""
+}
+
+pub fn entered(mut m: app.Model) { m.settings.base = .None; m.settings.route = .None; status(mut m) }
+pub fn status(mut m: app.Model) {
+    if m.page is .Settings && m.settings.base is .None && m.status is .Some(d) { let s = d.settings.clone(); let r = d.settings_revision.clone(); load(mut m, s, r) }
+}
+fn show_output(mut m: app.Model, text: str) { if !text.is_empty() { m.settings.output = text.clone(); m.open("output") } }
+
+pub fn update(mut m: app.Model, move msg: Msg) {
+    match msg {
+        .Reload => if m.status is .Some(d) { let s = d.settings.clone(); let r = d.settings_revision.clone(); load(mut m, s, r) }
+        .AddAlias => { let rows = aliases(m); rows.push(data.Alias { provider: .Claude, alias: "", target: "" }); put_aliases(mut m, rows) }
+        .DropAlias(i) => { let rows = aliases(m); let _ = try rows.remove(i); put_aliases(mut m, rows) }
+        .Save => {
+            m.settings.wrong = problem(m)
+            if !m.settings.wrong.is_empty() { return }
+            let (base, revision) = m.settings.base.clone() ?? return
+            let patch = changes(m, base)
+            if patch.is_empty() { return }
+            m.act(app.Act { job: work.op("settings set", [work.s("revision", revision), work.v("patch", work.object(patch))]), say: "Pool settings saved", then: [.Settings(.Saved)] })
+        }
+        .Saved => { let r = work.text_of(m.reply, "revision"); if (try std.json.decode<data.Settings>(m.reply)) is .Ok(s) { load(mut m, s.clone(), r) } }
+        .Output => { let text = m.reply.clone(); show_output(mut m, text) }
+        .Import => m.asks.push(.Pick { kind: .Open, name: "", then: [.Settings(.Chosen)] })
+        .Chosen => {
+            let act = app.Act { job: .Restore(m.reply.clone()), then: [.Settings(.Restored)] }
+            app.update(mut m, .Ask(app.Question { text: "Import this backup into your current setup? Restored records will sync to paired machines.", ok: "Import", danger: true, then: [.Act(act)] }))
+        }
+        .Restored => {
+            let r = std.json.Value.parse(m.reply) ?? .Null
+            let n = if r.get_view("restored") is .Some(x) { x.as_i64() ?? 0 } else { 0 }
+            let kept = if r.get_view("kept") is .Some(x) { x.as_i64() ?? 0 } else { 0 }
+            show_output(mut m, "Restored $n records${if kept > 0 { ". Left $kept that are current here, such as working logins" } else { "" }}")
+        }
+        .Export => m.asks.push(.Pick { kind: .Save, name: "agentgate-${if m.is_on("backup.secrets") { "backup" } else { "inventory" }}.json", then: [.Settings(.Named)] })
+        .Named => { m.settings.path = m.reply.clone(); m.act(app.Act { job: .Export { path: m.reply.clone(), secrets: m.is_on("backup.secrets") }, then: [.Settings(.Exported)] }) }
+        .Exported => { let path = m.settings.path.clone(); show_output(mut m, "Backup saved to $path") }
+        .Explained => m.settings.route = (try std.json.decode<data.Route>(m.reply)).ok()
+    }
+}
+
+// The page
+
+pub fn page(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
+    if m.is_local() { tools(m, d, mut v) }
+    if m.settings.base is .Some(b) { pool(m, d, b, mut v) }
+    if m.is_local() {
+        service(m, mut v)
+        backup(m, mut v)
+    }
+    diagnostics(m, d, mut v)
+    part.foot(m, mut v, "version", "Agentgate ${local.VERSION} · The daemon keeps running when you close this app.")
+}
+fn command(name: str) -> app.Msg { .Act(app.Act { job: .Local(name.clone()), say: "Command completed", then: [.Settings(.Output)] }) }
+
+/// Whether this machine's own Claude Code and Codex go through the pool, once its daemon has said.
+fn routing_of(d: data.Status) -> Option<data.Routing> {
+    for n in d.nodes { if n.id == d.node { return n.routing } }
+    .None
+}
+fn tools(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
+    let routing = routing_of(d)
+    let desktop = m.desktop.clone()
+    let on = if routing is .Some(r) { r.claude || r.codex } else { desktop is .Some(x) && x.routing }
+    let about = if routing is .Some(r) {
+        if r.claude && r.codex { "On · your Claude Code and Codex settings route through the pool. Claude Desktop is configured on Accounts." }
+            else if on { "On for ${if r.claude { "Claude Code" } else { "Codex" }} · turn off to restore its own login." }
+            else { "Off · turn on to point your existing Claude Code and Codex settings at the pool." }
+    } else { "Points your existing Claude Code and Codex settings at the pool. Claude Desktop is configured on Accounts." }
+    part.panel(m, mut v, "tools", "Coding tools", "Provider and MCP setup for Claude Code, Codex, Cursor and Antigravity") { mut v =>
+        let route = app.Act { job: .Local(if on { "primary-off" } else { "primary-on" }), key: "primary-routing", say: if on { "Claude Code and Codex restored to their own logins" } else { "Claude Code and Codex now use Agentgate" } }
+        part.toggle(m, mut v, "primary", "Route your own Claude Code and Codex", about, on, "primary-routing", .Act(route))
+        if desktop is .Some(x) {
+            // Cursor and Antigravity are absent when the machine lacks that tool, so they do not count then.
+            let mcp = x.mcp && x.cursor_mcp != .Some(false) && x.antigravity_mcp != .Some(false)
+            let others = "${if x.cursor_mcp == .Some(true) { ", Cursor" } else { "" }}${if x.antigravity_mcp == .Some(true) { ", Antigravity" } else { "" }}"
+            let turn = app.Act { job: .Local(if mcp { "mcp-off" } else { "mcp-on" }), key: "mcp-routing", say: if mcp { "MCP servers removed" } else { "MCP servers added" } }
+            part.toggle(m, mut v, "mcp", "Agentgate's MCP servers", if mcp { "On for Claude Code, Claude Desktop's Code tab$others." } else { "Off · turn on to expose your MCP servers without routing subscriptions." }, mcp, "mcp-routing", .Act(turn))
+        }
+        part.item(m, mut v, "folders") { mut v =>
+            part.label(m, mut v, "Separate folders for T3 Code", "Creates dedicated Claude and Codex config folders and prints their paths instead of changing your own logins.")
+            part.button(m, mut v, "setup", "Configure", part.Button { icon: .Some(.Terminal) }, command("setup"))
+        }
+    }
+}
+
+const STRATEGIES: [str; 3] = ["automatic", "priority", "round-robin"]
+/// A row with a number at its right.
+fn number(m: app.Model, mut v: ui.View<app.Msg>, key: str, title: str, about: str) {
+    let n = NUMBERS[NUMBERS.find_index({ x => x.key == key }) ?? 0]
+    part.item(m, mut v, key) { mut v =>
+        part.label(m, mut v, title, about)
+        v.col("control", ui.Box { w: .Fixed(190.0) }) { mut v => part.stepper(m, mut v, key, title, n.least, n.most) }
+    }
+}
+fn currently(m: app.Model, key: str, size: bool) -> str {
+    let n = typed_number(m, key) ?? return ""
+    "Currently ${if size { words.bytes(n) } else { words.duration(n) }}"
+}
+fn pool(m: app.Model, d: data.Status, base: (data.Settings, str), mut v: ui.View<app.Msg>) {
+    let changed = changes(m, base.0).len()
+    let rows = aliases(m)
+    part.panel(m, mut v, "pool", "Pool behavior", "Syncs to paired machines. Activity and backoffs stay local to each daemon") { mut v =>
+        if base.1 != d.settings_revision {
+            part.item(m, mut v, "elsewhere") { mut v =>
+                part.label(m, mut v, "Settings changed elsewhere", "Your draft is preserved. Reload to start from the latest settings.")
+                part.button(m, mut v, "reload", "Reload", part.Button {}, .Settings(.Reload))
+            }
+        }
+        part.item(m, mut v, "strategy") { mut v =>
+            part.label(m, mut v, "Selection strategy", "")
+            part.select(m, mut v, "pool.strategy", "Selection strategy", [(s.clone(), words.strategy(s)) for s in STRATEGIES], .Fixed(340.0))
+        }
+        number(m, mut v, "pool.threshold", "Switch threshold (%)", "Move to another account once usage reaches this level")
+        part.item(m, mut v, "exhausted") { mut v =>
+            part.label(m, mut v, "When capacity is exhausted", "")
+            part.select(m, mut v, "pool.exhausted", "When capacity is exhausted", [("fail", "Return a retry time"), ("wait", "Wait within the startup budget")], .Fixed(250.0))
+        }
+        part.toggle(m, mut v, "sticky", "Session affinity", "Prefer the same eligible account for a recognized session", m.is_on("pool.sticky"), "", .Flip("pool.sticky"))
+        if m.is_on("pool.sticky") { number(m, mut v, "pool.affinity", "Session affinity lifetime (ms)", currently(m, "pool.affinity", false)) }
+        part.toggle(m, mut v, "codex", "Background Codex usage polling", "Opt in to background Codex quota checks. Manual refresh is always available", m.is_on("pool.codex"), "", .Flip("pool.codex"))
+        let kept = if rows.is_empty() { "model aliases" } else { words.count(rows.len(), "model alias", "model aliases") }
+        part.disclosure(m, mut v, "pool.more", "Advanced pool settings", "Retries, timeouts, activity retention and $kept") { mut v =>
+            number(m, mut v, "pool.retries", "Rate-limit retries", "")
+            number(m, mut v, "pool.accounts", "Maximum accounts per request", "")
+            number(m, mut v, "pool.startup", "Request startup budget (ms)", currently(m, "pool.startup", false))
+            number(m, mut v, "pool.log", "Retained requests", "Completed requests kept in local activity history")
+            number(m, mut v, "pool.bytes", "Activity storage budget (bytes)", currently(m, "pool.bytes", true))
+            alias_rows(m, rows.len(), mut v)
+        }
+        if !m.settings.wrong.is_empty() { part.item_wrong(m, mut v, "wrong", m.settings.wrong) }
+        if changed > 0 {
+            part.item(m, mut v, "save") { mut v =>
+                part.small(m, mut v, "count", words.count(changed, "unsaved change", "unsaved changes"))
+                part.button(m, mut v, "discard", "Discard", part.Button { kind: .Ghost }, .Settings(.Reload))
+                part.button(m, mut v, "save", "Save", part.Button { kind: .Primary, off: m.is_busy() }, .Settings(.Save))
+            }
+        }
+    }
+}
+fn alias_rows(m: app.Model, n: u64, mut v: ui.View<app.Msg>) {
+    part.item_stack(m, mut v, "aliases") { mut v =>
+        part.label(m, mut v, "Model aliases", "Map a client-facing model name to an exact upstream model. Aliases resolve before routing; duplicate names and cycles are rejected.")
+        for i in 0..n {
+            v.row_ix(i, ui.Box { gap: 12.0, align: .End }) { mut v =>
+                v.col("whose", ui.Box { w: .Fixed(140.0) }) { mut v => part.choice(m, mut v, "alias.$i.provider", "Provider", "", [(p.id(), p.name()) for p in data.PROVIDERS]) }
+                v.col("from", ui.Box {}) { mut v => part.field(m, mut v, "alias.$i.alias", "Client model name", "", "") }
+                v.col("to", ui.Box {}) { mut v => part.field(m, mut v, "alias.$i.target", "Upstream model", "", "") }
+                part.button(m, mut v, "drop", "Remove", part.Button { kind: .Ghost }, .Settings(.DropAlias(i)))
+            }
+        }
+        v.row("add", ui.Box {}) { mut v => part.button(m, mut v, "button", "Add alias", part.Button { off: n >= 200 }, .Settings(.AddAlias)) }
+    }
+}
+
+fn service(m: app.Model, mut v: ui.View<app.Msg>) {
+    v.col("service", ui.Box { gap: 8.0 }) { mut v =>
+        part.panel(m, mut v, "panel", "Background service", "Installed independently of this app in ~/.config/agentgate/bin") { mut v =>
+            part.item(m, mut v, "service") { mut v =>
+                part.label(m, mut v, "Service", "Starts the daemon at login and keeps it running.")
+                // This page only opens while the daemon answers. When it stops, the banner above every page offers Start.
+                part.button(m, mut v, "stop", "Stop", part.Button { kind: .Ghost }, .Ask(app.Question { text: "Stop Agentgate? Your agents cannot reach its providers or MCP servers until it starts again.", ok: "Stop", danger: true, then: [command("stop")] }))
+                part.button(m, mut v, "install", "Install / update", part.Button {}, command("install"))
+            }
+            part.item(m, mut v, "token") { mut v =>
+                part.label(m, mut v, "Admin token", "Needed to connect to this daemon from another machine.")
+                part.button(m, mut v, "show", "Show token", part.Button {}, command("admin-token"))
+            }
+        }
+        v.row("path", ui.Box { gap: 5.0, align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(4.0, 0.0) }) }) { mut v =>
+            let s = part.style(m.look.muted, 12.0)
+            part.word(mut v, "add", "Add", s)
+            part.code(m, mut v, "folder", "~/.config/agentgate/bin")
+            part.word(mut v, "to", "to your shell PATH to use the bundled CLI.", s)
+        }
+    }
+}
+
+fn backup(m: app.Model, mut v: ui.View<app.Msg>) {
+    let secrets = m.is_on("backup.secrets")
+    part.panel(m, mut v, "backup", "Backup & restore", "Export or restore your configuration as JSON") { mut v =>
+        part.toggle(m, mut v, "secrets", "Include credentials", if secrets { "Full backup with working credentials. Store it somewhere private." } else { "Inventory only (no logins or transport secrets). Restored servers need sign-in again." }, secrets, "", .Flip("backup.secrets"))
+        part.item(m, mut v, "files") { mut v =>
+            v.space()
+            part.button(m, mut v, "import", "Import backup…", part.Button {}, .Settings(.Import))
+            part.button(m, mut v, "export", "Export backup…", part.Button {}, .Settings(.Export))
+        }
+    }
+}
+
+fn diagnostics(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
+    part.panel(m, mut v, "diagnostics", "Diagnostics", "Inspect routing decisions and daemon capabilities") { mut v =>
+        part.disclosure(m, mut v, "route.open", "Explain routing", "Test current selection on ${d.node} without sending inference") { mut v =>
+            part.item(m, mut v, "provider") { mut v =>
+                part.label(m, mut v, "Provider", "")
+                part.select(m, mut v, "route.provider", "Provider", [(p.id(), p.name()) for p in data.PROVIDERS], .Fixed(200.0))
+            }
+            part.item(m, mut v, "model") { mut v =>
+                part.label(m, mut v, "Model", "Optional. Leave empty for any model")
+                v.col("input", ui.Box { w: .Fixed(260.0) }) { mut v => part.input(m, mut v, "route.model", "Model", "Exact model identifier") }
+            }
+            part.item(m, mut v, "ask") { mut v =>
+                v.space()
+                let p = m.val("route.provider")
+                let model = m.val("route.model").trim().clone()
+                let query = "provider=${if p.is_empty() { "claude" } else { p }}${if model.is_empty() { "" } else { "&model=${words.encoded(model)}" }}"
+                part.button(m, mut v, "explain", "Explain selection", part.Button { pending: "explain" }, .Act(app.Act { job: .Get("/proxy/route?$query"), key: "explain", then: [.Settings(.Explained)] }))
+            }
+            if m.settings.route is .Some(r) {
+                part.item(m, mut v, "answer") { mut v =>
+                    let model = r.routed_model.clone() ?? ""
+                    part.label(m, mut v, if r.account is .Some(a) { "Routes to ${d.label(a)}" } else { "No account selected" }, "${if model.is_empty() { "Any model" } else { model }} · ${r.reason}")
+                }
+                for c in r.candidates {
+                    part.item(m, mut v, c.id) { mut v =>
+                        let why: Vec<str> = if c.eligible { [] } else { c.reasons.clone() }
+                        why.push("${words.plain(c.in_flight)} in flight")
+                        part.label(m, mut v, d.label(c.id), words.dotted(why))
+                        part.badge(m, mut v, "state", if c.eligible { "Eligible" } else { "Skipped" }, if c.eligible { .Good } else { .Plain })
+                    }
+                }
+            }
+        }
+        part.disclosure(m, mut v, "daemon.open", "Daemon capabilities", "v${d.daemon.version} · ${d.daemon.build} · ${d.node}") { mut v =>
+            for p in data.PROVIDERS {
+                part.item(m, mut v, p.id()) { mut v =>
+                    part.provider(m, mut v, p)
+                    part.label(m, mut v, p.name(), "")
+                    let c = d.daemon.providers.of(p)
+                    for (name, on) in [("quota", c.quota), ("models", c.models), ("session", c.session), ("probe", c.probe)] { part.badge(m, mut v, name, if on { name.clone() } else { "$name unsupported" }, if on { .Good } else { .Plain }) }
+                }
+            }
+        }
+    }
+}
+
+pub fn dialog(m: app.Model, _d: data.Status, name: str, mut v: ui.View<app.Msg>) {
+    if name != "output" { return }
+    shell.modal(m, mut v, "Agentgate output", 520.0) { mut v =>
+        part.output(m, mut v, "text", m.settings.output)
+        v.row("copy", ui.Box { justify: .End }) { mut v => part.copy(m, mut v, "button", "Copy", m.settings.output, "Copied") }
+    }
+}

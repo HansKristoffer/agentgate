@@ -1,0 +1,148 @@
+namespace handoff.session
+
+test "a project key matches Claude Code's directory names, hashing paths past 200 characters" {
+    assert claude_project_key("/Users/me/My Repo.git") == "-Users-me-My-Repo-git"
+    let long = "/${std.text.repeat("a", 250)}"
+    assert claude_project_key(long).starts_with("-${std.text.repeat("a", 199)}-")
+    assert claude_project_key(long) != claude_project_key("/${std.text.repeat("a", 251)}")
+}
+
+test "only recorded cwd values change, and every other byte stays" {
+    let lines = std.text.join([
+        "{\"type\":\"user\",\"cwd\":\"/a/wt\",\"message\":{\"content\":\"cd /a/wt\"}}",
+        "{\"cwd\" : \"/a/main\",\"tool\":{\"input\":{\"cwd\":\"/elsewhere\"}}}",
+        "{\"text\":\"{\\\"cwd\\\":\\\"/a/wt\\\"}\"}",
+        "not json",
+    ], "\n")
+    assert rewrite_cwd(lines, ["/a/wt", "/a/main"], "/b/wt") == std.text.join([
+        "{\"type\":\"user\",\"cwd\":\"/b/wt\",\"message\":{\"content\":\"cd /a/wt\"}}",
+        "{\"cwd\" : \"/b/wt\",\"tool\":{\"input\":{\"cwd\":\"/elsewhere\"}}}",
+        "{\"text\":\"{\\\"cwd\\\":\\\"/a/wt\\\"}\"}",
+        "not json",
+    ], "\n")
+}
+
+test "text is measured and trimmed as JavaScript does" {
+    assert protocol.units("a\u{1f600}é") == 4 && protocol.first_units("a\u{1f600}é", 2) == "a" && protocol.first_units("a\u{1f600}é", 3) == "a\u{1f600}"
+    assert handoff.trimmed("\u{feff} \n a b\u{a0}\u{2003}") == "a b" && handoff.trimmed(" \t") == ""
+    let names: Vec<str> = ["srv-b", "Srv-a", "srv_c", "srv1", "srva"]
+    names.sort_by { a, b => handoff.by_name(a, b) }
+    assert names == ["srv_c", "Srv-a", "srv-b", "srv1", "srva"]
+}
+
+const SID: str = "44957c3e-2fd8-41d9-a055-4301c88e0d7e"
+priv bundle Host = { std.sys.Fs, std.sys.Random }
+
+priv fn write(path: str, bytes: [u8]) needs { Host } fails { kit.Error } { files.write(path, bytes)? }
+priv fn text(path: str) -> str needs { Host } { files.text(path) ?? "(missing)" }
+priv fn cwd_line(cwd: str) -> str { "{\"cwd\":${std.json.encode<str>(cwd)}}\n" }
+priv fn failure(r: Result<(), kit.Error>) -> str { if r is .Err(e) { e.logged() } else { "" } }
+
+/// Two sibling folders and what runs in them.
+priv fn dirs(root: str, names: Vec<str>) needs { Host } fails { kit.Error } { for n in names { files.make_dirs("$root/$n")? } }
+
+priv fn claude(root: str) needs { Host } fails { kit.Error } {
+    dirs(root, ["home", "cwd", "dest", "target", "main", "linked", "elsewhere"])?
+    let at = "$root/home/projects/-somewhere-else"
+    write("$at/$SID.jsonl", cwd_line("/a/wt"))?
+    write("$at/$SID/subagents/agent-1.jsonl", cwd_line("/a/wt"))?
+    // Binary tool results (screenshots, images) must survive placement byte for byte.
+    let binary: Vec<u8> = [0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x80, 0xfe, 0xff, 0xd9]
+    write("$at/$SID/tool-results/shot.jpg", binary)?
+    write("$at/other.jsonl", "{}\n")?
+    let found = locate(.ClaudeAgent, "$root/home", SID, "$root/cwd")? ?? Located { root: "", files: [] }
+    assert found == Located { root: at.clone(), files: ["$SID.jsonl", "$SID/subagents/agent-1.jsonl", "$SID/tool-results/shot.jpg"] }
+    assert locate(.ClaudeAgent, "$root/home", "../escape", "$root/cwd")? is .None
+
+    let dest = "$root/dest"
+    let to = Placing { cwd: "$root/target", old_paths: ["/a/wt"], import_cwd: .None }
+    place(.ClaudeAgent, dest, SID, found.root, found.files, to)?
+    let placed = "$dest/projects/${claude_project_key(real_path("$root/target"))}"
+    assert text("$placed/$SID.jsonl") == cwd_line("$root/target")
+    assert text("$placed/$SID/subagents/agent-1.jsonl") == cwd_line("$root/target")
+    assert (std.sys.Fs.read("$placed/$SID/tool-results/shot.jpg") ?? []) == binary
+
+    // Received paths never leave the session's own files, and placing never passes through a symlink.
+    assert !accepts(.ClaudeAgent, SID, "../settings.json") && !accepts(.ClaudeAgent, SID, "$SID/../../x.jsonl")
+    assert !is_safe_relative("/abs") && !is_safe_relative("a//b") && !is_safe_relative("a\\b")
+    std.sys.Fs.symlink("$root/elsewhere", "$dest/projects/${claude_project_key(real_path("$root/linked"))}") catch { e => fail kit.io(e) }
+    assert failure(try place(.ClaudeAgent, dest, SID, found.root, found.files, Placing { cwd: "$root/linked", ..to.clone() })).contains("not a directory")
+
+    // For T3's import, a copy of the transcript alone goes under the main checkout, and goes again after the import.
+    place(.ClaudeAgent, dest, SID, found.root, found.files, Placing { import_cwd: .Some("$root/main"), ..to.clone() })?
+    let imported = "$dest/projects/${claude_project_key(real_path("$root/main"))}"
+    assert names(imported) == ["$SID.jsonl"] && text("$imported/$SID.jsonl") == cwd_line("$root/main")
+    after_import(.ClaudeAgent, dest, SID, "$root/target", "$root/main")?
+    assert !files.exists(imported) && files.exists("$placed/$SID.jsonl")
+}
+
+const CODEX: str = "01a229bc-61bd-7742-9a6e-893e2983516b"
+/// A rollout as Codex writes it: `session_meta` first, then turn records.
+priv fn rollout(cwd: str, more: str) -> str {
+    let c = std.json.encode<str>(cwd)
+    let argument = std.json.encode<str>("{\"cwd\":\"/a/wt\"}")
+    "{\"type\":\"session_meta\",\"payload\":{\"id\":\"$CODEX\",\"cwd\":$c,\"base_instructions\":\"${std.text.repeat("x", 300_000)}\"$more}}\n{\"type\":\"turn_context\",\"payload\":{\"cwd\":$c}}\n{\"type\":\"response_item\",\"payload\":{\"arguments\":$argument}}\n"
+}
+
+priv fn codex(root: str) needs { Host } fails { kit.Error } {
+    dirs(root, ["home/sessions/2026/12/01", "dest", "main", "wt", "elsewhere", "linked/sessions/2026/11"])?
+    let day = "$root/home/sessions/2026/11/30"
+    let name = "rollout-2026-11-30T00-55-41-$CODEX.jsonl"
+    write("$day/$name", rollout("/a/wt", ""))?
+    write("$day/rollout-2026-11-30T00-55-41-01a229bc-0000-7742-9a6e-893e2983516b.jsonl", "{}\n")?
+    let found = locate(.Codex, "$root/home", CODEX, "/a/wt")? ?? Located { root: "", files: [] }
+    assert found == Located { root: "$root/home/sessions", files: ["2026/11/30/$name"] }
+    assert locate(.Codex, "$root/home", "01a229bc-ffff-7742-9a6e-893e2983516b", "/a/wt")? is .None
+    assert locate(.Codex, "$root/home", "../escape", "/a/wt")? is .None
+
+    // Placed at the same path under another home, recorded where T3 imports from, then where it resumes.
+    let dest = "$root/dest"
+    let to = Placing { cwd: "$root/wt", old_paths: ["/a/wt"], import_cwd: .None }
+    place(.Codex, dest, CODEX, found.root, found.files, Placing { import_cwd: .Some("$root/main"), ..to.clone() })?
+    let placed = "$dest/sessions/2026/11/30/$name"
+    assert text(placed) == rollout("$root/main", "")
+    after_import(.Codex, dest, CODEX, "$root/wt", "$root/main")?
+    assert text(placed) == rollout("$root/wt", "")
+
+    // An earlier copy on another day is replaced where it is: Codex sees one rollout per id.
+    let other = "$dest/sessions/2026/11/29/$name"
+    write(other, "{}\n")?
+    std.sys.Fs.remove(placed) ?? ()
+    place(.Codex, dest, CODEX, found.root, found.files, to)?
+    assert !files.exists(placed) && text(other) == rollout("$root/wt", "")
+    // An earlier compressed copy makes way for a plain one.
+    std.sys.Fs.remove(other) ?? ()
+    write("$other.zst", "zstd")?
+    place(.Codex, dest, CODEX, found.root, found.files, to)?
+    assert !files.exists("$other.zst") && text(placed) == rollout("$root/wt", "")
+
+    assert accepts(.Codex, CODEX, "2026/11/30/$name")
+    for path in [name.clone(), "2026/11/30/x-$CODEX.jsonl", "2026/11/../30/$name", "../2026/11/30/$name", "config.toml"] { assert !accepts(.Codex, CODEX, path) }
+    assert failure(try place(.Codex, dest, CODEX, found.root, [found.files[0].clone(), found.files[0].clone()], to)).contains("unexpected session files")
+    std.sys.Fs.symlink("$root/elsewhere", "$root/linked/sessions/2026/11/30") catch { e => fail kit.io(e) }
+    assert failure(try place(.Codex, "$root/linked", CODEX, found.root, found.files, to)).contains("not a directory")
+
+    // A fork reads the start of another rollout, and a compressed rollout cannot be rewritten: both stay.
+    write("$day/$name", rollout("/a/wt", ",\"history_base\":{\"thread_id\":\"x\",\"end_byte_offset\":10}"))?
+    assert (try locate(.Codex, "$root/home", CODEX, "/a/wt")) is .Err(.User(m)) && m.contains("fork of another Codex session")
+    std.sys.Fs.remove("$day/$name") ?? ()
+    write("$day/$name.zst", "zstd")?
+    assert (try locate(.Codex, "$root/home", CODEX, "/a/wt")) is .Err(.User(m)) && m.contains("compressed")
+}
+
+test "a Claude session is found with its subagent transcripts and placed under another checkout" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys } {
+        let t = std.r#test.TempDir.with_prefix("ag")?
+        let r = try claude(real_path(t.path()))
+        std.r#test.TempDir.close(move t)?
+        if r is .Err(e) { fail e }
+    }
+}
+test "a Codex rollout is found by its id, placed once with its cwd rewritten, and refused when it cannot move" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys } {
+        let t = std.r#test.TempDir.with_prefix("ag")?
+        let r = try codex(real_path(t.path()))
+        std.r#test.TempDir.close(move t)?
+        if r is .Err(e) { fail e }
+    }
+}

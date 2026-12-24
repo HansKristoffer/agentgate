@@ -1,0 +1,296 @@
+/// Threads on every node, and which node "server", "here" or a node id means. One rule set for the API, CLI, MCP tools
+/// and app, so "To server" picks the same machine everywhere.
+namespace handoff
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ThreadView {
+    pub id: str
+    pub title: str
+    /// The project's name as T3 Code shows it.
+    pub project: str
+    pub branch: Option<str>
+    pub worktree: bool
+    pub running: bool
+    /// A thread a handoff can move: a Claude Code or Codex thread. Named when only Claude Code threads could move.
+    pub claude: bool
+    pub updated_at: str
+    pub node: str
+    /// What T3's sidebar dates a thread by: the last message, else the last change.
+    pub last_activity: str
+    /// Set while it works: when the current work started, for "Working 12m".
+    @std.Json(omit_empty: true) pub working_since: Option<str>
+    /// Set while it sits on T3's Snoozed shelf: when it wakes. Absent from older nodes.
+    @std.Json(omit_empty: true) pub snoozed_until: Option<str>
+    /// Opens the thread in T3 Code from any machine; absent when T3 did not name its environment, or from older nodes.
+    @std.Json(omit_empty: true) pub link: Option<str>
+}
+/// One node's view for listings: its T3 connection, active threads and recent handoffs it drove.
+@derive(Eq, std.Json)
+pub struct NodeThreads {
+    pub node: str
+    pub server: bool
+    pub online: bool
+    @std.Json(omit_empty: true) pub t3: Option<t3.NodeState> = .None
+    pub threads: Vec<ThreadView>
+    pub jobs: Vec<View>
+    @std.Json(omit_empty: true) pub error: Option<str> = .None
+}
+/// What a node tells the others (`GET /peer/threads`).
+@derive(Eq, std.Json)
+pub struct Told {
+    @std.Json(omit_empty: true) pub t3: Option<t3.NodeState> = .None
+    pub threads: Vec<ThreadView>
+    pub jobs: Vec<View>
+    @std.Json(omit_empty: true) pub error: Option<str> = .None
+}
+
+/// How long a finished handoff stays in a node's view.
+const RECENT: i64 = 600_000
+
+/// The provider instances whose threads a handoff can move: Claude Code's and Codex's.
+fn movable(c: t3.Client) -> Vec<str> needs { t3.Reach, Memory } fails { kit.Error } {
+    if Memory.movable() is .Some(ids) { return ids }
+    let ids: Vec<str> = []
+    c.rpc({ mut r => for d in handoff.session.DRIVERS { for h in r.provider_homes(d, default_home(d))? { ids.push(h.id.clone()) } } })?
+    Memory.set_movable(ids)
+    ids
+}
+/// None when T3 does not say: the threads are then listed without links rather than not at all.
+fn environment(c: t3.Client) -> Option<str> needs { http.Client, Memory } {
+    if Memory.environment(c.url) is .Some(id) { return .Some(id) }
+    let id = (try c.environment_id()).ok()?
+    Memory.set_environment(c.url, id)
+    .Some(id)
+}
+
+fn local_threads() -> Vec<ThreadView> needs { t3.Reach, db.Db, Memory } fails { kit.Error } {
+    let c = t3.client()?
+    let node = store.node_id()?
+    let shell = c.shell()?
+    let can_move = movable(c)?
+    let env = environment(c)
+    let now = kit.now()
+    // What T3's sidebar lists outside Settled: top-level threads. Subagents move with their parent. Snoozed beats settled
+    // there, so a settled thread that is snoozed is listed, on the shelf.
+    let listed = shell.threads.filter({ t =>
+        let subagent = t.lineage is .Some(l) && l.relationship_to_parent == .Some("subagent")
+        !subagent && (t.settled_override != .Some("settled") || snoozed_until(t, now).is_some())
+    })
+    let out: Vec<ThreadView> = []
+    for t in sidebar_order(listed) {
+        let running = t3.is_working(t.status)
+        let at = shell.projects.find_index({ p => p.id == t.project_id })
+        out.push(ThreadView {
+            id: t.id.clone(), title: t.title.clone(), project: if at is .Some(i) { project_label(shell.projects[i], shell.projects) } else { t.project_id.clone() },
+            branch: t.branch.clone(), worktree: has(t.worktree_path), running, claude: can_move.contains(t.provider_instance_id), updated_at: t.updated_at.clone(),
+            node: node.clone(), last_activity: t.latest_user_message_at.clone() ?? t.updated_at.clone(),
+            working_since: if running && has(t.activity_run_started_at) { t.activity_run_started_at.clone() } else { .None },
+            snoozed_until: snoozed_until(t, now), link: if env is .Some(e) { .Some(t3.hosted_thread_link(e, t.id)) } else { .None },
+        })
+    }
+    out
+}
+fn has(s: Option<str>) -> bool { s is .Some(v) && !v.is_empty() }
+
+/// When the thread wakes, while it sits on T3's Snoozed shelf (isSnoozed in T3's client): a wake time still ahead, and no
+/// request waiting on the user, which wakes it early. T3 also wakes a snoozed thread whose run failed or that got new
+/// input since; those stay on the shelf here.
+fn snoozed_until(t: t3.Thread, now: i64) -> Option<str> {
+    let asks = t.pending_runtime_request is .Some(v) && !v.is_null()
+    if (millis_of(t.snoozed_until) ?? 0) > now && !asks { t.snoozed_until.clone() } else { .None }
+}
+
+/// T3's project label (client-runtime projectGrouping.ts deriveProjectGroupLabel) over the projects of the same
+/// repository: a shared title unless it is just the repository's name, else `owner/repo`, else the name. T3 also groups
+/// projects from its other environments, which this node does not see; for a repository open on several machines T3 may
+/// show the shorter name.
+pub fn project_label(p: t3.Project, all: Vec<t3.Project>) -> str {
+    let key = key_of(p)
+    let titles: Vec<str> = []
+    let shown: Vec<str> = []
+    let names: Vec<str> = []
+    for m in all {
+        if if key.is_empty() { m.id != p.id } else { key_of(m) != key } { continue }
+        titles.push(m.title.clone())
+        if m.repository_identity is .Some(i) { shown.push(i.display_name.clone() ?? ""); names.push(i.name.clone() ?? "") }
+    }
+    let (titles, shown, names) = (said(titles), said(shown), said(names))
+    if titles.len() == 1 && !shown.contains(titles[0]) && !names.contains(titles[0]) { return titles[0].clone() }
+    if shown.len() == 1 { return shown[0].clone() }
+    if names.len() == 1 { names[0].clone() } else { p.title.clone() }
+}
+fn key_of(p: t3.Project) -> str { if p.repository_identity is .Some(i) { i.canonical_key.clone() ?? "" } else { "" } }
+fn said(all: Vec<str>) -> Vec<str> { protocol.unique(all.filter({ s => !s.is_empty() })) }
+
+fn time_of(at: Option<str>) -> i64 { millis_of(at) ?? 0 }
+/// Threads the user dragged into place, in key order.
+fn keyed(all: Vec<t3.Thread>, pinned: bool) -> Vec<t3.Thread> {
+    let out = all.filter({ t => key_in(t, pinned).is_some() })
+    // Order keys are fractional indexes compared code unit by code unit, as T3 does.
+    out.sort_by { a, b =>
+        let (x, y) = (key_in(a, pinned) ?? "", key_in(b, pinned) ?? "")
+        if x == y { by_name(a.id, b.id) } else { x.cmp(y) }
+    }
+    out
+}
+/// The others, newest first.
+fn loose(all: Vec<t3.Thread>, pinned: bool) -> Vec<t3.Thread> {
+    let out = all.filter({ t => key_in(t, pinned).is_none() })
+    out.sort_by { a, b =>
+        let (x, y) = (anchor(a, pinned), anchor(b, pinned))
+        if x == y { by_name(a.id, b.id) } else { y.cmp(x) }
+    }
+    out
+}
+fn key_in(t: t3.Thread, pinned: bool) -> Option<str> { if pinned { t.pin_order_key.clone() } else { t.active_order_key.clone() } }
+fn anchor(t: t3.Thread, pinned: bool) -> i64 {
+    let created = time_of(.Some(t.created_at.clone()))
+    if pinned { created } else { std.num.max(created, time_of(t.unsettled_at)) }
+}
+/// T3's default sidebar order (client-runtime threadSort.ts): pinned threads first, arranged ones before the rest; then
+/// the others, the rest before arranged ones. Stable while threads run, unlike updatedAt. T3's optional "Working" shelf
+/// (a client setting) is not mirrored; threads stay in their inbox place.
+pub fn sidebar_order(threads: Vec<t3.Thread>) -> Vec<t3.Thread> {
+    let pinned = threads.filter({ t => has(t.pinned_at) })
+    let active = threads.filter({ t => !has(t.pinned_at) })
+    let out = keyed(pinned, true)
+    out.append_cloned(loose(pinned, true))
+    out.append_cloned(loose(active, false))
+    out.append_cloned(keyed(active, false))
+    out
+}
+
+/// This node's T3 connection, active threads and recent handoffs it drove.
+pub fn local_view() -> Told needs { store.Writes, t3.Reach, Memory } fails { kit.Error } {
+    let jobs = driven(kit.now() - RECENT)?
+    let s = t3.state()?
+    if !s.connected { return Told { t3: .Some(s), threads: [], jobs } }
+    match try local_threads() {
+        .Ok(threads) => Told { t3: .Some(s), threads, jobs }
+        .Err(e) => Told { t3: .Some(t3.NodeState { error: .Some(e.logged()), ..s.clone() }), threads: [], jobs }
+    }
+}
+
+/// A paired machine's threads changed: forget what is remembered of them.
+pub fn forget_view(node: str) needs { Memory } { Memory.forget_told(node) }
+
+/// One node's view, local or through its peer route, or why it cannot be read: one odd machine is never the reason the
+/// others go missing.
+fn node_view(n: protocol.Node) -> NodeThreads needs { store.Writes, t3.Reach, Memory } {
+    let is_here = n.id == (store.node_id() ?? "")
+    let online = is_here || (sync.is_online(n.id) ?? false)
+    let told = try { if is_here { local_view()? } else { told_by(n.id, online)? } } catch { e => Told { threads: [], jobs: [], error: .Some(e.logged()) } }
+    NodeThreads { node: n.id.clone(), server: n.always_on, online, t3: told.t3, threads: told.threads, jobs: told.jobs, error: told.error }
+}
+fn told_by(node: str, online: bool) -> Told
+    needs { home.Home, db.Db, http.Client, Memory, std.sys.Clock, std.sys.Random } fails { kit.Error }
+{
+    if way_to(node)? is .None { fail kit.user("not paired with this machine over Tailscale or a relay") }
+    if !online { fail kit.user("offline") }
+    if Memory.told(node) is .Some(told) { return told }
+    // Remembered too: a machine that does not answer is not asked again at once.
+    let told = peer_ask<Told>(node, "GET", "/threads", .None, 8_000) catch { e => Told { threads: [], jobs: [], error: .Some(e.logged()) } }
+    Memory.set_told(node, told)
+    told
+}
+/// The view of each node, asked all at once.
+fn views_of(nodes: Vec<protocol.Node>) -> Vec<NodeThreads> needs { store.Writes, t3.Reach, Memory, std.tasks.Tasks } {
+    scope {
+        let asked = Vec.new_linear<std.tasks.Task<NodeThreads, std.tasks.NoError>>()
+        for i in 0..nodes.len() { asked.push_linear(fork { node_view(nodes[i]) }) }
+        let out: Vec<NodeThreads> = []
+        Vec.drain_with(move asked) { move t => out.push(std.tasks.Task.join_ok(move t)) }
+        out
+    }
+}
+/// Every node's view. Unreachable nodes are listed with the reason instead of failing the whole answer.
+pub fn all_nodes() -> Vec<NodeThreads>
+    needs { store.Writes, t3.Reach, Memory, std.tasks.Tasks } fails { kit.Error } { views_of(store.list<protocol.Node>()?) }
+
+// Where a thread can go
+
+@derive(Eq, std.Json)
+pub struct Target { pub node: str, pub server: bool, pub available: bool, @std.Json(omit_empty: true) pub reason: Option<str> }
+
+/// Where a thread on `from` can go. Available: online, reachable, T3 Code connected with a valid token, and not the
+/// thread's own node.
+pub fn targets(views: Vec<NodeThreads>, from: str) -> Vec<Target> {
+    let out: Vec<Target> = []
+    for v in views {
+        if v.node == from { continue }
+        let reason: Option<str> = if v.error.is_some() { v.error.clone() }
+            else if v.t3 is .Some(s) && s.connected { .None }
+            else if v.t3 is .Some(s) && has(s.url) { .Some("T3 Code token expired; pair T3 Code again there") }
+            else { .Some("T3 Code not connected") }
+        out.push(Target { node: v.node.clone(), server: v.server, available: reason.is_none(), reason })
+    }
+    out.sort_by { a, b => by_name(a.node, b.node) }
+    out
+}
+/// The node `to` names. "server": the first available always-on node by node id.
+pub fn resolve_target(from: str, to: str, seen: Option<Vec<NodeThreads>> = .None) -> str
+    needs { store.Writes, t3.Reach, Memory, std.tasks.Tasks } fails { kit.Error }
+{
+    if to == "server" {
+        let views = if seen is .Some(v) { v.clone() } else { views_of(store.list<protocol.Node>()?.filter({ n => n.always_on && n.id != from })) }
+        let servers = targets(views, from).filter({ t => t.server })
+        for t in servers { if t.available { return t.node.clone() } }
+        if servers.is_empty() { fail kit.user("no server: mark an always-on node with agentgate init --always-on or on the Machines screen") }
+        fail kit.user("no server available: ${std.text.join(["${t.node} (${t.reason.clone() ?? ""})" for t in servers], ", ")}")
+    }
+    let node = if to == "here" { store.node_id()? } else { to.clone() }
+    if node == from { fail kit.user("the thread already runs on $node") }
+    let views = if seen is .Some(v) { v.clone() } else if store.get<protocol.Node>(node)? is .Some(n) { views_of([n]) } else { [] }
+    for t in targets(views, from) {
+        if t.node != node { continue }
+        if t.reason is .Some(why) { fail kit.user("$node: $why") }
+        return node
+    }
+    fail kit.user("no node $node")
+}
+
+// What the CLI, the app and agents ask for
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Started { pub handoff_id: str, pub node: str, pub to: str }
+
+/// Hands a thread on any node to `to`. The thread's own daemon drives it; "here" keeps meaning the node asked.
+pub fn hand_off(thread: str, node: Option<str>, to: Option<str>) -> Started needs { All } fails { kit.Error } {
+    let views: Option<Vec<NodeThreads>> = if node is .None { .Some(all_nodes()?) } else { .None }
+    let from = node.clone() ?? holder(views.clone() ?? [], thread) ?? fail kit.user("no active thread $thread on any node")
+    let target = resolve_target(from, to.clone() ?? "server", views)?
+    let handoff_id = if from == store.node_id()? { handoff.source.start(thread, target)? }
+        else { peer_ask<Begun>(from, "POST", "/handoff/request", .Some(std.json.encode(HandoffAsk { thread_id: thread.clone(), to: target.clone() })), 60_000)?.handoff_id }
+    Started { handoff_id, node: from, to: target }
+}
+fn holder(views: Vec<NodeThreads>, thread: str) -> Option<str> {
+    for v in views { if v.threads.any({ t => t.id == thread }) { return .Some(v.node.clone()) } }
+    .None
+}
+/// A path of `/peer/handoff`, with an id that someone typed.
+fn path_of(id: str, what: str) -> str { let out: str = "/handoff/"; std.url.encode_component(mut out, id); "$out/$what" }
+
+/// A job by id, here or on the node that drives it. Falls back to this node's destination copy if the source went away.
+pub fn job(id: str, node: Option<str>) -> Option<View>
+    needs { store.Writes, home.Home, http.Client, std.sys.Fs, std.sys.Random } fails { kit.Error }
+{
+    if node is .None | .Some("") || node == .Some(store.node_id()?) {
+        if handoff.source.Job.load(id)? is .Some(j) { return .Some(j.view()?) }
+        return if handoff.destination.Job.load(id)? is .Some(j) { .Some(j.view()?) } else { .None }
+    }
+    match try peer_ask<View>(node ?? "", "GET", path_of(id, "job"), .None, 30_000) {
+        .Ok(v) => .Some(v)
+        .Err(e) => {
+            if handoff.destination.Job.load(id)? is .Some(j) && node == .Some(j.asked.source.clone()) { return .Some(j.view()?) }
+            fail e
+        }
+    }
+}
+/// Cancels a handoff that waits for its destination, here or on the node that drives it.
+pub fn cancel(id: str, node: Option<str>) -> handoff.source.Cancelled needs { store.Writes, t3.Reach, work.Queue } fails { kit.Error } {
+    if node is .None || node == .Some(store.node_id()?) { return handoff.source.cancel(id)? }
+    // That node asks the destination in turn, with its own deadline.
+    peer_ask<handoff.source.Cancelled>(node ?? "", "POST", path_of(id, "cancel"), .None, 60_000)?
+}

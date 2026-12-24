@@ -1,0 +1,128 @@
+/// HTTP to MCP servers and their authorization servers: redirects, URL credentials and event streams.
+namespace wire
+
+const MAX_REDIRECTS: u64 = 5
+const READ: u64 = 65_536
+/// The most one answer may be. A tool result is cut far below it, but only once it is here.
+const MAX_ANSWER: u64 = 134_217_728
+
+/// Whether `to` has the scheme, host and port of `from`, or is its https form with both on the default port.
+fn is_within_origin(from: std.url.Url, to: std.url.Url) -> bool {
+    if from.scheme == to.scheme && from.host == to.host && from.port == to.port { return true }
+    from.scheme == "http" && to.scheme == "https" && from.host == to.host && from.port is .None && to.port is .None
+}
+/// Where a redirect leads, when it keeps the method and stays within the origin of the request. Credentials never
+/// follow one elsewhere, and a POST never becomes a GET.
+fn redirect_target(req: http.ClientRequest, r: http.OpenedResponse) -> Option<str> {
+    if !(r.status is 301 | 302 | 303 | 307 | 308) { return .None }
+    if req.method != .Get && !(r.status is 307 | 308) { return .None }
+    let from = (try std.url.parse(req.url)).ok()?
+    let to = (try from.resolve(r.header("location")?)).ok()?
+    if !is_within_origin(from, to) || !(to.userinfo.is_empty() || to.userinfo == from.userinfo) { return .None }
+    .Some(to.href())
+}
+
+/// A URL's user and password as the header HTTP has for them, unless the request brings its own.
+fn without_userinfo(req: http.ClientRequest) -> http.ClientRequest {
+    let out = req.clone()
+    let u = std.url.parse(req.url) ?? return out
+    if u.userinfo.is_empty() { return out }
+    let (user, password) = kit.split_once(u.userinfo, ":") ?? (u.userinfo.clone(), "")
+    if !out.headers.contains("Authorization") {
+        out.headers.set("Authorization", "Basic ${std.enc.base64_str("${web.segment(user)}:${web.segment(password)}", .Standard)}") ?? ()
+    }
+    let rest = u.href()
+    let host_at = (rest.find("@") ?? 0) + 1
+    out.url = "${u.scheme}://${rest[host_at..]}"
+    out
+}
+
+/// Sends `req` and returns the answer once its head is here. An answer that is a redirect it does not follow comes back
+/// as it is.
+pub fn open(req: http.ClientRequest) -> http.OpenedResponse needs { http.Client } fails { kit.Error } {
+    let next = req.clone()
+    for _ in 0..MAX_REDIRECTS {
+        let r = http.Client.open(without_userinfo(next)) catch { e => fail web.failed(e) }
+        let .Some(url) = redirect_target(next, r) else { return move r }
+        http.OpenedResponse.close_quiet(move r)
+        next.url = url
+    }
+    http.Client.open(without_userinfo(next)) catch { e => fail web.failed(e) }
+}
+
+/// The media type a message's body has, without its parameters.
+pub fn media_type(h: http.ClientHeaders) -> str { std.text.lower((h.get("content-type") ?? "").split(";")[0].trim()) }
+
+/// The rest of a body as text.
+pub fn read_text(mut body: http.BodyHandle) -> str needs { http.Client } fails { kit.Error } {
+    let out = std.bytes.Bytes.new()
+    loop {
+        let chunk = http.Client.read_body(mut body, READ) catch { e => fail web.failed(e) }
+        out.push_bytes(chunk.data)
+        if out.len() > MAX_ANSWER { fail kit.Error.Call { reason: "response too large", status: 0 } }
+        if chunk.done { break }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub struct Answer { pub status: u16, pub body: str }
+pub fn Answer.is_ok(a: Answer) -> bool { a.status >= 200 && a.status <= 299 }
+/// Sends `req` and returns its whole answer, all within `ms`.
+pub fn fetch(req: http.ClientRequest, ms: u64) -> Answer needs { http.Client } fails { kit.Error } {
+    let timed = req.clone()
+    timed.timeout = web.within(ms)
+    let (status, _headers, body) = http.OpenedResponse.into_parts(open(timed)?)
+    defer http.Client.close_body_quiet(move body)
+    Answer { status, body: read_text(mut body)? }
+}
+
+/// A server-sent event. `event` is empty for the default, `message`.
+@derive(Eq, Show)
+pub struct Sent { pub event: str = "", pub data: str = "" }
+
+/// Reads server-sent events as they arrive, and remembers what a resumed stream needs.
+pub struct Events {
+    priv rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv next: Sent = Sent {}
+    priv has_data: bool = false
+    /// The id of the last event that had one, and how long the server wants us to wait before we come back.
+    pub last_id: str = ""
+    pub retry_ms: Option<u64> = .None
+}
+pub fn Events.new() -> Events { Events {} }
+pub fn Events.feed(mut e: Events, bytes: [u8]) { e.rx.push_bytes(bytes) }
+/// Whether the event under way is larger than an answer may be.
+pub fn Events.is_too_large(e: Events) -> bool { e.rx.len() + e.next.data.len() > MAX_ANSWER }
+/// The next event that is all here. One without data counts only for its id.
+pub fn Events.pop(mut e: Events) -> Option<Sent> {
+    let from: u64 = 0
+    let found: Option<Sent> = .None
+    while found is .None {
+        let end = std.bytes.find_byte2(e.rx, from, e.rx.len(), '\n', '\r')
+        // A `\r` at the very end may still get its `\n`.
+        if end == e.rx.len() || (e.rx.byte(end) == '\r' && end + 1 == e.rx.len()) { break }
+        let line = std.text.from_utf8_lossy(e.rx.view_range(from, end))
+        from = if e.rx.byte(end) == '\r' && e.rx.byte(end + 1) == '\n' { end + 2 } else { end + 1 }
+        if line.is_empty() {
+            let done = std.mem.replace(mut e.next, Sent {})
+            if e.has_data { found = .Some(done) }
+            e.has_data = false
+            continue
+        }
+        let (field, rest) = kit.split_once(line, ":") ?? (line.clone(), "")
+        let value = std.text.strip_prefix(rest, " ") ?? rest
+        match field {
+            "event" => { e.next.event = value },
+            "data" => {
+                if e.has_data { e.next.data.push("\n") }
+                e.next.data.push(value)
+                e.has_data = true
+            },
+            "id" => if !value.contains("\0") { e.last_id = value },
+            "retry" => { let ms: Option<u64> = try std.num.parse_u64(value); if ms is .Some(v) { e.retry_ms = .Some(std.num.min(v, 300_000)) } },
+            _ => (),
+        }
+    }
+    e.rx.consume(from)
+    found
+}

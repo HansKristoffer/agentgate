@@ -1,0 +1,237 @@
+/// The model requests this daemon routed: live, filtered, or held still to look through.
+namespace view.activity
+
+pub struct State {
+    /// The filters as the daemon takes them.
+    query: str = ""
+    /// Goes up with each letter typed, so only the last one applies the filters.
+    typed: u64 = 0
+    more: bool = false
+    paused: bool = false
+    /// The live list, by query.
+    live: Map<str, data.RequestPage> = Map.new()
+    /// While paused the list is held here: it no longer reloads, and older pages are added to it.
+    held: Option<data.RequestPage> = .None
+    held_wrong: str = ""
+    serial: u64 = 0
+    detail: Option<data.RequestDetail> = .None
+}
+pub enum Msg {
+    Apply(u64)
+    More
+    Clear
+    Follow
+    Refresh
+    Older
+    Held { serial: u64, more: bool }
+    HeldFailed(u64)
+    Show(str)
+    Shown
+    CopyAll
+    Copied
+}
+
+/// The filters: the form's field and the daemon's name for it.
+const FILTERS: [(str, str); 8] = [
+    ("act.provider", "provider"), ("act.outcome", "outcome"), ("act.search", "search"), ("act.account", "account"), ("act.failure", "failure"), ("act.model", "model"), ("act.since", "since"), ("act.until", "until"),
+]
+fn is_text(key: str) -> bool { key == "act.search" || key == "act.model" || is_time(key) }
+fn is_time(key: str) -> bool { key == "act.since" || key == "act.until" }
+/// The fields take local time; the daemon filters on Unix milliseconds. A time that is not one yet filters nothing.
+fn filter(m: app.Model, key: str) -> str {
+    let text = m.val(key).trim().clone()
+    if !is_time(key) || text.is_empty() { return text }
+    if m.zone.parse(text) is .Some(at) { "$at" } else { "" }
+}
+fn query_of(m: app.Model) -> str {
+    let parts: Vec<str> = []
+    for i in 0..FILTERS.len() { let x = filter(m, FILTERS[i].0); if !x.is_empty() { parts.push("${FILTERS[i].1}=${words.encoded(x)}") } }
+    std.text.join(parts, "&")
+}
+fn key_of(m: app.Model) -> str { "activity?${m.activity.query}" }
+
+pub fn reads(m: app.Model) -> Vec<feed.Read> {
+    if m.activity.paused { return [] }
+    [feed.Read { key: key_of(m), job: .Get("/requests?${m.activity.query}"), topics: [.Activity], fresh: 3_000 }]
+}
+pub fn arrived(mut m: app.Model, key: str, text: str) -> bool {
+    if key.starts_with("activity?") { m.activity.live.insert(key[9..].clone(), std.json.decode<data.RequestPage>(text) ?? return false) }
+    true
+}
+fn page_of(m: app.Model) -> Option<data.RequestPage> { if m.activity.paused { m.activity.held.clone() } else { m.activity.live.lookup(m.activity.query) } }
+fn quiet(m: app.Model, job: work.Job, name: str, then: app.Msg, or: app.Msg) -> app.Act { app.Act { job: job.clone(), key: name.clone(), quiet: true, then: [then.clone()], or: [or.clone()] } }
+
+/// Reads the held list, or with `cursor` the page after it.
+fn load(mut m: app.Model, cursor: str) {
+    m.activity.serial += 1
+    let n = m.activity.serial
+    let query = "${m.activity.query}${if cursor.is_empty() { "" } else { "&cursor=${words.encoded(cursor)}" }}"
+    let a = quiet(m, .Get("/requests?$query"), "held:$n", .Activity(.Held { serial: n, more: !cursor.is_empty() }), .Activity(.HeldFailed(n)))
+    m.act(a)
+}
+fn apply(mut m: app.Model) {
+    let q = query_of(m)
+    if q == m.activity.query { return }
+    m.activity.query = q
+    if m.activity.paused { load(mut m, "") }
+}
+pub fn typed(mut m: app.Model, key: str) {
+    if !key.starts_with("act.") { return }
+    m.activity.typed += 1
+    // A choice applies at once; text waits until the typing stops.
+    if !is_text(key) { apply(mut m); return }
+    let n = m.activity.typed
+    let a = quiet(m, .Pause(180), "typed:$n", .Activity(.Apply(n)), .All([]))
+    m.act(a)
+}
+pub fn entered(mut _m: app.Model) {}
+pub fn tick(mut _m: app.Model) {}
+
+pub fn update(mut m: app.Model, move msg: Msg) {
+    match msg {
+        .Apply(n) => if n == m.activity.typed { apply(mut m) }
+        .More => m.activity.more = !m.activity.more
+        .Clear => { for i in 0..FILTERS.len() { m.set(FILTERS[i].0, "") }; apply(mut m) }
+        .Follow => {
+            m.activity.serial += 1
+            m.activity.held = if m.activity.paused { .None } else { page_of(m) }
+            m.activity.held_wrong = ""
+            m.activity.paused = !m.activity.paused
+        }
+        .Refresh => if m.activity.paused { load(mut m, "") } else { let k = key_of(m); m.feed.reload(k) }
+        .Older => if page_of(m) is .Some(p) && p.next_cursor is .Some(cursor) {
+            // Asking for more of a live list holds it, and adds to it, in one step.
+            if !m.activity.paused { m.activity.held = .Some(p.clone()); m.activity.held_wrong = ""; m.activity.paused = true }
+            let at = cursor.clone()
+            load(mut m, at)
+        }
+        .Held { serial, more } => if serial == m.activity.serial {
+            let next = std.json.decode<data.RequestPage>(m.reply) ?? { m.activity.held_wrong = "The daemon answered with something this version of the app can't read."; return }
+            if more && !next.cursor_reset && m.activity.held is .Some(old) {
+                let all = old.requests.clone()
+                all.append_cloned(next.requests)
+                let from: u64 = if all.len() > 1000 { all.len() - 1000 } else { 0 }
+                next.requests = all.slice(from, all.len())
+            }
+            m.activity.held = .Some(next)
+            m.activity.held_wrong = ""
+        }
+        .HeldFailed(n) => if n == m.activity.serial { m.activity.held_wrong = m.reply.clone() }
+        .Show(id) => m.act(app.Act { job: .Get("/requests/${words.encoded(id)}"), key: "request", then: [.Activity(.Shown)] })
+        .Shown => { m.activity.detail = (try std.json.decode<data.RequestDetail>(m.reply)).ok(); if m.activity.detail is .Some(_) { m.open("detail") } }
+        .CopyAll => if page_of(m) is .Some(p) { m.act(app.Act { job: .Lines(["/requests/${words.encoded(r.id)}" for r in p.requests]), key: "ndjson", then: [.Activity(.Copied)] }) }
+        .Copied => { m.asks.push(.Copy(m.reply.clone())); m.say("Loaded diagnostics copied as NDJSON") }
+    }
+}
+
+// The page
+
+pub fn actions(m: app.Model, _d: data.Status, mut v: ui.View<app.Msg>) {
+    let some = page_of(m) is .Some(p) && !p.requests.is_empty()
+    part.button(m, mut v, "copy", "Copy NDJSON", part.Button { kind: .Ghost, icon: .Some(.Copy), off: !some, pending: "ndjson" }, .Activity(.CopyAll))
+    part.icon_button(m, mut v, "refresh", "Refresh requests", .RefreshCw, part.Button { kind: .Ghost }, .Activity(.Refresh))
+    part.button(m, mut v, "follow", if m.activity.paused { "Follow" } else { "Pause" }, part.Button { icon: .Some(if m.activity.paused { .Play } else { .Pause }) }, .Activity(.Follow))
+}
+
+fn kinds(all: str, ids: [str]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [("", all.clone())]
+    for id in ids { out.push((id.clone(), words.capital(id))) }
+    out
+}
+const OUTCOMES: [str; 5] = ["pending", "success", "failed", "interrupted", "cancelled"]
+const FAILURES: [str; 9] = ["quota", "rate", "login", "model", "transient", "request", "cancelled", "budget", "stateful"]
+
+fn filters(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
+    let third = [ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 }]
+    let whose: Vec<(str, str)> = [("", "All providers")]
+    for p in data.PROVIDERS { whose.push((p.id(), p.name())) }
+    let accounts: Vec<(str, str)> = [("", "All accounts")]
+    for a in d.accounts { accounts.push((a.account.id.clone(), a.account.label.clone())) }
+    let extra: u64 = 0
+    let any = false
+    for i in 0..FILTERS.len() { if !m.val(FILTERS[i].0).trim().is_empty() { any = true; if i > 2 { extra += 1 } } }
+    part.item_stack(m, mut v, "filters") { mut v =>
+        v.grid("main", ui.Box { gap: 12.0 }, third) { mut v =>
+            part.choice(m, mut v, "act.provider", "Provider", "", whose)
+            part.choice(m, mut v, "act.outcome", "Outcome", "", kinds("All outcomes", OUTCOMES))
+            part.field(m, mut v, "act.search", "Search", "", "Request ID, model or account")
+        }
+        if m.activity.more {
+            v.grid("more", ui.Box { gap: 12.0 }, third) { mut v =>
+                part.choice(m, mut v, "act.account", "Account", "", accounts)
+                part.choice(m, mut v, "act.failure", "Failure", "", kinds("All reasons", FAILURES))
+                part.field(m, mut v, "act.model", "Model", "", "Exact routed model")
+                part.field(m, mut v, "act.since", "From", "", "2026-12-24 09:00")
+                part.field(m, mut v, "act.until", "Until", "", "2026-12-24 17:30")
+            }
+        }
+        v.row("buttons", ui.Box { gap: 8.0 }) { mut v =>
+            part.button(m, mut v, "more", if m.activity.more { "Fewer filters" } else if extra > 0 { "More filters · $extra" } else { "More filters" }, part.Button { kind: .Ghost }, .Activity(.More))
+            if any { part.button(m, mut v, "clear", "Clear filters", part.Button { kind: .Ghost }, .Activity(.Clear)) }
+        }
+    }
+}
+
+fn tone(outcome: str) -> look.Tone { match outcome { "success" => .Good, "failed" => .Bad, "pending" => .Accent, _ => .Warn } }
+fn millis(n: Option<f64>) -> str { if n is .Some(x) { words.plain(x) } else { "—" } }
+
+pub fn page(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
+    let shown = page_of(m)
+    let why = if m.activity.paused { m.activity.held_wrong.clone() } else { m.feed.error(key_of(m)) }
+    let today = m.zone.midnight(m.now)
+    part.panel(m, mut v, "requests", "", if m.activity.paused { "Paused · showing captured page" } else { "Live · updates as requests finish" }) { mut v =>
+        filters(m, d, mut v)
+        if !why.is_empty() { part.item_wrong(m, mut v, "wrong", why) }
+        if shown is .Some(p) {
+            if p.cursor_reset { part.item(m, mut v, "reset") { mut v => part.small(m, mut v, "text", "Older activity was removed by retention. Showing the available results.") } }
+            if p.requests.is_empty() { part.empty(m, mut v, "empty", "", "No matching requests") }
+            for r in p.requests { request(m, d, r, today, mut v) }
+            if p.next_cursor is .Some(_) { part.item(m, mut v, "older") { mut v => v.space(); part.button(m, mut v, "load", "Load older requests", part.Button {}, .Activity(.Older)) } }
+        } else if why.is_empty() { part.empty(m, mut v, "loading", "", "Loading activity…") }
+    }
+}
+fn request(m: app.Model, d: data.Status, r: data.Request, today: i64, mut v: ui.View<app.Msg>) {
+    let model = if r.routed_model.is_empty() { r.provider.clone() } else { r.routed_model.clone() }
+    let account = if r.account.is_empty() { "No account" } else { d.label(r.account) }
+    let about = words.dotted([m.zone.compact(r.at, today), r.selection.clone(), words.count(r.attempts.to_u64(), "attempt", "attempts"), if r.headers_ms is .Some(n) { "${words.plain(n)} ms" } else { "" }])
+    part.item_button(m, mut v, r.id, .Activity(.Show(r.id.clone()))) { mut v =>
+        part.label(m, mut v, "$model · $account", about)
+        part.badge(m, mut v, "outcome", "${r.outcome}${if r.failure is .Some(f) { " · $f" } else { "" }}", tone(r.outcome))
+        part.icon(mut v, "go", .ChevronRight, 14.0, m.look.muted)
+    }
+    part.tip(m, mut v, m.zone.full(r.at))
+}
+
+pub fn dialog(m: app.Model, d: data.Status, name: str, mut v: ui.View<app.Msg>) {
+    let .Some(x) = m.activity.detail else { return }
+    if name != "detail" { return }
+    let r = x.request
+    shell.modal(m, mut v, "Request details", 520.0) { mut v =>
+        v.col("facts", ui.Box { gap: 8.0 }) { mut v =>
+            fact(m, mut v, "Request") { mut v => part.code(m, mut v, "id", r.id) }
+            fact(m, mut v, "Time") { mut v => say(m, mut v, m.zone.full(r.at)) }
+            fact(m, mut v, "Model") { mut v => say(m, mut v, "${r.requested_model} → ${r.routed_model}") }
+            fact(m, mut v, "Outcome") { mut v => say(m, mut v, "${r.outcome} · HTTP ${words.plain(r.status)}") }
+            fact(m, mut v, "Timing") { mut v => say(m, mut v, "${millis(r.headers_ms)} ms headers · ${millis(r.first_byte_ms)} ms first byte · ${millis(r.duration_ms)} ms total") }
+            fact(m, mut v, "Stream") { mut v => say(m, mut v, r.stream.clone() ?? "—") }
+        }
+        if !x.attempts.is_empty() {
+            part.card(m, mut v, "attempts") { mut v =>
+                for a in x.attempts {
+                    part.item(m, mut v, a.id) { mut v =>
+                        part.label(m, mut v, "Attempt ${words.plain(a.number)} · ${d.label(a.account)}", words.dotted([a.selection.clone(), "${words.plain(a.headers_ms)} ms", a.failure.clone() ?? ""]))
+                        part.badge(m, mut v, "status", "HTTP ${words.plain(a.status)}", if a.status < 400.0 { .Good } else { .Plain })
+                    }
+                }
+            }
+        }
+    }
+}
+@inline
+fn fact(m: app.Model, mut v: ui.View<app.Msg>, name: str, body: (mut ui.View<app.Msg>) -> ()) {
+    v.row(name, ui.Box { gap: 12.0 }) { mut v =>
+        v.text_box("name", name, .Fixed(80.0), .Hug, v.style(part.style(m.look.muted, 13.0)))
+        body(mut v)
+    }
+}
+fn say(m: app.Model, mut v: ui.View<app.Msg>, words: str) { part.text(mut v, "value", words, part.style(m.look.ink, 13.0)) }

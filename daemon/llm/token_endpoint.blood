@@ -1,0 +1,32 @@
+/// Calls to an OAuth token endpoint, in the ways the providers differ from the standard.
+namespace credentials
+
+/// A token endpoint's answer, form-encoded or JSON, within 30 s. Fails `invalid_grant` when it says so.
+pub fn token_request(url: str, body: Vec<(str, str)>, form: bool) -> std.json.Value needs { http.Client } fails { kit.Error } {
+    let r = web.fetch(token_call(url, if form { web.query(body) } else { as_json(body) }, form))?
+    let said = std.text.from_utf8_lossy(r.body)
+    if !r.is_ok() {
+        // The wording providers use for a refresh token that can no longer be used.
+        for word in ["invalid_grant", "refresh_token_reused", "refresh_token_expired", "refresh_token_invalidated"] {
+            if said.contains(word) { fail invalid_grant() }
+        }
+        fail kit.Error.Call { reason: "token endpoint returned ${r.status}", status: r.status }
+    }
+    let v = std.json.Value.parse(said) ?? .Null
+    let lasts = if v.get_view("expires_in") is .Some(n) { (n.as_f64() ?? 0.0) > 0.0 } else { true }
+    if llm.text_in(v, "access_token") is .None || !lasts { fail llm.unreadable() }
+    v
+}
+priv fn as_json(pairs: Vec<(str, str)>) -> str {
+    let o = std.json.object()
+    for (k, v) in pairs { o.push(k, .Str(v.clone())) }
+    o.finish().encode()
+}
+/// A POST to a token endpoint, with one deadline for the headers and the body.
+pub fn token_call(url: str, body: str, form: bool = false) -> http.ClientRequest {
+    let kind: str = if form { "application/x-www-form-urlencoded" } else { "application/json" }
+    http.ClientRequest {
+        method: .Post, url: url.clone(), headers: web.headers([("Content-Type", kind), ("Accept", "application/json")]),
+        body: .Text(body.clone()), timeout: web.within(30_000), max_response_bytes: 1_048_576,
+    }
+}

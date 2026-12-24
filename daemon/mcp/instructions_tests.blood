@@ -1,0 +1,15 @@
+namespace instructions
+
+priv fn lines(name: str) -> str { std.text.join(["$name line $i: use $name for its things." for i in 0..200], "\n") }
+test "merged instructions fit the budget, and every server keeps its heading and first lines" {
+    let part = Part { alias: "docs", text: "Short docs note." }
+    let m = merge([Part { alias: "railway", text: lines("railway") }, part.clone(), Part { alias: "brain", text: lines("brain") }], BUDGET)
+    assert protocol.units(m.text) <= 4000 && m.text.contains("## docs\nShort docs note.") && m.trimmed.len() == 2
+    for name in ["railway", "brain"] {
+        assert m.text.contains("## $name\n$name line 0: use $name for its things.\n$name line 1:") && !m.text.contains("$name line 199")
+    }
+    assert m.text.contains("agentgate cut the rest")
+    // An empty one hides the server's part altogether.
+    assert merge([Part { alias: "a", text: " " }, part], 4000).text == "## docs\nShort docs note."
+    assert budget(.Some("16384")) == 16_288 && budget(.Some("x")) == 4000 && budget(.Some("999999")) == 65_440
+}

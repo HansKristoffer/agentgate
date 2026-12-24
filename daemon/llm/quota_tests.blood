@@ -1,0 +1,114 @@
+namespace quota
+
+priv fn seen(all: Vec<(str, f64, i64)>, source: protocol.UsageSource) needs { llm.fake.Lab } fails { kit.Error } {
+    record("a", llm.fake.windows(all), .None, source)?
+}
+priv fn used() -> f64 needs { db.Db } fails { kit.Error } {
+    if store.get<protocol.Usage>("a")? is .Some(u) { u.windows[0].used_pct } else { -1.0 }
+}
+
+/// An exhausted window without a reset cannot disable an account for good.
+priv fn no_reset() needs { llm.fake.Lab } fails { kit.Error } {
+    llm.fake.add("a", .Claude)?
+    seen([("5h", 100.0, 0)], .Headers)?
+    assert store.get<protocol.Usage>("a")? is .Some(u) && u.windows[0].resets_at == .Some(kit.now() + 60_000) && u.windows[0].inferred_reset == .Some(true)
+    assert routing.route(.Claude, .Some("sonnet"))?.account is .None
+    llm.fake.pass(61_000)
+    assert routing.route(.Claude, .Some("sonnet"))?.account == .Some("a")
+    record("gone", llm.fake.windows([("5h", 1.0, 0)]), .None, .Headers)?
+    assert !store.has(.Usage, "gone")?
+}
+
+/// Rounded usage never hides exhaustion or a confirmed reset.
+priv fn rounding() needs { llm.fake.Lab } fails { kit.Error } {
+    llm.fake.add("a", .Claude)?
+    let reset = kit.now() + 60_000
+    seen([("5h", 99.9, reset)], .Poll)?
+    seen([("5h", 100.0, reset)], .Poll)?
+    assert used()? == 100.0
+    // A late reply cannot undo it; a fresh poll can.
+    seen([("5h", 99.9, reset)], .Headers)?
+    assert used()? == 100.0
+    seen([("5h", 99.9, reset)], .Poll)?
+    assert used()? == 99.9
+    // The same again is not written until five minutes have passed.
+    let seq = store.seq()?
+    seen([("5h", 99.8, reset)], .Poll)?
+    assert store.seq()? == seq
+    llm.fake.pass(300_000)
+    seen([("5h", 99.8, reset)], .Poll)?
+    assert store.seq()? == seq + 1
+}
+
+test "the holder reads usage every ten minutes and after a reset; another machine only once a round was missed" {
+    let u: Option<protocol.Usage> = .Some(protocol.Usage { account_id: "a", observed_at: 1_000_000, observed_by: "n", windows: [], status: .Ok, exhausted_until: .Some(1_300_000) })
+    assert !is_due(u, 1_000_000, true, 9_999_999_999, 1_200_000)
+    assert is_due(u, 1_000_000, true, 9_999_999_999, 1_300_000)
+    assert !is_due(u, 1_300_000, true, 9_999_999_999, 1_500_000)
+    assert is_due(u, 1_300_000, true, 9_999_999_999, 1_900_000)
+    assert !is_due(u, 0, false, 9_999_999_999, 1_900_000)
+    assert is_due(u, 0, false, 9_999_999_999, 2_200_000)
+    // Its token must live long enough that the read never starts a refresh.
+    assert !is_due(u, 0, false, 2_200_000 + 900_000, 2_200_000)
+    assert is_due(.None, 0, true, 0, 1_000_000)
+}
+
+priv fn last(id: str) -> Health needs { db.Db } fails { kit.Error } { health(id).get()? ?? Health {} }
+/// Usage is polled for idle accounts, and a failure says so.
+priv fn polled() needs { llm.fake.Lab } fails { kit.Error } {
+    llm.fake.add("busy", .Claude)?
+    llm.fake.add("idle", .Claude)?
+    llm.fake.add("codex", .Codex)?
+    record("busy", llm.fake.windows([]), .None, .Headers)?
+    llm.fake.on("tok-idle", "/api/oauth/usage", 200, [], "{\"five_hour\":{\"utilization\":42,\"resets_at\":null}}")
+    poll()?
+    poll()?
+    // Codex accounts are read only when the user asked for it.
+    assert llm.fake.seen() == ["tok-idle"]
+    assert store.get<protocol.Usage>("idle")? is .Some(u) && u.windows[0].used_pct == 42.0 && u.source == .Some(.Poll)
+    assert last("idle")?.succeeded_at == .Some(kit.now()) && last("idle")?.error is .None
+    // A failed read keeps the last observation, and says why without the provider's words.
+    llm.fake.on("tok-busy", "/api/oauth/usage", 500, [], "secret detail")
+    assert (try refresh("busy", true)) is .Err(_)
+    assert last("busy")?.error == .Some("Usage refresh failed (usage request failed (500)); last observation retained")
+    assert store.has(.Usage, "busy")?
+}
+
+/// A token refused before its expiry is refreshed once.
+priv fn refused_once() needs { llm.fake.Lab } fails { kit.Error } {
+    llm.fake.add("a", .Claude)?
+    llm.fake.on("tok-a", "/api/oauth/usage", 401, [], "")
+    llm.fake.on("tok-new", "/api/oauth/usage", 200, [], "{\"seven_day\":{\"utilization\":7}}")
+    http.ClientStubCtrl.on_post("/v1/oauth/token", 200, "{\"access_token\":\"tok-new\",\"refresh_token\":\"rt-new\",\"expires_in\":28800}")
+    assert refresh("a", true)?
+    // The refused token is not sent again.
+    assert llm.fake.seen() == ["tok-a", "tok-new"]
+    assert store.get<protocol.Usage>("a")? is .Some(u) && u.windows[0].name == "7d"
+    assert last("a")?.error is .None
+}
+
+/// Runs scenario `n`; false when there is none.
+priv fn scenario(n: u64) -> bool needs { llm.fake.Lab } fails { kit.Error } {
+    llm.fake.begin()?
+    match n {
+        0 => no_reset()?,
+        1 => rounding()?,
+        2 => polled()?,
+        3 => refused_once()?,
+        _ => return false,
+    }
+    true
+}
+// Every scenario has a daemon of its own. They share one test because each test compiles all it reaches again.
+test "quota is recorded and polled" {
+    let n: u64 = 0
+    let more = true
+    while more {
+        provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()), llm.fake.ByToken } {
+            let c = kit.test_home("/tmp/none")
+            let d = db.open(":memory:")?
+            provide { std.sys.Clock.Test, home.Home.Of(move c), db.Db.Live(move d), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh } { more = scenario(n)? }
+        }
+        n += 1
+    }
+}

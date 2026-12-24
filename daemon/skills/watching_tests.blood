@@ -1,0 +1,125 @@
+namespace watching
+
+@derive(Copy, Eq)
+priv enum Look { Links, Checkouts, Nothing }
+/// Whether that work is asked for within `ms`. Matches the first retry of a fresh `soon()` call (`50 ms` for links,
+/// `100 ms` for checkouts) so earlier events' 5–10 s retries do not force multi-second sleeps between assertions.
+priv fn asks(what: Look, ms: u64) -> bool needs { ag.All } {
+    let until = std.sys.Clock.now() + ms * 1_000_000
+    let found = false
+    while std.sys.Clock.now() < until && !found {
+        while work.Queue.next() is .Some(j) {
+            work.Queue.done(j)
+            if match j {
+                .LinkSkills { after: 50 } => what == .Links,
+                .SyncCheckouts { after: 100 } => what == .Checkouts,
+                _ => false,
+            } { found = true }
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    found
+}
+/// Drains any immediate follow-up event from the watcher before the next step.
+priv fn settle(ms: u64) needs { ag.All } { let _ = asks(.Nothing, ms) }
+
+priv fn notices(dir: str) needs { ag.All, std.os.Libc } fails { kit.Error } {
+    fixtures.prepare(dir)?
+    fixtures.repo("$dir/repo", [])?
+    disk.make(home.dir())?
+    skills.memory { mut k => k.watched = ["$dir/repo/.git"] }
+    let r = scope {
+        let w = fork { run() }
+        let r = try seen(dir)
+        work.Queue.stop()
+        std.tasks.Task.join_ok(move w)
+        r
+    }
+    if r is .Err(e) { fail e.clone() }
+}
+priv fn seen(dir: str) needs { ag.All } fails { kit.Error } {
+    // Wait for the initial Links watch to attach and fire its startup pass, then drain any setup echo.
+    assert asks(.Links, 3000)
+    settle(400)
+    disk.put("${home.dir()}/other.txt", "x")?
+    disk.put("$dir/repo/.git/index", "x")?
+    assert !asks(.Links, 300)
+    disk.put("${home.dir()}/AGENTS.md.swp", "x")?
+    disk.rename("${home.dir()}/AGENTS.md.swp", "${home.dir()}/AGENTS.md")?
+    assert asks(.Links, 3000)
+    settle(400)
+    let _ = fixtures.sh("$dir/repo", ["worktree", "add", "-q", "$dir/tree"])?
+    assert asks(.Links, 3000)
+    // A store that appears later is found, and then its changes.
+    let at = "${checkout.root()}/github.com/o/r"
+    disk.make(at)?
+    assert asks(.Checkouts, 5000)
+    settle(400)
+    disk.put("$at/manifest.json", "{}")?
+    assert asks(.Checkouts, 3000)
+}
+
+/// What T3 Code's worktrees folder reports, and that a worktree is handled once, when its `.git` is there.
+priv fn worktrees(dir: str) needs { ag.All, std.os.Libc } fails { kit.Error } {
+    fixtures.prepare(dir)?
+    let root = "$dir/trees"
+    fixtures.repo("$dir/main", [])?
+    let _ = fixtures.sh("$dir/main", ["remote", "add", "origin", "https://github.com/test/repo"])?
+    disk.make("$root/app/old/src")?
+    let w = watch.Watch.open(watch.Config { ignore: ignored(.Worktrees), coalesce_ms: 5, gitignore: false }) catch { e => fail kit.io(e) }
+    let r = try reported(mut w, dir, root)
+    watch.Watch.close(move w)
+    if r is .Err(e) { fail e.clone() }
+}
+priv fn reported(mut w: watch.Watch, dir: str, root: str) needs { ag.All, std.os.Libc } fails { kit.Error } {
+    assert w.attach(root) is .Some(_)
+    disk.put("$root/app/old/file.txt", "x")?
+    disk.put("$root/app/old/src/deep.txt", "x")?
+    let batch: Vec<watch.Event> = []
+    let _ = w.next_batch(mut batch, 200) catch { e => fail kit.io(e) }
+    assert batch.is_empty()
+
+    let _ = fixtures.sh("$dir/main", ["worktree", "add", "-q", "$root/new/feature"])?
+    disk.make("$root/new/notes")?
+    for _ in 0..4 { let _ = w.next_batch(mut batch, 100) catch { e => fail kit.io(e) } }
+    assert !batch.is_empty() && !batch.any({ e => e.path.contains("/feature/") && !e.path.ends_with("/.git") })
+    for e in batch { noticed(.Worktrees, [root.clone()], e.path) }
+    settle_checks()
+    assert skills.registered_checkouts()?.lookup("$dir/main") == .Some("test/repo")
+    assert skills.memory({ mut k => k.reported.items() }) == ["$root/new/feature"]
+    // Handled once; one that goes and comes back is new again.
+    changed(root, "$root/new/feature")
+    assert work.Queue.next() is .None
+    disk.remove_all("$root/new/feature")?
+    changed(root, "$root/new/feature")
+    assert skills.memory({ mut k => k.reported.is_empty() })
+    changed(root, "$dir/elsewhere")
+    assert work.Queue.next() is .None
+}
+/// Runs the checks, whose delays are up to five seconds.
+priv fn settle_checks() needs { ag.All } {
+    let until = std.sys.Clock.now() + 5_300_000_000
+    while std.sys.Clock.now() < until {
+        while work.Queue.next() is .Some(j) {
+            if j is .LookAtWorktree { path, .. } { look(path) }
+            work.Queue.done(j)
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+test "an edited AGENTS.md, a new worktree and a changed store are noticed, and nothing else is" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
+        let dir = fixtures.temp()?
+        let d = db.open(":memory:")?
+        provide { home.Home.Of(fixtures.home_in(dir)), db.Db.Live(move d), store.Changes.Live("b"), work.Queue.Live(true), ag.Fresh } { fixtures.done(dir, try notices(dir))? }
+    }
+}
+
+test "a worktree T3 Code makes is handled once, and nothing inside one is watched" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
+        let dir = fixtures.temp()?
+        let d = db.open(":memory:")?
+        provide { home.Home.Of(fixtures.home_in(dir)), db.Db.Live(move d), store.Changes.Live("b"), work.Queue.Live(true), ag.Fresh } { fixtures.done(dir, try worktrees(dir))? }
+    }
+}

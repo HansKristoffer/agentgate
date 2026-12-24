@@ -1,0 +1,78 @@
+namespace provider
+
+priv fn json(text: str) -> std.json.Value { std.json.Value.parse(text) ?? .Null }
+priv fn seen(o: Option<llm.Observation>) -> str {
+    let .Some(u) = o else { return "none" }
+    let parts: Vec<str> = [std.json.encode(u.status)]
+    for w in u.windows { parts.push("${w.name}=${js.number(w.used_pct)}@${w.resets_at ?? 0}") }
+    std.text.join(parts, " ")
+}
+
+test "Claude's quota headers and usage answer become the same windows" {
+    let h = web.headers([
+        ("Anthropic-RateLimit-Unified-5h-Utilization", "0.42"), ("anthropic-ratelimit-unified-5h-reset", "1000"),
+        ("anthropic-ratelimit-unified-7d_opus-utilization", "0.5"), ("anthropic-ratelimit-unified-7d_opus-status", "rejected"),
+        ("anthropic-ratelimit-unified-7d_-utilization", "0.5"), ("anthropic-ratelimit-unified-1h-utilization", "0.5"),
+        ("anthropic-ratelimit-unified-status", "allowed_warning"),
+    ])
+    assert seen(claude.usage(h)) == "\"limited\" 5h=42@1000000 7d:opus=100@0"
+    assert seen(claude.usage(web.headers([("anthropic-ratelimit-unified-5h-utilization", "NaN")]))) == "none"
+    assert seen(claude.usage(web.headers([("anthropic-ratelimit-unified-status", "rejected")]))) == "\"exhausted\""
+    let u = claude.parse_usage(json("{\"five_hour\":{\"utilization\":18,\"resets_at\":\"2026-10-02T12:30:00Z\"},\"seven_day\":{\"utilization\":100,\"resets_at\":null},\"seven_day_cowork\":{\"utilization\":50},\"seven_day_opus\":null}"))
+    assert seen(u) == "\"exhausted\" 5h=18@1790944200000 7d=100@0"
+    assert seen(claude.parse_usage(json("{\"five_hour\":{\"utilization\":1,\"locked_reason\":\"x\"}}"))) == "\"exhausted\" 5h=100@0"
+    assert claude.parse_usage(json("{}")) is .None
+}
+test "Codex windows are named by length and family" {
+    let h = web.headers([
+        ("x-codex-secondary-used-percent", "99"), ("x-codex-secondary-window-minutes", "300"), ("x-codex-primary-used-percent", "25"),
+        ("x-codex-primary-window-minutes", "10080"), ("x-codex-mini-primary-used-percent", "80"), ("x-codex-mini-primary-window-minutes", "60"),
+        ("x-codex-mini-primary-reset-after-seconds", "5"), ("x-broken-primary-used-percent", "NaN"), ("x-broken-primary-window-minutes", "300"),
+    ])
+    assert seen(codex.usage(h, 1000)) == "\"limited\" 5h=99@0 7d=25@0 60m:mini=80@6000"
+    let q = codex.parse_quota(json("{\"rate_limit\":{\"primary_window\":{\"used_percent\":42,\"limit_window_seconds\":18000,\"reset_at\":2000000000}},\"additional_rate_limits\":[{\"limit_name\":\"gpt-5-codex\",\"rate_limit\":{\"secondary_window\":{\"used_percent\":100,\"limit_window_seconds\":604800}}},{\"limit_name\":\"not a name\",\"rate_limit\":{\"primary_window\":{\"used_percent\":1,\"limit_window_seconds\":60}}}]}"), 0)
+    assert seen(q) == "\"exhausted\" 5h=42@2000000000000 7d:gpt-5-codex=100@0"
+    assert q is .Some(u) && u.windows[0].duration_ms == .Some(18_000_000) && u.windows[1].scope == .Some(.Model { model: "gpt-5-codex" })
+    assert codex.parse_quota(json("{\"rate_limit\":{\"primary_window\":{\"used_percent\":\"42\",\"limit_window_seconds\":-1}}}"), 0) is .None
+    assert codex.is_quota(web.headers([]), "{\"type\":\"usage_limit_reached\"}", 0) && !codex.is_quota(web.headers([]), "", 0)
+}
+test "Cursor's plan, models, sessions and pooled paths" {
+    assert seen(cursor.parse_quota(json("{\"billingCycleEnd\":\"1790000000000\",\"planUsage\":{\"totalPercentUsed\":104}}"))) == "\"exhausted\" month=100@1790000000000"
+    assert cursor.parse_quota(json("{\"planUsage\":{}}")) is .None && cursor.parse_quota(.Null) is .None
+    assert cursor.parse_models(json("{\"models\":[{\"modelId\":\"gpt-5\"},{\"modelId\":\"\"},{}]}"))? == ["gpt-5"]
+    assert (try cursor.parse_models(json("{\"models\":\"no\"}"))) is .Err(_)
+    assert is_pooled(.Cursor, "/agent.v1.AgentService/RunSSE?x") && !is_pooled(.Cursor, "/aiserver.v1.DashboardService/GetMe") && !is_pooled(.Cursor, "/agent.v1.AgentService/RunX")
+    for (text, model) in [
+        ("{\"modelName\":\"gpt-5\",\"model\":\"other\"}", "gpt-5"), ("{\"modelDetails\":{\"modelId\":\"auto\"}}", "auto"),
+        ("{\"requestedModel\":{\"modelId\":\"composer\"}}", "composer"), ("{\"model\":\"m\"}", "m"),
+    ] { assert body.peek(text) is .Some(p) && requested_model(.Cursor, p) is .Some(f) && f.text == model }
+    let none = web.headers([])
+    assert session(.Cursor, none, body.peek("{\"conversationId\":\"conv-1\"}")) == .Some("conv-1")
+    assert session(.Cursor, none, body.peek("{\"conversationId\":\"${std.text.repeat("x", 129)}\"}")) is .None
+}
+test "a session's id comes from the header, or from what the user id holds" {
+    let none = web.headers([])
+    assert session(.Claude, web.headers([("X-Claude-Code-Session-Id", "h")]), body.peek("{\"metadata\":{\"user_id\":\"u_session_b\"}}")) == .Some("h")
+    assert session(.Claude, none, body.peek("{\"metadata\":{\"user_id\":\"user_a_account_b_session_c-d_1\"}}")) == .Some("c-d_1")
+    assert session(.Claude, none, body.peek("{\"metadata\":{\"user_id\":\"{\\\"session_id\\\":\\\"j\\\"}\"}}")) == .Some("j")
+    assert session(.Claude, none, body.peek("{\"metadata\":{\"user_id\":\"a_session_b.c_session_d_session_e\"}}")) == .Some("d_session_e")
+    assert session(.Claude, none, .None) is .None
+    assert session(.Codex, web.headers([("session_id", "s")]), .None) == .Some("s") && session(.Codex, none, .None) is .None
+}
+test "why a provider refused is read from its status and words" {
+    let none = web.headers([])
+    assert classify(.Claude, 429, web.headers([("anthropic-ratelimit-unified-status", "rejected")]), "", 0) == .Quota && classify(.Claude, 429, none, "", 0) == .Rate
+    assert classify(.Claude, 404, none, "Model not found", 0) == .Model && classify(.Codex, 400, none, "model_not_supported", 0) == .Model
+    assert classify(.Claude, 401, none, "", 0) == .Login && classify(.Claude, 529, none, "", 0) == .Transient && classify(.Cursor, 400, none, "model", 0) == .Request
+}
+
+test "absurd numbers from outside are cut, and never end the daemon" {
+    let far = llm.FAR
+    assert seen(claude.usage(web.headers([("anthropic-ratelimit-unified-5h-utilization", "1e300"), ("anthropic-ratelimit-unified-5h-reset", "1e300")]))) == "\"ok\" 5h=100@$far"
+    let h = web.headers([("x-codex-primary-used-percent", "1"), ("x-codex-primary-window-minutes", "1e18"), ("x-codex-primary-reset-after-seconds", "9e18")])
+    assert codex.usage(h, 5) is .Some(u) && u.windows[0].resets_at == .Some(far + 5)
+    assert seen(cursor.parse_quota(json("{\"billingCycleEnd\":\"99999999999999999999\",\"planUsage\":{\"totalPercentUsed\":1}}"))) == "\"ok\" month=1@$far"
+    let w = protocol.QuotaWindow { name: "999999999999m", used_pct: 1.0, resets_at: .Some(std.i64.MAX), duration_ms: .Some(std.i64.MAX) }
+    assert quota.normalized(w).resets_at == .Some(far) && quota.normalized(w).duration_ms == .Some(far)
+    for t in ["9999-12-31T23:59:59Z", "0001-01-01T00:00:00Z", "2026-13-01T00:00:00Z", "x", ""] { let _ = llm.millis(t) }
+}

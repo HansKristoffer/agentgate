@@ -1,0 +1,53 @@
+/// Where handoffs put things on this machine, and what it remembers of agent sessions between them.
+namespace handoff
+
+// Folders. A checkout's dev daemon keeps its worktrees and clones in its own state.
+
+/// Where new worktrees go, as `t3 dirs` sets it. It also serves health and the worktree watcher.
+pub fn worktrees_dir() -> Option<str>
+    needs { home.Home, db.Db } fails { kit.Error } { .Some(kept_worktrees_dir().get()? ?? own_folder("worktrees", ".t3/worktrees")) }
+/// Where new clones go, as `t3 dirs` sets it.
+pub fn clone_dir() -> str
+    needs { home.Home, db.Db } fails { kit.Error } { kept_clone_dir().get()? ?? own_folder("clones", "Documents/GitHub") }
+pub fn kept_worktrees_dir() -> store.Note { store.Note.at("handoff:worktreesDir") }
+pub fn kept_clone_dir() -> store.Note { store.Note.at("handoff:cloneDir") }
+fn own_folder(dev: str, own: str) -> str
+    needs { home.Home } { if home.is_dev() { std.path.join(home.dir(), dev) } else { home.under(own) } }
+
+/// Per-handoff temp files, deleted when the job ends.
+pub fn dir_of(id: str) -> str needs { home.Home } { "${home.dir()}/handoffs/$id" }
+pub fn drop_files(id: str) needs { home.Home, std.sys.Fs } { std.sys.Fs.remove_tree(dir_of(id)) ?? () }
+/// T3 Code's state folder, where a returning thread's history is written. None in a checkout's dev daemon, which must
+/// not write the real T3 Code's state.
+pub fn t3_state_dir() -> Option<str> needs { home.Home } { if home.is_dev() { .None } else { .Some("${t3.folder()}/userdata") } }
+/// Where sessions of a driver's T3 provider instances live when T3 names no home for them.
+pub fn default_home(d: handoff.session.Driver) -> str
+    needs { home.Home } { if d == .Codex { setup.primary_codex_dir() } else { setup.primary_claude_dir() } }
+
+// What this machine remembers of an agent session that left it.
+
+/// The thread that held it, so a round trip brings that thread back.
+pub fn thread_that_left(session: str) -> store.Note { store.Note.at("handoff:session:$session") }
+/// The stash of changes parked then, dropped when they come back.
+pub fn stash_that_left(session: str) -> store.Note { store.Note.at("handoff:stash:$session") }
+/// The HEAD commit its worktree sent away, so a rebase or amend on another machine still moves the branch on return.
+pub fn head_that_left(session: str) -> store.Note { store.Note.at("handoff:head:$session") }
+/// How many records its session file had: the ones after are the history that thread lacks when it comes back.
+pub fn lines_that_left(session: str) -> store.Slot<u64> { store.Slot.at("handoff:lines:$session") }
+
+/// Code a failed attempt wrote into a checkout for a session.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct LeftCode { pub session_id: str, pub head_sha: str, pub snapshot: handoff.code.Snapshot }
+/// What a failed attempt left in a checkout.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Leftover {
+    /// The checkout was made for that attempt.
+    pub created: bool = false
+    /// Setup did not finish there.
+    pub needs_setup: bool = false
+    @std.Json(omit_empty: true) pub code: Option<LeftCode>
+}
+/// Kept by the checkout's path, for the next handoff that uses it.
+pub fn left_in(checkout: str) -> store.Slot<Leftover> { store.Slot.at("handoff:left:$checkout") }

@@ -1,0 +1,302 @@
+namespace sync
+
+/// A machine named `me` in memory, with answers for its peers, on a clock the test moves. Each case is one function.
+priv fn on_machine(case: str) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Error } {
+    provide { http.DnsLookup, http.Client.Stub(.empty()) } {
+        let c = kit.test_home("/tmp/none")
+        let d = db.open(":memory:")?
+        provide { std.sys.Clock.Test } {
+            provide { home.Home.Of(move c), db.Db.Live(move d), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh } {
+                std.sys.Clock.Test.advance(std.time.millis(1_798_000_000_000))
+                store.prepare()?
+                store.this_node().put("me")?
+                match case {
+                    "pairs once" => pairs_once()?, "guards" => guards()?, "skips" => skips_unreadable()?, "rolls back" => rolls_back()?,
+                    "resumes" => resumes()?, "bounded" => bounded()?, "restored" => restored()?, "sequence" => checks_sequence()?,
+                    "listening" => listening()?, "awake" => awake()?, "presence" => presence()?, "failure" => failure_shows()?,
+                    "heartbeats" => second_hand()?, "topics" => topics()?, "follows" => follows()?, "turns" => turns()?, _ => { assert false },
+                }
+            }
+        }
+    }
+}
+
+priv fn add_peer(node: str, token: str = "tok") needs { ag.All } fails { kit.Error } {
+    let _ = db.Db.run("insert or replace into peers values (?, ?, ?, 0, null)", [store.text(node), store.text("http://$node"), store.text(token)])?
+}
+priv fn rec(seq: i64, kind: str, id: str, data: str) -> str {
+    std.json.encode(store.Rec { kind: kind.clone(), id: id.clone(), rev: 1, node: "sender", updated_at: 1, deleted: 0, data: data.clone(), seq: .Some(seq) })
+}
+priv fn account(seq: i64, id: str) -> str { rec(seq, "account", id, "{\"id\":\"$id\",\"provider\":\"claude\",\"label\":\"$id\"}") }
+priv fn page(records: Vec<str>, seq: i64, more: bool, seen: str = "{}") -> str {
+    "{\"protocol\":5,\"records\":[${std.text.join(records, ",")}],\"seq\":$seq,\"more\":$more,\"seen\":$seen}"
+}
+priv fn feed(node: str, since: i64, status: u16, body: str) needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.on(.Get, .Url { url: "http://$node/peer/changes?since=$since" }, status, body)
+}
+priv fn cursor(node: str) -> i64 needs { ag.All } fails { kit.Error } { if peer(node)? is .Some(p) { p.cursor } else { -1 } }
+priv fn ask(method: str, target: str, body: str = "", token: str = "tok") -> (u16, str) needs { ag.All } fails { kit.Error } {
+    let x = web.call(method, target, body, .Tailnet)
+    x.req.headers.set("Authorization", "Bearer $token") ?? ()
+    if (try route(mut x)) is .Err(e) { answer_error(mut x, e) }
+    web.reply_of(move x)
+}
+priv fn versions() -> (u64, u64) needs { ag.All } {
+    let v = store.Changes.snapshot(false).versions
+    (v.lookup("status") ?? 0, v.lookup("threads") ?? 0)
+}
+
+priv fn joining(code: str, node: str = "b", url: str = "http://b.example", version: u64 = 5) -> (u16, str) needs { ag.All } fails { kit.Error } {
+    ask("POST", "/peer/join", std.json.encode(Joining { code: code.clone(), node: node.clone(), url: url.clone(), protocol: version }), "")?
+}
+priv fn pairs_once() needs { ag.All, std.sys.Clock.TestControl } fails { kit.Error } {
+    let code = pair_code()?
+    assert code.split("-").len() == 7
+    let first = joining(code)?
+    let got = std.json.decode<Joined>(first.1) catch { _ => fail kit.Error.Unreadable }
+    assert first.0 == 200 && got.node == "me" && got.token.len() == 64
+    // A joiner that lost the answer gets the same token for the same code; nobody else does.
+    assert joining(code)? == first && peers()?.len() == 1
+    assert joining(code, "x")?.0 == 403
+    assert joining(code, "b", "http://elsewhere.example")?.0 == 403
+    // A new code still cannot pair b twice, nor this machine with itself.
+    let second = pair_code()?
+    assert joining(second)?.0 == 409 && joining(second, "me")?.0 == 409
+    assert joining(second, "c", "http://c", 4)?.0 == 400
+    assert joining(second, "c", "http://c/path")?.0 == 400
+    assert ask("POST", "/peer/join", "{", "")?.0 == 400
+    std.sys.Clock.Test.advance(std.time.millis(660_000))
+    assert joining(code)?.0 == 403 && joining(second, "c")?.0 == 403
+}
+test "a code pairs one machine, and only it may ask again" { provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_machine("pairs once")? } }
+
+priv fn guards() needs { ag.All } fails { kit.Error } {
+    add_peer("b")?
+    assert ask("GET", "/peer/changes?since=0", "", "wrong")?.0 == 401
+    assert ask("GET", "/peer/changes?since=NaN")?.0 == 400
+    assert ask("GET", "/peer/changes?since=-1")?.0 == 400
+    let _ = store.put(protocol.ShellVar { id: "A", value: "x" })?
+    let (status, body) = ask("GET", "/peer/changes")?
+    let v = std.json.Value.parse(body) catch { _ => fail kit.Error.Unreadable }
+    assert status == 200 && v.get_view("protocol") is .Some(p) && p.as_i64() == .Some(5)
+    assert v.get_view("records") is .Some(rs) && rs.len() == 1
+    assert v.get_view("seen") is .Some(seen) && seen.get_view("me") is .Some(_)
+    // A poke asks for a pull and answers at once.
+    assert ask("POST", "/peer/poke")? == (200, "{\"ok\":true}")
+    assert work.Queue.next() == .Some(.SyncPoked("b"))
+    let x = web.call("GET", "/api/status", "")
+    let known = try route(mut x)
+    let _ = web.reply_of(move x)
+    assert known == .Ok(false)
+}
+test "peer routes need the peer's token and a valid cursor" { provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_machine("guards")? } }
+
+priv fn skips_unreadable() needs { ag.All, http.ClientStubCtrl } fails { kit.Error } {
+    add_peer("p")?
+    feed("p", 0, 200, page([rec(1, "setting", "settings", "{\"threshold\":1000}"), rec(2, "factoryFolder", "old", "{}"), account(3, "a")], 3, false))
+    assert pull("p")? == Pulled { total: 1, complete: true }
+    assert store.has(.Account, "a")? && !store.has(.Setting, "settings")? && cursor("p")? == 3
+    let sent = http.ClientStubCtrl.requests()
+    assert sent[0].headers.get("authorization") == .Some("Bearer tok")
+    // A kind from a newer version stops the pull: its record would be lost.
+    feed("p", 3, 200, page([rec(4, "future", "x", "{}")], 4, false))
+    assert (try pull("p")) is .Err(_) && cursor("p")? == 3
+}
+test "a record this version cannot read is skipped, and the ones after it still arrive" { provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_machine("skips")? } }
+
+priv fn rolls_back() needs { ag.All, http.ClientStubCtrl } fails { kit.Error } {
+    add_peer("p")?
+    feed("p", 0, 200, page([rec(1, "shellVar", "A", "{\"id\":\"A\",\"value\":\"x\"}"), account(2, "a")], 2, false))
+    let _ = db.Db.run("create trigger fail before insert on records when new.kind = 'account' begin select raise(abort, 'write failed'); end", [])?
+    assert pull_all()?.len() == 1
+    assert cursor("p")? == 0 && store.seq()? == 0 && !store.has(.ShellVar, "A")?
+    let _ = db.Db.run("drop trigger fail", [])?
+    assert pull_all()?.is_empty()
+    assert store.has(.ShellVar, "A")? && store.has(.Account, "a")? && cursor("p")? == 2
+}
+test "a failed write leaves the whole page for the next pull" { provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_machine("rolls back")? } }
+
+priv fn resumes() needs { ag.All, http.ClientStubCtrl } fails { kit.Error } {
+    add_peer("p")?
+    feed("p", 0, 200, page([account(1, "first")], 1, true))
+    feed("p", 1, 503, "")
+    assert (try pull("p")) == .Err(kit.Error.Call { reason: "pull p: 503", status: 503 })
+    assert cursor("p")? == 1 && store.has(.Account, "first")? && LISTENING.last.get()? is .None
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.clear_requests()
+    feed("p", 1, 200, page([account(2, "second")], 2, false))
+    let _ = pull("p")?
+    assert cursor("p")? == 2 && http.ClientStubCtrl.request_count() == 1 && LISTENING.last.get()? is .Some(_)
+}
+test "an interrupted pull resumes after the last page it kept" { provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_machine("resumes")? } }
+
+priv fn bounded() needs { ag.All, http.ClientStubCtrl } fails { kit.Error } {
+    add_peer("p")?
+    for n in 1i64..18 { feed("p", n - 1, 200, page([account(n, "a$n")], n, n < 17)) }
+    assert pull_all()? == ["Peer pull incomplete"]
+    assert store.has(.Account, "a16")? && !store.has(.Account, "a17")? && LISTENING.last.get()? is .None
+    assert pull_all()?.is_empty() && store.has(.Account, "a17")?
+}
+test "a pull is bounded, and says so until it has caught up" { provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_machine("bounded")? } }
+
+priv fn restored() needs { ag.All, http.ClientStubCtrl } fails { kit.Error } {
+    add_peer("p")?
+    let _ = db.Db.run("update peers set cursor = 100", [])?
+    feed("p", 100, 200, page([], 1, false))
+    feed("p", 0, 200, page([account(1, "a")], 1, false))
+    assert pull_all()?.is_empty()
+    assert store.has(.Account, "a")? && cursor("p")? == 1
+}
+test "a peer whose store was rolled back is read again from the start" { provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_machine("restored")? } }
+
+priv fn checks_sequence() needs { ag.All, http.ClientStubCtrl } fails { kit.Error } {
+    for (n, body) in [
+        (1i64, page([account(1, "a")], 100, true)), (2i64, page([account(2, "a"), account(1, "b")], 2, false)), (3i64, page([], 5, true)),
+        (4i64, page([account(9, "a")], 5, false)),
+    ] {
+        add_peer("p$n")?
+        feed("p$n", 0, 200, body)
+        assert (try pull("p$n")) is .Err(.Call { reason, .. }) && reason.ends_with("invalid change-feed sequence")
+        assert cursor("p$n")? == 0 && store.seq()? == 0
+    }
+}
+test "a page cannot skip records by naming a higher sequence" { provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_machine("sequence")? } }
+
+priv fn listening() needs { ag.All, http.ClientStubCtrl, std.sys.Clock.TestControl } fails { kit.Error } {
+    // An awake node whose sync fails hears nothing: it must not think the holder of a credential has gone quiet.
+    add_peer("p")?
+    feed("p", 0, 503, "")
+    for _ in 0u64..12 {
+        std.sys.Clock.Test.advance(std.time.millis(15_000))
+        assert (try pull("p")) is .Err(_)
+        note_turn()?
+    }
+    assert listening_for()? == 0 && awake_for()? == 165_000
+    http.ClientStubCtrl.clear_routes()
+    feed("p", 0, 200, page([], 0, false))
+    for _ in 0u64..12 {
+        std.sys.Clock.Test.advance(std.time.millis(15_000))
+        let _ = pull("p")?
+    }
+    assert listening_for()? == 165_000
+    std.sys.Clock.Test.advance(std.time.millis(60_000))
+    assert listening_for()? == 225_000
+    std.sys.Clock.Test.advance(std.time.millis(1))
+    assert listening_for()? == 0
+    let _ = pull("p")?
+    assert listening_for()? == 0
+}
+test "only a pull that gets an answer counts as listening" { provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_machine("listening")? } }
+
+priv fn awake() needs { ag.All, std.sys.Clock.TestControl } fails { kit.Error } {
+    assert awake_for()? == 0
+    turn()?
+    // With no peers and no relay there is no one to wait for.
+    assert awake_for()? == 0 && listening_for()? == 0 && LISTENING.last.get()? is .Some(_)
+    std.sys.Clock.Test.advance(std.time.millis(60_000))
+    assert awake_for()? == 60_000
+    turn()?
+    assert awake_for()? == 60_000 && listening_for()? == 60_000
+    std.sys.Clock.Test.advance(std.time.millis(60_001))
+    assert awake_for()? == 0
+    turn()?
+    assert awake_for()? == 0
+}
+test "a gap between turns means the machine slept" { provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_machine("awake")? } }
+
+priv fn presence() needs { ag.All, http.ClientStubCtrl, std.sys.Clock.TestControl } fails { kit.Error } {
+    let _ = store.put(protocol.Node { id: "p", url: .None, protocol: .None, version: .None, routing: .None, login_problems: .None, login_checked: .None, t3: .None })?
+    add_peer("p")?
+    feed("p", 0, 200, page([], 0, false))
+    note_turn()?
+    let (status, threads) = versions()
+    let _ = pull_all()?
+    assert versions() == (status + 1, threads + 1) && is_online("p")?
+    std.sys.Clock.Test.advance(std.time.millis(15_000))
+    let _ = pull_all()?
+    assert versions() == (status + 1, threads + 1)
+    std.sys.Clock.Test.advance(std.time.millis(60_000))
+    note_turn()?
+    note_turn()?
+    assert versions() == (status + 2, threads + 2) && !is_online("p")?
+}
+test "a quiet machine's arrival and expiry each wake the app once" { provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_machine("presence")? } }
+
+priv fn failure_shows() needs { ag.All, http.ClientStubCtrl } fails { kit.Error } {
+    add_peer("p")?
+    feed("p", 0, 503, "")
+    let before = versions().0
+    assert pull_all()? == ["pull p: 503"] && versions().0 == before + 1 && is_failing("p")?
+    let _ = pull_all()?
+    assert versions().0 == before + 1
+    http.ClientStubCtrl.clear_routes()
+    feed("p", 0, 200, page([], 0, false))
+    assert pull_all()?.is_empty() && versions().0 == before + 2 && !is_failing("p")?
+    // A poke that finds nobody is no failure: with a machine asleep, each change here would log one.
+    http.ClientStubCtrl.clear_routes()
+    assert (try work.Work.SyncPoke("p").run()) is .Ok(_) && (try work.Work.SyncPoked("p").run()) is .Ok(_)
+}
+test "a failing pull marks status changed once, until the peer recovers" { provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_machine("failure")? } }
+
+priv fn second_hand() needs { ag.All, http.ClientStubCtrl } fails { kit.Error } {
+    add_peer("p")?
+    let now = kit.now()
+    feed("p", 0, 200, page([], 0, false, "{\"me\":5,\"far\":${now - 10},\"ahead\":${now + 99_999},\"p\":7}"))
+    let _ = pull("p")?
+    // Clamped to now, never about this machine, and a peer itself was heard from directly.
+    assert last_seen("far")? == now - 10 && last_seen("ahead")? == now && HEARD_OF.of("me").get()? is .None && last_seen("p")? == now
+    let seen = heartbeats()?
+    assert seen.lookup("far") == .Some(now - 10) && seen.lookup("me") == .Some(now) && seen.lookup("p") == .Some(now)
+    unpair("p")?
+    assert peers()?.is_empty() && HEARD_OF.of("p").get()? is .None
+}
+test "machines behind a middle one are heard of second-hand" { provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_machine("heartbeats")? } }
+
+priv fn topics() needs { ag.All } fails { kit.Error } {
+    add_peer("b")?
+    assert ask("GET", "/peer/topics", "", "wrong")?.0 == 401
+    let first = ask("GET", "/peer/topics")?.1
+    // Neither moves what peers follow: a status change, or a change this machine heard from another peer.
+    store.Watcher.changed(.Status)
+    store.Changes.from_peer()
+    assert ask("GET", "/peer/topics")?.1 == first
+    store.Watcher.changed(.Threads)
+    let moved = ask("GET", "/peer/topics?after=boot.0&wait=25")?.1
+    assert moved == "{\"token\":\"boot.1\",\"versions\":{\"threads\":1}}"
+}
+test "peers follow this machine's own threads only" { provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_machine("topics")? } }
+
+priv fn follows() needs { ag.All, http.ClientStubCtrl } fails { kit.Error } {
+    add_peer("p")?
+    let url = "http://p/peer/topics"
+    http.ClientStubCtrl.on(.Get, .Url { url: url.clone() }, 200, "{\"token\":\"x.1\",\"versions\":{\"threads\":1}}")
+    http.ClientStubCtrl.on(.Get, .Url { url: "$url?after=x.1&wait=25" }, 200, "{\"token\":\"x.2\",\"versions\":{\"threads\":2}}")
+    let before = versions().1
+    assert ask_topics("p")? && versions().1 == before
+    assert ask_topics("p")? && versions().1 == before + 1
+    assert !ask_topics("gone")?
+    // With no app waiting, no one is polled.
+    follow_peers()?
+    assert work.Queue.next() is .None
+    follow("p")
+    assert Memory.may_follow("p", kit.now())
+}
+test "a change to a peer's threads becomes one here" { provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_machine("follows")? } }
+
+priv fn turns() needs { ag.All } fails { kit.Error } {
+    add_peer("asleep")?
+    add_peer("awake")?
+    assert Memory.begin("asleep") is .None
+    turn()?
+    // The one whose pull hangs is neither started twice nor in the other's way.
+    assert work.Queue.next() == .Some(.SyncPull("awake"))
+    assert work.Queue.next() is .None
+    // Two pokes during a pull bring exactly one more round after it.
+    let done = Pulled { total: 1, complete: true }
+    let first = Memory.begin("asleep")
+    let second = Memory.begin("asleep")
+    assert first is .Some(serial) && second == .Some(serial) && Memory.outcome("asleep", serial) is .None
+    assert Memory.again("asleep", done) && !Memory.again("asleep", done)
+    assert Memory.outcome("asleep", first ?? 0) == .Some(.Ok(done)) && !Memory.is_pulling("asleep")
+}
+test "a poke during a pull brings one more round, and a hung peer holds back nobody" { provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_machine("turns")? } }

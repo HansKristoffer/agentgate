@@ -1,0 +1,65 @@
+/// The places every session reads, whatever repository it is in: skill folders and instructions files.
+namespace skill_links
+
+/// How skills get into a folder. Claude Code and Codex follow links into agentgate's own `skills` folder; Antigravity
+/// refuses reads whose real path falls under ~/.config, so it gets managed copies.
+pub enum Folder { Linked(str), Copied(str) }
+/// A skill folder, an instructions file, or both, which hold what is ours while `on`.
+pub struct Place { pub on: bool, pub skills: Option<Folder> = .None, pub instructions: Option<str> = .None }
+fn Folder.path(f: Folder) -> str { match f { .Linked(dir) | .Copied(dir) => dir.clone() } }
+
+/// Where `*` skills and the global AGENTS.md go: the coding-tool folders `setup` writes, plus the user's own ~/.claude
+/// and ~/.codex while `setup --primary` is on, and Antigravity's ~/.gemini/config plus any T3 Code Antigravity provider
+/// instances while they have agentgate's MCP server. Claude Code reads the instructions as CLAUDE.md, Codex and
+/// Antigravity as AGENTS.md.
+fn places() -> Vec<Place> needs { home.Home, std.sys.Fs } {
+    let own = setup.primary_state()
+    let all: Vec<Place> = [
+        tool("${home.dir()}/claude", true, "CLAUDE.md"),
+        tool("${home.dir()}/codex", true, "AGENTS.md"),
+        tool(setup.primary_claude_dir(), own.claude, "CLAUDE.md"),
+        tool(setup.primary_codex_dir(), own.codex, "AGENTS.md"),
+    ]
+    all.append_move(move antigravity_places(setup.antigravity_dir(), setup.t3_antigravity_dirs()))
+    // A relative folder would be one in whatever folder the daemon started in.
+    all.retain { p => (if p.skills is .Some(f) { f.path() } else { p.instructions.clone() ?? "" }).starts_with("/") }
+    all
+}
+fn tool(dir: str, on: bool, instructions: str) -> Place {
+    Place { on, skills: .Some(.Linked(std.path.join(dir, "skills"))), instructions: .Some(std.path.join(dir, instructions)) }
+}
+fn antigravity_places(own: str, instances: Vec<str>) -> Vec<Place> needs { home.Home, std.sys.Fs } {
+    let shared = std.path.join(own, "skills")
+    let routed = is_routed(own)
+    let use_shared = routed
+    // agy also reads ~/.gemini/GEMINI.md, which other tools write, so agentgate's file goes beside its skills.
+    let out: Vec<Place> = [Place { on: routed, instructions: .Some(std.path.join(own, "AGENTS.md")) }]
+    for dir in instances {
+        let folder = std.path.join(dir, "skills")
+        let on = is_routed(dir)
+        // T3 may link several profiles to the same folder, even before the standalone CLI has run. Manage it once, and
+        // never follow a link to a different folder.
+        let linked = disk.is_link(folder)
+        if linked && on && same_dir(folder, shared) { use_shared = true }
+        out.push(Place { on, skills: if linked { .None } else { .Some(.Copied(folder)) }, instructions: .Some(std.path.join(dir, "AGENTS.md")) })
+    }
+    out.push(Place { on: use_shared, skills: .Some(.Copied(shared)) })
+    out
+}
+/// Whether agy's MCP config in `dir` names this install.
+fn is_routed(dir: str) -> bool needs { home.Home, std.sys.Fs } {
+    let v = files.json<std.json.Value>("$dir/mcp_config.json") ?? return false
+    let entry = v.get_view("mcpServers") ?? return false
+    let ours = entry.get_view("agentgate") ?? return false
+    let env = ours.get_view("env") ?? return false
+    store.str_in(env, "AGENTGATE_HOME") == .Some(home.dir())
+}
+
+/// Whether two paths name the same folder, one of them perhaps through a link, even to a folder not made yet.
+fn same_dir(a: str, b: str) -> bool needs { std.sys.Fs } {
+    if (try disk.real(a)) is .Ok(x) && (try disk.real(b)) is .Ok(y) { return x == y }
+    led_to(a) == led_to(b)
+}
+fn led_to(path: str) -> str needs { std.sys.Fs } {
+    std.path.normalize(if disk.target(path) is .Some(t) { std.path.join(disk.parent(path), t) } else { path.clone() })
+}

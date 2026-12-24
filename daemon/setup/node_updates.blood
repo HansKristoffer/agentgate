@@ -1,0 +1,126 @@
+/// Updating a node from another machine or the app, and following it until it runs the new release.
+namespace update
+
+@derive(Eq, std.Json)
+pub struct Outcome { pub node: str, @std.Json(omit_empty: true) pub version: Option<str>, pub restarting: bool }
+
+/// Updates the node this daemon runs on, from the API or a paired node. Past the checkout guard it fails only with
+/// words of ours, which a paired node shows as they are.
+pub fn update_here() -> Outcome needs { kit.Machine, db.Db, work.Queue, http.Client, std.sys.Random, std.sys.Stdio } fails { kit.Error } {
+    // Apart, so a checkout's refusal keeps its own explanation.
+    home.live_only("agentgate update")?
+    let u = update_self() catch {
+        kit.Error.User(m) => fail kit.user(m)
+        // A caller over the relay that stops waiting cancels its call, and a slow download outlasts every caller: the
+        // update goes on without one.
+        kit.Error.Cancelled => { work.soon(.Update); fail kit.Error.Cancelled }
+        e => {
+            kit.log("update failed: ${e.logged()}")
+            fail kit.user("the update could not be downloaded or installed; run agentgate update on this node")
+        }
+    }
+    // Exiting a daemon the service manager did not start would leave it down. Otherwise it exits once the reply is out;
+    // launchd (KeepAlive) and systemd (Restart=always) start the new binary.
+    let restarting = u.restart && service.is_own_process()
+    if restarting { work.Queue.later(.Restart, 1000) }
+    Outcome { node: store.node_id()?, version: u.version.clone(), restarting }
+}
+
+/// Updates any node. The download runs inside the call, so a link slower than about 1 MB/s times out.
+fn update_node(node: str) -> Outcome
+    needs { kit.Machine, db.Db, work.Queue, http.Client, std.sys.Random, std.sys.Stdio } fails { kit.Error }
+{
+    if node == store.node_id()? { return update_here()? }
+    let answer = handoff.peer_call(node, "POST", "/update", .None, 90_000) catch {
+        kit.Error.Status { status: 404, .. } => fail kit.user("$node runs an agentgate too old to update from here; run agentgate update on $node")
+        e => fail e
+    }
+    std.json.decode<Outcome>(answer.encode()) catch { _ => fail kit.Error.Internal("$node answered an update in another shape") }
+}
+
+/// Where an update this daemon started stands, until the node runs the new release: shown in status so the app and
+/// `agentgate nodes` can follow it.
+@derive(Eq, std.Json)
+@std.Json(tag: "state", rename_all: "lowercase")
+pub enum State {
+    Installing { since: i64 }
+    Restarting { version: str, since: i64 }
+    /// The node has the release, but its service does not run that binary: restart agentgate there. `from` is the version
+    /// it ran then, kept here only: once it runs anything else, that restart is not coming.
+    Installed { version: str, since: i64, @std.Json(omit_empty: true) from: Option<str> }
+    Failed { error: str, @std.Json(omit_empty: true) version: Option<str>, since: i64 }
+}
+fn followed(node: str) -> store.Slot<State> { store.Slot.at("update:$node") }
+fn follow(node: str, s: Option<State>) needs { db.Db, store.Watcher } fails { kit.Error } {
+    if followed(node).set(s)? { store.Watcher.changed(.Status) }
+}
+fn version_of(node: str) -> Option<str>
+    needs { db.Db } fails { kit.Error } { store.get<protocol.Node>(node)?.and_then({ move n => n.version.clone() }) }
+
+/// Done once the node's record reports the version; a node that does not come back in time shows as failed.
+pub fn node_update(node: str) -> Option<State> needs { db.Db, std.sys.Clock } fails { kit.Error } {
+    let .Some(s) = followed(node).get()? else { return .None }
+    let running = version_of(node)?
+    let now = kit.now()
+    match s {
+        .Installing(since) if now - since > 15 * 60_000 => .Some(.Failed { error: "$node did not answer", version: .None, since })
+        .Restarting { version, .. } | .Installed { version, .. } if running == .Some(version.clone()) => .None
+        .Restarting { version, since } if now - since > 3 * 60_000 =>
+            .Some(.Failed { error: "$node installed $version but did not come back on it", version: .Some(version.clone()), since })
+        .Installed { version, since, from } => if from.is_some() && running != from { .None } else { .Some(.Installed { version: version.clone(), since, from: .None }) }
+        // A failure stays visible for a while, then the Update button is all that is left.
+        .Failed { since, .. } if now - since > 60 * 60_000 => .None
+        _ => .Some(s.clone())
+    }
+}
+
+/// Updates a node and records how it goes. Refuses a second update of a node while one is under way.
+pub fn update_tracked(node: str) -> Outcome
+    needs { kit.Machine, store.Writes, work.Queue, http.Client, std.sys.Random, std.sys.Stdio } fails { kit.Error }
+{
+    db.tx({ =>
+        if !(node_update(node)? is .None | .Some(.Failed { .. })) { fail kit.user("$node is already updating") }
+        follow(node, .Some(.Installing(kit.now())))?
+    })?
+    let done = update_node(node) catch { e => {
+        follow(node, .Some(.Failed { error: failure(e, node), version: .None, since: kit.now() }))?
+        fail e
+    } }
+    follow(node, if done.version is .Some(version) {
+        .Some(if done.restarting { .Restarting { version: version.clone(), since: kit.now() } }
+            else { .Installed { version: version.clone(), since: kit.now(), from: version_of(node)? } })
+    } else { .None })?
+    done
+}
+/// What status shows for a failed update: never the text of an error we did not word.
+fn failure(e: kit.Error, node: str) -> str {
+    match e {
+        // A paired node answers 409 with what its `update_here` failed with.
+        .User(m) | .Conflict(m) | .Status { status: 409, message: m } => m.clone()
+        .Status { status, .. } => "$node answered $status"
+        _ => "$node could not be updated"
+    }
+}
+
+/// Waits until `node` reports running `version`: a daemon writes it on its node record when it starts, and the record
+/// reaches this store through sync.
+pub fn wait_for_version(node: str, version: str, timeout_ms: i64 = 90_000) -> bool needs { db.Db, std.sys.Clock } fails { kit.Error } {
+    let deadline = kit.now() + timeout_ms
+    while version_of(node)? != .Some(version.clone()) {
+        if kit.now() >= deadline { return false }
+        std.sys.Clock.sleep(std.time.millis(1000))
+    }
+    true
+}
+
+@derive(std.Json)
+pub struct Routed { pub node: str, pub message: str }
+/// `setup --primary [off]` on any node: this one, or a paired one over the peer channel. The deliberate exception to
+/// coding-tool setup being local-only: routing your own server is something you set up from your laptop.
+pub fn route_node(node: str, on: bool) -> Routed
+    needs { kit.Machine, store.Writes, http.Client, logins.Machine, std.sys.Random } fails { kit.Error }
+{
+    if node == store.node_id()? { return Routed { node: node.clone(), message: setup.route_here(on)? } }
+    let answer = handoff.peer_call(node, "POST", "/setup/primary", .Some("{\"on\":$on}"), 30_000)?
+    std.json.decode<Routed>(answer.encode()) catch { _ => fail kit.Error.Internal("$node answered in another shape") }
+}

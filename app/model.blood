@@ -1,0 +1,470 @@
+/// The app's state and what changes it. `app.update` is the only place that does: a view draws from the `Model` and
+/// sends a `Msg`. Neither ever waits, reads a clock or talks to the daemon. What has to happen outside is put in `tasks`
+/// and `asks`, which `main` carries out, so everything here runs the same in a test.
+namespace app
+
+@derive(Copy, Eq, Show)
+pub enum Page { Overview, Accounts, Servers, Skills, Projects, Machines, T3, Factory, Activity, Settings }
+
+/// What the user did, or what came back. The first group is for every view.
+pub enum Msg {
+    /// A field's new text. Every field, choice and switch of the app keeps its value in `Model.form` under its key.
+    Input { key: str, value: str }
+    /// Several fields at once, such as a dialog's first values.
+    Fill(Vec<(str, str)>)
+    /// Turns the switch under this key over, or opens and closes a disclosure.
+    Flip(str)
+    /// Runs an action in the background (see `Act`).
+    Act(Act)
+    /// Asks before running something that is hard to undo.
+    Ask(Question)
+    Answer(bool)
+    /// Sends `then` once every field in `required` has text; otherwise says which one is missing.
+    Submit { required: Vec<str>, then: Vec<Msg> }
+    Say(str)
+    /// A failure, which stays until it is dismissed.
+    Wrong(str)
+    Copy { text: str, done: str }
+    Browse(str)
+    /// Opens the `url` the last action answered with, unless the daemon `opened` it itself.
+    OpenPage
+    Go(Page)
+    Dialog(Dialog)
+    CloseDialog
+    /// A menu or a list of choices beside what opened it.
+    Popup(Popup)
+    ClosePopup
+    /// Reads this again now.
+    Reload(str)
+    /// Several messages, in order.
+    All(Vec<Msg>)
+    Overview(view.overview.Msg)
+    Desktop(claude_desktop.Msg)
+    Accounts(view.accounts.Msg)
+    Machines(view.machines.Msg)
+    Activity(view.activity.Msg)
+    Settings(view.settings.Msg)
+    Assign(assign.Msg)
+    Env(env_rows.Msg)
+    Servers(view.servers.Msg)
+    Skills(view.skills.Msg)
+    ShellVars(view.shell_variables.Msg)
+    Projects(view.projects.Msg)
+    T3(view.t3.Msg)
+    Factory(view.factory.Msg)
+
+    // The window's own.
+    Pick(Vec<Msg>)
+    Light(i64)
+    PickLit
+    Edit { key: str, change: edit.Change }
+    Focus { key: str, on: bool }
+    Tip(Option<Tip>)
+    CloseToast { id: u64, act: bool }
+    Tick
+    Window(ui.WindowInfo)
+    Heard(work.Event)
+    Picked { path: str, then: Vec<Msg> }
+    /// The same from the Linux dialog, whose path is in `reply`.
+    Chosen(Vec<Msg>)
+    Tray(u64)
+    Connected(data.Connection)
+    Onboarded(str)
+    SaidOk
+}
+
+/// The dialogs the window itself has. A view's own are `View(name)`, which its `dialogs` draws.
+@derive(Eq)
+pub enum Dialog { Connect, Welcome, Help, View(str) }
+
+/// An action that runs in the background. While it runs, `key` (or `say`, when there is no key) is in `Model.pending`,
+/// a second press of the same action does nothing, and one without a key keeps open dialogs from being used, since a
+/// dialog's own submit is one of those. When it is done the app reads the status again, then says `say`.
+pub struct Act {
+    pub job: work.Job
+    pub say: str = ""
+    pub key: str = ""
+    /// Sent when it worked, before `say`. `Model.reply` has the daemon's answer.
+    pub then: Vec<Msg> = []
+    /// Sent when it failed instead of showing why, which is in `Model.reply`.
+    pub or: Vec<Msg> = []
+    /// Neither shown as running nor followed by a read of the status.
+    pub quiet: bool = false
+}
+
+pub struct Question { pub text: str, pub ok: str, pub danger: bool = false, pub then: Vec<Msg> }
+pub struct Item { pub label: str, pub danger: bool = false, pub checked: bool = false, pub send: Vec<Msg> }
+/// `from` is what opened it, which gets the keyboard back.
+pub struct Popup { pub key: str, pub at: ui.Rect, pub from: ui.Id = ui.Id.none(), pub items: Vec<Item>, pub width: f32 = 0.0, pub lit: i64 = -1 }
+pub struct Tip { pub text: str, pub at: ui.Rect, pub since: i64 = 0 }
+pub struct Toast {
+    pub id: u64
+    pub text: str
+    pub detail: str = ""
+    pub bad: bool = false
+    /// When it goes by itself; 0 stays.
+    pub until: i64 = 0
+    pub action: str = ""
+    pub act: Vec<Msg> = []
+    pub closed: Vec<Msg> = []
+}
+/// `settles` is set once it worked: the status read it waits for.
+struct Running { id: u64, name: str, keyed: bool, act: Act, settles: Option<u64> = .None }
+
+/// What only the main thread can do. `main` carries these out after each turn.
+pub enum Ask {
+    Copy(str)
+    /// Puts the clipboard's text into this field.
+    Paste(str)
+    /// A file dialog; its path comes back in `Picked`.
+    Pick { kind: native.Pick, name: str, then: Vec<Msg> }
+    Notify { title: str, body: str }
+    Follow
+    Remember
+    /// Brings the window to the front.
+    Show
+    CheckUpdate
+    Quit
+}
+
+pub struct Model {
+    pub look: look.Look
+    /// Unix milliseconds, as of this turn.
+    pub now: i64
+    pub zone: words.Zone
+    pub mac: bool = false
+    /// The user asked the system for less motion.
+    pub still: bool = false
+    pub facts: local.Facts
+    pub memory: local.Memory
+    pub connection: data.Connection
+    pub load_error: str = ""
+    pub page: Page = .Overview
+    /// The daemon's status and this Mac's Claude Desktop, once read.
+    pub status: Option<data.Status> = .None
+    pub desktop: Option<data.Desktop> = .None
+    pub feed: feed.Feed = feed.Feed {}
+    pub form: Map<str, str>
+    pub edits: Map<str, edit.Cursor>
+    /// The several-line or hidden field that has the keyboard.
+    pub focused: str = ""
+    /// The field a submit found empty.
+    pub missing: str = ""
+    pub pending: Vec<str> = []
+    pub dialog: Option<Dialog> = .None
+    pub popup: Option<Popup> = .None
+    pub question: Option<Question> = .None
+    pub toasts: Vec<Toast> = []
+    pub tip: Option<Tip> = .None
+    /// Where the keyboard goes after this turn.
+    pub focus: Option<ui.Id> = .None
+    /// What the last finished action answered.
+    pub reply: str = ""
+    pub window: ui.WindowInfo = ui.WindowInfo {}
+    pub visible: bool = true
+    pub offer: Option<updater.Offer> = .None
+    dismissed: str = ""
+    checked_at: i64 = 0
+    running: Vec<Running> = []
+    next: u64 = 1
+    pub tasks: Vec<work.Task> = []
+    pub asks: Vec<Ask> = []
+    /// Asks that need the loop itself.
+    pub later: Vec<Ask> = []
+
+    pub overview: view.overview.State = view.overview.State {}
+    pub accounts: view.accounts.State = view.accounts.State {}
+    pub machines: view.machines.State = view.machines.State {}
+    pub activity: view.activity.State = view.activity.State {}
+    pub settings: view.settings.State = view.settings.State {}
+    /// Where servers and skills are used, and the picker that changes it.
+    pub assign: assign.State = assign.State {}
+    /// The env variables being edited, for whichever dialog edits some.
+    pub env: env_rows.State = env_rows.State {}
+    pub servers: view.servers.State = view.servers.State {}
+    pub skills: view.skills.State = view.skills.State {}
+    pub shell_vars: view.shell_variables.State = view.shell_variables.State {}
+    pub projects: view.projects.State = view.projects.State {}
+    pub t3: view.t3.State = view.t3.State {}
+    pub factory: view.factory.State = view.factory.State {}
+}
+
+pub fn Model.new(move facts: local.Facts, move memory: local.Memory, move zone: words.Zone, now: i64) -> Model {
+    let c = local.own(facts)
+    Model { look: look.light(), now, zone, facts: move facts, memory: move memory, connection: c, form: Map.new(), edits: Map.new(), checked_at: now }
+}
+
+// What views read
+
+/// The text of a field; empty when nobody wrote in it.
+pub fn Model.val(m: Model, key: str) -> str { m.form.lookup(key) ?? "" }
+pub fn Model.is_on(m: Model, key: str) -> bool { m.form.get_view_str(key) is .Some(v) && v == "1" }
+pub fn Model.is_pending(m: Model, key: str) -> bool { m.pending.contains(key) }
+/// An action without a key of its own runs, which is what a dialog's submit is.
+pub fn Model.is_busy(m: Model) -> bool { m.running.any({ r => !r.keyed && !r.act.quiet }) }
+/// The daemon is this machine's own.
+pub fn Model.is_local(m: Model) -> bool { local.is_own(m.connection, local.own_url(m.facts)) }
+/// This machine's name for the connected daemon; empty until its status is read.
+pub fn Model.node(m: Model) -> str { if m.status is .Some(d) { d.node.clone() } else { "" } }
+/// Why the window can't be used. One failed read, such as during a daemon restart, leaves it usable while someone types;
+/// two in a row block it. With nothing shown yet, the first is all there is to show.
+pub fn Model.trouble(m: Model) -> str {
+    if !m.load_error.is_empty() { return m.load_error.clone() }
+    let .Some(s) = m.feed.slot("status") else { return "" }
+    if s.failures >= 2 || (m.status is .None && !s.error.is_empty()) { s.error.clone() } else { "" }
+}
+/// Whether a view's own dialog is the open one.
+pub fn Model.shows(m: Model, name: str) -> bool { m.dialog is .Some(.View(n)) && n == name }
+
+// What handlers write
+
+pub fn Model.set(mut m: Model, key: str, value: str) { m.form.insert(key.clone(), value.clone()) }
+/// Opens a view's dialog, with the keyboard in its field `field` when one is named; `area` when that is one of several lines.
+pub fn Model.open(mut m: Model, name: str, field: str = "", area: bool = false) {
+    m.dialog = .Some(.View(name.clone()))
+    m.missing = ""
+    m.focus = .Some(if field.is_empty() { ui.Id.none() } else { shell.field_id(field, area) })
+}
+pub fn Model.close(mut m: Model) { m.dialog = .None; m.popup = .None; m.missing = "" }
+pub fn Model.say(mut m: Model, text: str, detail: str = "") { toast(mut m, Toast { id: 0, text: text.clone(), detail: detail.clone(), until: m.now + 5_000 }) }
+pub fn Model.wrong(mut m: Model, text: str) { toast(mut m, Toast { id: 0, text: text.clone(), bad: true }) }
+pub fn toast(mut m: Model, move t: Toast) {
+    let id = m.next
+    m.next += 1
+    m.toasts.push(Toast { id, ..t })
+}
+fn put_task(mut m: Model, kind: work.Kind, job: work.Job) {
+    m.tasks.push(work.Task { kind: kind.clone(), generation: m.feed.generation, connection: m.connection.clone(), job: job.clone() })
+}
+
+/// Starts an action.
+pub fn Model.act(mut m: Model, move a: Act) {
+    let id = m.next
+    m.next += 1
+    let name = if !a.key.is_empty() { a.key.clone() } else if !a.say.is_empty() { a.say.clone() } else { "#$id" }
+    if m.running.any({ r => r.name == name }) { return }
+    // The job may carry a secret, such as an env file, and nothing here needs it again.
+    let job = std.mem.replace(mut a.job, .Pause(0))
+    put_task(mut m, .Act(id), job)
+    if !a.quiet { m.pending.push(name.clone()) }
+    m.running.push(Running { id, name, keyed: !a.key.is_empty(), act: move a })
+}
+
+/// The reads the whole app shares: they go on while the window can't be seen, because the menu bar item and the
+/// notifications depend on them. Then those of the page.
+fn reads(m: Model) -> Vec<feed.Read> {
+    if !m.load_error.is_empty() { return [] }
+    let out: Vec<feed.Read> = [feed.Read { key: "status", job: .Get("/status"), topics: [.Status], hidden: 60_000 }]
+    // Claude Desktop is per Mac: only the local daemon reports it.
+    if m.is_local() { out.push(feed.Read { key: "desktop", job: .Get("/desktop"), topics: [.Desktop], hidden: 60_000 }) }
+    if m.status is .Some(_) { out.append_move(views.reads(m)) }
+    out
+}
+
+fn arrived(mut m: Model, key: str) {
+    let text = if m.feed.slot(key) is .Some(s) { s.text.clone() } else { return }
+    if key == "status" {
+        match try work.check_status(text) { .Ok(d) => m.status = .Some(d.clone()), .Err(e) => m.feed.refuse(key, e.why) }
+        views.status(mut m)
+        welcome(mut m)
+        claude_desktop.watch(mut m)
+    } else if key == "desktop" {
+        match try std.json.decode<data.Desktop>(text) { .Ok(d) => { m.desktop = .Some(d.clone()); claude_desktop.watch(mut m) }, .Err(_) => m.feed.refuse(key, "The daemon returned incompatible status data. Update Agentgate on both machines.") }
+    } else if !views.arrived(mut m, key, text) { m.feed.refuse(key, "The daemon answered with something this version of the app can't read.") }
+}
+
+/// First run on this machine: asks where Claude is used, so that Claude Desktop users land on their screen.
+fn welcome(mut m: Model) {
+    if m.is_local() && m.dialog is .None && m.memory.onboarding.is_empty() && m.status is .Some(d) && d.accounts.is_empty() { m.dialog = .Some(.Welcome) }
+}
+
+/// Another daemon: nothing of the one before may show.
+pub fn Model.connect(mut m: Model, c: data.Connection) {
+    views.left(mut m)
+    m.connection = c.clone()
+    m.load_error = ""
+    m.feed.restart()
+    m.status = .None
+    m.desktop = .None
+    m.running = []
+    m.pending = []
+    views.forget(mut m)
+    m.asks.push(.Follow)
+}
+
+fn finish(mut m: Model, id: u64, generation: u64, result: Result<str, str>) {
+    if generation != m.feed.generation { return }
+    let i = m.running.find_index({ r => r.id == id }) ?? return
+    let act = m.running[i].act.clone()
+    match result {
+        .Ok(reply) => {
+            m.reply = reply.clone()
+            if act.quiet { drop_running(mut m, id) } else {
+                // It counts as running until the status read after it has landed, so a switch goes from "saving" straight
+                // to what the daemon says.
+                m.running[i].settles = .Some(m.feed.rounds("status") + (if m.feed.is_busy("status") { 2 } else { 1 }))
+                m.feed.reload("status")
+                m.feed.reload("desktop")
+            }
+            for each in act.then { update(mut m, each.clone()) }
+        }
+        .Err(why) => {
+            drop_running(mut m, id)
+            m.reply = why.clone()
+            if act.or.is_empty() { m.wrong(why) } else { for each in act.or { update(mut m, each.clone()) } }
+        }
+    }
+    // It may hold a secret, such as an endpoint's: only what the action sends may read it.
+    m.reply = ""
+}
+fn drop_running(mut m: Model, id: u64) {
+    m.running.retain({ r => r.id != id })
+    let names = [r.name.clone() for r in m.running if !r.act.quiet]
+    m.pending = names
+}
+/// Ends the actions whose status read has landed.
+fn settle(mut m: Model) {
+    let rounds = m.feed.rounds("status")
+    let done: Vec<(u64, str)> = []
+    for r in m.running { if r.settles is .Some(s) && rounds >= s { done.push((r.id, r.act.say.clone())) } }
+    for (id, say) in done {
+        drop_running(mut m, id)
+        if !say.is_empty() { m.say(say) }
+    }
+}
+
+fn heard(mut m: Model, e: work.Event) {
+    match e {
+        .Changed { generation, topics } => if generation == m.feed.generation { m.feed.changed(topics) }
+        .Offer(o) => {
+            if m.dismissed == o.version || (m.offer is .Some(had) && had.version == o.version) { return }
+            m.offer = .Some(o.clone())
+            toast(mut m, Toast { id: 0, text: "Agentgate ${o.version} is available.", action: "Restart to update", act: [.Act(Act { job: .Update(o.clone()), key: "update", then: [.SaidOk] })], closed: [.Fill([("app.dismissed", o.version.clone())])] })
+        }
+        .Done { kind, generation, result } => match kind {
+            .Act(id) => finish(mut m, id, generation, result)
+            .Read(key) => {
+                if m.feed.landed(generation, key, result, m.now) { arrived(mut m, key) }
+                if key == "status" { settle(mut m) }
+            }
+        }
+    }
+}
+
+/// Closes the open list, and gives the keyboard back to what opened it.
+fn shut(mut m: Model) {
+    if m.popup is .Some(p) { m.focus = .Some(p.from) }
+    m.popup = .None
+}
+
+pub fn update(mut m: Model, move msg: Msg) {
+    // A tip is gone once anything is done.
+    if !(msg is .Tip(_) | .Tick | .Heard(_) | .Window(_)) { m.tip = .None }
+    match move msg {
+        .Input { key, value } => {
+            if m.missing == key { m.missing = "" }
+            m.set(key, value)
+            views.typed(mut m, key)
+        }
+        .Fill(values) => for (k, v) in values { m.set(k, v) }
+        .Flip(key) => { m.set(key, if m.is_on(key) { "" } else { "1" }); views.typed(mut m, key) }
+        .Edit { key, change } => if !(change is .Pasted(text) && env_rows.pasted(mut m, key, text)) && edit.apply(mut m, key, change) { if m.missing == key { m.missing = "" }; views.typed(mut m, key) }
+        .Focus { key, on } => if on { m.focused = key } else if m.focused == key { m.focused = "" }
+        .Act(a) => m.act(a)
+        .Ask(q) => { m.popup = .None; m.question = .Some(q); m.focus = .Some(ui.Id.none()) }
+        .Answer(yes) => {
+            let q = std.mem.replace(mut m.question, .None)
+            if yes && q is .Some(it) { for each in it.then { update(mut m, each.clone()) } }
+        }
+        .Submit { required, then } => {
+            if m.is_busy() { return }
+            for key in required { if m.val(key).trim().is_empty() { m.missing = key.clone(); return } }
+            for each in then { update(mut m, each.clone()) }
+        }
+        .Say(text) => m.say(text)
+        .Wrong(text) => m.wrong(text)
+        .Copy { text, done } => { m.asks.push(.Copy(text)); m.say(done) }
+        .Browse(url) => m.act(Act { job: .Browse(url), key: "browse", quiet: true })
+        .OpenPage => {
+            let r = std.json.Value.parse(m.reply) ?? .Null
+            let url = work.text_of(m.reply, "url")
+            if !url.is_empty() && !(r.get_view("opened") is .Some(.Bool(true))) { update(mut m, .Browse(url)) }
+        }
+        .Go(page) => { m.popup = .None; if m.page != page { views.left(mut m); m.page = page; views.entered(mut m) } }
+        .Dialog(d) => { m.popup = .None; m.missing = ""; m.dialog = .Some(d); m.focus = .Some(ui.Id.none()) }
+        .CloseDialog => {
+            if m.dialog is .Some(.Welcome) { m.memory.onboarding = "skipped"; m.asks.push(.Remember) }
+            if m.dialog is .Some(.View(name)) { let n = name.clone(); m.close(); views.closed(mut m, n) } else { m.close() }
+        }
+        .Popup(p) => { m.popup = .Some(p); m.focus = .Some(shell.popup_id()) }
+        .Reload(key) => m.feed.reload(key)
+        .ClosePopup => shut(mut m)
+        .Pick(then) => { shut(mut m); for each in then { update(mut m, each.clone()) } }
+        .Light(step) => if m.popup is .Some(p) {
+            let n = p.items.len().to_i64()
+            let lit = if p.lit < 0 && step < 0 { n - 1 } else { (p.lit + step + n) % n }
+            m.popup = .Some(Popup { lit, ..p.clone() })
+        }
+        .PickLit => if m.popup is .Some(p) && p.lit >= 0 { let then = p.items[p.lit.to_u64()].send.clone(); update(mut m, .Pick(then)) }
+        .Tip(t) => m.tip = if t is .Some(it) { .Some(Tip { since: m.now, ..it }) } else { .None }
+        .CloseToast { id, act } => {
+            let i = m.toasts.find_index({ t => t.id == id }) ?? return
+            let t = m.toasts[i].clone()
+            m.toasts.retain({ t => t.id != id })
+            for each in if act { t.act } else { t.closed } { update(mut m, each.clone()) }
+        }
+        .All(list) => for each in list { update(mut m, each.clone()) }
+        .Tick => tick(mut m)
+        .Window(info) => {
+            let back = info.focused && !m.window.focused
+            if info.w != m.window.w || info.h != m.window.h { m.memory.width = info.w.to_f64(); m.memory.height = info.h.to_f64(); m.asks.push(.Remember) }
+            m.window = info
+            if back {
+                m.feed.focused(reads(m), m.now)
+                if m.now - m.checked_at >= 600_000 { m.checked_at = m.now; m.asks.push(.CheckUpdate) }
+            }
+        }
+        .Heard(e) => heard(mut m, e)
+        .Picked { path, then } => { m.reply = path; if !m.reply.is_empty() { for each in then { update(mut m, each.clone()) } } }
+        .Chosen(then) => { let path = m.reply.clone(); update(mut m, .Picked { path, then }) }
+        .Tray(i) => views.tray(mut m, i)
+        .Connected(c) => { m.connect(c); m.say("Connected") }
+        .Onboarded(id) => {
+            m.memory.onboarding = id.clone()
+            m.asks.push(.Remember)
+            m.dialog = if id == "terminal" { .Some(.Help) } else { .None }
+            if id != "terminal" { m.page = .Accounts }
+        }
+        // The update is in place and a helper waits for this process to end.
+        .SaidOk => m.asks.push(.Quit)
+        .Overview(it) => view.overview.update(mut m, it)
+        .Desktop(it) => claude_desktop.update(mut m, it)
+        .Accounts(it) => view.accounts.update(mut m, it)
+        .Machines(it) => view.machines.update(mut m, it)
+        .Activity(it) => view.activity.update(mut m, it)
+        .Settings(it) => view.settings.update(mut m, it)
+        .Assign(it) => assign.update(mut m, it)
+        .Env(it) => env_rows.update(mut m, it)
+        .Servers(it) => view.servers.update(mut m, it)
+        .Skills(it) => view.skills.update(mut m, it)
+        .ShellVars(it) => view.shell_variables.update(mut m, it)
+        .Projects(it) => view.projects.update(mut m, it)
+        .T3(it) => view.t3.update(mut m, it)
+        .Factory(it) => view.factory.update(mut m, it)
+    }
+    if !m.val("app.dismissed").is_empty() { m.dismissed = m.val("app.dismissed"); m.offer = .None; m.set("app.dismissed", "") }
+}
+
+/// Once a second, and after anything the user did.
+fn tick(mut m: Model) {
+    let now = m.now
+    m.toasts.retain({ t => t.until == 0 || t.until > now })
+    // An app that is left open for days looks for updates every four hours.
+    if now - m.checked_at >= 4 * 3_600_000 { m.checked_at = now; m.asks.push(.CheckUpdate) }
+    views.tick(mut m)
+}
+/// Starts the reads that are due. `main` calls it after every turn.
+pub fn read_due(mut m: Model) {
+    let due = m.feed.due(reads(m), m.now, m.visible)
+    for (key, job) in due { put_task(mut m, .Read(key.clone()), job) }
+}

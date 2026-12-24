@@ -1,0 +1,203 @@
+namespace daemon
+
+/// A request that reached the daemon in this process, with the Host a client on this machine sends.
+priv fn sent(method: str, target: str, body: str, listener: web.Listener, headers: Vec<(str, str)>) -> (u16, http.ClientHeaders, Vec<u8>) needs { ag.All, control.All, web.App } {
+    let x = web.call(method, target, body, listener)
+    if !headers.any({ h => h.0 == "Host" }) { x.req.headers.append("Host", "127.0.0.1:7878") ?? () }
+    for (k, v) in headers { x.req.headers.append(k, v) ?? () }
+    web.App.handle(mut x)
+    web.into_reply(move x)
+}
+priv fn ask(method: str, target: str, body: str = "", listener: web.Listener = .Loopback, headers: Vec<(str, str)> = []) -> (u16, str) needs { ag.All, control.All, web.App } {
+    let (status, _headers, bytes) = sent(method, target, body, listener, headers)
+    (status, std.text.from_utf8_lossy(bytes))
+}
+priv fn status_of(target: str, listener: web.Listener, headers: Vec<(str, str)>) -> u16 needs { ag.All, control.All, web.App } { ask("GET", target, "", listener, headers).0 }
+
+/// Without the admin token the tailnet gets nothing, and with it no proxy, MCP endpoint, session or local operation.
+priv fn on_the_tailnet() needs { ag.All, control.All, web.App } fails { kit.Error } {
+    let admin: Vec<(str, str)> = [("Authorization", "Bearer admin-secret")]
+    let none: Vec<(str, str)> = []
+    for headers in [none, [("Authorization", "Bearer wrong")].to_vec(), [("Authorization", "Bearer ")].to_vec(), [("Cookie", "agentgate_admin=admin-secret")].to_vec()] {
+        assert status_of("/api/status", .Tailnet, headers) == 401
+    }
+    assert status_of("/api/status", .Tailnet, admin) == 200
+    for path in ["/mcp", "/anthropic/v1/messages", "/codex/x", "/cursor/agent.v1.AgentService/Run", "/api/session", "/api/shim", "/api/checkout"] {
+        assert status_of(path, .Tailnet, admin) == 404
+    }
+    assert status_of("/api/backup", .Tailnet, admin) == 403
+    assert ask("POST", "/api/ops/env%20get", "{}", .Tailnet, admin).0 == 403
+    assert ask("POST", "/api/ops/settings%20set", "{\"patch\":{\"threshold\":80}}", .Tailnet, admin).0 == 200
+    // With no admin token set, nothing opens it.
+    store.drop_local("adminToken")?
+    for bearer in ["", "undefined", "null"] { assert status_of("/api/status", .Tailnet, [("Authorization", "Bearer $bearer")]) == 401 }
+}
+
+/// No web page gets in, whatever it asks; a coding tool built on Chromium does.
+priv fn from_pages() needs { ag.All, control.All, web.App } fails { kit.Error } {
+    let before = store.settings()?
+    assert ask("GET", "/api/status", "", .Loopback, [("Host", "hostile.example")]) == (403, "forbidden host")
+    for host in ["127.0.0.1.hostile.example", "", "127.0.0.2", "localhost.hostile.example:7878"] { assert status_of("/nope", .Loopback, [("Host", host.clone())]) == 403 }
+    for host in ["127.0.0.1", "localhost", "localhost:1"] { assert status_of("/nope", .Loopback, [("Host", host.clone())]) == 404 }
+    for headers in [[("Origin", "https://example.com")].to_vec(), [("Origin", "null")].to_vec(), [("Sec-Fetch-Site", "none")].to_vec()] {
+        assert status_of("/api/status", .Loopback, headers) == 403 && status_of("/mcp", .Loopback, headers) == 403
+        assert ask("POST", "/api/ops/settings%20set", "{\"patch\":{\"threshold\":50}}", .Loopback, headers).0 == 403
+    }
+    assert store.settings()? == before
+    for origin in ["https://example.com", "http://localhost:3000", "null", "chrome-extension://x", "HTTPS://X", "moz-extension://y"] {
+        for path in ["/anthropic/v1/messages", "/codex/x", "/cursor/x"] { assert status_of(path, .Loopback, [("Origin", origin.clone())]) == 403 }
+    }
+    assert status_of("/anthropic/v1/messages", .Loopback, [("Sec-Fetch-Site", "cross-site")]) == 403
+    let none: Vec<(str, str)> = []
+    for headers in [none, [("Origin", "vscode-file://vscode-app")].to_vec(), [("Sec-Fetch-Site", "none")].to_vec()] {
+        assert status_of("/anthropic/v1/messages", .Loopback, headers) != 403
+    }
+}
+
+priv fn refusals() needs { ag.All, control.All, web.App } fails { kit.Error } {
+    assert ask("GET", "/nope") == (404, "404 Not Found") && ask("DELETE", "/api/status").0 == 404
+    assert ask("POST", "/api/ops/nope", "{}") == (404, "{\"error\":\"No such operation\"}")
+    // How a CLI up to 0.57 asks for any operation: it is told why that no longer works.
+    let old = ask("POST", "/api/ops-terminal", "{\"words\":[\"env\",\"ls\"],\"cwd\":\"/\"}")
+    assert old.0 == 400 && old.1.starts_with("{\"error\":\"This agentgate is older than the daemon, which runs ${update.VERSION}")
+    let before = store.settings()?
+    assert ask("POST", "/api/ops/settings%20set", "{nope") == (400, "{\"error\":\"Invalid JSON\"}")
+    let form = web.call("POST", "/api/ops/settings%20set", "a=1")
+    form.req.headers = web.headers([("Host", "localhost"), ("Content-Type", "application/x-www-form-urlencoded")])
+    web.App.handle(mut form)
+    assert web.reply_of(move form) == (415, "{\"error\":\"Send application/json\"}")
+    let bad = ask("POST", "/api/ops/settings%20set", "{\"patch\":{\"threshold\":\"NaN\"}}")
+    assert bad.0 == 400 && bad.1.contains("patch.threshold")
+    assert ask("POST", "/api/ops/settings%20set", "{\"patch\":{\"threshold\":1,\"retryLimit\":1}}").0 == 409
+    assert store.settings()? == before
+    // An error of ours keeps its details in the log.
+    let _ = db.Db.run("alter table records rename to gone", [])?
+    assert ask("GET", "/api/status") == (500, "{\"error\":\"request failed\"}")
+    let _ = db.Db.run("alter table gone rename to records", [])?
+}
+
+priv fn round_trips() needs { ag.All, control.All, web.App } fails { kit.Error } {
+    let _ = store.put(protocol.ShellVar { id: "KEY", value: "hidden" })?
+    let public = ask("GET", "/api/backup")
+    let whole = ask("GET", "/api/backup?secrets=true")
+    assert public.0 == 200 && !public.1.contains("hidden") && whole.1.contains("hidden")
+    store.del(.ShellVar, "KEY")?
+    let restored = ask("POST", "/api/backup", whole.1)
+    assert restored.0 == 200 && store.get<protocol.ShellVar>("KEY")? is .Some(v) && v.value == "hidden"
+    assert ask("POST", "/api/backup", "{\"agentgate\":9,\"records\":[]}").0 == 400
+
+    // A long answer is compressed for a client that takes it.
+    let _ = store.put(protocol.ShellVar { id: "LONG", value: std.text.repeat("x", 5000) })?
+    let (status, headers, body) = sent("GET", "/api/backup?secrets=true", "", .Loopback, [("Accept-Encoding", "gzip, br")])
+    assert status == 200 && headers.get("Content-Encoding") == .Some("gzip") && body.len() < 5000
+    assert (std.compress.gzip.decompress(body, 1_000_000) ?? []).len() > 5000
+    let (_, plain, _) = sent("GET", "/api/backup?secrets=true", "", .Loopback, [("Accept-Encoding", "br")])
+    let (_, short, _) = sent("GET", "/api/changes?wait=0", "", .Loopback, [("Accept-Encoding", "gzip")])
+    assert plain.get("Content-Encoding") is .None && short.get("Content-Encoding") is .None
+}
+
+/// An old token answers at once; the current one waits for a write and says which topics moved.
+priv fn waits() needs { ag.All, control.All, web.App } fails { kit.Error } {
+    let t = std.time.Timer.start()
+    let now = ask("GET", "/api/changes?wait=25&after=old").1
+    assert t.elapsed_ms() < 2000
+    let token = store.str_in(std.json.Value.parse(now) ?? .Null, "token") ?? ""
+    let later = scope {
+        let waiting = fork { ask("GET", "/api/changes?wait=25&after=$token").1 }
+        std.sys.Clock.sleep(std.time.millis(50))
+        let wrote = try store.put(protocol.ShellVar { id: "W", value: "1" })
+        let answer = std.tasks.Task.join_ok(move waiting)
+        assert wrote is .Ok(_)
+        answer
+    }
+    assert t.elapsed_ms() < 5000 && later != now && later.contains("\"status\":")
+    assert ask("GET", "/api/changes?wait=0&after=${store.Changes.snapshot(false).token}").0 == 200
+}
+
+priv fn requests() needs { ag.All, control.All, web.App } fails { kit.Error } {
+    store.prepare()?
+    store.set_local("node", "a")?
+    store.set_local("adminToken", "admin-secret")?
+    from_pages()?
+    refusals()?
+    round_trips()?
+    waits()?
+    on_the_tailnet()?
+}
+test "the control API's checks, refusals, backups and change feed" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
+        let c = kit.test_home("/tmp/none")
+        let d = db.open(":memory:")?
+        provide { home.Home.Of(move c), db.Db.Live(move d), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh, control.Live, web.App.Daemon } { requests()? }
+    }
+}
+
+/// A daemon on a free port, stopped by a signal while two pieces of work are under way: one that must finish, and one that
+/// a stop cuts off, its program with it.
+priv fn lives(root: str) needs { ag.All, control.All, std.sys.Signals, std.sys.Signals.TestControl } fails { kit.Error } {
+    store.prepare()?
+    store.set_local("node", "a")?
+    let me = std.json.decode<protocol.Node>("{\"id\":\"a\"}") catch { _ => fail kit.Error.Internal("node") }
+    let _ = store.put(me)?
+    // A global copy whose update takes a moment, as `update.copies` runs it.
+    let package = "$root/node_modules/@hanskristoffer/agentpool"
+    files.write("$package/bin/agentpool.js", "")?
+    files.write("$root/bin/npm", "#!/bin/sh\necho started > $root/started\nsleep 1.5\necho done > $root/done\n", 0o755)?
+    std.sys.Fs.symlink("$package/bin/agentpool.js", "$root/bin/agentgate") catch { e => fail kit.io(e) }
+    files.write("$root/bin/docker", "#!/bin/sh\necho x > $root/cut\nsleep 20\necho x > $root/uncut\n", 0o755)?
+    // Whatever this machine really has.
+    files.write("$root/bin/tailscale", "#!/bin/sh\nexit 1\n", 0o755)?
+    let signals = std.sys.Signals.open([.Term, .Int]) catch { e => fail kit.io(e) }
+    defer std.sys.Signals.close(move signals) ?? ()
+    let fd = web.listen(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), 0) catch { e => fail kit.io(e) }
+    defer std.sys.Net.close_quiet(move fd)
+    let url = "http://127.0.0.1:${web.port_of(fd)}"
+    announce()?
+    work.soon(.RefreshCopies(0))
+    work.soon(.HealthDocker)
+    let t = std.time.Timer.start()
+    let checked: Result<(), kit.Error> = scope {
+        let outside = fork { try client(url, root) }
+        let ran = provide { web.App.Daemon } { try run(signals, fd) }
+        let seen = std.tasks.Task.join(move outside)
+        assert ran is .Ok(_)
+        match move seen { .Ok(r) => r, .Err(_) => .Err(kit.Error.Internal("the client ended early")) }
+    }
+    if checked is .Err(e) { fail e }
+    assert files.text("$root/done") == .Some("done\n") && !files.exists("$root/uncut") && t.elapsed_ms() < 15_000
+    assert (try web.fetch(http.ClientRequest.get(url).with_timeout(web.within(300)))) is .Err(_)
+    assert store.get<protocol.Node>("a")? is .Some(n) && n.version == .Some(update.VERSION) && n.protocol == .Some(store.NODE_PROTOCOL)
+}
+priv fn client(url: str, root: str) needs { ag.All, control.All, std.sys.Signals.TestControl } fails { kit.Error } {
+    // Stops the daemon whatever fails here, so the test ends.
+    defer std.sys.Signals.Test.inject(.Term)
+    let r = web.fetch(http.ClientRequest.get("$url/api/status"))?
+    assert r.status == 200
+    for _ in 0..200 { if files.exists("$root/started") && files.exists("$root/cut") { break }; std.sys.Clock.sleep(std.time.millis(20)) }
+    assert files.exists("$root/started") && files.exists("$root/cut") && !files.exists("$root/done")
+}
+
+test "a daemon serves, and a stop waits for work that must finish and cuts off the rest" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(web.client_config()) } {
+        let d = db.open(":memory:")?
+        provide { db.Db.Live(move d), std.sys.Signals.Test } {
+            let t = std.r#test.TempDir.with_prefix("ag")?
+            let c = kit.test_home(t.path())
+            c.env.insert("PATH", "${t.path()}/bin:/usr/bin:/bin")
+            let r = provide { home.Home.Of(move c), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh, control.Live } { try lives(t.path()) }
+            std.r#test.TempDir.close(move t)?
+            if r is .Err(e) { fail e }
+        }
+    }
+}
+
+test "the lag of a minute's turns, and none before the first" {
+    provide { lag.Lag.Live } {
+        assert lag.Lag.read() is .None
+        for _ in 0..1199 { lag.Lag.note(1) }
+        lag.Lag.note(150)
+        assert lag.Lag.read() == .Some(lag.Reading { worst_ms: 150, p99_ms: 1 })
+        for _ in 0..1200 { lag.Lag.note(0) }
+        assert lag.Lag.read() == .Some(lag.Reading { worst_ms: 0, p99_ms: 0 })
+    }
+}

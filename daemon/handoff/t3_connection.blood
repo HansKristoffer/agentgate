@@ -1,0 +1,242 @@
+/// This node's connection to its own T3 Code: pairing, the token it keeps, and what others may know of it.
+namespace t3
+
+/// Never carries the bearer token.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct NodeState {
+    pub connected: bool
+    @std.Json(omit_empty: true) pub url: Option<str> = .None
+    @std.Json(omit_empty: true) pub label: Option<str> = .None
+    @std.Json(omit_empty: true) pub expires_at: Option<i64> = .None
+    /// The bearer token expired or is about to; pair T3 Code again on that node.
+    @std.Json(omit_empty: true) pub repair: Option<bool> = .None
+    @std.Json(omit_empty: true) pub error: Option<str> = .None
+    /// Why the last T3 project sync on this node could not add a project.
+    @std.Json(omit_empty: true) pub project_sync_error: Option<str> = .None
+}
+
+// What this node keeps of its connection.
+fn kept_url() -> store.Note { store.Note.at("t3:url") }
+fn kept_token() -> store.Note { store.Note.at("t3:token") }
+fn kept_label() -> store.Note { store.Note.at("t3:label") }
+/// Unix milliseconds. The TypeScript version may write a fraction.
+fn kept_expiry() -> store.Note { store.Note.at("t3:expiresAt") }
+fn kept_sync_error() -> store.Note { store.Note.at("t3:projectSyncError") }
+
+/// The connection is shown with the threads, so the app hears of it only when it `changed`.
+fn tell(changed: bool) needs { store.Watcher } { if changed { store.Watcher.changed(.Threads) } }
+/// Notes why the last project sync could not add a project, or that nothing is wrong.
+pub fn note_sync_errors(errors: Vec<str>) needs { db.Db, store.Watcher } fails { kit.Error } {
+    tell(kept_sync_error().set(if errors.is_empty() { .None } else { .Some(std.text.join(errors, "; ")) })?)
+}
+
+pub fn state() -> NodeState needs { db.Db, std.sys.Clock } fails { kit.Error } {
+    let url = kept_url().get()?
+    if url is .None | .Some("") || kept_token().get()? is .None { return NodeState { connected: false } }
+    let expires_at = (std.num.parse_f64(kept_expiry().get()? ?? "0") ?? 0.0).to_i64()
+    let error = kept_sync_error().get()?
+    NodeState {
+        connected: kit.now() < expires_at, url, label: kept_label().get()?, expires_at: .Some(expires_at),
+        repair: .Some(kit.now() > expires_at - REPAIR_AHEAD), project_sync_error: if error == .Some("") { .None } else { error },
+    }
+}
+
+/// This node's T3 client, or an error that says how to connect.
+pub fn client() -> Client needs { db.Db, std.sys.Clock } fails { kit.Error } {
+    let s = state()?
+    let node = store.node_id()?
+    let url = s.url ?? fail kit.user("T3 Code is not connected on $node; run agentgate t3 connect there")
+    if !s.connected { fail kit.user("agentgate's T3 Code token on $node expired; pair T3 Code again there") }
+    Client { url, token: kept_token().get()? ?? "", node }
+}
+
+// T3 Code's own CLI
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct ServiceState { active_version: str }
+/// The `t3` of the T3 Code server that runs from `home`, T3's own folder (normally ~/.t3), or none when it keeps no
+/// versions there. A T3 Code service that updates itself keeps every version in a folder of its own and names the one
+/// it runs as `activeVersion` in `runtime/service-state.json`, a file of T3's that is no public interface.
+pub fn active_t3(home: str) -> Option<str> needs { std.sys.Fs } {
+    let v = files.json<ServiceState>("$home/runtime/service-state.json")?.active_version
+    let is_word = protocol.all(v, 4096, { b => protocol.is_alnum(b) || b == '_' || b == '.' || b == '+' || b == '-' })
+    if !is_word || v.starts_with(".") || v.starts_with("+") || v.starts_with("-") { return .None }
+    let bin = "$home/runtime/versions/$v/t3"
+    if files.exists(bin) { .Some(bin) } else { .None }
+}
+/// T3's own folder.
+pub fn folder() -> str needs { home.Home } {
+    let set = home.env("T3CODE_HOME") ?? ""
+    if set.is_empty() { home.under(".t3") } else { set }
+}
+/// The running server's own binary first, because the `t3` on PATH can be an older launcher whose pairing tokens the
+/// server refuses; then `t3` on PATH, then the launcher T3 Code's desktop app writes.
+fn program() -> Option<str> needs { home.Home, std.sys.Fs } {
+    if active_t3(folder()) is .Some(p) { return .Some(p) }
+    if proc.which("t3") is .Some(p) { return .Some(p) }
+    let launcher = home.under(".t3/bin/t3")
+    if files.exists(launcher) { .Some(launcher) } else { .None }
+}
+
+/// A single-use T3 Code pairing link a machine's T3 Code created, valid for a few minutes.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct PairingLink {
+    pub url: str
+    @std.Json(omit_empty: true) pub expires_at: Option<str>
+    /// What T3 Code said about the link, such as that it only works on that machine.
+    pub notes: Vec<str>
+}
+/// The link, and the `t3` binary that made it.
+struct Paired { link: PairingLink, bin: str }
+
+/// A new single-use pairing link from the T3 Code server running on this machine, made by its `t3 pair`, which writes
+/// straight into T3's own state: no token of ours is needed, so it also works when agentgate's token expired. With
+/// `tailscale`, T3 Code publishes itself over Tailscale Serve (a lasting change T3 reports in the notes) so the link
+/// works from other machines.
+pub fn create_pairing_link(tailscale: bool) -> PairingLink needs { kit.Machine, db.Db } fails { kit.Error } { pair("", tailscale)?.link }
+fn pair(label: str, tailscale: bool) -> Paired needs { kit.Machine, db.Db } fails { kit.Error } {
+    let node = store.node_id()?
+    let bin = program() ?? fail kit.user("T3 Code's t3 command is not installed on $node; open T3 Code there once, or create a pairing link in its Settings → Connections")
+    let argv: Vec<str> = [bin.clone(), "pair", "--log-level", "error"]
+    if !label.is_empty() { argv.append_cloned(["--label", label.clone()]) }
+    if tailscale { argv.push("--tailscale") }
+    // Run inside a T3 worktree, `t3 pair` looks for a server in the worktree's own `.t3` and finds none.
+    let r = proc.run(argv, proc.Options { timeout_ms: 60_000, cwd: home.Home.config().user })?
+    let url = lines_of(r.out, "Pairing URL").get_cloned(0)
+    // stdout holds the token; only stderr may go into an error. The binary is named so that a `t3` that is not the
+    // running server's shows: an older one prints its usage for a flag it does not know.
+    if !r.ok || url.is_none() {
+        let last = proc.output_line(r.err)
+        let why = if !last.is_empty() { last } else if r.timed_out { "it did not finish in time" }
+            else if r.code is .Some(c) && c != 0 { "exit $c" } else { "it printed no pairing link" }
+        fail kit.user("t3 pair failed on $node ($bin): $why")
+    }
+    Paired { bin, link: PairingLink { url: url ?? "", expires_at: lines_of(r.out, "Expires").get_cloned(0), notes: lines_of(r.out, "Note") } }
+}
+/// What follows `<key>: ` on each line that starts with it.
+fn lines_of(text: str, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.split("\n") { if (try std.text.strip_prefix(line, "$key: ")) is .Ok(v) && !v.is_empty() { out.push(v.trim()) } }
+    out
+}
+
+/// `http://host:port/pair#token=XXXX`, the pairing link from T3 Code's Settings → Connections.
+@derive(Eq, Show)
+pub struct Pairing { pub url: str, pub token: str }
+pub fn parse_pairing(link: str) -> Pairing fails { kit.Error } {
+    let u = std.url.parse(link) catch { _ => fail kit.user("expected a T3 Code pairing link like http://127.0.0.1:3773/pair#token=…") }
+    let token = std.url.query_param(u.fragment.clone() ?? "", "token") ?? (std.url.query_param(u.query.clone() ?? "", "token") ?? "")
+    if token.is_empty() { fail kit.user("the pairing link has no token") }
+    Pairing { url: u.origin(), token }
+}
+
+/// Where to reach the T3 Code on this machine for a link. T3 only shows pairing links with network access on, so a link
+/// usually names this machine's LAN address: the same port on loopback reaches the same server, and the token never
+/// crosses the network. Loopback only: the daemon talks to its own T3.
+fn loopback(link: str) -> str fails { kit.Error } {
+    let refused = kit.user("connect agentgate to the T3 Code server on this machine: use its pairing link, or --url http://127.0.0.1:<port>")
+    let u = std.url.parse(link) catch { _ => fail refused }
+    if u.host == "127.0.0.1" || u.host == "localhost" || u.host == "[::1]" { return u.origin() }
+    let port = u.port ?? fail refused
+    if u.scheme != "http" { fail refused }
+    "http://127.0.0.1:$port"
+}
+
+@derive(std.Json)
+struct Token { access_token: str, expires_in: f64 }
+@derive(std.Json)
+struct Label { label: str }
+
+/// Exchanges a single-use pairing token for a 30-day bearer token. `minted_by` is the `t3` binary that made the token a
+/// moment ago, when agentgate ran it itself: a refusal then points at the binary, as the token is neither used nor old.
+pub fn connect(p: Pairing, minted_by: str = "") -> NodeState
+    needs { store.Writes, home.Home, http.Client, std.sys.Fs } fails { kit.Error }
+{
+    let url = loopback(p.url)?
+    let node = store.node_id()?
+    let form = handoff.form([
+        ("grant_type", "urn:ietf:params:oauth:grant-type:token-exchange"), ("subject_token", p.token.clone()),
+        ("subject_token_type", "urn:t3:params:oauth:token-type:environment-bootstrap"),
+        ("requested_token_type", "urn:ietf:params:oauth:token-type:access_token"), ("client_label", "agentgate $node"),
+    ])
+    let req = http.ClientRequest.post("$url/oauth/token").with_text_body(form).with_timeout(web.within(15_000)).with_max_response_bytes(1024 * 1024)
+    req.headers.set("Content-Type", "application/x-www-form-urlencoded") ?? ()
+    let r = web.fetch(req) catch { _ => fail kit.user("T3 Code is not reachable at $url") }
+    if r.status == 400 || r.status == 401 {
+        fail kit.user(if minted_by.is_empty() { "T3 Code rejected the pairing token; it is single-use and expires, so create a new pairing link" }
+            else { "T3 Code on $node rejected the pairing token $minted_by had just created, so that t3 may not belong to the running T3 Code; create a pairing link in its Settings → Connections and connect with that" })
+    }
+    if !r.is_ok() { fail kit.user("T3 Code answered ${r.status} to the pairing") }
+    let token = std.json.decode_bytes<Token>(r.body) catch { _ => fail kit.user("T3 Code sent an unreadable answer to the pairing") }
+    if token.access_token.is_empty() || !(token.expires_in > 0.0) { fail kit.user("T3 Code sent an unreadable answer to the pairing") }
+    // The label is for display only: a T3 Code that cannot say it still connects.
+    let label = (try web.fetch_json<Label>(http.ClientRequest.get("$url/.well-known/t3/environment").with_timeout(web.within(5_000)))).ok()
+    // A century at most: what T3 Code sends must not overflow our clock.
+    let expires_at = kit.now() + (std.num.min(token.expires_in, 3_153_600_000.0) * 1000.0).to_i64()
+    tell(db.tx({ =>
+        let changes: Vec<bool> = [
+            kept_url().set(.Some(url.clone()))?, kept_token().set(.Some(token.access_token.clone()))?, kept_expiry().set(.Some("$expires_at"))?,
+            kept_label().set(if label is .Some(l) { .Some(l.label.clone()) } else { .None })?,
+        ]
+        changes.contains(true)
+    })?)
+    // Check the protocol now rather than at the first handoff.
+    let _ = client()?.shell()?
+    publish()?
+    state()?
+}
+pub fn disconnect() needs { store.Writes, home.Home, std.sys.Fs } fails { kit.Error } {
+    tell(db.tx({ =>
+        let changes: Vec<bool> = [kept_url().set(.None)?, kept_token().set(.None)?, kept_expiry().set(.None)?, kept_label().set(.None)?]
+        changes.contains(true)
+    })?)
+    publish()?
+}
+
+/// Whether this node's T3 Code is connected, on its own node record, so every machine can warn about the one that is
+/// not. A node without T3 Code says nothing, so a headless server is never flagged.
+pub fn publish() needs { store.Writes, home.Home, std.sys.Fs } fails { kit.Error } {
+    let t3 = is_connected()?
+    db.tx({ =>
+        if store.get<protocol.Node>(store.node_id()?)? is .Some(me) {
+            if me.t3 != t3 { let _ = store.put(protocol.Node { t3, ..me.clone() })? }
+        }
+    })?
+}
+pub fn is_connected() -> Option<bool> needs { home.Home, db.Db, std.sys.Fs, std.sys.Clock } fails { kit.Error } {
+    let s = state()?
+    if s.connected { .Some(true) } else if s.url.is_some() || program().is_some() { .Some(false) } else { .None }
+}
+
+/// What connecting takes: T3's pairing link, its URL and the token `t3 pair` prints, or `create` to have this machine's
+/// T3 Code create the link itself.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct Connect {
+    @std.Json(omit_empty: true) pub pairing_url: Option<str> = .None
+    @std.Json(omit_empty: true) pub url: Option<str> = .None
+    @std.Json(omit_empty: true) pub token: Option<str> = .None
+    @std.Json(omit_empty: true) pub create: Option<bool> = .None
+}
+fn fits(s: Option<str>, max: u64) -> bool { if s is .Some(v) { !v.is_empty() && v.len() <= max } else { false } }
+pub fn connect_with(c: Connect) -> NodeState needs { kit.Machine, store.Writes, http.Client } fails { kit.Error } {
+    match (c.pairing_url.is_some(), c.url.is_some() || c.token.is_some(), c.create.is_some()) {
+        (true, false, false) => {
+            protocol.need(fits(c.pairing_url, 4096), "connect", "is not a pairing link")?
+            connect(parse_pairing(c.pairing_url.clone() ?? "")?)?
+        }
+        (false, true, false) => {
+            protocol.need(fits(c.url, 2048) && fits(c.token, 4096), "connect", "needs a URL and a token")?
+            connect(Pairing { url: c.url.clone() ?? "", token: c.token.clone() ?? "" })?
+        }
+        (false, false, true) => {
+            protocol.need(c.create == .Some(true), "connect", "create is only ever true")?
+            let p = pair("agentgate ${store.node_id()?}", false)?
+            connect(parse_pairing(p.link.url)?, p.bin)?
+        }
+        _ => fail protocol.bad("connect", "expected a pairing link, a URL and token, or create")
+    }
+}

@@ -1,0 +1,330 @@
+/// Which account a request goes to.
+namespace routing
+
+/// An account a session or a Codex response stays with, until `expires`.
+priv struct Bound { account: str, expires: i64 }
+priv struct State {
+    affinity: std.OrderedMap<str, Bound>
+    continuations: std.OrderedMap<str, Bound>
+    counts: Map<str, u64>
+    rotation: Map<str, str>
+}
+priv fn state_new() -> Mutex<State> {
+    Mutex.new(State { affinity: std.OrderedMap.new(), continuations: std.OrderedMap.new(), counts: Map.new(), rotation: Map.new() })
+}
+/// The most sessions, and the most responses, remembered; the oldest makes room.
+const MOST: u64 = 2000
+
+pub shareable service Sessions {
+    fn account_of(session: str, now: i64) -> Option<str>
+    fn bind(session: str, account: str, expires: i64)
+    fn continuation(response: str, now: i64) -> Option<str>
+    fn continue_with(response: str, account: str, expires: i64)
+    /// A request starts on an account, which is then the provider's latest.
+    fn begin(by: protocol.Provider, account: str)
+    fn end(account: str)
+    fn in_flight(account: str) -> u64
+    fn latest(by: protocol.Provider) -> Option<str>
+    fn drop_account(account: str)
+}
+pub layer Sessions.Live: Sessions {
+    let state: Mutex<State> = state_new()
+
+    fn account_of(session: str, now: i64) -> Option<str> { state.with { mut s => live(mut s.affinity, session, now) } }
+    fn bind(session: str, account: str, expires: i64) {
+        state.with { mut s => keep_newest(mut s.affinity, session, Bound { account: account.clone(), expires }) }
+    }
+    fn continuation(response: str, now: i64) -> Option<str> { state.with { mut s => live(mut s.continuations, response, now) } }
+    fn continue_with(response: str, account: str, expires: i64) {
+        state.with { mut s => keep_newest(mut s.continuations, response, Bound { account: account.clone(), expires }) }
+    }
+    fn begin(by: protocol.Provider, account: str) {
+        state.with { mut s =>
+            s.rotation.insert(by.id(), account.clone())
+            s.counts.insert(account.clone(), (s.counts.lookup(account) ?? 0) + 1)
+        }
+    }
+    fn end(account: str) {
+        state.with { mut s =>
+            let n = s.counts.lookup(account) ?? 0
+            if n > 1 { s.counts.insert(account.clone(), n - 1) } else { let _ = s.counts.remove(account) }
+        }
+    }
+    fn in_flight(account: str) -> u64 { state.with { mut s => s.counts.lookup(account) ?? 0 } }
+    fn latest(by: protocol.Provider) -> Option<str> { state.with { mut s => s.rotation.lookup(by.id()) } }
+    fn drop_account(account: str) {
+        state.with { mut s =>
+            unbind(mut s.affinity, account)
+            unbind(mut s.continuations, account)
+            s.rotation.retain({ _, last => last != account })
+        }
+    }
+}
+priv fn live(mut m: std.OrderedMap<str, Bound>, key: str, now: i64) -> Option<str> {
+    let b = m.get_cloned(key) ?? return .None
+    if b.expires > now { return .Some(b.account) }
+    let _ = m.remove(key)
+    .None
+}
+priv fn keep_newest(mut m: std.OrderedMap<str, Bound>, key: str, move b: Bound) {
+    let _ = m.remove(key)
+    while m.len() >= MOST { let _ = m.remove(m.key_at(0) ?? break) }
+    m.insert(key.clone(), move b)
+}
+priv fn unbind(mut m: std.OrderedMap<str, Bound>, account: str) {
+    for (key, b) in m.entries() { if b.account == account { let _ = m.remove(key) } }
+}
+
+pub fn reset(account: str) needs { Sessions } { Sessions.drop_account(account) }
+
+/// The account each provider last answered from; the proxy writes it on a successful response.
+pub fn active(by: protocol.Provider) -> store.Note { store.Note.at("active:${by.id()}") }
+/// The models an account had when they were last asked for.
+@derive(Eq, std.Json)
+pub struct Models { pub at: i64, pub models: Vec<str> }
+/// An account's last model discovery.
+pub fn models(account: str) -> store.Slot<Models> { store.Slot.at("models:$account") }
+
+/// The model a name stands for after the user's aliases.
+pub fn resolve(by: protocol.Provider, model: Option<str>, s: protocol.Settings) -> Option<str> fails { kit.Error } {
+    let next = model.clone() ?? return .None
+    if next.is_empty() { return .None }
+    let hops: u64 = 0
+    loop {
+        let i = s.aliases.find_index({ a => a.provider == by && a.alias == next }) ?? return .Some(next)
+        if hops > s.aliases.len() { fail kit.Error.Internal("Alias cycle") }
+        hops += 1
+        next = s.aliases[i].target.clone()
+    }
+}
+
+/// Accounts whose quota expires within this much of the soonest one's count as level, so the active account keeps
+/// serving (and its prompt cache stays warm) rather than flipping on a few seconds of reset jitter.
+const LEVEL_MS: i64 = 1_800_000
+
+/// When an account's unused quota is lost: the reset of its longest window. That window is the scarce one; a five-hour
+/// window resets many times before a weekly one does. A window that has not started, or has already reset, starts a full
+/// period with the next request.
+priv fn quota_expiry(windows: Vec<protocol.QuotaWindow>, now: i64) -> i64 {
+    let longest: i64 = 0
+    let expiry = llm.FAR
+    for each in windows {
+        let w = quota.normalized(each)
+        let duration = w.duration_ms ?? 0
+        let end = if (w.resets_at ?? 0) > now { w.resets_at ?? 0 } else if duration > 0 { now + duration } else { llm.FAR }
+        if duration > longest || (duration == longest && end < expiry) {
+            longest = duration
+            expiry = end
+        }
+    }
+    expiry
+}
+
+/// Why the router passed over an account for a request.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Reason {
+    @std.Json(rename: "disabled") Disabled,
+    @std.Json(rename: "login unavailable") Login,
+    @std.Json(rename: "already attempted") Attempted,
+    @std.Json(rename: "quota exhausted") Quota,
+    @std.Json(rename: "model unavailable") ModelUnavailable,
+    @std.Json(rename: "model excluded") ModelExcluded,
+    @std.Json(rename: "cooldown") Cooldown,
+    @std.Json(rename: "continuation belongs to another account") Continuation,
+}
+/// It holds for the requested model only; another model may still be served.
+pub fn Reason.is_model(r: Reason) -> bool { r is .ModelUnavailable | .ModelExcluded }
+
+/// What the store and this process know of one account, for one model, at one moment.
+pub struct Standing {
+    pub account: protocol.Account
+    pub reasons: Vec<Reason>
+    /// How full its fullest window is.
+    pub used_pct: f64
+    pub expiry: i64
+    /// When all that blocks it is over, or none when nothing with an end blocks it.
+    pub retry_at: Option<i64>
+}
+/// Whether it may serve the model at all, now or later.
+pub fn Standing.may_serve(s: Standing) -> bool { !s.reasons.any({ r => r.is_model() }) }
+
+/// Eligibility and limiting quota from the same observation.
+priv fn assess(a: protocol.Account, model: Option<str>, exclude: Vec<str>, now: i64) -> Standing
+    needs { db.Db, cooldown.Timers, std.sys.Clock } fails { kit.Error }
+{
+    let reasons: Vec<Reason> = []
+    let usage = store.get<protocol.Usage>(a.id)?
+    let windows = quota.relevant(usage, model, now)
+    let blocked = cooldown.list(a.id, model)
+    if model is .None { blocked.retain({ c => c.scope == .Account }) }
+
+    if !a.enabled { reasons.push(.Disabled) }
+    if !(store.get<protocol.Credential>(a.id)? is .Some(c) && !c.is_dead()) { reasons.push(.Login) }
+    if exclude.contains(a.id) { reasons.push(.Attempted) }
+    if quota.is_exhausted(usage, model, now) { reasons.push(.Quota) }
+    if blocked.any({ c => c.reason == .Model }) { reasons.push(.ModelUnavailable) }
+    if blocked.any({ c => c.reason != .Model }) { reasons.push(.Cooldown) }
+    if model is .Some(m) {
+        if a.policy is .Some(p) {
+            let allowed = p.allow_models.clone() ?? []
+            let excluded = p.exclude_models.clone() ?? []
+            if excluded.contains(m) || (!allowed.is_empty() && !allowed.contains(m)) { reasons.push(.ModelExcluded) }
+        }
+        if models(a.id).get()? is .Some(known) {
+            let missing = !known.models.is_empty() && now - known.at < 600_000 && !known.models.contains(m)
+            if missing && !reasons.contains(.ModelUnavailable) { reasons.push(.ModelUnavailable) }
+        }
+    }
+
+    let used: f64 = 0.0
+    let ends = [c.retry_at for c in blocked]
+    for w in windows {
+        used = std.f64.max(used, w.used_pct)
+        if w.used_pct >= 100.0 { ends.push(w.resets_at ?? (now + 60_000)) }
+    }
+    if usage is .Some(u) && (u.exhausted_until ?? 0) > now { ends.push(u.exhausted_until ?? 0) }
+    let retry_at: Option<i64> = .None
+    for at in ends { if at > (retry_at ?? 0) { retry_at = .Some(at) } }
+    Standing { account: a.clone(), reasons, used_pct: used, expiry: quota_expiry(windows, now), retry_at }
+}
+/// Every account of a provider, by id.
+pub fn standings(by: protocol.Provider, model: Option<str>, exclude: Vec<str> = []) -> Vec<Standing>
+    needs { db.Db, cooldown.Timers, std.sys.Clock } fails { kit.Error }
+{
+    let now = kit.now()
+    [assess(a, model, exclude, now)? for a in store.list<protocol.Account>()? if a.provider == by]
+}
+
+@derive(Eq)
+pub struct Wanted {
+    pub exclude: Vec<str> = []
+    /// The client's session, hashed.
+    pub session: Option<str> = .None
+    /// Only this account will do: a continuation, or a check of it.
+    pub only: Option<str> = .None
+}
+priv fn affinity_key(by: protocol.Provider, session: str) -> str { "${by.id()}:$session" }
+
+/// The candidate that comes first by `before`.
+@inline
+priv fn first(from: Vec<Standing>, before: (Standing, Standing) -> bool from { before }) -> Option<Standing> {
+    if from.is_empty() { return .None }
+    let best: u64 = 0
+    for i in 1..from.len() { if before(from[i], from[best]) { best = i } }
+    .Some(from[best].clone())
+}
+priv fn by_priority(a: Standing, b: Standing) -> bool {
+    if a.account.priority != b.account.priority { a.account.priority > b.account.priority } else { a.account.id < b.account.id }
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Candidate { pub id: str, pub eligible: bool, pub reasons: Vec<Reason>, pub in_flight: u64 }
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Route {
+    pub provider: protocol.Provider
+    @std.Json(omit_empty: true) pub requested_model: Option<str> = .None
+    @std.Json(omit_empty: true) pub routed_model: Option<str> = .None
+    pub strategy: protocol.Strategy
+    @std.Json(omit_empty: true) pub account: Option<str> = .None
+    /// Why this one, for a person to read.
+    pub reason: str
+    pub candidates: Vec<Candidate>
+}
+
+/// Picks the account for a request, and says why each other one was passed over.
+pub fn route(by: protocol.Provider, model: Option<str>, w: Wanted = Wanted {}) -> Route
+    needs { db.Db, cooldown.Timers, Sessions, std.sys.Clock } fails { kit.Error }
+{
+    let settings = store.settings()?
+    let routed = resolve(by, model, settings)?
+    let all = standings(by, routed, w.exclude)?
+    if w.only is .Some(id) { for s in mut all { if s.account.id != id { s.reasons.push(.Continuation) } } }
+    let picked = pick(by, all.filter({ s => s.reasons.is_empty() }), w.session, settings)?
+    Route {
+        provider: by, requested_model: model.clone(), routed_model: routed, strategy: settings.strategy, account: picked.account, reason: picked.why,
+        candidates: [Candidate {
+            id: s.account.id.clone(), eligible: s.reasons.is_empty(), reasons: s.reasons.clone(), in_flight: Sessions.in_flight(s.account.id),
+        } for s in all],
+    }
+}
+/// `why` is for a person to read.
+priv struct Picked { account: Option<str>, why: str }
+priv fn Standing.picked(s: Standing, why: str) -> Picked { Picked { account: .Some(s.account.id.clone()), why: why.clone() } }
+priv fn pick(by: protocol.Provider, eligible: Vec<Standing>, session: Option<str>, settings: protocol.Settings) -> Picked
+    needs { db.Db, Sessions, std.sys.Clock } fails { kit.Error }
+{
+    let nobody = Picked { account: .None, why: "no eligible account" }
+    if eligible.is_empty() { return nobody }
+    if eligible.find_index({ s => s.account.is_pinned() }) is .Some(i) { return eligible[i].picked("pinned") }
+    if session is .Some(key) && settings.session_affinity && Sessions.account_of(affinity_key(by, key), kit.now()) is .Some(id) {
+        if eligible.find_index({ s => s.account.id == id }) is .Some(i) { return eligible[i].picked("session affinity") }
+    }
+    match settings.strategy {
+        .Priority => return (first(eligible, { a, b => by_priority(a, b) }) ?? return nobody).picked("priority")
+        .RoundRobin => {
+            // In id order already.
+            let last = Sessions.latest(by) ?? ""
+            return eligible[eligible.find_index({ s => s.account.id > last }) ?? 0].picked("round robin")
+        }
+        .Automatic => ()
+    }
+    // Use it or lose it: the account whose quota expires soonest serves first, so quota that would reset unused is spent
+    // before quota that keeps. Accounts at the threshold come last.
+    let under = eligible.filter({ s => s.used_pct < settings.threshold })
+    let from = if under.is_empty() { eligible.clone() } else { under }
+    let soonest = first(from, { a, b => if a.expiry != b.expiry { a.expiry < b.expiry } else { by_priority(a, b) } }) ?? return nobody
+    let current = active(by).get()? ?? ""
+    if from.find_index({ s => s.account.id == current }) is .Some(i) && from[i].expiry <= soonest.expiry + LEVEL_MS {
+        return from[i].picked("active subscription, reset level with the soonest")
+    }
+    soonest.picked("soonest reset, then priority")
+}
+
+/// Notes that a request goes to an account; `Sessions.end` follows when it is over.
+pub fn begin(by: protocol.Provider, account: str, session: Option<str>, s: protocol.Settings) needs { Sessions, std.sys.Clock } {
+    Sessions.begin(by, account)
+    if session is .Some(key) && s.session_affinity { Sessions.bind(affinity_key(by, key), account, kit.now() + s.affinity_ttl_ms) }
+}
+/// A Codex response can only be continued on the account that gave it.
+pub fn remember(response: str, account: str) needs { Sessions, std.sys.Clock } {
+    // Response ids are word characters and dashes; anything else is not an id to continue from.
+    let is_id = protocol.all(response, 200, { b => protocol.is_alnum(b) || b == '_' || b == '-' })
+    if is_id { Sessions.continue_with(response, account, kit.now() + 3_600_000) }
+}
+
+/// When the first account that could serve this model is free again.
+pub fn earliest_reset(all: Vec<Standing>) -> Option<i64> {
+    let best: Option<i64> = .None
+    for s in all {
+        if !s.may_serve() || s.reasons.any({ r => r is .Disabled | .Login }) { continue }
+        if s.retry_at is .Some(at) && at < (best ?? llm.FAR) { best = .Some(at) }
+    }
+    best
+}
+
+/// A provider's own model list with only the models the pool can serve now, and the user's aliases beside them.
+pub fn filter_models(by: protocol.Provider, payload: std.json.Value, shape: provider.Listing) -> std.json.Value
+    needs { db.Db, cooldown.Timers, std.sys.Clock } fails { kit.Error }
+{
+    let list = llm.list_in(payload, shape.field) ?? return payload.clone()
+    let settings = store.settings()?
+    let kept: Vec<std.json.Value> = []
+    let ids: Vec<str> = []
+    for entry in list {
+        let name = store.str_in(entry, shape.id) ?? continue
+        if standings(by, .Some(name.clone()))?.any({ s => s.reasons.is_empty() }) { kept.push(entry.clone()); ids.push(name) }
+    }
+    for a in settings.aliases {
+        if a.provider != by || ids.contains(a.alias) { continue }
+        let target = resolve(by, .Some(a.alias.clone()), settings)? ?? continue
+        let i = ids.index_of(target) ?? continue
+        kept.push(renamed(kept[i], shape.id, a.alias))
+        ids.push(a.alias.clone())
+    }
+    llm.with_fields(payload, { key, value => if key == shape.field { js.of(kept) } else { value.clone() } })
+}
+priv fn renamed(entry: std.json.Value, id: str, alias: str) -> std.json.Value {
+    llm.with_fields(entry, { key, value => if key == id || (key == "display_name" && value is .Str(_)) { .Str(alias.clone()) } else { value.clone() } })
+}

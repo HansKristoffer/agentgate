@@ -1,0 +1,39 @@
+/// The global AGENTS.md: text on the Global defaults project that every machine writes to its agentgate home and links
+/// in as Claude Code's CLAUDE.md and Codex and Antigravity's AGENTS.md.
+namespace skills
+
+/// The file to open in an editor.
+pub fn agents_md_path() -> str needs { home.Home } { "${home.dir()}/AGENTS.md" }
+pub fn agents_md() -> str needs { db.Db } fails { kit.Error } {
+    let .Some(p) = store.get<protocol.Project>("*")? else { return "" }
+    p.agents_md ?? ""
+}
+/// Replaces it on every machine; empty text removes it. `expected` is a Global defaults revision.
+pub fn set_agents_md(text: str, expected: Option<str>) needs { store.Writes } fails { kit.Error } {
+    db.tx({ =>
+        if expected is .Some(r) { store.check_revision(.Project, "*", r)? }
+        if text == agents_md()? { return }
+        if text.len() > protocol.MAX_AGENTS_MD && protocol.units(text) > protocol.MAX_AGENTS_MD { fail kit.user("AGENTS.md is over 256 KB") }
+        let p = store.get<protocol.Project>("*")? ?? protocol.Project.new("*")
+        p.agents_md = if text.is_empty() { .None } else { .Some(text.clone()) }
+        let _ = store.put(p)?
+    })?
+}
+
+/// The digest of the text the file and the store last agreed on: a file that differs from it was edited here.
+const AGREED: store.Note = store.Note.at("agentsMdSynced")
+
+/// Makes the file and the store equal. A save in an editor since the last pass is the newest version and goes to every
+/// machine; otherwise the store's text is written out, so an empty file waits to be found.
+pub fn sync_agents_md() needs { store.Writes, home.Home, std.sys.Fs, std.sys.Random } fails { kit.Error } {
+    let file = agents_md_path()
+    files.make_dirs(disk.parent(file))?
+    let stored = agents_md()?
+    let agreed = AGREED.get()?
+    let on_disk = disk.text(file)?
+    if on_disk is .Some(edited) && edited != stored && agreed != .Some(kit.sha256_hex(edited)) {
+        set_agents_md(edited, .None)?
+        stored = edited.clone()
+    } else if on_disk != .Some(stored.clone()) { files.write(file, stored)? }
+    let _ = AGREED.set(.Some(kit.sha256_hex(stored)))?
+}

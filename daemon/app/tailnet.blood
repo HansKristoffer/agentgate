@@ -1,0 +1,27 @@
+/// The Tailscale address this node listens on.
+namespace tailnet
+
+pub struct Address { pub ip: str, pub url: str }
+
+@derive(std.Json)
+priv struct Self_ {
+    @std.Json(rename: "TailscaleIPs", omit_empty: true) ips: Option<Vec<str>>
+    @std.Json(rename: "DNSName", omit_empty: true) name: Option<str>
+}
+@derive(std.Json)
+priv struct Status { @std.Json(rename: "Self") me: Self_ }
+
+/// From the Tailscale CLI; none without it, or while it is signed out.
+pub fn find() -> Option<Address> needs { kit.Machine } {
+    let bin = proc.which("tailscale") ?? "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
+    let r = proc.run([bin, "status", "--json"], proc.Options { timeout_ms: 5000 }) catch { _ => return .None }
+    if !r.ok { return .None }
+    let s = std.json.decode<Status>(r.out) catch { _ => return .None }
+    for ip in s.me.ips ?? [] {
+        if !ip.contains(".") { continue }
+        let name = s.me.name ?? ""
+        let host = std.text.strip_suffix(name, ".") ?? name
+        return .Some(Address { ip: ip.clone(), url: "http://${if host.is_empty() { ip } else { host }}:${home.port()}" })
+    }
+    .None
+}

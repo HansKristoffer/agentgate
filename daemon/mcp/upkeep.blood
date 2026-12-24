@@ -1,0 +1,94 @@
+/// What keeps connections and sessions right while nobody asks for tools: changes to the settings and at the servers,
+/// what is due every minute, and the daemon's end.
+namespace mcp
+
+/// A shared connection nobody has used for this long is closed; the next call makes another.
+const IDLE_CLOSE_MS: i64 = 600_000
+const SESSION_IDLE_MS: i64 = 1_800_000
+
+/// A shared server said its tools changed: its sessions list them again.
+pub fn upstream_changed(n: u64) needs { db.Db, link.Links, Sessions, std.sys.Stdio } {
+    if link.Links.spec(n) is .Some(spec) && spec.owner is .Shared(id) {
+        link.Links.list_changed(n)
+        tell_users(id) catch { e => kit.log("mcp: ${e.logged()}") }
+    }
+}
+priv fn tell_users(id: str) needs { db.Db, Sessions } fails { kit.Error } {
+    for s in Sessions.all() { if aliases_for(s.project)?.values().contains(id) { Sessions.notify(s.id, "") } }
+}
+
+/// The servers, their logins or the projects changed: connections made from other settings go out of use, and the
+/// sessions whose tools may differ list them again. A client lists on every notice, and changes that leave tools alone (a
+/// session being recorded, a token refresh) are frequent.
+pub fn tools_changed() needs { db.Db, work.Queue, link.Links, Sessions, std.sys.Clock, std.sys.Stdio } {
+    try {
+        for l in link.Links.all() {
+            let .Shared(id) = l.owner else { continue }
+            let is_shared = store.get<protocol.Mcp>(id)? is .Some(m) && m.mode == .Shared
+            if !is_shared || binding(id)? != .Some(l.config.clone()) { link.Links.retire(l.n) }
+        }
+        let keys: Map<str, str> = Map.new()
+        for s in Sessions.all() {
+            if !keys.contains(s.project) { keys.insert(s.project.clone(), tools_key(s.project)?) }
+            let key = keys.lookup(s.project) ?? ""
+            if key == s.tools_key { continue }
+            // Stops the servers it no longer has even if the tool never asks for its tools again.
+            let _ = own_servers(s)?
+            Sessions.notify(s.id, key)
+        }
+    } catch { e => kit.log("mcp: ${e.logged()}") }
+}
+
+/// Every minute: closes what nobody uses, renews logins that are about to expire, and tries failed servers again even
+/// when no client asks for their tools. Never repeats a tool call.
+pub fn maintain() needs { credentials.Renewal, link.Links, Sessions } {
+    let now = kit.now()
+    link.Links.retire_idle(now - IDLE_CLOSE_MS)
+    // A session nobody has called for half an hour is closed. A tool that still listens gets a new one with its next
+    // call, but servers of its own would lose what they hold.
+    let running: Vec<str> = []
+    for l in link.Links.all() { if l.owner is .Session { id, .. } { running.push(id.clone()) } }
+    for id in Sessions.idle(now - SESSION_IDLE_MS, running) { end_session(id) }
+    leave()
+    try {
+        oauth.expire_logins()?
+        oauth.tick()?
+        retry_failed(now)?
+    } catch { e => kit.log("mcp: ${e.logged()}") }
+}
+priv fn retry_failed(now: i64) needs { db.Db, work.Queue, link.Links, Sessions, std.sys.Clock } fails { kit.Error } {
+    let mapped: Set<str> = Set.new()
+    for p in store.list<protocol.Project>()? { for id in p.mcp.values() { let _ = mapped.insert(id.clone()) } }
+    let tried: Vec<(str, u64)> = []
+    for m in store.list<protocol.Mcp>()? {
+        if m.mode != .Shared || !mapped.contains(m.id) { continue }
+        if !(server_health(m.id)? is .Some(h) && h.check() == .Failed && now - h.at >= link.RETRY_SHARED_MS) { continue }
+        if store.get<protocol.McpCredential>(m.id)? is .Some(c) && c.needs_login == .Some(true) { continue }
+        if link.Links.claim(link.Spec.shared(m)?, kit.now(), false) is .Starting { n, fresh } {
+            if fresh { work.soon(.McpLink(n)) }
+            tried.push((m.id.clone(), n))
+        }
+    }
+    for (id, n) in tried { if (try link.arrival(n, 0)) is .Ok(_) { tell_users(id)? } }
+}
+/// Refreshes one server's login if it must be. `requested`: a paired machine asked, and nobody here waits for it.
+pub fn refresh(id: str, requested: bool) needs { credentials.Renewal } fails { kit.Error } { let _ = oauth.refresh(id, false, requested)? }
+
+/// A server's tools as they are now, for the app to show.
+pub fn look(server: str)
+    needs { link.All, web.Sockets, stdio.Spawner } { if (store.get<protocol.Mcp>(server) ?? .None) is .Some(m) { let _ = try tool_list(m) } }
+/// A session started in `cwd`: its checkout gets the project's files.
+pub fn checkout(project: str, cwd: str) needs { skills.All, work.Queue } {
+    let _ = skills.register(cwd, .Some(project.clone())) catch { e => { kit.log("project files of $project: ${e.logged()}"); .None } }
+    skills.fill_checkouts()
+}
+
+/// Ends every session and connection, and the programs behind them. The daemon is stopping.
+pub fn close() needs { link.All, web.Sockets, stdio.Spawner } {
+    for s in Sessions.all() { Sessions.remove(s.id) }
+    link.Links.end_all()
+    // Children whose messages nobody passes yet.
+    stdio.pump(Vec.new_linear<stdio.Pipe>())
+    let until = std.sys.Clock.now() + 5_000_000_000
+    while link.Links.count() > 0 && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(10)) }
+}

@@ -1,0 +1,75 @@
+/// Whether this node last reached a server, and what its log may say of one.
+namespace mcp
+
+/// Node-local: a local command or a network path can work on one machine and not another. Holds no error text, so it can
+/// never carry a secret.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Health {
+    pub ok: bool
+    @std.Json(omit_empty: true) pub needs_login: Option<bool>
+    pub at: i64
+    /// The settings and login it was reached with (`binding`).
+    @std.Json(omit_empty: true) pub binding: Option<str>
+}
+/// How a connect to a server went.
+@derive(Copy, Eq)
+pub enum Check { Reached, NeedsLogin, Failed }
+pub fn Health.check(h: Health) -> Check { if h.ok { .Reached } else if h.needs_login == .Some(true) { .NeedsLogin } else { .Failed } }
+
+priv fn health_slot(id: str) -> store.Slot<Health> { store.Slot.at("mcpHealth:$id") }
+/// The last check of the server as it is now: one of other settings or another login says nothing.
+pub fn server_health(id: str) -> Option<Health> needs { db.Db } fails { kit.Error } {
+    let .Some(h) = health_slot(id).get()? else { return .None }
+    if h.binding is .Some(_) && h.binding != binding(id)? { .None } else { .Some(h) }
+}
+/// Every check moves `at`; only a change of outcome is news for the app.
+pub fn record_health(id: str, now: Check) needs { store.Writes } fails { kit.Error } {
+    let before = server_health(id)?
+    let _ = health_slot(id).put(Health { ok: now == .Reached, needs_login: .Some(now == .NeedsLogin), at: kit.now(), binding: binding(id)? })?
+    if !(before is .Some(h) && h.check() == now) { store.Watcher.changed(.Status) }
+}
+pub fn forget_health(id: str) needs { db.Db, store.Watcher } fails { kit.Error } {
+    let known = server_health(id)? is .Some(_)
+    health_slot(id).clear()?
+    if known { store.Watcher.changed(.Status) }
+}
+/// Forgets that the server needed a login, which `maintain` never retries, so sessions connect to it again.
+pub fn forget_needed_login(id: str) needs { db.Db, store.Watcher } fails { kit.Error } {
+    if server_health(id)? is .Some(h) && h.check() == .NeedsLogin { forget_health(id)? }
+}
+/// A changed gcloud login may fix the Google servers it signs in to.
+pub fn gcloud_login_changed() needs { db.Db, store.Watcher, std.sys.Stdio } {
+    try {
+        for m in store.list<protocol.Mcp>()? { if google.is_used_by(m) { forget_needed_login(m.id)? } }
+    } catch { e => kit.log("gcloud login: ${e.logged()}") }
+}
+
+/// An event for the daemon's log, as `mcp <subject>: <note>`. Never a secret.
+pub fn event(subject: str, note: str) needs { std.sys.Stdio } { kit.log("mcp $subject: $note") }
+
+/// Values a server's error text must not show: the daemon's environment and the session's, and the server's own
+/// environment, headers, secrets, arguments, URL and login. Longest first, so no part of one is left behind.
+priv fn secret_values(m: protocol.Mcp, place: Option<link.Place>) -> Vec<str> needs { home.Home, db.Db } {
+    let r = templates.resolve(m)
+    let out = r.args.clone()
+    let maps = [home.Home.config().env, r.env.clone(), r.headers.clone(), m.secrets.clone(), if place is .Some(p) { p.env.clone() } else { Map.new() }]
+    for each in maps { out.append_move(each.values()) }
+    if (try std.url.parse(r.url)) is .Ok(u) {
+        out.append_move([r.url.clone(), u.username().to_owned(), u.password().to_owned()])
+        for each in (u.query ?? "").split("&") { if kit.split_once(each, "=") is .Some(p) { out.push(web.decode(p.1)) } }
+    }
+    if (store.get<protocol.McpCredential>(m.id) ?? .None) is .Some(c) {
+        let tokens = c.tokens ?? .Null
+        out.append_move([store.str_in(tokens, "access_token") ?? "", store.str_in(tokens, "refresh_token") ?? "", store.str_in(c.client ?? .Null, "client_secret") ?? ""])
+    }
+    out.retain({ v => v.len() >= 4 })
+    out.sort_by { a, b => b.len().cmp(a.len()) }
+    out
+}
+/// `text` fit for a log line: every value of `secret_values` taken out.
+pub fn redact(text: str, m: protocol.Mcp, place: Option<link.Place>) -> str needs { home.Home, db.Db } {
+    let out = text.clone()
+    for v in secret_values(m, place) { if out.contains(v) { out = out.replace(v, "[redacted]") } }
+    out
+}

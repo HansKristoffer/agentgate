@@ -1,0 +1,116 @@
+/// The repositories this machine has checked out, which project skills and env files follow into.
+namespace skills
+
+/// Main checkout → project.
+const CHECKOUTS: store.Slot<Map<str, str>> = store.Slot.at("checkouts")
+/// Whether the repository's own skills are shared between Claude and Codex in this checkout.
+fn mirroring(main: str) -> store.Slot<bool> { store.Slot.at("skillMirror:$main") }
+
+/// Main checkout → project, for every checkout this node registered.
+pub fn registered_checkouts() -> Map<str, str> needs { db.Db } fails { kit.Error } { CHECKOUTS.get()? ?? Map.new() }
+/// Drops checkouts that were deleted or moved.
+fn forget_checkouts(gone: Vec<str>) needs { db.Db, store.Watcher } fails { kit.Error } {
+    if gone.is_empty() { return }
+    db.tx({ =>
+        let all = registered_checkouts()?
+        all.retain { main, _ => !gone.contains(main) }
+        keep(CHECKOUTS, .Some(all))?
+    })?
+}
+
+pub struct Tree { pub project: str, pub trees: Vec<str> }
+/// The main checkout and its worktrees, read from Git's files without running it.
+fn trees_of(main: str) -> Vec<str> needs { std.sys.Fs } {
+    let trees: Vec<str> = [main.clone()]
+    trees.append_move(move git.worktrees("$main/.git"))
+    trees
+}
+/// Every registered checkout's project with its trees.
+pub fn checkout_trees() -> Vec<Tree> needs { db.Db, std.sys.Fs } fails { kit.Error } {
+    [Tree { project: project.clone(), trees: trees_of(main) } for (main, project) in registered_checkouts()?.entries()]
+}
+
+/// Remembers the main checkout of the repository `path` is in, and gives it its project's skills. Returns it, or none
+/// when there is no such repository.
+pub fn register(path: str, project: Option<str>) -> Option<str> needs { All } fails { kit.Error } {
+    let main = remember(path, project)?
+    if main is .Some(_) { skill_links.sync()? }
+    main
+}
+/// The same for the repositories a scan found, with one pass and only when something is new.
+pub fn register_all(found: Vec<git.Found>) needs { All } fails { kit.Error } {
+    let before = registered_checkouts()?.entries()
+    for f in found { let _ = remember(f.path, .Some(f.repo.clone()))? }
+    if registered_checkouts()?.entries() != before { skill_links.sync()? }
+}
+fn remember(path: str, project: Option<str>) -> Option<str> needs { kit.Machine, store.Writes } fails { kit.Error } {
+    if !disk.leads(path) { return .None }
+    let at = disk.real(path)?
+    let common = git.output(at, ["rev-parse", "--path-format=absolute", "--git-common-dir"]) ?? return .None
+    // A bare repository has no main checkout.
+    if disk.name(common) != ".git" { return .None }
+    let named = project ?? (git.parse_remote(git.output(at, ["remote", "get-url", "origin"]) ?? "") ?? return .None)
+    if named.is_empty() || named == "*" || protocol.is_virtual(named) { return .None }
+    protocol.need(protocol.is_project_id(named), "project", "is not owner/repo")?
+    let id = store.canonical_project(named)?
+    let main = disk.real(disk.parent(common))?
+    db.tx({ =>
+        let all = registered_checkouts()?
+        all.insert(main.clone(), id.clone())
+        keep(CHECKOUTS, .Some(all))?
+    })?
+    .Some(main)
+}
+
+pub fn is_mirroring(main: str) -> bool needs { db.Db } fails { kit.Error } { mirroring(main).get()? == .Some(true) }
+pub fn set_mirroring(checkouts: Vec<str>, on: bool) needs { All } fails { kit.Error } {
+    for path in checkouts {
+        let main = disk.real(path)?
+        if !registered_checkouts()?.contains(main) { fail kit.user("Register this checkout before changing repository mirroring") }
+        keep(mirroring(main), .Some(on))?
+    }
+    skill_links.sync()?
+}
+
+/// A checkout was reported, by a session or by a new worktree: its repository's env files go in, and its Infisical
+/// profile is bound before a session runs the CLI there. A checkout's dev daemon must not bind this machine's folders.
+fn fill_checkouts() needs { home.Home, work.Queue } {
+    checkout.soon()
+    if !home.is_dev() { work.soon(.BindCheckouts) }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+struct Reported { path: str, @std.Json(omit_empty: true) project: Option<str> }
+@derive(std.Json)
+struct Taken { checkout: Option<str>, @std.Json(default: true) errors: Vec<skill_links.Trouble> }
+/// `POST /api/checkout`: an `agentgate mcp` up to 0.57 and `skills prepare` report a checkout.
+fn take_report(r: Reported) -> Taken needs { All, work.Queue } fails { kit.Error } {
+    protocol.need(!r.path.is_empty() && r.path.len() <= 4096, "path", "must have 1 to 4096 characters")?
+    if r.project is .Some(p) { protocol.need(protocol.is_project_id(p), "project", "$p is not a project")? }
+    let main = register(r.path, r.project)?
+    fill_checkouts()
+    Taken { checkout: main, errors: skill_links.health()?.errors }
+}
+
+/// The skills the repository itself carries in a checkout: SKILL.md folders we did not link.
+fn repo_skills(main: str) -> Vec<str> needs { home.Home, std.sys.Fs } {
+    let out: Vec<str> = []
+    for dir in ["$main/.claude/skills", "$main/.agents/skills"] {
+        for name in disk.names(dir) ?? [] {
+            if !out.contains(name) && !skill_links.is_ours("$dir/$name") && disk.leads("$dir/$name/SKILL.md") { out.push(name.clone()) }
+        }
+    }
+    out.sort()
+    out
+}
+/// The same, remembered while the folders stay as they are: every `/api/status` asks for dozens of checkouts.
+fn carried(main: str) -> Vec<str> needs { home.Home, Memory, std.sys.Fs, std.sys.Clock } {
+    let stamp = skill_links.folder_stamp("$main/.claude/skills", "$main/.agents/skills")
+    let now = kit.now()
+    let hit = memory { mut k => k.carried.lookup(main) }
+    if hit is .Some(c) && c.stamp == stamp && now - c.at < 15_000 { return c.skills.clone() }
+    let found = repo_skills(main)
+    memory { mut k => k.carried.insert(main.clone(), Carried { stamp, at: now, skills: found.clone() }) }
+    found
+}

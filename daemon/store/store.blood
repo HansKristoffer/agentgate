@@ -1,0 +1,233 @@
+/// Records: what a machine keeps and every paired machine has too. `local` has what it keeps for itself.
+namespace store
+
+/// Sync features this daemon understands. Every supported node runs 12 or later, so only the later ones are gated: 13
+/// every Infisical profile, 14 `shellVar` records, 15 the `vercel` and `gcloud` logins and `setupScript`, 16 held
+/// logins and `login` refresh requests, 17 Codex sessions in handoffs, 18 the rest of agy's saved login, 19 project
+/// group membership. Never reuse a number.
+pub const NODE_PROTOCOL: u64 = 19
+
+@derive(Copy, Eq, Show, Ord, Hash, std.Json)
+@std.Json(rename_all: "camelCase")
+pub enum Kind { Account, Credential, McpCredential, RefreshRequest, Usage, Mcp, Skill, Project, Node, Setting, Login, Tokens, ShellVar }
+pub const KINDS: [Kind; 13] = [
+    Kind.Account, Kind.Credential, Kind.McpCredential, Kind.RefreshRequest, Kind.Usage, Kind.Mcp, Kind.Skill, Kind.Project,
+    Kind.Node, Kind.Setting, Kind.Login, Kind.Tokens, Kind.ShellVar,
+]
+pub fn Kind.id(k: Kind) -> str {
+    match k {
+        .Account => "account", .Credential => "credential", .McpCredential => "mcpCredential", .RefreshRequest => "refreshRequest",
+        .Usage => "usage", .Mcp => "mcp", .Skill => "skill", .Project => "project", .Node => "node", .Setting => "setting",
+        .Login => "login", .Tokens => "tokens", .ShellVar => "shellVar",
+    }
+}
+pub fn Kind.from_id(s: str) -> Option<Kind> { for k in KINDS { if k.id() == s { return .Some(k) } }; .None }
+/// Kinds whose data is a credential through and through: `export --no-secrets` leaves them out.
+pub fn Kind.is_secret(k: Kind) -> bool { k is .Credential | .McpCredential | .RefreshRequest | .Login | .ShellVar }
+/// The topic whose views show records of this kind.
+pub fn Kind.topic(k: Kind) -> Topic { if k == .Tokens { .Activity } else { .Status } }
+
+/// A record type the store keeps: which kind it is, whose id it carries, and its rules.
+pub trait Record {
+    fn kind() -> Kind
+    fn key(x: Self) -> str
+    /// As it is kept, or what is wrong with it.
+    fn checked(x: Self) -> Self fails { kit.Error }
+}
+impl Record for protocol.Account {
+    fn kind() -> Kind { .Account }
+    fn key(x: Self) -> str { x.id.clone() }
+    fn checked(x: Self) -> Self fails { kit.Error } { x.check()?; x.clone() }
+}
+impl Record for protocol.Credential {
+    fn kind() -> Kind { .Credential }
+    fn key(x: Self) -> str { x.account_id.clone() }
+    fn checked(x: Self) -> Self fails { kit.Error } { x.check()?; x.clone() }
+}
+impl Record for protocol.McpCredential {
+    fn kind() -> Kind { .McpCredential }
+    fn key(x: Self) -> str { x.instance_id.clone() }
+    fn checked(x: Self) -> Self fails { kit.Error } { x.check()? }
+}
+impl Record for protocol.RefreshRequest {
+    fn kind() -> Kind { .RefreshRequest }
+    fn key(x: Self) -> str { "${x.target_kind}:${x.target_id}" }
+    fn checked(x: Self) -> Self fails { kit.Error } { x.check()?; x.clone() }
+}
+impl Record for protocol.Usage {
+    fn kind() -> Kind { .Usage }
+    fn key(x: Self) -> str { x.account_id.clone() }
+    fn checked(x: Self) -> Self fails { kit.Error } { x.check()?; x.clone() }
+}
+impl Record for protocol.Mcp {
+    fn kind() -> Kind { .Mcp }
+    fn key(x: Self) -> str { x.id.clone() }
+    fn checked(x: Self) -> Self fails { kit.Error } { x.check()?; x.clone() }
+}
+impl Record for protocol.Skill {
+    fn kind() -> Kind { .Skill }
+    fn key(x: Self) -> str { x.id.clone() }
+    fn checked(x: Self) -> Self fails { kit.Error } { x.check()? }
+}
+impl Record for protocol.Project {
+    fn kind() -> Kind { .Project }
+    fn key(x: Self) -> str { x.id.clone() }
+    fn checked(x: Self) -> Self fails { kit.Error } { x.check()? }
+}
+impl Record for protocol.Node {
+    fn kind() -> Kind { .Node }
+    fn key(x: Self) -> str { x.id.clone() }
+    fn checked(x: Self) -> Self fails { kit.Error } { x.check()?; x.clone() }
+}
+impl Record for protocol.Settings {
+    fn kind() -> Kind { .Setting }
+    fn key(_x: Self) -> str { "settings" }
+    fn checked(x: Self) -> Self fails { kit.Error } { x.check()?; x.clone() }
+}
+impl Record for protocol.Login {
+    fn kind() -> Kind { .Login }
+    fn key(x: Self) -> str { x.id().id() }
+    fn checked(x: Self) -> Self fails { kit.Error } { x.check()? }
+}
+impl Record for protocol.Tokens {
+    fn kind() -> Kind { .Tokens }
+    fn key(x: Self) -> str { x.id.clone() }
+    fn checked(x: Self) -> Self fails { kit.Error } { x.check()?; x.clone() }
+}
+impl Record for protocol.ShellVar {
+    fn kind() -> Kind { .ShellVar }
+    fn key(x: Self) -> str { x.id.clone() }
+    fn checked(x: Self) -> Self fails { kit.Error } { x.check()?; x.clone() }
+}
+
+// Records
+
+/// A record as it travels.
+@derive(Eq, std.Json)
+pub struct Rec {
+    pub kind: str
+    pub id: str
+    pub rev: i64
+    pub node: str
+    pub updated_at: i64
+    pub deleted: i64
+    pub data: str
+    @std.Json(omit_empty: true) pub seq: Option<i64>
+}
+const COLUMNS: str = "kind, id, rev, node, updated_at, deleted, data, seq"
+fn rec_at(r: bsqlite.RowSet, i: u64) -> Rec {
+    Rec {
+        kind: str_at(r, i, 0), id: str_at(r, i, 1), rev: int_at(r, i, 2), node: str_at(r, i, 3), updated_at: int_at(r, i, 4),
+        deleted: int_at(r, i, 5), data: str_at(r, i, 6), seq: .Some(int_at(r, i, 7)),
+    }
+}
+
+pub fn seq() -> i64 needs { db.Db } fails { kit.Error } { int_at(db.Db.query("select value from local_seq", [])?, 0, 0) }
+fn next_seq() -> i64 needs { db.Db } fails { kit.Error } {
+    let _ = db.Db.run("update local_seq set value = value + 1", [])?
+    seq()?
+}
+
+fn rec_of(r: db.CachedRow) -> Rec {
+    Rec {
+        kind: r.kind.clone(), id: r.id.clone(), rev: r.rev, node: r.node.clone(), updated_at: r.updated_at,
+        deleted: r.deleted, data: r.data.clone(), seq: .Some(r.seq),
+    }
+}
+
+/// The row itself, tombstones included.
+pub fn rec(kind: Kind, id: str) -> Option<Rec> needs { db.Db } fails { kit.Error } {
+    if db.Db.rec_get(kind.id(), id)? is .Some(r) { .Some(rec_of(r)) } else { .None }
+}
+/// Existence without parsing: a skill record can be megabytes.
+pub fn has(kind: Kind, id: str) -> bool needs { db.Db } fails { kit.Error } { db.Db.rec_has(kind.id(), id)? }
+
+/// Stored data as `T`. Data this version cannot read counts as absent, as it would not have been stored by it.
+fn parse<T: Record + std.Json>(id: str, data: str) -> Option<T> { decoded<T>(with_group_id(Record.kind<T>(), id, data)) }
+/// A record's JSON as `T`, or none when it does not fit.
+pub fn decoded<T: std.Json>(data: str) -> Option<T> { (try std.json.decode<T>(data)).ok() }
+
+/// Stored groups have their id; it is only left out of what travels (`travelling`).
+fn with_group_id(kind: Kind, id: str, data: str) -> str {
+    if kind == .Project && protocol.is_group(id) && data.starts_with("{") && !data.starts_with("{\"id\":") {
+        let rest = data[1..].trim()
+        return "{\"id\":${std.json.encode<str>(id)}${if rest == "}" { "" } else { "," }}$rest"
+    }
+    data.clone()
+}
+
+/// A live record: `store.get<protocol.Account>(id)`.
+pub fn get<T: Record + std.Json>(id: str) -> Option<T> needs { db.Db } fails { kit.Error } {
+    let kind = Record.kind<T>()
+    if kind is .Skill | .Tokens {
+        let r = db.Db.query("select data from records where kind = ? and id = ? and deleted = 0", [text(kind.id()), text(id)])?
+        return if r.is_empty() { .None } else { parse<T>(id, str_at(r, 0, 0)) }
+    }
+    if db.Db.rec_get(kind.id(), id)? is .Some(r) && r.deleted == 0 { parse<T>(id, r.data) } else { .None }
+}
+/// Every live record of a kind, by id.
+pub fn list<T: Record + std.Json>() -> Vec<T> needs { db.Db } fails { kit.Error } {
+    let kind = Record.kind<T>()
+    if kind is .Skill | .Tokens {
+        let r = db.Db.query("select id, data from records where kind = ? and deleted = 0 order by id", [text(kind.id())])?
+        return [v for i in 0..r.len() if parse<T>(str_at(r, i, 0), str_at(r, i, 1)) is .Some(v)]
+    }
+    [v for row in db.Db.rec_list(kind.id())? if parse<T>(row.id, row.data) is .Some(v)]
+}
+pub fn settings() -> protocol.Settings needs { db.Db } fails { kit.Error } { get<protocol.Settings>("settings")? ?? default_settings() }
+pub fn default_settings() -> protocol.Settings { protocol.Settings { aliases: [] } }
+
+/// What a write needs.
+pub bundle Writes = { db.Db, Watcher, std.sys.Clock }
+
+/// Writes a record and returns it as kept.
+pub fn put<T: Record + std.Json>(value: T) -> T needs { Writes } fails { kit.Error } {
+    let kept = Record.checked<T>(value)?
+    let id = Record.key<T>(kept)
+    protocol.check_id(id)?
+    write(Record.kind<T>(), id, .Some(std.json.encode<T>(kept)))?
+    kept
+}
+/// Changes this node's own record, when it has one and `edit` changed something.
+@inline
+pub fn edit_me(edit: (mut protocol.Node) -> () from { edit }) needs { Writes } fails { kit.Error } {
+    db.tx({ =>
+        if get<protocol.Node>(node_id()?)? is .Some(before) {
+            let me = before.clone()
+            edit(mut me)
+            if me != before { let _ = put(me)? }
+        }
+    })?
+}
+/// Leaves a tombstone, so a machine that was offline cannot bring the record back.
+pub fn del(kind: Kind, id: str) needs { Writes } fails { kit.Error } {
+    if rec(kind, id)? is .Some(_) { write(kind, id, .None)? }
+}
+/// Writes `kept` as this machine's newest version, or a tombstone for none.
+fn write(kind: Kind, id: str, kept: Option<str>) needs { Writes } fails { kit.Error } {
+    let data = kept ?? "{}"
+    if data.len() > protocol.MAX_RECORD { fail protocol.bad("data", "record exceeds 4 MiB") }
+    db.tx({ =>
+        let rev: i64 = if rec(kind, id)? is .Some(before) { before.rev } else { 0 }
+        save(Rec {
+            kind: kind.id(), id: id.clone(), rev: rev + 1, node: node_id()?, updated_at: kit.now(), deleted: if kept.is_some() { 0 } else { 1 },
+            data: data.clone(), seq: .None,
+        })?
+    })?
+    Watcher.changed(kind.topic())
+}
+/// Every local write or merge gives the row a new `seq`, which peers pull after their cursor.
+fn save(r: Rec) needs { db.Db } fails { kit.Error } {
+    let n = next_seq()?
+    let _ = db.Db.run("insert or replace into records values (?, ?, ?, ?, ?, ?, ?, ?)",
+        [text(r.kind), text(r.id), int(r.rev), text(r.node), int(r.updated_at), int(r.deleted), text(r.data), int(n)])?
+}
+
+/// A record's version as clients see it. Every write and merge moves rev, node or updated_at, so the hash leaves out
+/// the data: a project's carries env file contents, and status shows its revision to every client.
+pub fn revision(kind: Kind, id: str) -> str needs { db.Db } fails { kit.Error } {
+    if db.Db.rec_get(kind.id(), id)? is .Some(v) { v.revision } else { db.NULL_REVISION }
+}
+pub fn check_revision(kind: Kind, id: str, expected: str) needs { db.Db } fails { kit.Error } {
+    if revision(kind, id)? != expected { fail kit.conflict() }
+}

@@ -1,0 +1,215 @@
+/// The Factory's service on a machine: whether it runs there, what waits for the user in it, and its pages, which open in
+/// the browser. They are a web app of the service's own, and `ui` has nothing to show one in.
+namespace view.factory
+
+@derive(std.Json)
+struct Health { @std.Json(omit_empty: true) version: Option<str> }
+@derive(std.Json)
+struct Derived { label: str = "", @std.Json(omit_empty: true) detail: Option<str>, tone: str = "idle", group: str = "" }
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Issue { id: str, title: str, repo: str = "", needs_you: bool = false, @std.Json(omit_empty: true) derived: Option<Derived>, @std.Json(omit_empty: true) thread_link: Option<str>, updated_at: i64 = 0 }
+@derive(std.Json)
+struct Board { @std.Json(default: true) issues: Vec<Issue>, @std.Json(default: true) repos: Vec<str> }
+pub struct State { health: Option<Health> = .None, board: Option<Board> = .None }
+pub enum Msg { Choose(str), Look }
+
+const PORT: str = "4440"
+const MACHINE: str = "factory.machine"
+const REPO: str = "factory.repo"
+const HEALTH: str = "factory:health:"
+const BOARD: str = "factory:board:"
+
+/// The address of a machine's Factory: beside the daemon the app is connected to, or at the machine's address on the
+/// tailnet. None for a machine that only the relay reaches.
+pub fn origin(connection: str, own: str, nodes: Vec<data.Node>, machine: str) -> Option<str> {
+    let from = connection.clone()
+    if machine != own {
+        from = ""
+        for n in nodes { if n.id == machine { from = n.url.clone() ?? "" } }
+    }
+    let u = std.url.parse(from) ?? return .None
+    if (u.scheme != "http" && u.scheme != "https") || u.host.is_empty() { return .None }
+    let host = if u.host.contains(":") && !u.host.starts_with("[") { "[${u.host}]" } else { u.host.clone() }
+    .Some("http://$host:$PORT")
+}
+/// One of its pages, by the part of the address after `#`.
+pub fn page_url(origin: str, hash: str) -> str { "$origin/${if hash.starts_with("#") { "" } else { "#" }}$hash" }
+
+/// The machine whose Factory is shown: the one chosen last, while it is still in the group.
+fn machine(m: app.Model, d: data.Status) -> str { if d.nodes.any({ n => n.id == m.memory.factory_machine }) { m.memory.factory_machine.clone() } else { d.node.clone() } }
+fn at(m: app.Model) -> Option<str> { if m.status is .Some(d) { origin(m.connection.url, d.node, d.nodes, machine(m, d)) } else { .None } }
+/// How many issues wait for the user.
+pub fn waiting(m: app.Model) -> u64 { if m.factory.board is .Some(b) { b.issues.count({ i => i.needs_you }) } else { 0 } }
+
+pub fn reads(m: app.Model) -> Vec<feed.Read> {
+    let from = at(m) ?? return []
+    let out: Vec<feed.Read> = [feed.Read { key: "$HEALTH$from", job: .Peek("$from/health"), every: 10_000 }]
+    if m.factory.health is .Some(_) { out.push(feed.Read { key: "$BOARD$from", job: .Peek("$from/api/board"), every: 10_000 }) }
+    out
+}
+pub fn arrived(mut m: app.Model, key: str, text: str) -> bool {
+    let from = at(m) ?? return true
+    if key == "$HEALTH$from" { m.factory.health = .Some(std.json.decode<Health>(text) ?? return false) }
+    if key == "$BOARD$from" { m.factory.board = .Some(std.json.decode<Board>(text) ?? return false) }
+    true
+}
+pub fn status(mut m: app.Model) { if m.status is .Some(d) { let now = machine(m, d); m.set(MACHINE, now) } }
+pub fn typed(mut m: app.Model, key: str) { if key == MACHINE { let to = m.val(MACHINE); update(mut m, .Choose(to)) } }
+pub fn update(mut m: app.Model, move msg: Msg) {
+    match msg {
+        .Choose(node) => {
+            if m.status is .Some(d) && machine(m, d) == node && m.memory.factory_machine == node { return }
+            m.memory.factory_machine = node.clone()
+            m.asks.push(.Remember)
+            m.set(MACHINE, node)
+            m.set(REPO, "")
+            m.feed.drop("factory:")
+            m.factory = State {}
+        }
+        .Look => if at(m) is .Some(from) { m.feed.reload("$HEALTH$from"); m.feed.reload("$BOARD$from") }
+    }
+}
+
+// The page
+
+fn send(move msg: Msg) -> app.Msg { .Factory(msg) }
+fn is_up(m: app.Model) -> bool { m.factory.health is .Some(_) }
+pub fn about(m: app.Model) -> str { if m.status is .Some(d) { "Factory on ${machine(m, d)}" } else { "Issues worked in T3 Code threads across paired machines" } }
+
+pub fn actions(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
+    // This machine first, then by name.
+    let names = [n.id.clone() for n in d.nodes if n.id != d.node]
+    names.sort_by { a, b => std.text.lower(a).cmp(std.text.lower(b)) }
+    names.insert(0, d.node.clone()) ?? ()
+    let options: Vec<(str, str)> = [(n.clone(), if n == d.node { "$n (this machine)" } else { n.clone() }) for n in names]
+    let repos: Vec<(str, str)> = [("", "All repos")]
+    if is_up(m) && m.factory.board is .Some(b) { for r in b.repos { repos.push((r.clone(), r.clone())) } }
+    // In a narrow window the choices share what the title and the buttons leave.
+    let wide = shell.page_width(m, v) >= 640.0
+    let room = shell.page_width(m, v) - 210.0
+    let two = repos.len() > 2
+    v.col("machine", ui.Box { w: .Hug }) { mut v => part.select(m, mut v, MACHINE, "Factory machine", options, .Fixed(if wide { 220.0 } else if two { room * 0.5 } else { std.num.min(220.0, room) })) }
+    if !is_up(m) { return }
+    if two { v.col("repo", ui.Box { w: .Hug }) { mut v => part.select(m, mut v, REPO, "Repository", repos, .Fixed(if wide { 180.0 } else { room * 0.5 })) } }
+    part.icon_button(m, mut v, "refresh", "Refresh Factory", .RefreshCw, part.Button {}, send(.Look))
+    let .Some(from) = at(m) else { return }
+    let new = app.Msg.Browse(page_url(from, "#/new"))
+    if wide { part.button(m, mut v, "new", "New issue", part.Button { kind: .Primary, icon: .Some(.Plus) }, new) } else { part.icon_button(m, mut v, "new", "New issue", .Plus, part.Button { kind: .Primary }, new) }
+}
+
+pub fn page(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
+    let name = machine(m, d)
+    let .Some(from) = at(m) else {
+        setup(m, d, name, "", "$name has no Tailscale address. Connect both machines to Tailscale to open its Factory directly.", mut v)
+        return
+    }
+    let why = m.feed.error("$HEALTH$from")
+    if is_up(m) { board(m, name, from, why, mut v); return }
+    if !why.is_empty() { setup(m, d, name, from, why, mut v); return }
+    v.col("checking", ui.Box { gap: 10.0, align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(0.0, 120.0) }) }) { mut v =>
+        part.spinner(mut v, "spin", 22.0, m.look.muted)
+        part.centered(mut v, "text", "Connecting to Factory on $name…", part.style(m.look.muted, 13.0), 480.0)
+    }
+}
+
+const PAGES: [(str, str, str, look.Icon); 5] = [
+    ("Board", "Every open issue, its plan, proof and decisions", "#/", look.Icon.LayoutDashboard), ("Dashboard", "Delivery and review statistics", "#/dashboard", look.Icon.ChartColumn),
+    ("Intake", "Where new issues and reviews come from", "#/intake", look.Icon.Inbox), ("Done", "What shipped, and what was dropped", "#/done", look.Icon.CircleCheck),
+    ("Settings", "Models, limits and repositories", "#/settings", look.Icon.Settings),
+]
+fn board(m: app.Model, name: str, from: str, why: str, mut v: ui.View<app.Msg>) {
+    if !why.is_empty() { part.callout(m, mut v, "lost", .Warn, "Reconnecting", why) { mut v => part.button(m, mut v, "retry", "Retry", part.Button {}, send(.Look)) } }
+    if m.factory.board is .Some(b) {
+        let repo = m.val(REPO)
+        let issues = [i.clone() for i in b.issues if repo.is_empty() || std.text.lower(i.repo) == std.text.lower(repo)]
+        let yours = [i.clone() for i in issues if i.needs_you]
+        let others = [i.clone() for i in issues if !i.needs_you]
+        part.panel(m, mut v, "yours", "Needs you", "Questions, plans and merges that wait for your answer") { mut v =>
+            for i in yours { issue(m, from, i, mut v) }
+            if yours.is_empty() { part.empty(m, mut v, "none", "", if issues.is_empty() { "No open issues" } else { "Nothing waits for you" }) }
+        }
+        if !others.is_empty() { part.panel(m, mut v, "others", "In progress", "") { mut v => for i in others { issue(m, from, i, mut v) } } }
+    } else if !m.feed.error("$BOARD$from").is_empty() { part.card(m, mut v, "unread") { mut v => part.item_wrong(m, mut v, "why", m.feed.error("$BOARD$from")) } }
+    v.col("pages", ui.Box { gap: 8.0 }) { mut v =>
+        part.panel(m, mut v, "panel", "Open in your browser", "") { mut v =>
+            for (title, about, hash, which) in PAGES {
+                part.item_button(m, mut v, title, .Browse(page_url(from, hash))) { mut v =>
+                    part.machine_tile(m, mut v, which)
+                    part.label(m, mut v, title, about)
+                    part.icon(mut v, "out", .ExternalLink, 14.0, m.look.faint)
+                }
+            }
+        }
+        part.foot(m, mut v, "foot", words.dotted([if m.factory.health is .Some(h) && h.version is .Some(x) { "Factory $x on $name" } else { "Factory on $name" }, from.clone()]))
+    }
+}
+fn tone(t: str) -> look.Tone { match t { "warn" => .Warn, "bad" => .Bad, "live" => .Accent, "ok" => .Good, _ => .Plain } }
+fn issue(m: app.Model, from: str, i: Issue, mut v: ui.View<app.Msg>) {
+    part.item(m, mut v, i.id) { mut v =>
+        part.grow(mut v, "about") { mut v =>
+            part.strong(m, mut v, "title", i.title)
+            part.small(m, mut v, "repo", words.dotted([i.repo.clone(), if i.derived is .Some(x) { x.detail.clone() ?? "" } else { "" }, if i.updated_at > 0 { words.since(i.updated_at, m.now) } else { "" }]))
+        }
+        if i.derived is .Some(x) && !x.label.is_empty() { part.badge(m, mut v, "state", x.label, tone(x.tone)) }
+        if i.thread_link is .Some(url) && url.starts_with("https://") { part.icon_button(m, mut v, "thread", "Open its thread in T3 Code", .SquareTerminal, part.Button { kind: .Ghost }, .Browse(url.clone())) }
+        part.button(m, mut v, "open", "Open", part.Button { icon: .Some(.ExternalLink), trailing: true }, .Browse(page_url(from, "#/issue/${words.encoded(i.id)}")))
+    }
+}
+
+/// How to get a Factory running on a machine that has none to reach.
+fn setup(m: app.Model, d: data.Status, name: str, from: str, why: str, mut v: ui.View<app.Msg>) {
+    let width = shell.page_width(m, v) - 28.0
+    let others = [n.id.clone() for n in d.nodes if n.id != name]
+    // The connected machine first, then by name.
+    others.sort_by { a, b => if a == d.node { .Less } else if b == d.node { .Greater } else { std.text.lower(a).cmp(std.text.lower(b)) } }
+    part.panel_with(m, mut v, "missing", "Factory is not reachable on $name", why, { mut v => if !from.is_empty() { part.button(m, mut v, "retry", "Retry", part.Button { kind: .Primary, icon: .Some(.RefreshCw) }, send(.Look)) } }) { mut v =>
+        part.item(m, mut v, "address") { mut v =>
+            part.grow(mut v, "about") { mut v =>
+                part.strong(m, mut v, "title", "Expected service address")
+                part.prose(m, mut v, "where", if from.is_empty() { "No Tailscale address is synced for $name. Connect both machines to Tailscale so this app can open its Factory directly on port `$PORT`." } else { "Connects directly to `$from`${if name == d.node { "" } else { " over Tailscale" }}." }, 12.0, width - 180.0)
+            }
+            if !others.is_empty() { part.button(m, mut v, "other", "Try ${others[0]}", part.Button {}, send(.Choose(others[0].clone()))) }
+        }
+    }
+    let has = d.skills.any({ s => s.id == "factory" })
+    part.panel(m, mut v, "setup", "Set up Factory on $name", "Factory runs as a skill-backed local service. No extra ports or tunnels are needed.") { mut v =>
+        part.item(m, mut v, "1") { mut v =>
+            number(m, mut v, "1")
+            part.grow(mut v, "about") { mut v =>
+                part.line(mut v, "title") { mut v =>
+                    part.word(mut v, "text", "Install the factory skill", part.style(m.look.ink, 13.0, ui.FACE_MEDIUM))
+                    if has { part.badge(m, mut v, "has", "Installed", .Good) }
+                }
+                part.small(m, mut v, "what", if has { "The factory skill is already in Agentgate and synced to your machines. Make sure it is linked to your projects or global defaults." } else { "Add the HansKristoffer/hanzio-skills repository (or the factory skill) in Skills so Agentgate links it into your coding sessions on every machine." })
+            }
+            part.button(m, mut v, "skills", if has { "View in Skills" } else { "Open Skills" }, part.Button { icon: .Some(.Sparkles) }, .Go(.Skills))
+        }
+        part.item(m, mut v, "2") { mut v =>
+            number(m, mut v, "2")
+            part.grow(mut v, "about") { mut v =>
+                part.strong(m, mut v, "title", "Start your first Factory issue in T3 Code")
+                part.prose(m, mut v, "what", "Open a T3 Code thread on $name and ask it to work an issue with the `factory` skill. The first command starts the local Factory service automatically and keeps it running in the background.", 12.0, width - 34.0)
+            }
+        }
+        part.item(m, mut v, "3") { mut v =>
+            number(m, mut v, "3")
+            part.label(m, mut v, "Come back here and press Retry", "Once it runs on $name, this page shows its open issues and what waits for you, and opens its board, statistics and settings in your browser. You can switch between machines any time from the selector above.")
+        }
+    }
+    part.panel(m, mut v, "how", "How the Factory works", "Each issue runs as one T3 Code orchestrator thread with staged subagents.") { mut v =>
+        for (which, title, about) in [
+            (look.Icon.Layers, "Research & Plan", "Reproduces bugs, sizes the change, drafts an implementation plan, and collects only the open decisions that need your answer."),
+            (look.Icon.GitPullRequest, "Implement & Blind Review", "Runs each stage on the model your settings pick, reviews the diff in an isolated worktree, and attaches screenshots, benchmarks, and a PR overview."),
+            (look.Icon.CircleCheck, "Decide & Ship from anywhere", "Approve plans, answer questions, spin up a preview, and decide merges, whether the factory runs on this machine or a remote server on your tailnet."),
+        ] {
+            part.item(m, mut v, title) { mut v =>
+                part.icon(mut v, "icon", which, 16.0, m.look.muted)
+                part.label(m, mut v, title, about)
+            }
+        }
+    }
+}
+fn number(m: app.Model, mut v: ui.View<app.Msg>, n: str) {
+    v.row("number", ui.Box { w: .Fixed(22.0), h: .Fixed(22.0), align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(m.look.fill), radius: 11.0 }) }) { mut v => part.word(mut v, "n", n, part.style(m.look.ink, 12.0, ui.FACE_SEMIBOLD)) }
+}

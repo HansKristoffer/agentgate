@@ -1,0 +1,96 @@
+/// Adding a login to Claude Desktop: it is signed out, and whoever signs in to it next is saved.
+namespace desktop
+
+/// An add waiting for the user to sign in. `previous` is the account Desktop was signed in to before, put back when the
+/// add is cancelled or times out.
+@derive(Eq, std.Json)
+priv struct Pending { since: i64, @std.Json(omit_empty: true) expected: Option<str>, @std.Json(omit_empty: true) previous: Option<str> }
+/// The last add was signed in to another account than asked for.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Mismatch { expected: str, account_uuid: str }
+/// The account the last add saved, and when, so a waiting CLI sees the daemon finished it.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct LastAdd { account_uuid: str, at: i64 }
+fn pending() -> store.Slot<Pending> { store.Slot.at("desktop:pendingAdd") }
+fn mismatch() -> store.Slot<Mismatch> { store.Slot.at("desktop:addMismatch") }
+fn last_add() -> store.Slot<LastAdd> { store.Slot.at("desktop:lastAdd") }
+const ADD_MS: i64 = 600_000
+
+/// Signs Desktop out on this Mac only (no request to Anthropic, so saved logins stay valid) and waits for the next
+/// sign-in.
+pub fn add(expected: Option<str>)
+    needs { home.Home, db.Db, App, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { kit.Error } { change(.Add(expected.clone()))? }
+fn clear_add() needs { db.Db } fails { kit.Error } { pending().clear()?; mismatch().clear()? }
+/// Whether an add is waiting for the user to sign in.
+pub fn is_adding() -> bool needs { db.Db } fails { kit.Error } { pending().get()? is .Some(_) }
+/// Stops waiting for a sign-in and puts Desktop back on the account it had, and dismisses a "signed in with a different
+/// account" notice.
+pub fn cancel_add() needs { home.Home, db.Db, App, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { kit.Error } {
+    let left = db.tx({ => let p = pending().get()?; clear_add()?; p })?
+    if left is .Some(p) { sign_back_in(p.previous)? }
+}
+/// Switches Desktop back to the account an unfinished add signed out. When that can't be done, marks Desktop as signed
+/// out of it, so the app and `agentgate desktop` say so instead of showing nothing.
+fn sign_back_in(previous: Option<str>)
+    needs { home.Home, db.Db, App, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { kit.Error }
+{
+    let .Some(uuid) = previous else { return }
+    if saved(uuid).get()? is .Some(_) && App.installed() {
+        if (try use(uuid)) is .Err(e) { current().put(uuid)?; fail e }
+        return
+    }
+    current().put(uuid)?
+}
+
+/// The user was asked to sign in as `expected` (an email) but signed in as `uuid`. No telling when neither account is in
+/// the pool.
+fn is_other(expected: str, uuid: str) -> bool needs { db.Db } fails { kit.Error } {
+    let want = std.text.lower(expected)
+    for a in store.list<protocol.Account>()? {
+        if a.provider != .Claude || std.text.lower(a.email ?? "") != want || a.email is .None { continue }
+        if store.get<protocol.Credential>(a.id)? is .Some(c) && c.account_uuid is .Some(theirs) { if !theirs.is_empty() { return theirs != uuid } }
+        break
+    }
+    let got = std.text.lower(known(uuid)?.email ?? "")
+    !got.is_empty() && got != want
+}
+
+/// What a look for the sign-in an add waits for came to.
+priv enum Look { Nothing, SignedIn { uuid: str }, TooLate { previous: Option<str> } }
+/// Every few seconds in the daemon (and the CLI while it waits): saves the login once the user has signed in.
+pub fn poll_login() -> Option<str>
+    needs { home.Home, db.Db, App, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { kit.Error }
+{
+    if !is_adding()? { return .None }
+    let version = App.version()
+    // Under the switch lock: mid-switch, Desktop's files can hold one account's cookies and another's tokens.
+    match db.tx({ => if is_changing()? { Look.Nothing } else { look_for_login(version)? } })? {
+        .Nothing => .None
+        .SignedIn(uuid) => { say(uuid, "connected ${name_of(uuid)} to Claude Desktop"); .Some(uuid.clone()) }
+        // Nobody signed in: put back the account the add signed out (after the lock, which the switch takes itself).
+        .TooLate(previous) => {
+            if (try sign_back_in(previous)) is .Err(_) { say(previous ?? "", "could not switch Claude Desktop back after an unfinished add") }
+            .None
+        }
+    }
+}
+fn look_for_login(version: Option<str>) -> Look needs { home.Home, db.Db, std.sys.Fs, std.sys.Clock } fails { kit.Error } {
+    let .Some(p) = pending().get()? else { return .Nothing }
+    if switching().get()? is .Some(_) { return .Nothing }
+    if kit.now() - p.since > ADD_MS { clear_add()?; return .TooLate(p.previous.clone()) }
+    let .Some(l) = read_as(version)? else { return .Nothing }
+    clear_add()?
+    // A different account than asked for is still a real sign-in: keep it, and say so.
+    if p.expected is .Some(e) && !e.is_empty() && is_other(e, l.account_uuid)? {
+        let _ = mismatch().put(Mismatch { expected: e.clone(), account_uuid: l.account_uuid.clone() })?
+    }
+    // Whoever saved it (the daemon or a waiting CLI), the other can tell the add finished.
+    let _ = last_add().put(LastAdd { account_uuid: l.account_uuid.clone(), at: kit.now() })?
+    .SignedIn(save(l)?)
+}
+/// The account the last add saved, if it finished after `since`.
+pub fn added_since(since: i64) -> Option<str> needs { db.Db } fails { kit.Error } {
+    if last_add().get()? is .Some(l) && l.at >= since { .Some(l.account_uuid.clone()) } else { .None }
+}

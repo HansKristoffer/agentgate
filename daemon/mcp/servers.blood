@@ -1,0 +1,524 @@
+/// The MCP servers the user connected, as the CLI and the app manage them. No operation is local: a remote machine's
+/// servers are managed from the app as its own are.
+namespace control
+
+@derive(ops.Family)
+pub shareable service Servers {
+    /// connect an MCP server: any name, whose slug is its id and tool prefix
+    @ops.op(usage: "mcp add <name> (<url|preset> [--header \"Name: value\" ...] | --command \"npx …\" [--per-session]) [--project <owner/repo|group:name|*> ...]")
+    fn add(input: servers.New) -> servers.Added fails { kit.Error }
+
+    /// remove an MCP server from every project and machine
+    @ops.op(usage: "mcp rm <name>")
+    fn remove(id: str) -> servers.Named fails { kit.Error }
+
+    /// change the name shown in the app; the tool prefix stays
+    @ops.op(usage: "mcp label <name> <label>")
+    fn label(id: str, label: str) -> servers.Named fails { kit.Error }
+
+    /// change a server's id and tool prefix, in every project that uses it
+    @ops.op(usage: "mcp rename <name> <new-name>")
+    fn rename(id: str, to: str) -> servers.Named fails { kit.Error }
+
+    /// replace a server's assignments or change individual ones (* is Global defaults)
+    @ops.op(usage: "mcp projects <name> [<owner/repo|group:name|*> ...] | [--add <project> ...] [--remove <project> ...]")
+    fn projects(id: str, projects: Option<Vec<str>>, add: Option<Vec<str>>, remove: Option<Vec<str>>) -> servers.Used fails { kit.Error }
+
+    /// offer agents only these tools (none listed: every tool)
+    @ops.op(usage: "mcp tools <name> [<tool> ...]")
+    fn tools(id: str, tools: Option<Vec<str>>) -> servers.Tuning fails { kit.Error }
+
+    /// replace a server's instructions to agents, or hide them (none given: its own)
+    @ops.op(usage: "mcp instructions <name> [<text>] [--hide]")
+    fn instructions(id: str, instructions: Option<str>) -> servers.Tuning fails { kit.Error }
+
+    /// cut results past this many characters, for a server or one tool (default 20000)
+    @ops.op(usage: "mcp limit <name> <chars|off|default> [--tool <tool>]")
+    fn limit(id: str, tool: Option<str>, chars: Option<u64>) -> servers.Tuning fails { kit.Error }
+
+    /// arguments a tool call gets unless the agent passes them (no json: none)
+    @ops.op(usage: "mcp defaults <name> <tool> [<json>]")
+    fn defaults(id: str, tool: str, defaults: Option<Map<str, std.json.Value>>) -> servers.Tuning fails { kit.Error }
+
+    /// connect to a server and list its tools, with how each is offered
+    @ops.op(usage: "mcp test <name>", daemon: true)
+    fn test_tools(id: str) -> servers.Tested fails { kit.Error }
+}
+
+pub layer Servers.Live: Servers needs { link.All, web.Sockets, stdio.Spawner } {
+    fn add(input: servers.New) -> servers.Added fails { kit.Error } { servers.add(input)? }
+    fn remove(id: str) -> servers.Named fails { kit.Error } {
+        db.tx({ =>
+            let _ = servers.named(id)?
+            servers.forget(id)?
+            for p in store.list<protocol.Project>()? { if servers.uses(p, id) { let _ = store.put(servers.without(p, id))? } }
+        })?
+        servers.Named { id: id.clone() }
+    }
+    fn label(id: str, label: str) -> servers.Named fails { kit.Error } {
+        let name = label.trim().clone()
+        db.tx({ =>
+            let m = servers.named(id)?
+            if name.is_empty() || protocol.units(name) > 100 { fail kit.user("name: 1 to 100 characters") }
+            m.label = if name == id { .None } else { .Some(name.clone()) }
+            let _ = store.put(m)?
+        })?
+        servers.Named { id: id.clone() }
+    }
+    fn rename(id: str, to: str) -> servers.Named fails { kit.Error } {
+        servers.sized(to, 1, 200, "to")?
+        servers.rename(id, to)?
+        servers.Named { id: to.clone() }
+    }
+    fn projects(id: str, projects: Option<Vec<str>>, add: Option<Vec<str>>, remove: Option<Vec<str>>) -> servers.Used fails { kit.Error } {
+        servers.change_projects(id, ops.ProjectChange { projects: projects.clone(), add: add.clone(), remove: remove.clone() })?
+        servers.Used { projects: servers.used_in(id)? }
+    }
+    fn tools(id: str, tools: Option<Vec<str>>) -> servers.Tuning fails { kit.Error } {
+        if tools is .Some(names) {
+            protocol.need(names.len() >= 1 && names.len() <= 1000, "tools", "must have 1 to 1000 tools")?
+            for name in names { servers.sized(name, 1, 200, "tools")? }
+        }
+        servers.tune(id) { mut m => m.tools = tools.clone() }?
+    }
+    fn instructions(id: str, instructions: Option<str>) -> servers.Tuning fails { kit.Error } {
+        servers.sized(instructions ?? "", 0, 4000, "instructions")?
+        servers.tune(id) { mut m => m.instructions = instructions.clone() }?
+    }
+    fn limit(id: str, tool: Option<str>, chars: Option<u64>) -> servers.Tuning fails { kit.Error } {
+        let .Some(name) = tool else { return servers.tune(id) { mut m => m.max_result_chars = chars }? }
+        servers.sized(name, 1, 200, "tool")?
+        servers.tune_tool(id, name) { mut o => o.max_result_chars = chars }?
+    }
+    fn defaults(id: str, tool: str, defaults: Option<Map<str, std.json.Value>>) -> servers.Tuning fails { kit.Error } {
+        servers.sized(tool, 1, 200, "tool")?
+        for v in (defaults ?? Map.new()).values() { protocol.need(servers.is_shallow(v, 32), "defaults", "nested too deeply")? }
+        servers.tune_tool(id, tool) { mut o => o.defaults = defaults.clone() }?
+    }
+    fn test_tools(id: str) -> servers.Tested fails { kit.Error } {
+        let m = servers.named(id)?
+        let tools = mcp.tool_list(m) catch { f => fail kit.user(if f.needs_login() {
+            "$id needs a login. Sign in from the app or with ${google.login_command(m)}."
+        } else { "Could not connect to $id. Check its URL or command and the daemon's service logs." }) }
+        servers.Tested { tools: [servers.Tool { name: t.name.clone(), description: t.description.clone(), chars: t.chars } for t in tools], tuning: servers.tuning_of(m) }
+    }
+}
+
+// The records
+
+namespace servers
+
+/// A server to connect: at `target` (a URL or a preset's id), or started with `command`.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct New {
+    pub name: str
+    @std.Json(omit_empty: true) pub target: Option<str>
+    @std.Json(omit_empty: true) pub command: Option<str>
+    @std.Json(omit_empty: true) pub per_session: Option<bool>
+    @std.Json(omit_empty: true) pub projects: Option<Vec<str>>
+    /// `Name: value` lines.
+    @std.Json(omit_empty: true) pub headers: Option<str>
+}
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Added { pub id: str, pub needs_login: bool, @std.Json(omit_empty: true) pub gcloud: Option<bool> }
+@derive(std.Json)
+pub struct Named { pub id: str }
+@derive(std.Json)
+pub struct Used { pub projects: Vec<str> }
+/// How a server is offered to agents where it differs from the default. A missing key is the default.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Tuning {
+    pub id: str
+    @std.Json(omit_empty: true) pub tools: Option<Vec<str>>
+    @std.Json(omit_empty: true) pub instructions: Option<str>
+    @std.Json(omit_empty: true) pub max_result_chars: Option<u64>
+    @std.Json(omit_empty: true) pub tool_options: Option<Map<str, protocol.ToolOption>>
+}
+@derive(std.Json)
+pub struct Tool { pub name: str, @std.Json(omit_empty: true) pub description: Option<str>, pub chars: u64 }
+@derive(std.Json)
+pub struct Tested { pub tools: Vec<Tool>, pub tuning: Tuning }
+
+/// A server as status and `mcp ls` show it: this node's last check of it and its login, never a credential.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Status {
+    pub id: str
+    @std.Json(omit_empty: true) pub label: Option<str>
+    pub template: str
+    pub transport: protocol.Transport
+    pub mode: protocol.Mode
+    pub endpoint: str
+    pub logged_in: bool
+    pub needs_login: bool
+    /// It signs in with the shared gcloud login (Google's servers), not its own MCP login.
+    @std.Json(omit_empty: true) pub gcloud: Option<bool>
+    /// Whether this node reached it when it last connected; absent until then.
+    @std.Json(omit_empty: true) pub available: Option<bool>
+    @std.Json(omit_empty: true) pub checked_at: Option<i64>
+    @std.Json(omit_empty: true) pub refresh_error: Option<str>
+}
+pub fn status(m: protocol.Mcp) -> Status needs { db.Db } fails { kit.Error } {
+    let health = mcp.server_health(m.id)?
+    let login = store.get<protocol.McpCredential>(m.id)?
+    Status {
+        id: m.id.clone(), label: m.label.clone(), template: m.template.clone(), transport: m.transport, mode: m.mode,
+        endpoint: templates.readable_endpoint(m.url),
+        logged_in: login is .Some(c) && c.tokens is .Some(_),
+        needs_login: (login is .Some(c) && c.needs_login == .Some(true)) || (health is .Some(h) && h.needs_login == .Some(true)),
+        gcloud: if google.is_used_by(m) { .Some(true) } else { .None },
+        available: if health is .Some(h) { .Some(h.ok) } else { .None }, checked_at: if health is .Some(h) { .Some(h.at) } else { .None },
+        refresh_error: if credentials.refresh_failure(.McpCredential, m.id)? is .Some(_) { .Some("Token refresh failed") } else { .None },
+    }
+}
+/// Every server as `/api/status` shows it.
+pub fn statuses() -> Vec<Status> needs { db.Db } fails { kit.Error } { [status(m)? for m in store.list<protocol.Mcp>()?] }
+pub fn tuning_of(m: protocol.Mcp) -> Tuning {
+    Tuning { id: m.id.clone(), tools: m.tools.clone(), instructions: m.instructions.clone(), max_result_chars: m.max_result_chars, tool_options: m.tool_options.clone() }
+}
+
+pub fn sized(s: str, min: u64, max: u64, path: str) fails { kit.Error } {
+    let n = protocol.units(s)
+    protocol.need(n >= min && n <= max, path, "must have $min to $max characters")?
+}
+pub fn named(id: str) -> protocol.Mcp
+    needs { db.Db } fails { kit.Error } { store.get<protocol.Mcp>(id)? ?? fail kit.user("No MCP server $id") }
+pub fn uses(p: protocol.Project, id: str) -> bool { p.mcp.values().contains(id) }
+pub fn used_in(id: str) -> Vec<str>
+    needs { db.Db } fails { kit.Error } { [p.id.clone() for p in store.list<protocol.Project>()? if uses(p, id)] }
+pub fn without(p: protocol.Project, id: str) -> protocol.Project {
+    let out = p.clone()
+    out.mcp.retain({ _alias, server => server != id })
+    out
+}
+/// Drops a server's records, and this node's state about it: its credential's and its last health check.
+pub fn forget(id: str) needs { store.Writes } fails { kit.Error } {
+    store.del(.Mcp, id)?
+    store.del(.McpCredential, id)?
+    store.del(.RefreshRequest, "mcpCredential:$id")?
+    credentials.forget(.McpCredential, id, true)?
+    mcp.forget_health(id)?
+}
+
+pub fn add(n: New) -> Added needs { link.All, web.Sockets, stdio.Spawner } fails { kit.Error } {
+    sized(n.name, 1, 200, "name")?
+    sized(n.target ?? "", 0, 4096, "target")?
+    sized(n.command ?? "", 0, 16_384, "command")?
+    sized(n.headers ?? "", 0, 16_384, "headers")?
+    if (n.target ?? "").is_empty() && (n.command ?? "").is_empty() { fail kit.user("Give a URL, a preset or a command") }
+    let m = db.tx({ =>
+        let m = store.put(record_of(n)?)?
+        if n.projects is .Some(ids) && !ids.is_empty() { change_projects(m.id, ops.ProjectChange { projects: .None, add: .Some(ids.clone()), remove: .Some([]) })? }
+        m
+    })?
+    // Connecting a hosted server right away shows it as available, or says it needs a login.
+    let needs_login = m.url is .Some(_) && (try link.look_once(m)) is .Err(f) && f.needs_login()
+    Added { id: m.id.clone(), needs_login, gcloud: if google.is_used_by(m) { .Some(true) } else { .None } }
+}
+/// The name is whatever the user typed: its slug becomes the id and tool prefix, and the name itself is kept to show.
+priv fn record_of(n: New) -> protocol.Mcp needs { db.Db } fails { kit.Error } {
+    let name = n.name.trim().clone()
+    let id = protocol.slugify(name)
+    if id.is_empty() { fail kit.user("name: use at least one letter or digit") }
+    if protocol.units(name) > 100 { fail kit.user("name: 100 characters at most") }
+    if store.has(.Mcp, id)? { fail kit.user("$id already exists; choose another name") }
+    let target = n.target ?? ""
+    let command = n.command ?? ""
+    let m = if templates.preset(target) is .Some(p) { p.server(id)? } else if command.is_empty() { templates.hosted_server(id, target)? } else {
+        let argv = parse_command(command)?
+        templates.command_server(id, argv[0], argv.slice(1, argv.len()), if n.per_session == .Some(true) { .PerSession } else { .Shared })?
+    }
+    let headers = m.headers.clone() ?? Map.new()
+    for (k, v) in templates.parse_headers(n.headers ?? "")?.entries() { headers.insert(k.clone(), v.clone()) }
+    m.headers = .Some(headers)
+    if name != id { m.label = .Some(name) }
+    m
+}
+/// Quoted arguments as a shell would split them, without running one or expanding variables.
+priv fn parse_command(line: str) -> Vec<str> fails { kit.Error } {
+    let args: Vec<str> = []
+    let current = ""
+    let quote: Option<u32> = .None
+    let escaped = false
+    let started = false
+    for c in line.trim().chars() {
+        if escaped { std.text.push_scalar(mut current, c); escaped = false; started = true }
+        else if c == '\\' && quote != .Some('\'') { escaped = true; started = true }
+        else if quote is .Some(q) { if c == q { quote = .None } else { std.text.push_scalar(mut current, c) } }
+        else if c == '\'' || c == '"' { quote = .Some(c); started = true }
+        else if c <= 32 || c == 0xa0 { if started { args.push(std.mem.replace(mut current, "")); started = false } }
+        else { std.text.push_scalar(mut current, c); started = true }
+    }
+    if quote is .Some(_) || escaped { fail kit.user("unfinished quote or escape in command") }
+    if started { args.push(current) }
+    if args.is_empty() || args[0].is_empty() { fail kit.user("a command is required") }
+    args
+}
+
+/// Maps `id` under its own name into a project, by the rules a saved project's mapping keeps too.
+priv fn map_into(target: str, id: str) needs { store.Writes } fails { kit.Error } {
+    let before = store.get<protocol.Project>(target)?
+    if protocol.is_group(target) && before is .None { fail kit.user("No project group $target") }
+    let p = before.clone() ?? protocol.Project.new(target)
+    if uses(p, id) { return }
+    if p.mcp.lookup(id) is .Some(taken) { fail kit.user("$target already uses the tool prefix $id for $taken") }
+    let is_public = protocol.is_virtual(target)
+    if is_public && id == skill_tools.ALIAS { fail kit.user("the prefix skills is reserved for the built-in skill tools") }
+    if !is_public && id == mcp.BUILTIN_ALIAS { fail kit.user("the prefix ${mcp.BUILTIN_ALIAS} is reserved for agentgate's own tools") }
+    if is_public && named(id)?.mode == .PerSession { fail kit.user("$id starts in each session's worktree, which $target does not have") }
+    p.mcp.insert(id.clone(), id.clone())
+    if is_public || protocol.is_group(target) { p.inherit_defaults = false }
+    let _ = store.put(p)?
+}
+/// Maps a server into exactly these projects (`*` is Global defaults), or into its current ones with the additions and
+/// removals applied, so a form opened before another machine's change does not undo it. A project that already has it
+/// keeps its tool prefix; a new mapping uses the server's id.
+pub fn change_projects(id: str, c: ops.ProjectChange) needs { store.Writes } fails { kit.Error } {
+    c.check()?
+    db.tx({ =>
+        let _ = named(id)?
+        let mapped: Vec<protocol.Project> = [p.clone() for p in store.list<protocol.Project>()? if uses(p, id)]
+        let wanted: Vec<str> = c.projects.clone() ?? []
+        if c.projects is .None {
+            let gone: Vec<str> = [store.canonical_project(p)? for p in c.remove ?? []]
+            for p in mapped { if !gone.contains(p.id) { wanted.push(p.id.clone()) } }
+            wanted.append_move(c.add.clone() ?? [])
+        }
+        let targets = protocol.unique([store.canonical_project(p)? for p in wanted])
+        for p in mapped { if !targets.contains(p.id) { let _ = store.put(without(p, id))? } }
+        for t in targets { map_into(t, id)? }
+    })?
+}
+pub fn rename(from: str, to: str) needs { store.Writes } fails { kit.Error } {
+    db.tx({ =>
+        let m = named(from)?
+        if !templates.is_valid_id(to) { fail kit.user("name: letters, digits, - and _") }
+        if from == to { return }
+        if store.has(.Mcp, to)? { fail kit.user("$to already exists") }
+        m.id = to.clone()
+        let _ = store.put(m)?
+        if store.get<protocol.McpCredential>(from)? is .Some(c) { let _ = store.put(protocol.McpCredential { instance_id: to.clone(), login_id: .None, ..c.clone() })? }
+        for p in store.list<protocol.Project>()? {
+            if !uses(p, from) { continue }
+            let next = p.clone()
+            next.mcp = Map.new()
+            for (alias, target) in p.mcp.entries() {
+                let name = if target == from && alias == from { to.clone() } else { alias.clone() }
+                if next.mcp.contains(name) { fail kit.user("rename conflicts with alias $name in ${p.id}") }
+                next.mcp.insert(name, if target == from { to.clone() } else { target.clone() })
+            }
+            let _ = store.put(next)?
+        }
+        forget(from)?
+    })?
+}
+
+/// Reads a server, changes how it is offered and saves it, as one step.
+@inline
+pub fn tune(id: str, change: (mut protocol.Mcp) -> () from { change }) -> Tuning needs { store.Writes } fails { kit.Error } {
+    db.tx({ =>
+        let m = named(id)?
+        change(mut m)
+        tuning_of(store.put(m)?)
+    })?
+}
+/// The same for one of its tools. A setting with nothing left in it goes away, so the record stays as it was before.
+@inline
+pub fn tune_tool(id: str, tool: str, change: (mut protocol.ToolOption) -> () from { change }) -> Tuning
+    needs { store.Writes } fails { kit.Error }
+{
+    tune(id) { mut m =>
+        let all = m.tool_options.clone() ?? Map.new()
+        let o = all.lookup(tool) ?? protocol.ToolOption { max_result_chars: .None, defaults: .None }
+        change(mut o)
+        if o.max_result_chars is .None && o.defaults is .None { all.remove(tool) } else { all.insert(tool.clone(), o) }
+        m.tool_options = if all.is_empty() { .None } else { .Some(all) }
+    }?
+}
+
+// At the terminal
+/// Whether JSON nests at most `levels` deep. A record that nests as deep as a parser goes could be saved and never read again.
+pub fn is_shallow(v: std.json.Value, levels: u64) -> bool {
+    match v {
+        .List(items) => { if levels == 0 { return false }; for i in 0..items.len() { if !is_shallow(items.get(i), levels - 1) { return false } } }
+        .Object { values, .. } => { if levels == 0 { return false }; for i in 0..values.len() { if !is_shallow(values.get(i), levels - 1) { return false } } }
+        _ => ()
+    }
+    true
+}
+
+namespace cli
+
+/// A definition past this many characters (about 2,000 tokens) is flagged by `mcp test`.
+const LARGE_TOOL_DEFINITION: u64 = 8000
+
+/// The words after an operation's name, which must number `min` to `max` beside `flags`. The first names a server.
+priv fn server_words(args: Vec<str>, name: str, min: u64, max: u64, flags: Vec<ops.Flag> = []) -> ops.Words fails { kit.Error } {
+    let w = ops.words(args, flags, name)?
+    if w.args.len() < min || w.args.len() > max || w.args[0].is_empty() { fail ops.usage() }
+    w
+}
+priv fn some_of(list: Vec<str>) -> Option<Vec<str>> { if list.is_empty() { .None } else { .Some(list.clone()) } }
+
+/// `agentgate mcp ...`: the words after the operation's name.
+pub fn servers(name: str, args: Vec<str>) -> u8 needs { control.Servers, std.sys.Stdio } fails { kit.Error } {
+    match name {
+        "mcp add" => {
+            let w = server_words(args, name, 1, 2, [ops.Flag { name: "header" }, ops.Flag { name: "command" }, ops.Flag { name: "per-session", takes_value: false }, ops.Flag { name: "project" }])?
+            if w.args.len() < 2 && w.value("command") is .None { fail ops.usage() }
+            let (projects, headers) = (w.values("project"), w.values("header"))
+            let r = control.Servers.add(servers.New {
+                name: w.args[0].clone(), target: w.args.get_cloned(1), command: w.value("command"), per_session: if w.has("per-session") { .Some(true) } else { .None },
+                projects: some_of(projects), headers: if headers.is_empty() { .None } else { .Some(std.text.join(headers, "\n")) },
+            })?
+            say("added ${r.id}")
+            if r.needs_login { say("${r.id} needs a login: ${if r.gcloud == .Some(true) { google.SIGN_IN } else { "agentgate mcp login ${r.id}" }}") }
+            say(if projects.is_empty() { "use it with: agentgate mcp projects ${r.id} <owner/repo|group:name|*>" } else { "used in ${std.text.join(projects, ", ")}" })
+        }
+        "mcp rm" => {
+            let id = server_words(args, name, 1, 1)?.args[0].clone()
+            let _ = control.Servers.remove(id)?
+            say("removed $id")
+        }
+        "mcp label" => {
+            let w = server_words(args, name, 2, 2)?
+            let _ = control.Servers.label(w.args[0], w.args[1])?
+            say("${w.args[0]} is shown as ${w.args[1]}")
+        }
+        "mcp rename" => {
+            let w = server_words(args, name, 2, 2)?
+            let _ = control.Servers.rename(w.args[0], w.args[1])?
+            say("renamed ${w.args[0]} to ${w.args[1]}")
+        }
+        "mcp projects" => {
+            let (id, c) = ops.project_words(args, name)?
+            let used = control.Servers.projects(id, c.projects, c.add, c.remove)?.projects
+            say(if used.is_empty() { "$id is in no project" } else { "$id is used in ${std.text.join(used, ", ")}" })
+        }
+        "mcp tools" => {
+            let w = server_words(args, name, 1, std.u64.MAX)?
+            let id = w.args[0].clone()
+            let t = control.Servers.tools(id, some_of(w.args.slice(1, w.args.len())))?
+            say("$id offers agents ${if t.tools is .Some(l) { std.text.join(l, ", ") } else { "every tool" }}")
+        }
+        "mcp instructions" => {
+            let w = server_words(args, name, 1, 2, [ops.Flag { name: "hide", takes_value: false }])?
+            if w.has("hide") && w.args.len() == 2 { fail ops.usage() }
+            let id = w.args[0].clone()
+            let t = control.Servers.instructions(id, if w.has("hide") { .Some("") } else { w.args.get_cloned(1) })?
+            say(if t.instructions is .Some(i) { "$id's instructions are ${if i.is_empty() { "hidden" } else { "replaced" }}" } else { "$id gives agents its own instructions" })
+        }
+        "mcp limit" => {
+            let w = server_words(args, name, 2, 2, [ops.Flag { name: "tool" }])?
+            // `off` is kept as 0, which means results are never cut; `default` clears the limit.
+            let chars: Option<u64> = match w.args[1] {
+                "default" => .None, "off" => .Some(0),
+                n => .Some(std.num.parse_u64(n) ?? fail ops.usage("limit: a number of characters, off, or default")),
+            }
+            let tool = w.value("tool")
+            let _ = control.Servers.limit(w.args[0], tool, chars)?
+            let outcome = match chars { .None => "default limit", .Some(0) => "results never cut", .Some(n) => "results cut past $n characters" }
+            say("${w.args[0]}${if tool is .Some(t) { " $t" } else { "" }}: $outcome")
+        }
+        "mcp defaults" => {
+            let w = server_words(args, name, 2, 3)?
+            let (id, tool) = (w.args[0].clone(), w.args[1].clone())
+            let .Some(json) = w.args.get_cloned(2) else {
+                let _ = control.Servers.defaults(id, tool, .None)?
+                say("$id $tool: no defaults")
+                return 0
+            }
+            let defaults = std.json.decode<Map<str, std.json.Value>>(json) catch { _ => fail ops.usage("defaults: a JSON object, such as '{\"limit\": 30}'") }
+            let said = "$id $tool defaults to ${std.json.encode(defaults)}"
+            let _ = control.Servers.defaults(id, tool, .Some(defaults))?
+            say(said)
+        }
+        _ => print(tools_listing(control.Servers.test_tools(server_words(args, name, 1, 1)?.args[0])?))
+    }
+    0
+}
+priv fn tools_listing(r: servers.Tested) -> Vec<str> {
+    let t = r.tuning
+    let offered: u64 = 0
+    let lines: Vec<str> = []
+    for tool in r.tools {
+        let notes: Vec<str> = []
+        if t.tools is .Some(only) && !only.contains(tool.name) { notes.push("not offered") } else { offered += tool.chars }
+        if tool.chars > LARGE_TOOL_DEFINITION { notes.push("large definition, ${kilobytes(tool.chars)}") }
+        if (t.tool_options ?? Map.new()).lookup(tool.name) is .Some(o) {
+            if o.max_result_chars is .Some(n) { notes.push("limit ${or_off(n)}") }
+            if o.defaults is .Some(d) { notes.push("defaults ${std.json.encode(d)}") }
+        }
+        lines.push("  ${tool.name}${in_brackets(notes)}")
+    }
+    let out: Vec<str> = ["${t.id}: ${r.tools.len()} tools, ${kilobytes(offered)} of definitions offered${tuning_notes(t)}"]
+    out.append_move(lines)
+    out
+}
+/// How a server is offered to agents, where it differs from the default.
+priv fn tuning_notes(t: servers.Tuning) -> str {
+    let notes: Vec<str> = []
+    if t.tools is .Some(l) { notes.push("${l.len()} tools offered") }
+    if t.instructions is .Some(i) { notes.push("instructions ${if i.is_empty() { "hidden" } else { "replaced" }}") }
+    if t.max_result_chars is .Some(n) { notes.push("limit ${or_off(n)}") }
+    if t.tool_options is .Some(o) { notes.push("${o.len()} tool settings") }
+    in_brackets(notes)
+}
+priv fn or_off(chars: u64) -> str { if chars == 0 { "off" } else { "$chars" } }
+priv fn in_brackets(notes: Vec<str>) -> str { if notes.is_empty() { "" } else { "  (${std.text.join(notes, ", ")})" } }
+/// A definition's size for people: 1.2 KB, 42 KB.
+priv fn kilobytes(chars: u64) -> str { if chars < 10_000 { "${std.text.fmt_f64_fixed(chars.to_f64() / 1000.0, 1)} KB" } else { "${(chars + 500) / 1000} KB" } }
+
+/// `mcp presets|ls|login`, which are no operations. `mcp` alone is `shim.main_loop`, which `main` starts before anything
+/// else.
+pub fn mcp_commands() -> Vec<ops.Command> {
+    [ops.Command {
+        name: "mcp", subs: ["ls", "presets", "login"],
+        help: [("mcp", "(the stdio shim, started by Claude Code, Codex, Cursor or Antigravity)"), ("mcp ls | presets | login <name>", "")],
+    }]
+}
+pub fn mcp(w: ops.Words) -> u8 needs { kit.Machine, db.Db, http.Client, std.sys.Random, std.sys.Stdio } fails { kit.Error } {
+    match w.args.get_cloned(0) ?? "" {
+        "presets" => print(preset_listing())
+        "ls" => {
+            let projects = store.list<protocol.Project>()?
+            for m in store.list<protocol.Mcp>()? {
+                let used: Vec<str> = [p.id.clone() for p in projects if servers.uses(p, m.id)]
+                say("${server_line(servers.status(m)?, servers.tuning_of(m))}  ${if used.is_empty() { "(no projects)" } else { std.text.join(used, " ") }}")
+            }
+        }
+        // Not an operation: the sign-in returns to the caller's own address, which an operation does not see.
+        "login" => {
+            let id = w.args.get_cloned(1) ?? fail kit.user("mcp login <name>")
+            let url = oauth.start_login(id, "${home.local_url()}/oauth/callback")?
+            say("Open this to log in (the daemon must be running to receive the callback):\n\n  $url\n")
+            if std.os.target() is .MacOs { let _ = try proc.run(["open", url], proc.Options { timeout_ms: 10_000 }) }
+        }
+        _ => fail ops.usage()
+    }
+    0
+}
+priv fn server_line(s: servers.Status, t: servers.Tuning) -> str {
+    let label = if s.label is .Some(l) && !l.is_empty() { "$l  " } else { "" }
+    let mode = match s.mode { .Shared => "shared", .PerSession => "perSession" }
+    let login = if s.logged_in { "  logged in" } else { "" }
+    let state = if s.needs_login { "  NEEDS LOGIN" } else { match s.available { .Some(true) => "  available", .Some(false) => "  UNREACHABLE", .None => "" } }
+    "${pad(s.id, 20)} $label${pad(s.endpoint, 48)} $mode$login$state${tuning_notes(t)}"
+}
+/// The presets, those of one vendor under its name.
+priv fn preset_listing() -> Vec<str> {
+    let all = templates.presets()
+    let out: Vec<str> = []
+    for group in protocol.unique([p.group.clone() ?? "" for p in all]) {
+        if !group.is_empty() { out.push("\n$group") }
+        for p in all {
+            if (p.group ?? "") != group { continue }
+            let target = p.url.clone() ?? "${p.command ?? ""} ${std.text.join(p.args ?? [], " ")}"
+            out.push("${pad(p.id, 20)} $target${if p.note is .Some(n) { "  ($n)" } else { "" }}")
+        }
+    }
+    out
+}

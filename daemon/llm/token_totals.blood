@@ -1,0 +1,138 @@
+/// Token totals over every machine, per model and per hour, as the app and the CLI show them.
+namespace token_history
+
+/// How long an answer is reused, unless a `tokens` record changed since.
+const REUSE_MS: i64 = 60_000
+priv struct Answer { question: str, at: i64, seq: i64, gen: u64, json: str }
+priv fn no_answers() -> Mutex<Vec<Answer>> { Mutex.new([]) }
+/// The answers given lately.
+pub shareable service Totals {
+    fn get_fast(question: str, now: i64, gen: u64) -> Option<str>
+    fn get(question: str, now: i64, seq: i64, gen: u64) -> Option<str>
+    fn keep(question: str, now: i64, seq: i64, gen: u64, json: str)
+}
+pub layer Totals.Live: Totals {
+    let answers: Mutex<Vec<Answer>> = no_answers()
+
+    fn get_fast(question: str, now: i64, gen: u64) -> Option<str> {
+        if gen == 0u64 { return .None }
+        answers.with { mut all =>
+            let a = all.find({ a => a.question == question }) ?? return .None
+            if a.gen == gen && now - a.at < REUSE_MS { .Some(a.json) } else { .None }
+        }
+    }
+    fn get(question: str, now: i64, seq: i64, gen: u64) -> Option<str> {
+        answers.with { mut all =>
+            let i = all.find_index({ a => a.question == question }) ?? return .None
+            if all[i].seq == seq && now - all[i].at < REUSE_MS {
+                if gen != 0u64 { all[i].gen = gen }
+                .Some(all[i].json.clone())
+            } else { .None }
+        }
+    }
+    fn keep(question: str, now: i64, seq: i64, gen: u64, json: str) {
+        answers.with { mut all =>
+            all.retain({ a => a.question != question })
+            all.push(Answer { question: question.clone(), at: now, seq, gen, json: json.clone() })
+            // A handful of ranges is kept; the oldest goes first.
+            if all.len() > 8 { all.drop_front(1) }
+        }
+    }
+}
+
+const SUMS: str = "sum(input) as input, sum(output) as output, sum(cache_read) as cache_read, sum(cache_write) as cache_write"
+/// Every hourly count this node knows after `?1`, summed by `key`: its own (Antigravity's read from its conversations),
+/// the `tokens` records other nodes publish (`?2` is this node), and Cursor's account-wide history, which may come from
+/// more than one node, once per account and hour. Each source is summed before the union, so the final sort is over
+/// groups rather than every row.
+priv fn token_sums(key: str) -> str {
+    let each = "select $key, $SUMS from"
+    """
+    $each (
+      $each token_usage where hour > ?1 group by $key
+      union all $each token_records where hour > ?1 and node != ?2 and provider != 'cursor' group by $key
+      union all $each (
+        select hour, 'antigravity' as provider, model, input, output, cache_read, cache_write from antigravity_tokens where hour > ?1
+      ) group by $key
+      union all $each (
+        select hour, 'cursor' as provider, model, max(input) as input, max(output) as output, max(cache_read) as cache_read, max(cache_write) as cache_write from (
+          select account, hour, model, input, output, cache_read, cache_write from cursor_tokens where hour > ?1
+          union all select account, hour, model, input, output, cache_read, cache_write from token_records where hour > ?1 and node != ?2 and provider = 'cursor'
+        ) group by account, hour, model
+      ) group by $key
+    ) group by $key
+    """
+}
+
+/// Up to which `seq` that table has the records.
+priv const COPIED: store.Slot<i64> = store.Slot.at("tokens:table")
+/// The rows of every `tokens` record, kept in a node-local table so a read is an indexed sum rather than a parse of every
+/// record's JSON. Records arrive through sync, the relay, backups and the CLI's own connection, so instead of hooking
+/// each, a read first replaces the rows of the records written since the last one, by `seq`.
+priv fn refresh_records() needs { db.Db } fails { kit.Error } {
+    let from = COPIED.get()? ?? 0
+    if db.Db.query("select 1 from records where seq > ? and kind = 'tokens' limit 1", [store.int(from)])?.is_empty() { return }
+    db.tx({ =>
+        let high = store.seq()?
+        let r = db.Db.query("select id, deleted, data from records where seq > ? and seq <= ? and kind = 'tokens'", [store.int(from), store.int(high)])?
+        for i in 0..r.len() {
+            let id = store.str_at(r, i, 0)
+            let _ = db.Db.run("delete from token_records where record = ?", [store.text(id)])?
+            if store.int_at(r, i, 1) == 1 { continue }
+            let t = std.json.decode<protocol.Tokens>(store.str_at(r, i, 2)) ?? continue
+            for row in t.rows {
+                let _ = db.Db.run("insert or replace into token_records values (?,?,?,?,?,?,?,?,?,?)", [
+                    store.text(id), store.text(t.node), store.int(row.hour), store.text(row.provider), store.text(row.model), store.text(row.account ?? ""),
+                    store.int(row.input), store.int(row.output), store.int(row.cache_read), store.int(row.cache_write),
+                ])?
+            }
+        }
+        let _ = COPIED.put(high)?
+    })?
+}
+/// A read sums every hour of history, and the app reads on every activity change, up to once a second while the proxy is
+/// busy. An answer is reused for a minute unless a `tokens` record changed since; this node's own counts may lag that
+/// minute. Answers as JSON, which is all anyone does with it.
+@inline
+priv fn totals(name: str, since: i64, read: i64 -> str from { read } fails E) -> str
+    needs { db.Db, Totals, std.sys.Clock } fails { kit.Error, E }
+{
+    // An hour counts if any of it is after `since`, so every `since` within one hour selects the same hours and the app's
+    // "now minus 7 days" shares one entry an hour.
+    let after = since - HOUR
+    let key = "$name:${if after < 0 { -1 } else { after / HOUR }}"
+    let now = kit.now()
+    let gen = db.Db.cache_gen()
+    if Totals.get_fast(key, now, gen) is .Some(json) { return json }
+    let seq = store.int_at(db.Db.query("select coalesce(max(seq), 0) from records where kind = 'tokens'", [])?, 0, 0)
+    if Totals.get(key, now, seq, gen) is .Some(json) { json } else {
+        refresh_records()?
+        let json = read(after)?
+        Totals.keep(key, kit.now(), seq, gen, json)
+        json
+    }
+}
+/// Tokens one model used, summed over every account and machine.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ModelTokens { pub provider: str, pub model: str, @std.Json(flatten: true) pub counts: llm.Counts }
+/// Token totals per model since a time, over every machine: `ModelTokens[]`.
+pub fn per_model(since: i64) -> str needs { db.Db, Totals, std.sys.Clock } fails { kit.Error } {
+    totals("usage", since, { after =>
+        let r = db.Db.query("""
+            select provider, model, input, output, cache_read, cache_write from (${token_sums("provider, model")})
+            order by input + output + cache_read + cache_write desc
+            """, [store.int(after), store.text(store.node_id()?)])?
+        std.json.encode([ModelTokens { provider: store.str_at(r, i, 0), model: store.str_at(r, i, 1), counts: counts_at(r, i, 2) } for i in 0..r.len()])
+    })?
+}
+/// Total tokens per hour since a time, over every machine, as `[hour, tokens]` pairs; the app groups them into its own
+/// local days.
+pub fn per_hour(since: i64) -> str needs { db.Db, Totals, std.sys.Clock } fails { kit.Error } {
+    totals("hours", since, { after =>
+        let sql = "select hour, input + output + cache_read + cache_write from (${token_sums("hour")}) order by hour"
+        let r = db.Db.query(sql, [store.int(after), store.text(store.node_id()?)])?
+        let hours: Vec<Vec<i64>> = [[store.int_at(r, i, 0), store.int_at(r, i, 1)] for i in 0..r.len()]
+        std.json.encode(hours)
+    })?
+}

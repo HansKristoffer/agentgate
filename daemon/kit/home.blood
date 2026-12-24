@@ -1,0 +1,104 @@
+/// Which install this process belongs to, and what it read from its environment when it started.
+namespace home
+
+pub struct Config {
+    /// The agentgate home: the store, skills and the programs agentgate writes.
+    pub dir: str
+    pub port: u16
+    /// A checkout's own state. Its daemon must not change this machine's real setup.
+    pub dev: bool
+    /// The user's home folder.
+    pub user: str
+    pub hostname: str
+    pub env: Map<str, str>
+    /// This program's own file.
+    pub exe: str
+    pub build: str = BUILD
+}
+
+/// Which build this is, as status shows it: scripts/build.sh puts the commit here in its own copy of the source.
+const BUILD: str = "development"
+
+pub shareable service Home {
+    fn config() -> Config
+}
+pub layer Home.Of(move c: Config): Home {
+    fn config() -> Config { c.clone() }
+}
+
+pub fn dir() -> str needs { Home } { Home.config().dir }
+pub fn port() -> u16 needs { Home } { Home.config().port }
+pub fn is_dev() -> bool needs { Home } { Home.config().dev }
+/// `rest` under the user's home folder.
+pub fn under(rest: str) -> str needs { Home } { std.path.join(Home.config().user, rest) }
+pub fn local_url() -> str needs { Home } { "http://127.0.0.1:${Home.config().port}" }
+pub fn env(name: str) -> Option<str> needs { Home } { Home.config().env.lookup(name) }
+
+/// `~` or a leading `~/` as the user's home.
+pub fn expand(path: str) -> str needs { Home } {
+    if path == "~" { return Home.config().user }
+    if path.starts_with("~/") { under(path[2..].clone()) } else { path.clone() }
+}
+
+/// Guard for changes to this machine's real setup: the user service, ~/.claude, ~/.codex, Claude Desktop.
+pub fn live_only(what: str) needs { Home } fails { kit.Error } {
+    if is_dev() {
+        fail kit.user("$what would change this machine's real setup, which a checkout's dev daemon must not do. Set AGENTGATE_HOME and AGENTGATE_PORT to target an install on purpose.")
+    }
+}
+
+/// CRC-32 (IEEE), which the port of a checkout is derived with.
+fn crc32(data: [u8]) -> u32 {
+    let crc: u32 = 0xffff_ffff
+    for b in data {
+        crc = crc ^ b.to_u32()
+        for _ in 0..8 { crc = if crc & 1 == 1 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 } }
+    }
+    ~crc
+}
+pub fn dev_port(checkout: str) -> u16 { (17_000 + crc32(checkout) % 1000).to_u16() }
+
+/// The checkout this program was built in: the nearest folder above it with this workspace and Git. Its state stays in
+/// the checkout's gitignored `.agentgate`, on a port derived from its path, so a dev daemon never touches the install.
+fn checkout_of(exe: str) -> Option<str> needs { std.sys.Fs } {
+    let at = exe.clone()
+    loop {
+        let up = std.path.parent(at) ?? return .None
+        if up == at || up.is_empty() { return .None }
+        at = up
+        let exists = { std.sys.Fs.exists("$at/.git") ?? false } && { std.sys.Fs.exists("$at/workspace.blood") ?? false }
+        if exists { return .Some(at) }
+    }
+}
+
+/// The home folder /etc/passwd has for a user, for a daemon started without HOME, such as in a container.
+fn home_in(passwd: str, uid: u32) -> Option<str> {
+    for line in passwd.split("\n") {
+        let f = line.split(":")
+        if f.len() >= 6 && f[2] == "$uid" && f[5].starts_with("/") { return .Some(f[5].clone()) }
+    }
+    .None
+}
+
+/// Reads the environment. Explicit AGENTGATE_HOME and AGENTGATE_PORT win over a checkout's own.
+pub fn read() -> Config needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { kit.Error } {
+    let env: Map<str, str> = Map.new()
+    for e in std.sys.Env.vars_bytes() {
+        env.insert(std.text.from_utf8_lossy(e.key), std.text.from_utf8_lossy(e.value))
+    }
+    let exe = std.sys.Process.self_path() ?? ""
+    let checkout = checkout_of(exe)
+    let user = env.lookup("HOME") ?? (home_in(files.text("/etc/passwd") ?? "", std.os.current_euid() ?? 0) ?? fail kit.user("HOME is not set"))
+    let sandbox: Option<str> = if checkout is .Some(c) { .Some("$c/.agentgate") } else { .None }
+    let dir = env.lookup("AGENTGATE_HOME") ?? (sandbox.clone() ?? "$user/.config/agentgate")
+    let port: u64 = match env.lookup("AGENTGATE_PORT") {
+        .Some(p) => std.num.parse_u64(p) ?? 0
+        .None => if checkout is .Some(c) { dev_port(c).to_u64() } else { 7878 }
+    }
+    if port < 1 || port > 65535 { fail kit.user("AGENTGATE_PORT must be an integer between 1 and 65535") }
+    let dev = (sandbox is .Some(s) && s == dir) || env.lookup("AGENTGATE_DEV") == .Some("1")
+    Config {
+        dir, port: port.to_u16(), dev, user, hostname: std.sys.Env.hostname() ?? "", exe,
+        build: env.lookup("AGENTGATE_BUILD") ?? BUILD, env: move env,
+    }
+}

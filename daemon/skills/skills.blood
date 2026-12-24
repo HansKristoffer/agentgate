@@ -1,0 +1,425 @@
+/// Skills as the CLI and the app see them, with the global AGENTS.md. None is local: the app manages a paired server's too.
+namespace control
+
+@derive(ops.Family)
+pub shareable service Skills {
+    /// fetch a source and show what it would install, with the skills.sh security audit
+    @ops.op(usage: "skills preview <owner/repo|url|folder> [--skill <name>]")
+    fn preview(source: str, skill: Option<str>) -> skills.Preview fails { kit.Error }
+
+    /// install skills from a preview
+    @ops.op(usage: "skills add", app: true)
+    fn add(token: str, ids: Vec<str>, projects: Option<Vec<str>>) -> skills.Installed fails { kit.Error }
+
+    /// write a skill by hand
+    @ops.op(usage: "skills new <name> --file SKILL.md [--project <owner/repo|group:name|*> ...]")
+    fn new(input: skills.NewSkill) fails { kit.Error }
+
+    /// replace a hand-written skill's SKILL.md
+    @ops.op(usage: "skills edit <name> --file SKILL.md")
+    fn edit(input: skills.SkillEdit) fails { kit.Error }
+
+    /// delete a skill from every machine
+    @ops.op(usage: "skills rm <name>")
+    fn remove(id: str) fails { kit.Error }
+
+    /// replace a skill's assignments or change individual ones (* = every session)
+    @ops.op(usage: "skills projects <name> [<owner/repo|group:name|*> ...] | [--add <project> ...] [--remove <project> ...]")
+    fn assign(id: str, change: ops.ProjectChange) -> skills.UsedIn fails { kit.Error }
+
+    /// fetch a skill's source again; with no name, every skill and connected repository
+    @ops.op(usage: "skills update [<name>]")
+    fn update(id: Option<str>) -> Vec<skills.Outcome> fails { kit.Error }
+
+    /// sync skills from .claude/skills/, .agents/skills/ and skills/ in a public repository
+    @ops.op(usage: "skills repo add <github-url> --project <owner/repo|group:name|*> ...")
+    fn connect(url: str, projects: Vec<str>) -> skills.RepoSummary fails { kit.Error }
+
+    /// check connected repositories for new commits now
+    @ops.op(usage: "skills repo sync [<url>]")
+    fn sync(url: Option<str>) -> Vec<skills.Outcome> fails { kit.Error }
+
+    /// where a connected repository's skills are linked; disconnecting is skills repo rm
+    @ops.op(usage: "skills repo projects <url> <owner/repo|group:name|*> ... | [--add <project> ...] [--remove <project> ...]")
+    fn assign_repo(url: str, change: ops.ProjectChange) -> skills.UsedIn fails { kit.Error }
+
+    /// disconnect a repository; its skills are removed from every machine
+    @ops.op(usage: "skills repo rm <url>")
+    fn disconnect(url: str) fails { kit.Error }
+
+    /// replace a skill another source installed under the same name with this repository's copy
+    @ops.op(usage: "skills repo use <url> <name>")
+    fn take(url: str, id: str) -> skills.RepoSummary fails { kit.Error }
+
+    /// link Agentgate's copy where a skill folder clashes (the old one moves to a backup), or keep that one
+    @ops.op(usage: "skills resolve <path> agentgate|keep", daemon: true)
+    fn resolve(path: str, r#use: skill_links.Winner) -> skills.Backup fails { kit.Error }
+
+    /// show the AGENTS.md every Claude Code and Codex session reads, and the file to edit it in
+    @ops.op(usage: "agents-md")
+    fn agents_md() -> skills.AgentsMd fails { kit.Error }
+
+    /// replace the global AGENTS.md on every machine; an empty file removes it
+    @ops.op(usage: "agents-md set --file AGENTS.md")
+    fn set_agents_md(text: str, revision: Option<str>) fails { kit.Error }
+}
+
+pub layer Skills.Live: Skills needs { skills.All, work.Queue, flights.Flights, std.tasks.Tasks } {
+    fn preview(source: str, skill: Option<str>) -> skills.Preview fails { kit.Error } {
+        let from = source.trim()
+        skills.need_length(from, 1, 2048, "source")?
+        if skill is .Some(s) { skills.need_length(s, 1, 256, "skill")? }
+        skills.previewed(skill_import.preview(from, skill ?? "*")?)?
+    }
+    fn add(token: str, ids: Vec<str>, projects: Option<Vec<str>>) -> skills.Installed fails { kit.Error } {
+        protocol.need(!ids.is_empty() && ids.len() <= 100, "ids", "must name 1 to 100 skills")?
+        for id in ids { skills.need_id(id)? }
+        let used = projects ?? []
+        protocol.need(used.len() <= 5000, "projects", "at most 5000 projects")?
+        let p = skill_import.previewed(token)?
+        skills.Installed { installed: skills.install(p.source, p.skills, .Some(ids.clone()), used)? }
+    }
+    fn new(input: skills.NewSkill) fails { kit.Error } {
+        skills.need_id(input.id)?
+        skills.need_length(input.skill_md, 0, skills.MAX_SKILL_MD, "skillMd")?
+        db.tx({ =>
+            if store.has(.Skill, input.id)? { fail kit.user("${input.id} already exists; use skills edit") }
+            skills.write_md(input.id, input.skill_md, .New)?
+            if input.projects is .Some(used) { skills.change_projects(input.id, ops.ProjectChange { projects: .None, add: .Some(used.clone()), remove: .Some([]) })? }
+        })?
+    }
+    fn edit(input: skills.SkillEdit) fails { kit.Error } {
+        skills.need_id(input.id)?
+        skills.need_length(input.skill_md, 0, skills.MAX_SKILL_MD, "skillMd")?
+        db.tx({ =>
+            let now = skills.revision(input.id)? ?? fail kit.user("No skill ${input.id}; use skills new")
+            skills.write_md(input.id, input.skill_md, .On(input.revision.clone() ?? now))?
+        })?
+    }
+    fn remove(id: str) fails { kit.Error } {
+        skills.need_length(id, 1, 256, "id")?
+        if !store.has(.Skill, id)? { fail kit.user("No skill $id") }
+        skills.delete(id)?
+    }
+    fn assign(id: str, change: ops.ProjectChange) -> skills.UsedIn fails { kit.Error } {
+        skills.need_length(id, 1, 256, "id")?
+        skills.change_projects(id, change)?
+        skills.UsedIn { projects: skills.used_in(id)? }
+    }
+    fn update(id: Option<str>) -> Vec<skills.Outcome> fails { kit.Error } {
+        if id is .Some(one) {
+            skills.need_length(one, 1, 256, "id")?
+            return [skills.Outcome { name: one.clone(), outcome: skills.outcome(skills.update(one)?) }]
+        }
+        let all = skills.update_all(false)?
+        all.append_move(move skills.sync_each()?)
+        all
+    }
+    fn connect(url: str, projects: Vec<str>) -> skills.RepoSummary fails { kit.Error } { skills.connect_repo(skills.repo_url(url)?, projects)? }
+    fn sync(url: Option<str>) -> Vec<skills.Outcome> fails { kit.Error } {
+        let .Some(given) = url else { return skills.sync_each()? }
+        let one = skills.repo_url(given)?
+        [skills.Outcome { outcome: skills.outcome(skills.sync_repo(one)?), name: one }]
+    }
+    fn assign_repo(url: str, change: ops.ProjectChange) -> skills.UsedIn fails { kit.Error } {
+        skills.UsedIn { projects: skills.change_repo_projects(skills.repo_url(url)?, change)? }
+    }
+    fn disconnect(url: str) fails { kit.Error } { skills.disconnect_repo(skills.repo_url(url)?)? }
+    fn take(url: str, id: str) -> skills.RepoSummary fails { kit.Error } {
+        skills.need_id(id)?
+        skills.take_from_repo(skills.repo_url(url)?, id)?
+    }
+    fn resolve(path: str, r#use: skill_links.Winner) -> skills.Backup fails { kit.Error } {
+        skills.need_length(path, 1, 4096, "path")?
+        skills.Backup { backup: skill_links.resolve(path, r#use)? }
+    }
+    fn agents_md() -> skills.AgentsMd fails { kit.Error } { skills.AgentsMd { text: skills.agents_md()?, path: skills.agents_md_path() } }
+    fn set_agents_md(text: str, revision: Option<str>) fails { kit.Error } {
+        skills.need_length(text, 0, protocol.MAX_AGENTS_MD, "text")?
+        // The app shows this one beside the editor, as it does any refused input.
+        skills.set_agents_md(text, revision) catch { kit.Error.Conflict(m) => fail kit.user(m), e => fail e }
+    }
+}
+
+// What the operations take and answer
+
+namespace skills
+
+const MAX_SKILL_MD: u64 = 1024 * 1024
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct NewSkill { pub id: str, pub skill_md: str, @std.Json(omit_empty: true) pub projects: Option<Vec<str>> }
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct SkillEdit { pub id: str, pub skill_md: str, @std.Json(omit_empty: true) pub revision: Option<str> }
+@derive(std.Json)
+pub struct Installed { pub installed: Vec<str> }
+@derive(std.Json)
+pub struct UsedIn { pub projects: Vec<str> }
+@derive(std.Json)
+pub struct Backup { @std.Json(omit_empty: true) pub backup: Option<str> }
+@derive(std.Json)
+pub struct AgentsMd { pub text: str, pub path: str }
+
+/// A skill found by a preview, not yet installed.
+@derive(std.Json)
+pub struct Found {
+    pub id: str
+    pub description: str
+    pub files: u64
+    pub size: u64
+    @std.Json(omit_empty: true) pub hash: Option<str>
+    @std.Json(omit_empty: true) pub security: Option<Map<str, str>>
+    pub installed: bool
+    /// Why it would not install: another source has the name.
+    @std.Json(omit_empty: true) pub conflict: Option<str>
+}
+@derive(std.Json)
+pub struct Preview { pub token: str, pub skills: Vec<Found> }
+
+/// What a fetched source would install, with each skill's audit and whether it clashes with one already here.
+fn previewed(p: skill_import.Preview) -> Preview needs { db.Db } fails { kit.Error } {
+    let out: Vec<Found> = []
+    for k in p.skills {
+        let was = store.get<protocol.Skill>(k.id)?
+        let size: u64 = 0
+        for f in k.files { size += protocol.decoded_size(f.data) }
+        let conflict: Option<str> = .None
+        if was is .Some(x) && x.source != .Some(p.source.clone()) {
+            conflict = .Some(if x.source is .Some(s) { "Already exists from $s" } else { "Already exists as a handwritten skill" })
+        }
+        out.push(Found {
+            id: k.id.clone(), description: k.description.clone(), files: k.files.len(), size, hash: k.hash.clone(),
+            security: k.security.clone(), installed: was is .Some(_), conflict,
+        })
+    }
+    Preview { token: p.token.clone(), skills: out }
+}
+
+fn need_length(s: str, min: u64, max: u64, path: str) fails { kit.Error } {
+    let n = protocol.units(s)
+    protocol.need(n >= min && n <= max, path, "must have $min to $max characters")?
+}
+fn need_id(id: str) fails { kit.Error } { protocol.need(protocol.is_skill_id(id), "id", "is not a skill id: lowercase letters, digits, dots, dashes and underscores")? }
+fn repo_url(url: str) -> str fails { kit.Error } { need_length(url.trim(), 1, 512, "url")?; skill_import.repo_url(url)? }
+
+// At the terminal
+
+namespace cli
+
+/// `agentgate skills ...` and `agentgate agents-md ...`: the words after the operation's name.
+pub fn skills(name: str, args: Vec<str>) -> u8 needs { home.Home, control.Skills, std.sys.Fs, std.sys.Stdio } fails { kit.Error } {
+    match name {
+        "skills preview" => {
+            let w = ops.words(args, [ops.Flag { name: "skill" }], name)?
+            print(preview_lines(control.Skills.preview(source_from(one(w.args)?), w.value("skill"))?))
+        }
+        "skills new" => {
+            let w = ops.words(args, [ops.Flag { name: "file" }, ops.Flag { name: "project" }], name)?
+            let id = one(w.args)?
+            let used = w.values("project")
+            control.Skills.new(skills.NewSkill { id: id.clone(), skill_md: text_of(w.value("file"))?, projects: skills.some(used) })?
+            say(if used.is_empty() { "saved $id. Link it with agentgate skills projects $id <owner/repo|group:name|*>" } else { "saved $id in ${std.text.join(used, ", ")}" })
+        }
+        "skills edit" => {
+            let w = ops.words(args, [ops.Flag { name: "file" }], name)?
+            let id = one(w.args)?
+            control.Skills.edit(skills.SkillEdit { id: id.clone(), skill_md: text_of(w.value("file"))?, revision: .None })?
+            say("saved $id")
+        }
+        "skills rm" => { let id = one(args)?; control.Skills.remove(id)?; say("deleted $id") }
+        "skills projects" => {
+            let (id, change) = ops.project_words(args, name)?
+            say(used_in("$id is", control.Skills.assign(id, change)?.projects))
+        }
+        "skills update" => print(outcome_lines(control.Skills.update(one_or_none(args)?)?))
+        "skills repo add" => {
+            let w = ops.words(args, [ops.Flag { name: "project" }], name)?
+            let url = one(w.args)?
+            if !w.has("project") { fail ops.usage("Choose where its skills go with --project '*' for every session, --project group:name or --project owner/repo") }
+            let r = control.Skills.connect(url, w.values("project"))?
+            say("connected ${r.url}: ${if r.skills.is_empty() { "no skills installed" } else { std.text.join(r.skills, ", ") }}")
+            for why in r.skipped { say("skipped: $why") }
+            for id in r.conflicts { say(use_line(r.url, id)) }
+        }
+        "skills repo sync" => print(outcome_lines(control.Skills.sync(one_or_none(args)?)?))
+        "skills repo projects" => {
+            let (url, change) = ops.project_words(args, name)?
+            if change.projects is .Some(all) && all.is_empty() { fail ops.usage() }
+            let used = control.Skills.assign_repo(url, change)?.projects
+            say(used_in("${skill_import.repo_url(url)?}'s skills are", used))
+        }
+        "skills repo rm" => {
+            let url = one(args)?
+            control.Skills.disconnect(url)?
+            say("disconnected ${skill_import.repo_url(url)?}; its skills were removed")
+        }
+        "skills repo use" => {
+            let (url, id) = two(args)?
+            say("$id now comes from ${control.Skills.take(url, id)?.url}")
+        }
+        "skills resolve" => {
+            let (given, said) = two(args)?
+            let winner: skill_links.Winner = match said { "agentgate" => .Agentgate, "keep" => .Keep, _ => fail ops.usage() }
+            let path = disk.absolute(given)
+            let backup = control.Skills.resolve(path, winner)?.backup
+            say(if backup is .Some(b) { "Linked Agentgate's copy; the old one is in $b" } else { "Kept $path; Agentgate leaves it alone" })
+        }
+        "agents-md" => {
+            none(args)?
+            let r = control.Skills.agents_md()?
+            say("${r.path}  (saving it in any editor updates every machine)")
+            say("")
+            say(if r.text.is_empty() { "(empty)" } else { std.text.strip_suffix(r.text, "\n") ?? r.text })
+        }
+        _ => {
+            let w = ops.words(args, [ops.Flag { name: "file" }], name)?
+            if !w.args.is_empty() || !w.has("file") { fail ops.usage() }
+            let text = text_of(w.value("file"))?
+            control.Skills.set_agents_md(text, .None)?
+            say(if text.trim().is_empty() { "Removed the global AGENTS.md" } else { "Saved; every machine uses it in new sessions" })
+        }
+    }
+    0
+}
+/// A source that looks like a folder is read on this machine, so it is made absolute where the CLI ran.
+priv fn source_from(source: str) -> str needs { home.Home, std.sys.Fs } {
+    let is_folder = source == "." || source == ".." || source == "~" || source.starts_with("./") || source.starts_with("../") || source.starts_with("~/") || source.starts_with("/")
+    if is_folder { disk.absolute(source) } else { source.clone() }
+}
+/// The text of the file `--file` names.
+priv fn text_of(file: Option<str>) -> str needs { home.Home, std.sys.Fs } fails { kit.Error } {
+    let given = file ?? fail ops.usage("--file SKILL.md is required")
+    (disk.text(disk.absolute(given)) ?? .None) ?? fail ops.usage("Could not read $given")
+}
+priv fn one_or_none(args: Vec<str>) -> Option<str> fails { kit.Error } { if args.len() > 1 { fail ops.usage() }; args.get_cloned(0) }
+priv fn two(args: Vec<str>) -> (str, str) fails { kit.Error } {
+    if args.len() != 2 || args[0].is_empty() || args[1].is_empty() { fail ops.usage() }
+    (args[0].clone(), args[1].clone())
+}
+priv fn used_in(what: str, projects: Vec<str>) -> str { if projects.is_empty() { "$what not linked to any project" } else { "$what used in ${std.text.join(projects, ", ")}" } }
+priv fn use_line(url: str, id: str) -> str { "to use its $id: agentgate skills repo use $url $id" }
+priv fn outcome_lines(all: Vec<skills.Outcome>) -> Vec<str> { if all.is_empty() { ["Nothing to update"] } else { [("${o.name}: ${o.outcome}") for o in all] } }
+
+/// The preview the app shows before installing, as lines: each skill, what it clashes with, and its audit.
+priv fn preview_lines(p: skills.Preview) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in p.skills {
+        out.push("${k.id}${if k.conflict is .Some(c) { "  $c" } else if k.installed { "  installed; this updates it" } else { "" }}")
+        if !k.description.is_empty() { out.push("  ${shortened(k.description, 180)}") }
+        let size = if k.size < 1024 { "${k.size} B" } else { "${(k.size + 512) / 1024} KB" }
+        out.push("  ${k.files} ${if k.files == 1 { "file" } else { "files" }}, $size")
+        let findings: Vec<str> = []
+        let details: str = ""
+        for (key, value) in (k.security ?? Map.new()).entries() { if key == "details" { details = " ($value)" } else { findings.push("$key: $value") } }
+        out.push("  security: ${if findings.is_empty() { "no audit for this source" } else { std.text.join(findings, ", ") }}$details")
+    }
+    out
+}
+/// At most `max` characters, the last an ellipsis when some were cut.
+priv fn shortened(text: str, max: u64) -> str {
+    let out: str = ""
+    let n: u64 = 0
+    let cut: str = ""
+    for c in text.chars() {
+        n += 1
+        if n == max { cut = out.trim_end() }
+        std.text.push_scalar(mut out, c)
+    }
+    if n <= max { text.clone() } else { "$cut…" }
+}
+
+// The commands that are not operations
+
+pub fn skill_commands() -> Vec<ops.Command> {
+    let flags: Vec<ops.Flag> = [ops.Flag { name: "skill" }, ops.Flag { name: "project" }, ops.Flag { name: "yes", takes_value: false }]
+    [
+        ops.Command {
+            name: "skills", flags: flags.clone(), subs: ["ls", "prepare", "conflicts", "find", "add", "show"],
+            help: [
+                ("skills find <query>", "search skills.sh"),
+                ("skills add <owner/repo|url|folder> [--skill <name>] [--project <owner/repo|group:name|*> ...] [--yes]", "show the preview and security audit, then install once you agree"),
+                ("skills [ls] | show <name>", ""),
+                ("skills prepare [checkout] [--project <owner/repo>]", "register and apply links before launch"),
+                ("skills conflicts", "skill folders that clash with Agentgate's copy, and the ones you kept"),
+            ],
+        }
+        ops.Command { name: "skills repo", flags, subs: ["ls"], help: [("skills repo [ls]", "connected skill repositories")] }
+    ]
+}
+/// Runs one in the CLI's own process, on the words after its name.
+pub fn skill_command(name: str, w: ops.Words) -> u8
+    needs { home.Home, db.Db, http.Client, control.Skills, skills.Memory, std.sys.Fs, std.sys.Stdio } fails { kit.Error }
+{
+    if name == "skills repo" { list_repos()?; return 0 }
+    let rest = if w.args.is_empty() { [] } else { w.args.slice(1, w.args.len()) }
+    match w.args.get_cloned(0) ?? "ls" {
+        "prepare" => prepare(rest, w.values("project"))?
+        "conflicts" => list_conflicts()?
+        "find" => {
+            let query = std.text.join(rest, " ")
+            if query.is_empty() { fail kit.user("skills find <query>") }
+            for r in skill_import.search(query)? { say("${pad("${r.source}@${r.skill}", 60)} ${r.installs} installs") }
+        }
+        "add" => preview_and_add(rest, w)?
+        "show" => {
+            let id = rest.get_cloned(0) ?? fail kit.user("skills show <name>")
+            let d = skills.detail(id)? ?? fail kit.user("no skill $id")
+            say("${d.id}  ${d.source ?? "(hand-written)"}")
+            for f in d.files { say("  ${f.path}") }
+            say("")
+            if !d.skill_md.is_empty() { say(d.skill_md) }
+        }
+        _ => for k in skills.summaries()? {
+            let used = skills.used_in(k.id)?
+            say("${pad(k.id, 32)} ${pad(k.source ?? "(hand-written)", 40)} ${if used.is_empty() { "(no projects)" } else { std.text.join(used, " ") }}")
+        }
+    }
+    0
+}
+priv fn list_repos() needs { db.Db, skills.Memory, std.sys.Stdio } fails { kit.Error } {
+    for r in skills.repo_summaries()? {
+        say("${pad(r.url, 48)} ${std.text.join(r.projects, " ")}  ${r.skills.len()} skills${if r.error is .Some(e) { "  error: $e" } else { "" }}")
+        for why in r.skipped { say("  skipped: $why") }
+        for id in r.conflicts { say("  ${use_line(r.url, id)}") }
+    }
+}
+priv fn prepare(rest: Vec<str>, projects: Vec<str>) needs { home.Home, http.Client, std.sys.Fs, std.sys.Stdio } fails { kit.Error } {
+    if projects.len() > 1 { fail kit.user("skills prepare accepts one --project") }
+    let report = skills.Reported { path: disk.absolute(rest.get_cloned(0) ?? "."), project: projects.get_cloned(0) }
+    let r = js.answer<skills.Taken>(api("POST", "/checkout", .Some(std.json.encode(report)))?)?
+    let main = r.checkout ?? fail kit.user("No repository/project found. Supply --project owner/repo for a repository without an origin.")
+    if !r.errors.is_empty() { fail kit.user(std.text.join([("${e.path}: ${e.message}") for e in r.errors], "\n")) }
+    say("Prepared $main; start your session now.")
+}
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Clashes { skill_conflicts: Vec<str>, skill_kept: Vec<str> }
+priv fn list_conflicts() needs { home.Home, http.Client, std.sys.Stdio } fails { kit.Error } {
+    let r = js.answer<Clashes>(api("GET", "/status", .None)?)?
+    for path in r.skill_conflicts { say("$path  clashes with Agentgate's copy") }
+    for path in r.skill_kept { say("$path  kept; Agentgate's copy isn't linked here") }
+    if r.skill_conflicts.is_empty() && r.skill_kept.is_empty() { say("No skill conflicts.") }
+}
+
+/// The same preview and audit the app shows, then the install once the user agrees.
+priv fn preview_and_add(rest: Vec<str>, w: ops.Words) needs { home.Home, control.Skills, std.sys.Fs, std.sys.Stdio } fails { kit.Error } {
+    let given = rest.get_cloned(0) ?? fail kit.user("skills add <owner/repo|url|folder> [--skill <name>] [--project <owner/repo|group:name|*> ...] [--yes]")
+    let p = control.Skills.preview(source_from(given), w.value("skill"))?
+    print(preview_lines(p))
+    let ids = [k.id.clone() for k in p.skills if k.conflict is .None]
+    if ids.is_empty() { fail kit.user("Nothing to install: each of these clashes with a skill you already have") }
+    if !w.has("yes") {
+        // An agent or a script cannot answer, and its stdin may stay open and silent.
+        if !std.sys.Stdio.is_tty(0) { fail kit.user("Nothing installed. Run it again with --yes to install these.") }
+        std.sys.Stdio.write_out("Install ${std.text.join(ids, ", ")}? [y/N] ") ?? ()
+        let answer = std.bytes.Bytes.new()
+        while !std.text.from_utf8_lossy(answer).contains("\n") && (std.sys.Stdio.read_in(mut answer) ?? 0) > 0 {}
+        let said = std.text.lower(std.text.from_utf8_lossy(answer).trim())
+        if said != "y" && said != "yes" { fail kit.user("Nothing installed.") }
+    }
+    let projects = w.values("project")
+    say("installed ${std.text.join(control.Skills.add(p.token, ids, .Some(projects.clone()))?.installed, ", ")}")
+    if projects.is_empty() { say("Link it with: agentgate skills projects <name> <owner/repo|group:name|*>") }
+}

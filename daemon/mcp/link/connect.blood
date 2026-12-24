@@ -1,0 +1,171 @@
+/// The job that makes a connection and sees it to its end. A child process goes to `stdio.pump` as soon as it runs; a
+/// hosted server's notification stream stays with the job.
+namespace link
+
+const CONNECT_MS: u64 = 10_000
+/// A server that failed to connect is tried again after this, doubling to 5 minutes, not on every listing. For a
+/// session's own the settings may be wrong and the user watching, but each try may run npx or uvx.
+pub const RETRY_SHARED_MS: i64 = 30_000
+const RETRY_SESSION_MS: i64 = 5000
+
+/// Makes the connection `n`, and stays with a hosted server's until it is closed. After a restart every session comes
+/// back at once with servers of its own, so only so many are made at a time: each takes a thread or two until it is up.
+pub fn run(n: u64) needs { All, web.Sockets, stdio.Spawner } {
+    if !Links.begin(n, std.num.max(std.tasks.Tasks.carrier_limit() / 6, 1)) { work.Queue.later(.McpLink(n), 50); return }
+    serve(n)
+    Links.over(n)
+}
+priv fn serve(n: u64) needs { All, web.Sockets, stdio.Spawner } {
+    let desk: std.sync.Channel<Command> = std.sync.Channel.unbounded()
+    let wanted = Links.seat(n, desk.sink())
+    if Links.spec(n) is .Some(spec) && wanted {
+        // A session's own server may hold a lock or a port, so the one before it ends first.
+        while spec.owner is .Session { .. } && !Links.is_alone(n) && !(Links.look(n) is .Gone) { std.sys.Clock.sleep(std.time.millis(20)) }
+        if !(Links.look(n) is .Gone) {
+            if spec.inst.transport != .Http { serve_child(n, spec, move desk); return }
+            serve_hosted(n, spec, desk)
+        }
+    }
+    std.sync.Channel.release(move desk)
+    Links.gone(n)
+}
+
+priv fn serve_hosted(n: u64, spec: Spec, desk: std.sync.Channel<Command>) needs { All } {
+    let r = templates.resolve(spec.inst)
+    if r.url.is_empty() { settle(n, spec, .Err(.Broken("no url"))); return }
+    let auth: Auth = if google.signs_in(r.url, r.headers) { .Gcloud } else if spec.owner is .Session { .. } { .None } else {
+        .OAuth(oauth.login_of(spec.inst.id) catch { e => { settle(n, spec, .Err(Failure.of(e))); return } })
+    }
+    let c = Client { n, hosted: .Some(Hosted { url: r.url, headers: r.headers, auth }) }
+    let made = scope {
+        let works = fork { converse(spec, c) }
+        while !std.tasks.scope_cancelled() { if desk.recv_timeout(1_000_000_000) is .Ok(.Close { .. }) | .Err(.Closed) { break } }
+        std.tasks.scope_token().cancel()
+        std.tasks.Task.join_ok(move works)
+    }
+    if made is .Some(done) { done.end_session() }
+}
+
+priv fn serve_child(n: u64, spec: Spec, move desk: std.sync.Channel<Command>) needs { All, web.Sockets, stdio.Spawner } {
+    match move (try start_child(spec)) {
+        .Err(f) => { std.sync.Channel.release(move desk); settle(n, spec, .Err(f)); Links.gone(n) }
+        .Ok(child) => {
+            // It stays on the board until both this job and what passes the child's messages are through with it.
+            Links.hold(n)
+            let p = stdio.Pipe.new(n, move child, move desk)
+            let c = Client { n, hosted: .None }
+            if spec.owner is .Once(_) {
+                let alone = Vec.new_linear<stdio.Pipe>()
+                alone.push_linear(move p)
+                scope {
+                    let greets = fork { let _ = converse(spec, c) }
+                    stdio.pump(move alone)
+                    std.tasks.Task.join_ok(move greets)
+                }
+                return
+            }
+            Links.hand_over(move p)
+            work.soon(.McpPipes)
+            // A daemon that is stopping starts no job.
+            if work.Queue.is_stopping() { stdio.pump(Vec.new_linear<stdio.Pipe>()) }
+            let _ = converse(spec, c)
+        }
+    }
+}
+priv fn start_child(spec: Spec) -> stdio.Child needs { home.Home, db.Db, stdio.Spawner, std.sys.Fs } fails { Failure } {
+    let r = templates.resolve(spec.inst)
+    if r.command.is_empty() { fail Failure.Broken("no command") }
+    let env = if spec.place is .Some(p) { p.env.clone() } else { home.Home.config().env }
+    // Infisical's server signs in with the shared machine identity.
+    if spec.inst.template == "infisical" && !(spec.owner is .Session { .. }) {
+        for (k, v) in logins.infisical_mcp_env() catch { e => fail Failure.Broken(e.shown() ?? e.logged()) } { env.insert(k.clone(), v.clone()) }
+    }
+    for (k, v) in r.env.entries() { env.insert(k.clone(), v.clone()) }
+    let cwd = if spec.place is .Some(p) { p.cwd.clone() } else { "" }
+    let .Some(program) = find_program(r.command, env.lookup("PATH") ?? "", cwd) else {
+        fail Failure.Broken("'${r.command}' is not installed (install Node for npx or uv for uvx)")
+    }
+    let argv: Vec<str> = [program]
+    argv.append_cloned(r.args)
+    stdio.Spawner.start(argv, ["$k=$v" for (k, v) in env.entries()], cwd) catch { e => fail Failure.Broken(e.logged()) }
+}
+/// A program looked for as the server's own environment would: `proc.which` knows only the daemon's.
+priv fn find_program(program: str, path: str, cwd: str) -> Option<str> needs { std.sys.Fs } {
+    let places: Vec<str> = if program.starts_with("/") { [program.clone()] } else if program.contains("/") { [std.path.join(cwd, program)] } else {
+        [std.path.join(folder, program) for folder in path.split(":")]
+    }
+    for at in places {
+        if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(at))) is .Ok(s) && s.kind is .File && s.mode & 0x49 != 0 { return .Some(at.clone()) }
+    }
+    .None
+}
+
+/// Shakes hands and then hears what the server says on its own account. A connection that was for one look, or never
+/// came to be, is over after that.
+priv fn converse(spec: Spec, c: Client) -> Option<Client> needs { All } {
+    let made = try greeted(c)
+    settle(c.n, spec, made)
+    if made is .Ok(up) && !(spec.owner is .Once(_)) {
+        scope {
+            // Listed while the session that asked for the connection is still starting, so its tools are ready. A failure
+            // is kept for whoever asks next.
+            let lists = fork { if spec.owner is .Shared(_) { let _ = try up.tools(false) } }
+            if up.notifies { up.listen() }
+            std.tasks.Task.join_ok(move lists)
+        }
+    } else { let _ = Links.tell(c.n, .Close { now: false }) }
+    made.ok()
+}
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Hello { protocol_version: str, capabilities: Map<str, str>, client_info: ClientInfo }
+@derive(std.Json)
+priv struct ClientInfo { name: str, version: str }
+priv fn greeted(c: Client) -> Client needs { All } fails { Failure } {
+    let hello = Hello { protocol_version: rpc.PROTOCOLS[0], capabilities: Map.new(), client_info: ClientInfo { name: "agentgate", version: rpc.VERSION } }
+    let got = c.request("initialize", std.json.encode(hello), CONNECT_MS)?
+    let version = rpc.text_at(got, ["protocolVersion"])
+    if !rpc.speaks(version) { fail Failure.Broken("Server's protocol version is not supported") }
+    let up = Client {
+        protocol: version, instructions: rpc.text_at(got, ["instructions"]), has_tools: !rpc.raw_at(got, ["capabilities", "tools"]).is_empty(), ..c.clone()
+    }
+    // A server that may have notifications says so by the way it takes this one.
+    up.notifies = up.notify(rpc.notification("notifications/initialized"))? == 202
+    up
+}
+
+/// Tells the daemon how a connect ended.
+priv fn settle(n: u64, spec: Spec, made: Result<Client, Failure>) needs { All } {
+    let id = spec.inst.id.clone()
+    let outcome: Result<Client, Failure> = if made is .Err(f) { .Err(describe(n, spec, f)) } else { made.clone() }
+    // Only what the store has now is news of it: the server may have been changed meanwhile.
+    if !(spec.owner is .Session { .. }) && (mcp.binding(id) ?? .None) == .Some(spec.config.clone()) {
+        mcp.record_health(id, match outcome { .Ok(_) => .Reached, .Err(f) => if f.needs_login() { .NeedsLogin } else { .Failed } }) catch { e => kit.log("server health: ${e.logged()}") }
+    }
+    match outcome {
+        .Err(f) => {
+            if spec.owner is .Once(_) { Links.list_done(n, .Err(f)); return }
+            if Links.look(n) is .Gone { return }
+            Links.failed(n, f, kit.now(), if spec.owner is .Shared(_) { RETRY_SHARED_MS } else { RETRY_SESSION_MS })
+            mcp.event(id, "connect failed: ${f.text()}")
+        }
+        .Ok(c) => match spec.owner {
+            .Once(_) => Links.list_done(n, try c.list_tools())
+            .Shared(_) => Links.ready(n, c, kit.now())
+            .Session { id: session, .. } => { Links.ready(n, c, kit.now()); mcp.Sessions.arrived(session) }
+        }
+    }
+}
+/// The failure for the log and a local agent: capped, redacted, with the end of what a program wrote on stderr.
+priv fn describe(n: u64, spec: Spec, f: Failure) -> Failure needs { home.Home, db.Db, Links } {
+    // Only the server's own words can hold a secret; the rest are ours.
+    let said = protocol.first_units(if f is .Rpc(_) { mcp.redact(f.text(), spec.inst, spec.place) } else { f.text() }, 300)
+    let tail = Links.tail(n).trim().clone()
+    let whole = "${spec.inst.id}: $said${if tail.is_empty() { "" } else { "; stderr: ${last_units(mcp.redact(tail, spec.inst, spec.place), 500)}" }}"
+    if f.needs_login() { .Login(whole) } else { .Broken(whole) }
+}
+/// The last `max` UTF-16 units of `s`.
+priv fn last_units(s: str, max: u64) -> str {
+    let all = protocol.units(s)
+    if all <= max { s.clone() } else { s[protocol.first_units(s, all - max).len()..].clone() }
+}

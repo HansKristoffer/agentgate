@@ -1,0 +1,181 @@
+/// Claude Desktop on this Mac, as the CLI and the app see it: saved logins and which one it uses (`desktop/`). Loopback
+/// only: a remote connection must never drive or read another Mac's Desktop. It needs only the store: a switch takes a
+/// lease that the CLI and the daemon share, and either one saves the login an add waits for.
+namespace control
+
+/// A Claude account, by the id Claude Desktop knows it by.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct DesktopAccount { pub account_uuid: str }
+
+// The CLI's `desktop` is a command, below, which calls these.
+@derive(ops.Family)
+pub shareable service Desktop {
+    /// save the login Claude Desktop has now
+    @ops.op(usage: "desktop capture", app: true, local: true)
+    fn capture() -> DesktopAccount fails { kit.Error }
+
+    /// sign Claude Desktop out and save the next account signed in to it
+    @ops.op(usage: "desktop add", app: true, local: true)
+    fn add(expected: Option<str>) fails { kit.Error }
+
+    /// stop waiting for a Claude Desktop sign-in and switch back
+    @ops.op(usage: "desktop add cancel", app: true, local: true)
+    fn cancel_add() fails { kit.Error }
+
+    /// switch Claude Desktop to a saved login
+    @ops.op(usage: "desktop use", app: true, local: true)
+    fn use(input: DesktopAccount) fails { kit.Error }
+
+    /// delete a saved Claude Desktop login
+    @ops.op(usage: "desktop forget", app: true, local: true)
+    fn forget(input: DesktopAccount) fails { kit.Error }
+
+    /// Desktop's Code tab uses the pool, or its own sign-in again
+    @ops.op(usage: "desktop gateway", app: true, local: true)
+    fn gateway(on: bool) fails { kit.Error }
+}
+
+fn DesktopAccount.checked(a: DesktopAccount) -> str fails { kit.Error } {
+    protocol.need(!a.account_uuid.is_empty() && protocol.is_within(a.account_uuid, 64), "accountUuid", "must have 1 to 64 characters")?
+    a.account_uuid.clone()
+}
+
+pub layer Desktop.Live: Desktop needs { home.Home, db.Db, desktop.App, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    fn capture() -> DesktopAccount fails { kit.Error } { DesktopAccount { account_uuid: desktop.capture()? } }
+    fn add(expected: Option<str>) fails { kit.Error } {
+        protocol.need(protocol.is_within(expected ?? "", 320), "expected", "must have at most 320 characters")?
+        desktop.add(expected)?
+    }
+    fn cancel_add() fails { kit.Error } { desktop.cancel_add()? }
+    fn use(input: DesktopAccount) fails { kit.Error } { desktop.use(input.checked()?)? }
+    fn forget(input: DesktopAccount) fails { kit.Error } { desktop.forget(input.checked()?)? }
+    fn gateway(on: bool) fails { kit.Error } { desktop.gateway(on)? }
+}
+
+namespace desktop
+
+/// `GET /api/desktop`: Claude Desktop on this Mac; its changes are operations.
+pub fn route(mut x: web.Exchange) -> bool needs { web.Sockets, home.Home, db.Db, App, std.sys.Fs, std.sys.Clock } fails { kit.Error } {
+    if x.req.method != "GET" || x.req.path != "/api/desktop" { return false }
+    api.local_only(x)?
+    x.json(200, std.json.encode<Status>(status()?))
+    true
+}
+
+// At the terminal
+
+namespace cli
+
+pub fn desktop_command() -> ops.Command {
+    ops.Command {
+        name: "desktop"
+        help: [
+            ("desktop", "Claude Desktop: mode, account in use, saved logins (macOS)")
+            ("desktop add [email] | use <account> | capture | forget <account>", "")
+            ("desktop gateway on|off", "Desktop's Code tab uses the pool (no Chat, separate profile)")
+        ]
+        subs: ["add", "use", "capture", "forget", "gateway"]
+    }
+}
+
+/// `agentgate desktop ...`, in the CLI's own process, which can save the login an add waits for too.
+pub fn desktop_typed(w: ops.Words) -> u8
+    needs { home.Home, db.Db, control.Desktop, desktop.App, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { kit.Error }
+{
+    let s = desktop.status()?
+    if !s.available { fail kit.user("Claude Desktop is not installed on this Mac.") }
+    let word = w.args.get_cloned(1)
+    match w.args.get_cloned(0) ?? "" {
+        "" => print(desktop_lines(s)?)
+        "capture" => say("saved ${control.Desktop.capture()?.account_uuid}")
+        "use" => {
+            control.Desktop.use(login_named(s, "use", word)?)?
+            say("switched; Claude Desktop is restarting")
+        }
+        "forget" => {
+            control.Desktop.forget(login_named(s, "forget", word)?)?
+            say("ok")
+        }
+        "gateway" => {
+            let on = word != .Some("off")
+            control.Desktop.gateway(on)?
+            say(if on { "Claude Desktop's Code tab now uses the pool; keep the agentgate service running" } else { "Claude Desktop uses its own sign-in again" })
+        }
+        _ => add_and_wait(word)?
+    }
+    0
+}
+/// The saved login the words name.
+priv fn login_named(s: desktop.Status, sub: str, word: Option<str>) -> control.DesktopAccount fails { kit.Error } {
+    let q = word ?? fail kit.user("desktop $sub <account>")
+    for l in s.logins {
+        if l.known.id == word || l.known.label == word || l.known.email == word || l.account_uuid.starts_with(q) {
+            return control.DesktopAccount { account_uuid: l.account_uuid.clone() }
+        }
+    }
+    let saved = std.text.join([l.known.name(l.account_uuid) for l in s.logins], ", ")
+    fail kit.user("No saved Claude Desktop login matches $q. Saved: ${if saved.is_empty() { "none" } else { saved }}")
+}
+
+/// What `desktop` alone prints.
+priv fn desktop_lines(s: desktop.Status) -> Vec<str> needs { db.Db, std.sys.Clock } fails { kit.Error } {
+    let out: Vec<str> = ["Claude Desktop ${s.version ?? ""}${if s.running { "" } else { " (not running)" }}"]
+    let signed_in = if s.current is .Some(c) {
+        " as ${c.known.name(c.account_uuid)}${if c.saved { "" } else { " (not saved: agentgate desktop capture)" }}"
+    } else if s.signed_out { ", but signed out in Desktop" } else { " (no account)" }
+    out.push(match s.mode {
+        .Pool => "mode: Code tab uses the pool (gateway mode)", .OtherGateway => "mode: another company gateway", .SignedIn => "mode: signed in$signed_in",
+    })
+    let now = kit.now()
+    for l in s.logins {
+        let usage = if l.known.id is .Some(id) { "${used_pct(store.get<protocol.Usage>(id)?, now)}% used" } else { "not in the pool" }
+        let until = l.session_expires_at ?? 0
+        let validity = if l.expired { "  LOGIN EXPIRED" } else if until != 0 { "  login valid ${rounded((until - now).to_f64() / 86_400_000.0)} days" } else { "" }
+        let marker = if s.current is .Some(c) && c.account_uuid == l.account_uuid { "*" } else { " " }
+        out.push("  $marker ${pad(l.known.name(l.account_uuid), 28)} $usage$validity${if l.problem is .Some(p) { "  $p" } else { "" }}")
+    }
+    if s.pending_add is .Some(_) { out.push("Waiting for you to sign in to Claude Desktop…") }
+    let t = s.tools
+    for (tool, on) in [("Claude Code / Desktop's Code tab", t.mcp), ("Cursor", t.cursor_mcp), ("Antigravity", t.antigravity_mcp)] {
+        if on is .Some(is) { out.push("MCP servers in $tool: ${if is { "on" } else { "off (agentgate setup --mcp)" }}") }
+    }
+    out
+}
+/// The fullest window every model shares. Windows that have reset count as 0.
+priv fn used_pct(u: Option<protocol.Usage>, now: i64) -> i64 {
+    let most: f64 = 0.0
+    if u is .Some(x) { for w in x.windows {
+        // An old window carries its model family in its name, as `5h:opus`.
+        let shared = if w.scope is .Some(s) { s is .Account } else { (kit.split_once(w.name, ":") ?? ("", "")).1.is_empty() }
+        if shared && !(w.resets_at is .Some(at) && at != 0 && at <= now) && w.used_pct > most { most = w.used_pct }
+    } }
+    rounded(most)
+}
+
+/// Signs Desktop out and waits here for the next sign-in.
+priv fn add_and_wait(expected: Option<str>)
+    needs { home.Home, db.Db, control.Desktop, desktop.App, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { kit.Error }
+{
+    let started = kit.now()
+    control.Desktop.add(expected)?
+    let who = if expected is .Some(e) { " with $e" } else { " with the next account" }
+    say("Claude Desktop restarted signed out. Sign in$who; this waits up to 10 minutes. Don't use Log out in Desktop: it ends saved logins.")
+    loop {
+        std.sys.Clock.sleep(std.time.millis(2000))
+        // The agentgate service may save it first; then this loop only reports it.
+        let polled = desktop.poll_login()?
+        let uuid = if polled is .Some(_) { polled } else { desktop.added_since(started)? }
+        if uuid is .Some(id) {
+            say(if desktop.status()?.add_mismatch is .Some(m) {
+                "saved ${m.known.name(m.account_uuid)}, but you asked for ${m.expected}. Run agentgate desktop add ${m.expected} to connect it."
+            } else { "saved $id" })
+            return
+        }
+        // Gone before the 10 minutes were up: cancelled in the app, or another switch replaced it.
+        if !desktop.is_adding()? {
+            let reason = if kit.now() - started < 600_000 { "The sign-in was cancelled" } else { "Timed out waiting for the sign-in" }
+            fail kit.user("$reason. Try again with: agentgate desktop add${if expected is .Some(e) { " $e" } else { "" }}")
+        }
+    }
+}

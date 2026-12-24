@@ -1,0 +1,240 @@
+/// Running other programs. Every one has a deadline, its own process group, and never sees our stdin.
+namespace proc
+
+pub struct Options {
+    /// Every caller picks its own: a Keychain read, a clone and an installer need very different ones.
+    pub timeout_ms: u64
+    pub cwd: str = ""
+    /// On top of this process's environment.
+    pub env: Vec<(str, str)> = []
+    /// Its stdin. Secrets go here rather than in the arguments.
+    pub input: str = ""
+    /// The most bytes stdout and stderr may each hold. 0 is no limit but the system's.
+    pub max_output: u64 = 0
+}
+
+pub struct Result {
+    /// It exited with 0, in time.
+    pub ok: bool
+    /// Its exit status, or none when a signal ended it.
+    pub code: Option<u8>
+    pub out: str
+    pub err: str
+    pub timed_out: bool
+}
+
+/// The environment for a child: ours with `extra` over it.
+pub fn environment(extra: Vec<(str, str)>) -> Vec<str> needs { home.Home } {
+    let env = home.Home.config().env
+    for (k, v) in extra { env.insert(k.clone(), v.clone()) }
+    let out: Vec<str> = []
+    env.for_each { k, v => out.push("$k=$v") }
+    out
+}
+
+/// `program` as a path, looked up on the PATH we started with.
+pub fn which(program: str) -> Option<str> needs { home.Home, std.sys.Fs } {
+    if program.contains("/") { return if files.exists(program) { .Some(program.clone()) } else { .None } }
+    for each in (home.env("PATH") ?? "").split(":") {
+        let at = std.path.join(each, program)
+        let st = (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(at))).ok()
+        if st is .Some(s) { if s.kind is .File && s.mode & 0x49 != 0 { return .Some(at) } }
+    }
+    .None
+}
+
+/// Found on the PATH we were given, so a test's programs are the ones that run. One that is not there fails to start.
+pub fn command(argv: Vec<str>, o: Options) -> std.sys.Command needs { home.Home, std.sys.Fs } {
+    let c = std.sys.command(which(argv[0]) ?? "/dev/null/${argv[0]}")
+    c.args = argv.slice(1, argv.len())
+    c.cwd = o.cwd.clone()
+    c.env = .Some(environment(o.env))
+    c
+}
+
+/// Runs a command to its end. Its errors never hold arguments, input or output. Past the deadline, the whole process group is killed.
+pub fn run(argv: Vec<str>, o: Options) -> Result needs { kit.Machine } fails { kit.Error } {
+    try {
+        let limit = o.timeout_ms * 1_000_000
+        let c = command(argv, o)
+        // Also ends a write of input the child never reads.
+        c.timeout_ns = limit
+        let child = std.sys.spawn_io(c, std.sys.SpawnOptions.piped())?
+        let started = std.sys.Clock.now()
+        // A child that exits without reading its input is not an error of ours.
+        if !o.input.is_empty() { child.write_all(o.input) ?? () }
+        child.close_stdin()
+        let exited: Option<std.sys.Exit> = .None
+        let late = false
+        let over = false
+        let out_buf = std.bytes.Bytes.new()
+        let err_buf = std.bytes.Bytes.new()
+        let stdout_eof = false
+        let stderr_eof = false
+        // Wait on a real kernel futex rather than `Clock.sleep`, so tests under `Clock.Test` keep their fake clock steady
+        // while a real subprocess finishes.
+        let wait_ch: std.sync.Channel<()> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move wait_ch)
+        let backoff_ns: u64 = 1_000_000
+        let waited_ns: u64 = 0
+        while exited is .None && !late && !over {
+            let spent = std.num.max(std.sys.Clock.now() - started, waited_ns)
+            if spent >= limit || std.tasks.scope_cancelled() { late = true; break }
+            let got_data = false
+            if !stdout_eof {
+                match (try child.read_stdout_within(mut out_buf, 0)) {
+                    .Ok(0) => { stdout_eof = true }
+                    .Ok(_) => {
+                        got_data = true
+                        if o.max_output > 0 && out_buf.len() > o.max_output { over = true; break }
+                    }
+                    .Err(std.sys.IoError { kind: .TimedOut | .WouldBlock, .. }) => ()
+                    .Err(_) => { stdout_eof = true }
+                }
+            }
+            if !stderr_eof {
+                match (try child.read_stderr_within(mut err_buf, 0)) {
+                    .Ok(0) => { stderr_eof = true }
+                    .Ok(_) => {
+                        got_data = true
+                        if o.max_output > 0 && err_buf.len() > o.max_output { over = true; break }
+                    }
+                    .Err(std.sys.IoError { kind: .TimedOut | .WouldBlock, .. }) => ()
+                    .Err(_) => { stderr_eof = true }
+                }
+            }
+            match (try child.try_wait()) {
+                .Ok(.Some(e)) => { exited = .Some(e); break }
+                .Ok(.None) => ()
+                .Err(_) => { late = true; break }
+            }
+            if got_data {
+                backoff_ns = 1_000_000
+            } else {
+                let left = limit - spent
+                let nap = std.num.min(left, backoff_ns)
+                let _ = wait_ch.recv_timeout(nap)
+                waited_ns += nap
+                backoff_ns = std.num.min(backoff_ns * 2, 250_000_000)
+            }
+        }
+        // Drain any remaining pipe bytes before `IoChild.close` decodes UTF-8, so a multi-byte character cannot split across the boundary.
+        if !late && !over {
+            while !stdout_eof {
+                match (try child.read_stdout_within(mut out_buf, 0)) {
+                    .Ok(0) => { stdout_eof = true }
+                    .Ok(_) => if o.max_output > 0 && out_buf.len() > o.max_output { over = true; break }
+                    .Err(_) => { stdout_eof = true }
+                }
+            }
+            while !over && !stderr_eof {
+                match (try child.read_stderr_within(mut err_buf, 0)) {
+                    .Ok(0) => { stderr_eof = true }
+                    .Ok(_) => if o.max_output > 0 && err_buf.len() > o.max_output { over = true; break }
+                    .Err(_) => { stderr_eof = true }
+                }
+            }
+        }
+        if over {
+            std.sys.IoChild.abort(move child)
+            fail kit.Error.Io { path: argv[0].clone(), why: "its output exceeds its limit" }
+        }
+        if late {
+            std.sys.IoChild.abort(move child)
+            if std.tasks.scope_cancelled() { fail kit.Error.Cancelled }
+            return Result { ok: false, code: .None, out: "", err: "", timed_out: true }
+        }
+        let done = std.sys.IoChild.close(move child)?
+        out_buf.push_str(done.stdout)
+        err_buf.push_str(done.stderr)
+        let out_str = std.text.from_utf8_lossy(out_buf)
+        let err_str = std.text.from_utf8_lossy(err_buf)
+        if o.max_output > 0 && (out_str.len() > o.max_output || err_str.len() > o.max_output) {
+            fail kit.Error.Io { path: argv[0].clone(), why: "its output exceeds its limit" }
+        }
+        let status = exited ?? done.status
+        let code: Option<u8> = if status is .Code(c) { .Some(c) } else { .None }
+        Result { ok: code == .Some(0), code, out: out_str, err: err_str, timed_out: false }
+    } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => Result { ok: false, code: .None, out: "", err: "", timed_out: true }
+        std.sys.IoError { .. } => fail kit.Error.Io { path: argv[0].clone(), why: "could not be started" },
+        e => fail e,
+    }
+}
+
+/// Runs a command on our own terminal and returns its exit status, or none when it was stopped, for a CLI command that
+/// hands over to another program. `timeout_ms` 0 waits for as long as it runs. `input` false gives it no stdin.
+pub fn hand_over(argv: Vec<str>, timeout_ms: u64, input: bool = true) -> Option<u8>
+    needs { home.Home, std.sys.Fs, std.sys.Process } fails { kit.Error }
+{
+    let options = std.sys.SpawnOptions {
+        stdin: if input { .Inherit } else { .Null }, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true,
+    }
+    try {
+        let c = command(argv, Options { timeout_ms })
+        c.timeout_ns = timeout_ms * 1_000_000
+        if std.sys.IoChild.close_exit(std.sys.spawn_io(c, options)?)? is .Code(code) { .Some(code) } else { .None }
+    } catch {
+        std.sys.IoError { kind, .. } if kind is .TimedOut => .None
+        _ => fail kit.user("${argv[0]} could not be started")
+    }
+}
+
+/// The last lines of a command's output, fit for an error message: escapes removed, lines trimmed and blank ones
+/// dropped, joined with "; ", GitHub tokens and URL credentials taken out, then cut to `cap`.
+pub fn output_line(text: str, cap: u64 = 300, lines: u64 = 1) -> str {
+    let kept: Vec<str> = []
+    for each in ansi_free(text).lines() {
+        let line = each.trim()
+        if !line.is_empty() { kept.push(line.clone()) }
+    }
+    let from = if kept.len() > lines { kept.len() - lines } else { 0 }
+    let joined = redact(std.text.join(kept.slice(from, kept.len()), "; "))
+    if joined.len() <= cap { joined } else { joined[0..joined.floor_char_boundary(cap)].clone() }
+}
+
+fn ansi_free(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let b = std.bytes.of_str(text)
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == 27 && i + 1 < b.len() && b[i + 1] == '[' {
+            i += 2
+            while i < b.len() && !((b[i] >= 'A' && b[i] <= 'Z') || (b[i] >= 'a' && b[i] <= 'z')) { i += 1 }
+            i += 1
+        } else {
+            out.push_byte(b[i])
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+fn is_word(b: u8) -> bool { (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_' }
+
+/// Takes out what looks like a GitHub token or a URL's credentials.
+pub fn redact(text: str) -> str {
+    let b = std.bytes.of_str(text)
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < b.len() {
+        let boundary = i == 0 || !is_word(b[i - 1])
+        let rest = b.view_of()[i..]
+        let token = boundary && ((rest.len() > 4 && rest[0] == 'g' && rest[1] == 'h' && rest[2] >= 'a' && rest[2] <= 'z' && rest[3] == '_' && is_word(rest[4]))
+            || std.bytes.starts_with(rest, b"github_pat_"))
+        if token {
+            while i < b.len() && is_word(b[i]) { i += 1 }
+            out.push_str("[redacted]")
+        } else if std.bytes.starts_with(rest, b"://") {
+            out.push_str("://")
+            i += 3
+            let at = i
+            while at < b.len() && b[at] != '/' && b[at] != '@' && b[at] != ' ' && b[at] != '\n' && b[at] != '\t' { at += 1 }
+            if at < b.len() && b[at] == '@' { i = at + 1 }
+        } else {
+            out.push_byte(b[i])
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}

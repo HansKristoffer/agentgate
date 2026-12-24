@@ -1,0 +1,85 @@
+/// The words that bring a machine into a relay group, or pair it over Tailscale: invites, and the lines a person copies
+/// from one terminal to another. An invite is a master key: no error here echoes what was given.
+namespace relay
+
+/// The hosted relay, used when neither --relay-url nor AGENTGATE_RELAY_URL is given.
+pub const DEFAULT_URL: str = "https://agentgate-relay.hanskristoffer.dk"
+priv fn default_url() -> str needs { home.Home } {
+    let given = home.env("AGENTGATE_RELAY_URL") ?? ""
+    if given.is_empty() { DEFAULT_URL } else { given }
+}
+
+/// `url` without its trailing slashes.
+priv fn trimmed(url: str) -> str { url[0..std.text.rskip_bytes(url, url.len(), { b => b == '/' })].clone() }
+
+/// HTTPS only, no credentials, query or fragment; plain HTTP is a local-development opt-in. Returns it normalized.
+pub fn check_url(input: str) -> str needs { home.Home } fails { kit.Error } {
+    let u = std.url.parse(input) catch { std.Malformed { .. } => fail kit.user("The relay URL is not a valid URL") }
+    let http = u.scheme == "http" && home.env("AGENTGATE_RELAY_ALLOW_HTTP") == .Some("1")
+    if u.scheme != "https" && !http { fail kit.user("The relay URL must use HTTPS") }
+    if !u.userinfo.is_empty() || !(u.query ?? "").is_empty() || !(u.fragment ?? "").is_empty() {
+        fail kit.user("The relay URL must not contain credentials, a query or a fragment")
+    }
+    trimmed(u.text)
+}
+
+pub struct Invite { pub text: str, pub url: str, pub secret: Vec<u8> }
+
+priv fn is_b64url(s: str, min: u64, max: u64) -> bool {
+    s.len() >= min && protocol.all(s, max, { b => protocol.is_alnum(b) || b == '_' || b == '-' })
+}
+pub fn parse_invite(text: str) -> Invite needs { home.Home } fails { kit.Error } {
+    let given = text.trim()
+    let parts = given.split(".")
+    if parts.len() != 3 || parts[0] != "agr1" || !is_b64url(parts[1], 1, 2800) || !is_b64url(parts[2], 43, 43) {
+        fail kit.user("That is not a valid relay invite (it should start with agr1.)")
+    }
+    try {
+        let url = std.text.from_utf8(unb64(parts[1])?)?
+        Invite { text: given.clone(), url: check_url(url)?, secret: unb64(parts[2])? }
+    } catch {
+        std.Malformed { .. } => fail kit.user("That is not a valid relay invite"),
+        e => fail e,
+    }
+}
+pub fn make_invite(url: str) -> str needs { home.Home, std.sys.Random } fails { kit.Error } {
+    let at = check_url(url)?
+    "agr1.${std.enc.base64_str(at, .UrlNoPad)}.${std.enc.base64_str(kit.random_bytes(32), .UrlNoPad)}"
+}
+
+/// The name a pairing command gives the other machine: shell-safe, and not an existing node's (two machines would share
+/// records).
+pub fn new_node_name(name: str) -> str needs { db.Db } fails { kit.Error } {
+    if !protocol.all(name, 63, { b => protocol.is_lower(b) || protocol.is_digit(b) || b == '-' }) || name.starts_with("-") {
+        fail kit.user("Use lowercase letters, digits and dashes for the machine name")
+    }
+    if store.has(.Node, name)? { fail kit.user("A machine named $name already exists") }
+    name.clone()
+}
+/// One line for a fresh machine: install.sh installs agentgate, then runs init (named `name`, else the hostname),
+/// `join <args>` and `service install`, which routes its own tools.
+pub fn install_and_join(args: str, name: Option<str>) -> str {
+    let named = if name is .Some(n) { "AGENTGATE_NAME=$n " } else { "" }
+    "curl -fsSL https://raw.githubusercontent.com/HansKristoffer/agentgate/main/install.sh | ${named}sh -s -- join $args"
+}
+
+@derive(Eq)
+pub enum Joining { Relay { invite: str, force: bool }, Tailnet { url: str, code: str } }
+/// Reads a pasted `agentgate join …` or `install_and_join` line. Words are matched directly, never run through a shell,
+/// and errors never echo the input (it may hold an invite).
+pub fn parse_join(text: str) -> Joining needs { home.Home } fails { kit.Error } {
+    if text.len() > 4096 { fail kit.user("That pairing command is too long") }
+    let words: Vec<str> = [w.clone() for w in text.split_whitespace()]
+    if words.find_index({ w => w == "join" }) is .Some(at) { words = words.slice(at + 1, words.len()) }
+    let force = words.contains("--force")
+    words.retain({ w => w != "--force" })
+    if words.len() == 1 && words[0].starts_with("agr1.") { return .Relay { invite: parse_invite(words[0])?.text, force } }
+    if words.len() == 2 && !force && is_pair_code(words[1]) {
+        if (try std.url.parse(words[0])) is .Ok(u) && (u.scheme == "http" || u.scheme == "https") { return .Tailnet { url: words[0].clone(), code: words[1].clone() } }
+    }
+    fail kit.user("Paste the whole `agentgate join …` command from the other machine")
+}
+priv fn is_pair_code(s: str) -> bool {
+    let words = s.split("-")
+    words.len() == 7 && words.all({ w => protocol.all(w, 100, { b => protocol.is_lower(b) }) })
+}

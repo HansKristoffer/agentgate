@@ -1,0 +1,224 @@
+/// T3 Code and handoffs as the CLI and the app ask for them.
+namespace control
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct HandOff { pub thread_id: str, @std.Json(omit_empty: true) pub node: Option<str> = .None, @std.Json(omit_empty: true) pub to: Option<str> = .None }
+/// A setting, and why what it turns on did not work here.
+@derive(std.Json)
+pub struct Switched { pub on: bool, @std.Json(omit_empty: true) pub error: Option<str> = .None }
+
+/// The words for these are the commands below, which show more than the answer.
+@derive(ops.Family)
+pub shareable service T3 {
+    // It takes a pairing token, and a pairing link is a credential, so both take local callers only.
+    /// connect a machine's agentgate to its T3 Code
+    @ops.op(usage: "t3 connect", app: true, local: true)
+    fn connect(node: Option<str>, connect: t3.Connect) -> t3.NodeState fails { kit.Error }
+
+    /// create a pairing link to connect a T3 Code client to a machine's T3 Code
+    @ops.op(usage: "t3 pair", app: true, local: true)
+    fn pair(node: Option<str>, tailscale: Option<bool>) -> t3.PairingLink fails { kit.Error }
+
+    /// disconnect a machine's agentgate from its T3 Code
+    @ops.op(usage: "t3 disconnect", app: true)
+    fn disconnect(node: Option<str>) fails { kit.Error }
+
+    // The app's T3 Code page asks for a sync when it opens; it runs in the background.
+    /// add the GitHub projects one machine's T3 Code has to every other machine's
+    @ops.op(usage: "t3 sync", app: true)
+    fn sync(on: Option<bool>) -> Switched fails { kit.Error }
+
+    /// show a returning thread's messages from other machines in T3 Code (writes T3's database)
+    @ops.op(usage: "t3 history", app: true)
+    fn history(on: Option<bool>) -> Switched fails { kit.Error }
+
+    /// move a thread with its agent session and code
+    @ops.op(usage: "handoff", app: true, daemon: true)
+    fn hand_off(input: HandOff) -> handoff.Started fails { kit.Error }
+
+    /// give up a handoff stuck waiting for its destination
+    @ops.op(usage: "handoffs cancel", app: true, daemon: true)
+    fn cancel(id: str, node: Option<str>) -> handoff.source.Cancelled fails { kit.Error }
+}
+
+pub layer T3.Live: T3 needs { handoff.All } {
+    // For another node the pairing token travels over the peer channel, like every other credential, and that node
+    // redeems it with its own T3 Code.
+    fn connect(node: Option<str>, connect: t3.Connect) -> t3.NodeState fails { kit.Error } {
+        let .Some(n) = elsewhere(node)? else { return t3.connect_with(connect) catch { e => fail worded(e) } }
+        handoff.peer_ask<t3.NodeState>(n, "POST", "/t3/connect", .Some(std.json.encode(connect)), 90_000) catch { e => fail worded(e) }
+    }
+    fn pair(node: Option<str>, tailscale: Option<bool>) -> t3.PairingLink fails { kit.Error } {
+        let .Some(n) = elsewhere(node)? else { return t3.create_pairing_link(tailscale ?? false) catch { e => fail worded(e) } }
+        handoff.peer_ask<t3.PairingLink>(n, "POST", "/t3/pairing-link", .Some(std.json.encode(handoff.PairAsk { tailscale })), 90_000) catch { e => fail worded(e) }
+    }
+    fn disconnect(node: Option<str>) fails { kit.Error } {
+        let .Some(n) = elsewhere(node)? else { return t3.disconnect()? }
+        let _ = handoff.peer_call(n, "POST", "/t3/disconnect", .None, 30_000) catch { e => fail worded(e) }
+    }
+    fn sync(on: Option<bool>) -> Switched fails { kit.Error } {
+        if on is .Some(v) { db.tx({ => let s = store.settings()?; s.t3_project_sync = v; let _ = store.put(s)? })? }
+        // A daemon that is not running syncs when it starts.
+        if work.Queue.is_daemon() { work.soon(.SyncT3Projects) }
+        Switched { on: store.settings()?.t3_project_sync, error: t3.state()?.project_sync_error }
+    }
+    fn history(on: Option<bool>) -> Switched fails { kit.Error } {
+        if on is .Some(v) { db.tx({ => let s = store.settings()?; s.t3_handoff_history = v; let _ = store.put(s)? })? }
+        Switched { on: store.settings()?.t3_handoff_history }
+    }
+    fn hand_off(input: HandOff) -> handoff.Started fails { kit.Error } {
+        fits(.Some(input.thread_id.clone()), "threadId")?
+        fits(input.node, "node")?
+        fits(input.to, "to")?
+        handoff.hand_off(input.thread_id, input.node, input.to) catch { e => fail worded(e) }
+    }
+    fn cancel(id: str, node: Option<str>) -> handoff.source.Cancelled fails { kit.Error } {
+        fits(.Some(id.clone()), "id")?
+        fits(node, "node")?
+        handoff.cancel(id, node) catch { e => fail worded(e) }
+    }
+}
+priv fn fits(s: Option<str>, field: str) fails { kit.Error } { if s is .Some(v) { protocol.need(!v.is_empty() && v.len() <= 512, field, "must have 1 to 512 characters")? } }
+/// `node` when it is another machine, which only the running daemon reaches, over its peer channels.
+priv fn elsewhere(node: Option<str>) -> Option<str> needs { db.Db, work.Queue } fails { kit.Error } {
+    fits(node, "node")?
+    if node is .None || node == .Some(store.node_id()?) { return .None }
+    if !work.Queue.is_daemon() { fail kit.user("agentgate is not running (agentgate serve or service start)") }
+    node.clone()
+}
+/// T3 Code, the handoffs and the calls to another machine word their failures for the caller, whatever status the other
+/// end gave.
+priv fn worded(e: kit.Error) -> kit.Error { match e { .Status { message, .. } => kit.user(message), .Call { reason, .. } => kit.user(reason), _ => e.clone() } }
+
+// At the terminal
+
+namespace cli
+
+pub fn t3_commands() -> Vec<ops.Command> {
+    let node = ops.Flag { name: "node" }
+    [
+        ops.Command {
+            name: "t3"
+            help: [
+                ("t3 connect [<pairing link> | --url <url> --token <token>] [--node <node>]", "connect a machine's agentgate to its T3 Code; with no link, its T3 Code creates one"),
+                ("t3 pair [--tailscale] [--node <node>]", "create a pairing link to connect a T3 Code client to a machine's T3 Code"),
+                ("t3 [status] | disconnect [--node <node>]", ""),
+                ("t3 sync [on|off]", "add the GitHub projects one machine's T3 Code has to every other machine's"),
+                ("t3 history [on|off]", "show a returning thread's messages from other machines in T3 Code (writes T3's database)"),
+            ]
+            // Every t3 command takes these, though only connect, pair and disconnect read them.
+            flags: [node.clone(), ops.Flag { name: "url" }, ops.Flag { name: "token" }, ops.Flag { name: "tailscale", takes_value: false }]
+            subs: ["status", "connect", "pair", "disconnect", "sync", "history"]
+        },
+        ops.Command { name: "threads", help: [("threads [--node <node>]", "active T3 Code threads on every machine")], flags: [node.clone()] },
+        ops.Command {
+            name: "handoff"
+            help: [("handoff <thread> [--to server|here|<node>] [--no-wait]", "move a thread with its agent session and code")]
+            flags: [ops.Flag { name: "to" }, ops.Flag { name: "no-wait", takes_value: false }]
+        },
+        ops.Command {
+            name: "handoffs"
+            help: [("handoffs", "recent handoffs and their state"), ("handoffs cancel <id> [--node <node>]", "give up a handoff stuck waiting for its destination")]
+            flags: [node]
+        },
+    ]
+}
+/// `agentgate t3|threads|handoff|handoffs ...`
+pub fn t3_command(name: str, w: ops.Words) -> u8
+    needs { home.Home, db.Db, http.Client, control.T3, std.sys.Clock, std.sys.Stdio } fails { kit.Error }
+{
+    match name { "t3" => t3_words(w)?, "threads" => list_threads(w.value("node") ?? "")?, "handoff" => hand_off(w)?, _ => handoffs(w)? }
+    0
+}
+
+priv fn t3_words(w: ops.Words) needs { db.Db, control.T3, std.sys.Clock, std.sys.Stdio } fails { kit.Error } {
+    // Another machine (--node) is set up through this machine's daemon, which forwards the link to it.
+    let node = w.value("node")
+    if node == .Some("") || node == .Some(store.node_id()?) { node = .None }
+    match w.args.get_cloned(0) ?? "status" {
+        "connect" => {
+            // No link: that machine's T3 Code creates one with `t3 pair`.
+            let how = if w.args.get_cloned(1) is .Some(link) { t3.Connect { pairing_url: .Some(link) } }
+                else if w.value("url") is .Some(url) { t3.Connect { url: .Some(url), token: .Some(w.value("token") ?? fail kit.user("--token is required")) } }
+                else { t3.Connect { create: .Some(true) } }
+            let s = control.T3.connect(node, how)?
+            say("connected ${node ?? "this machine"} to T3 Code${if t3_label(s) is .Some(l) { " ($l)" } else { "" }}; the token expires ${day(s.expires_at)}")
+        }
+        "pair" => {
+            let link = control.T3.pair(node, if w.has("tailscale") { .Some(true) } else { .None })?
+            say(link.url)
+            if link.expires_at is .Some(at) { say("single use, expires $at") }
+            print(link.notes)
+        }
+        "disconnect" => { control.T3.disconnect(node)?; say("disconnected") }
+        "sync" => {
+            let s = control.T3.sync(on_or_off(w, "t3 sync [on|off]")?)?
+            say("T3 project sync is ${if s.on { "on" } else { "off" }} on every machine${if s.error is .Some(e) { "; here: $e" } else { "" }}")
+        }
+        "history" => {
+            let s = control.T3.history(on_or_off(w, "t3 history [on|off]")?)?
+            say("Copying a returning thread's messages into T3 Code is ${if s.on { "on" } else { "off" }} on every machine. It writes T3 Code's own database, which T3 Code does not support; turn it off if T3 Code misbehaves after a handoff.")
+        }
+        _ => {
+            let s = t3.state()?
+            let .Some(url) = s.url else { say("T3 Code is not connected. With T3 Code running, run: agentgate t3 connect"); return }
+            let token = if s.connected { "connected, token expires ${day(s.expires_at)}" } else { "token expired" }
+            say("T3 Code${if t3_label(s) is .Some(l) { " $l" } else { "" }} at $url: $token${if s.repair == .Some(true) { "; pair again soon: agentgate t3 connect" } else { "" }}")
+        }
+    }
+}
+priv fn t3_label(s: t3.NodeState) -> Option<str> { if s.label == .Some("") { .None } else { s.label.clone() } }
+priv fn day(ms: Option<i64>) -> str { kit.iso(ms ?? 0)[0..10].clone() }
+/// The second word, when there is one.
+priv fn on_or_off(w: ops.Words, usage: str) -> Option<bool> fails { kit.Error } {
+    match w.args.get_cloned(1) { .None => .None, .Some("on") => .Some(true), .Some("off") => .Some(false), _ => fail kit.user(usage) }
+}
+
+priv fn list_threads(only: str) needs { home.Home, http.Client, std.sys.Stdio } fails { kit.Error } {
+    for n in js.answer<Vec<handoff.NodeThreads>>(api("GET", "/threads", .None)?)? {
+        if !only.is_empty() && n.node != only { continue }
+        let problem = if n.error is .Some(e) { "  $e" } else if n.t3 is .Some(s) && s.connected { "" } else { "  T3 Code not connected" }
+        say("\n${n.node}${if n.server { " (server)" } else { "" }}$problem")
+        for t in n.threads {
+            let state = if t.snoozed_until.is_some() { "snoozed" } else if t.running { "running" } else { "idle" }
+            let branch = if t.branch is .Some(b) && !b.is_empty() { "@$b" } else { "" }
+            say("  ${pad(t.id, 40)} ${pad(state, 8)} ${t.project}$branch  ${t.title}${if t.claude { "" } else { "  (cannot be handed off)" }}${if t.link is .Some(l) { "  $l" } else { "" }}")
+        }
+    }
+}
+
+priv fn hand_off(w: ops.Words) needs { home.Home, http.Client, control.T3, std.sys.Clock, std.sys.Stdio } fails { kit.Error } {
+    let thread = w.args.get_cloned(0) ?? fail kit.user("handoff <thread> [--to server|here|<node>] [--no-wait]")
+    let s = control.T3.hand_off(control.HandOff { thread_id: thread.clone(), to: .Some(w.value("to") ?? "server") })?
+    if w.has("no-wait") { say(s.handoff_id); return }
+    say("handing $thread from ${s.node} to ${s.to} (${s.handoff_id})")
+    let path = "/handoffs/${s.handoff_id}?node="
+    std.url.encode_component(mut path, s.node)
+    let last = ""
+    loop {
+        let v = js.answer<handoff.View>(api("GET", path, .None)?)?
+        if v.step != last { say("  ${v.step}"); last = v.step.clone() }
+        match v.status {
+            .Running => std.sys.Clock.sleep(std.time.millis(1000))
+            .Failed => fail kit.user("handoff failed: ${v.error ?? "undefined"}")
+            .Imported | .Done => {
+                for warning in v.warnings { std.sys.Stdio.eprintln("warning: $warning") }
+                say(std.text.join(["${t.step}${if t.node == s.node { "" } else { " on ${t.node}" }} ${std.text.fmt_f64_fixed(t.ms.to_f64() / 1000.0, 1)} s" for t in v.timings], " · "))
+                say("now on ${s.to} as thread ${v.dest_thread_id ?? "undefined"}")
+                return
+            }
+        }
+    }
+}
+
+priv fn handoffs(w: ops.Words) needs { home.Home, http.Client, control.T3, std.sys.Stdio } fails { kit.Error } {
+    if w.args.get_cloned(0) == .Some("cancel") {
+        say(control.T3.cancel(w.args.get_cloned(1) ?? fail kit.user("handoffs cancel <id> [--node <node>]"), w.value("node"))?.message)
+        return
+    }
+    for v in js.answer<Vec<handoff.View>>(api("GET", "/handoffs", .None)?)? {
+        let error = if v.error is .Some(e) { "\n    $e" } else { "" }
+        say("${kit.iso(v.created_at)[0..16]}  ${v.id}  ${v.from} → ${v.to}  ${pad(v.status.name(), 8)} ${pad(v.step, 9)} ${v.title.clone() ?? v.thread}$error${std.text.join(["\n    warning: $x" for x in v.warnings], "")}")
+    }
+}

@@ -1,0 +1,158 @@
+/// One call to a provider: sent, and its reply passed on as it arrives. `pool` decides who gets the request.
+namespace pool
+
+/// Makes the call and, unless the provider rejected it, passes the reply on. `account` is none for a client's own login.
+priv fn send(mut r: Run, mut x: web.Exchange, move p: provider.Prepared, mut trial: telemetry.Attempt, account: Option<str>, refused: Vec<str>) -> Answer
+    needs { Serving }
+{
+    let provider.Prepared { url, headers, body: prepared_body } = move p
+    let changed = prepared_body is .Some(_)
+    let req = http.ClientRequest {
+        method: r.method, url: move url, headers: move headers,
+        body: .Bytes(if move prepared_body is .Some(b) { move b } else { std.mem.take(mut r.body) }),
+        // This thread keeps the time, from the first byte sent to the last received.
+        timeout: http.ClientTimeout { connect_ms: 0, headers_ms: 0, total_ms: 0, idle_ms: 0 },
+    }
+    if r.method is .Get | .Head { req.body = .Empty }
+    let started = std.time.Timer.start()
+    let until = r.headers_until()
+    let parts: std.sync.Channel<upstream.Part> = std.sync.Channel.new(upstream.AHEAD)
+    let out: Answer = scope {
+        let call = fork { upstream.pump(req, parts) }
+        let head = upstream.next(mut x, parts, until)
+        trial.headers_ms = started.elapsed_ms()
+        let out: Answer = match head {
+            .Got(.Head { status, headers }) => {
+                trial.status = status.to_u64()
+                receive(mut r, mut x, parts, Head { status, headers: headers.clone() }, mut trial, account, refused)
+            }
+            other => { trial.status = 502; .Unreachable { gone: other is .Gone } }
+        }
+        // Whatever is still under way is no longer wanted: this ends the call to the provider.
+        std.tasks.scope_token().cancel()
+        std.sync.Channel.close(parts)
+        std.tasks.Task.join_ok(move call)
+        out
+    }
+    std.sync.Channel.release(move parts)
+    if !changed { if req.body is .Bytes(b) { r.body = b } }
+    out
+}
+
+/// Statuses whose body says why: the failure is read from it.
+priv fn is_rejection(status: u16) -> bool { (status >= 400 && status <= 404) || status == 429 }
+
+/// The start of a reply.
+priv struct Head { status: u16, headers: http.ClientHeaders }
+priv fn Head.is_ok(h: Head) -> bool { h.status >= 200 && h.status < 300 }
+/// Why it is no success, as far as its start says.
+priv fn Head.failure(h: Head, by: protocol.Provider) -> Option<llm.Failure> needs { std.sys.Clock } {
+    if h.is_ok() { .None } else { .Some(provider.classify(by, h.status, h.headers, "", kit.now())) }
+}
+
+priv fn receive(mut r: Run, mut x: web.Exchange, parts: std.sync.Channel<upstream.Part>, h: Head, mut trial: telemetry.Attempt, from: Option<str>,
+    refused: Vec<str>) -> Answer needs { store.Writes, web.Sockets, work.Queue, cooldown.Timers, routing.Sessions, telemetry.Meter, std.sys.Stdio }
+{
+    let .Some(account) = from else {
+        trial.failure = h.failure(r.by)
+        deliver(mut r, mut x, parts, h, .None, trial)
+        return .Delivered
+    }
+    let seen = provider.usage(r.by, h.headers, kit.now())
+    note_quota(r, h.is_ok(), seen is .Some(_)) catch { e => telemetry.missed("local state", e) }
+    if is_rejection(h.status) {
+        cooldown.answered(account)
+        let until = std.num.min(r.until_ns, std.sys.Clock.now() + 10_000_000_000)
+        let .Some(text) = upstream.rest(mut x, parts, until, REJECTION_BYTES) else { return .Unreadable }
+        return .Rejected(Rejection { status: h.status, headers: h.headers.clone(), text })
+    }
+    trial.failure = h.failure(r.by)
+    if trial.failure == .Some(.Transient) { strike(r, account) catch { e => telemetry.missed("local state", e) } } else { cooldown.answered(account) }
+    if seen is .Some(o) { observe(account, o, .None) }
+    // Another account took what these refused, so the refusal was theirs: skip them for this model for a while.
+    if h.is_ok() && r.model is .Some(_) {
+        for id in refused { cooldown.start(id, .Model, kit.now() + 300_000, r.model) catch { e => telemetry.missed("local state", e) } }
+    }
+    if h.is_ok() { note_active(r.by, account) catch { e => telemetry.missed("local state", e) } }
+    if h.is_ok() && r.method is .Get && provider.listing(r.by, r.path) is .Some(shape) { list_models(mut r, mut x, parts, h, shape, trial) }
+    else { deliver(mut r, mut x, parts, h, from, trial) }
+    .Delivered
+}
+/// `quota_unknown` is written only when that starts or ends.
+priv fn note_quota(r: Run, ok: bool, seen: bool) needs { store.Writes } fails { kit.Error } {
+    let since = quota_unknown(r.by)
+    if seen { llm.tell(since.set(.None)?) }
+    else if ok && provider.has_quota_headers(r.by, r.path) && since.get()? is .None { llm.tell(since.set(.Some("${kit.now()}"))?) }
+}
+priv fn note_active(by: protocol.Provider, id: str) needs { db.Db, store.Watcher, std.sys.Stdio } fails { kit.Error } {
+    if !routing.active(by).set(.Some(id.clone()))? { return }
+    llm.tell(true)
+    llm.event(by.id(), id, "active subscription changed")
+}
+/// A model list shows only what the pool can serve, so it is read whole.
+priv fn list_models(mut r: Run, mut x: web.Exchange, parts: std.sync.Channel<upstream.Part>, h: Head, shape: provider.Listing, trial: telemetry.Attempt)
+    needs { store.Writes, web.Sockets, work.Queue, cooldown.Timers, telemetry.Meter, std.sys.Stdio }
+{
+    let raw = upstream.rest(mut x, parts, r.until_ns, LISTING_BYTES) ?? []
+    let shown = try { routing.filter_models(r.by, std.json.Value.parse_bytes(raw) catch { _ => fail llm.unreadable() }, shape)? }
+    let .Ok(list) = shown else { telemetry.save_attempt(trial); r.refuse(mut x, 502, "model list unreadable or too large", .Transient); return }
+    r.trace.mark_headers(h.status)
+    r.trace.first_byte()
+    x.reply(h.status, without(h.headers, REFRAMED), list.encode())
+    r.trace.finish_with(.Success, .None, .Eof, .Some(trial.clone()), .None)
+}
+
+/// Passes a reply on as it arrives. One that breaks off is cut for the client too, so it never takes half an answer for a
+/// whole one.
+priv fn deliver(mut r: Run, mut x: web.Exchange, parts: std.sync.Channel<upstream.Part>, h: Head, account: Option<str>, trial: telemetry.Attempt)
+    needs { store.Writes, web.Sockets, work.Queue, routing.Sessions, telemetry.Meter, std.sys.Stdio }
+{
+    r.trace.mark_headers(h.status)
+    let events = (h.headers.get("content-type") ?? "").contains("text/event-stream")
+    let o = observer.Observer.new()
+    let bare = h.status == 204 || h.status == 304 || r.method is .Head
+    let end: llm.StreamEnd = if bare { x.reply(h.status, without(h.headers, REFRAMED), []); .Eof }
+        else if (try x.start(h.status, without(h.headers, REFRAMED))) is .Err(_) { .Cancelled }
+        else { stream(mut r, mut x, parts, events, mut o, account) }
+    if end == .Eof { x.finish() }
+    let broke = o.ended == .Some(.ProviderError)
+    let failure: Option<llm.Failure> = if end == .Cancelled { .Some(.Cancelled) } else if !h.is_ok() { h.failure(r.by) }
+        else if broke || end != .Eof { .Some(.Transient) } else { .None }
+    let outcome: llm.Outcome = if end == .Cancelled { .Cancelled } else if end != .Eof { .Interrupted }
+        else if !h.is_ok() || broke { .Failed } else { .Success }
+    r.trace.finish_with(outcome, failure, if end == .Eof { o.ended ?? .Eof } else { end }, .Some(trial.clone()), .Some(o.counts))
+}
+priv fn stream(mut r: Run, mut x: web.Exchange, parts: std.sync.Channel<upstream.Part>, events: bool, mut o: observer.Observer, account: Option<str>)
+    -> llm.StreamEnd needs { web.Sockets, routing.Sessions, std.sys.Clock }
+{
+    loop {
+        let until = std.sys.Clock.now() + r.limits.idle_ms.to_u64() * 1_000_000
+        if r.limits.total_ms > 0 { until = std.num.min(until, r.until_ns) }
+        match upstream.next(mut x, parts, until) {
+            .Got(.Bytes(b)) => {
+                r.trace.first_byte()
+                if (try x.chunk(b)) is .Err(_) { return .Cancelled }
+                if !events { continue }
+                o.chunk(b)
+                if account is .Some(a) { for id in o.responses { routing.remember(id, a) } }
+                o.responses.clear()
+            }
+            .Got(.End) => return .Eof
+            .Got(_) => return .UpstreamError
+            .Late => return .IdleTimeout
+            .Gone => return .Cancelled
+        }
+    }
+}
+
+/// Sends the request with the client's own login.
+priv fn pass_through(mut r: Run, mut x: web.Exchange, own: str) needs { Serving, std.sys.Random } fails { kit.Error } {
+    let c = protocol.Credential { account_id: "", access_token: own.clone(), refresh_token: "", expires_at: 0, holder: "" }
+    let p = provider.prepare(r.by, r.path, r.headers, r.body, c, r.said)?
+    let trial = r.trace.attempt("", "client login fallback")
+    if send(mut r, mut x, move p, mut trial, .None, []) is .Unreachable { gone } {
+        trial.failure = .Some(.Transient)
+        telemetry.save_attempt(trial)
+        r.refuse(mut x, if gone { 408 } else { 502 }, "upstream unreachable or timed out", if gone { .Cancelled } else { .Transient })
+    }
+}

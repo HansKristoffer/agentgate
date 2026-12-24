@@ -1,0 +1,50 @@
+/// `agentgate health`.
+namespace health
+
+priv fn fixed(v: f64, digits: u64 = 0) -> str { std.text.fmt_f64_fixed(v, digits) }
+/// A number as short as it goes.
+priv fn plain(v: f64) -> str {
+    let s = ""
+    std.text.push_f64_shortest_compact(mut s, v)
+    s
+}
+priv fn gb(v: f64) -> str { if v >= 1000.0 { "${fixed(v / 1000.0, 2)} TB" } else { "${fixed(v)} GB" } }
+/// `s` with spaces before it up to `width`.
+priv fn right(s: str, width: u64) -> str { let out = ""; out.push_pad_start(s, width, std.text.Char(' ')); out }
+priv fn up(name: str, on: bool) -> str { "$name ${if on { "up" } else { "down" }}" }
+
+/// The numbers the app's health view shows, without the charts.
+pub fn Machine.page(h: Machine) -> Vec<str> {
+    let w = h.workload
+    let services: Vec<str> = [up("Tailscale", h.services.tailscale)]
+    if h.services.docker is .Some(on) { services.push(up("Docker", on)) }
+    if h.services.t3_code is .Some(on) { services.push(up("T3 Code", on)) }
+    let inodes = if h.disk.inodes_used_percent is .Some(p) { ", inodes ${fixed(p)}%" } else { "" }
+    let volumes: Vec<str> = []
+    if w.containers.disk is .Some(d) {
+        if d.volumes_count is .Some(n) { volumes.push("${plain(n)} volumes") }
+        if d.volumes is .Some(size) { volumes.push(size.clone()) }
+        if d.volumes_reclaimable is .Some(size) { if !volumes.is_empty() { volumes.push("$size reclaimable") } }
+    }
+    let used = if volumes.is_empty() { "" } else { " (${std.text.join(volumes, ", ")})" }
+    let out: Vec<str> = [
+        "${h.host}: up ${fixed(h.uptime_hours)} h, ${std.text.join(services, ", ")}",
+        "CPU        ${fixed(h.cpu_used_percent)}% of ${h.cpus} cores, load per core ${fixed(h.load.per_cpu_1m, 2)} (${plain(h.load.one)} ${plain(h.load.five)} ${plain(h.load.fifteen)})",
+        "Memory     ${fixed(h.memory.used_percent)}%, ${gb(h.memory.used_gb)} of ${gb(h.memory.total_gb)}",
+        "Disk       ${fixed(h.disk.used_percent)}%, ${gb(h.disk.used_gb)} of ${gb(h.disk.total_gb)}, ${gb(h.disk.free_gb)} free$inodes",
+        "Pressure   CPU ${fixed(h.pressure.cpu, 1)}%, memory ${fixed(h.pressure.memory, 1)}%, I/O ${fixed(h.pressure.io, 1)}% (last 10 s)",
+        "Disk I/O   ${fixed(h.disk_io.busy_percent)}% busy, read ${fixed(h.disk_io.read_mb_s, 1)} MB/s, write ${fixed(h.disk_io.write_mb_s, 1)} MB/s",
+        "Network    ${fixed(h.network.in_mbit_s, 1)} Mbit/s in, ${fixed(h.network.out_mbit_s, 1)} Mbit/s out (${h.network.name})",
+        "Agents     ${w.agents.claude + w.agents.codex} (Claude Code ${w.agents.claude}, Codex ${w.agents.codex})",
+        "CI runners ${w.runners.busy} of ${w.runners.total} busy",
+        "Containers ${w.containers.running} running$used",
+    ]
+    if w.worktrees is .Some(t) { out.push("Worktrees  ${t.count} in ${t.path}") }
+    out.push("OOM kills  ${w.oom_kills.last_hour} in the last hour, ${w.oom_kills.since_boot} since boot")
+    if h.daemon_lag is .Some(l) { out.push("Agentgate  event loop ${plain(l.worst_ms)} ms worst, p99 ${plain(l.p99_ms)} ms") }
+    out.append_cloned(["", "Top programs by CPU"])
+    for p in h.top_processes {
+        out.push("  ${cli.pad(p.program, 24)} ${right("${p.processes}", 4)} proc  ${right(fixed(p.cpu_cores, 2), 6)} cores  ${right(fixed(p.memory_gb, 2), 6)} GB")
+    }
+    out
+}

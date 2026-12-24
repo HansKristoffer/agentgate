@@ -1,0 +1,198 @@
+/// One WebSocket to the relay, for the node channel and for each remote endpoint, kept open while it is wanted: a
+/// deadline for opening; a ping that closes a socket the relay stopped answering; and jittered backoff that resets once
+/// a socket stays up for a minute.
+namespace socket
+
+const OPEN_MS: u64 = 15_000
+const PING_NS: u64 = 30_000_000_000
+/// How long a frame may take to go out.
+const SEND_NS: u64 = 60_000_000_000
+const MAX_FRAME: u64 = 16 * 1024 * 1024
+/// How soon an answer that is ready goes out, and how soon an idle socket notices that it is not wanted any more.
+const BUSY_NS: u64 = 10_000_000
+const IDLE_NS: u64 = 500_000_000
+
+/// Whose socket it is.
+@derive(Eq)
+pub enum Line {
+    /// The node channel, by where it was opened: another address or service key means another socket.
+    Channel(Dial)
+    /// A virtual project's endpoint, and which start of it.
+    Endpoint { project: str, serial: u64 }
+}
+@derive(Eq)
+pub struct Dial { pub url: str, pub headers: Vec<(str, str)> }
+/// Why a socket is down.
+pub enum Down {
+    /// It was not tried: this kept us from it.
+    Untried(kit.Error)
+    /// The relay did not open it.
+    Refused
+    /// It was open for `up_ms`. `code` is the relay's close code, or 0.
+    Closed { code: u16, up_ms: u64 }
+}
+
+/// What the relay sends: a request to answer, or a cancel for one.
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Frame { pub t: str, pub id: str, pub body: str = "", @std.Json(default: true) pub headers: Map<str, str> }
+
+priv fn is_wanted(l: Line) -> bool needs { work.Queue, channel.Link, remote.Endpoints } {
+    !relay.ended() && match l { .Channel(to) => channel.Link.wanted() == .Some(to.clone()), .Endpoint { project, serial } => remote.Endpoints.is_current(project, serial) }
+}
+priv fn dial(l: Line) -> Dial
+    needs { home.Home, db.Db, work.Queue, http.Client, channel.Link, remote.Endpoints } fails { kit.Error } { match l { .Channel(to) => channel.redial(to)?, .Endpoint { project, serial } => remote.dial(project, serial)? } }
+priv fn up(l: Line)
+    needs { store.Watcher, channel.Link, remote.Endpoints } { match l { .Channel(_) => channel.Link.connected(true), .Endpoint { project, serial } => remote.up(project, serial) } }
+/// Returns the least the next attempt waits.
+priv fn down(l: Line, d: Down) -> u64 needs { db.Db, store.Watcher, channel.Link, remote.Endpoints } {
+    match l { .Channel(_) => { channel.Link.connected(false); 0 }, .Endpoint { project, serial } => remote.down(project, serial, d) }
+}
+priv fn answer(l: Line, f: Frame) -> str
+    needs { ag.All } { match l { .Channel(_) => channel.answer(f), .Endpoint { project, serial } => remote.answer(project, serial, f) } }
+/// `http` as `ws`, and `https` as `wss`.
+pub fn ws_url(url: str) -> str { "ws${url["http".len()..]}" }
+
+/// Keeps the socket until it is not wanted any more.
+pub fn keep(l: Line) needs { ag.All } {
+    let wait: u64 = 1000
+    while is_wanted(l) {
+        let d = match (try dial(l)) {
+            .Err(e) => Down.Untried(e.clone())
+            .Ok(to) => connect(l, to)
+        }
+        if !is_wanted(l) { break }
+        if d is .Closed { up_ms, .. } && up_ms > 60_000 { wait = 1000 }
+        wait = std.num.max(wait, down(l, d))
+        pause(l, wait * (500 + sync.random_below(1000)) / 1000)
+        wait = std.num.min(wait * 2, 60_000)
+    }
+}
+priv fn pause(l: Line, ms: u64) needs { work.Queue, channel.Link, remote.Endpoints, std.sys.Clock } {
+    let until = std.sys.Clock.now() + ms * 1_000_000
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= until || !is_wanted(l) { return }
+        std.sys.Clock.sleep(std.time.nanos(std.num.min(until - now, 250_000_000)))
+    }
+}
+
+priv fn connect(l: Line, to: Dial) -> Down needs { ag.All } {
+    let config = http.WsDialConfig {
+        allow_insecure: true, allow_private_ips: true, connect_timeout_ms: OPEN_MS,
+        client: http.WsClientConfig { max_frame_bytes: MAX_FRAME, max_message_bytes: MAX_FRAME },
+    }
+    match move (try http.WsConn.connect(to.url, to.headers, .None, config)) {
+        .Err(_) => .Refused
+        .Ok(conn) => {
+            up(l)
+            let opened = std.sys.Clock.now()
+            let code = converse(l, mut conn)
+            http.WsConn.close(move conn, http.WsClose.normal(), 1000)
+            .Closed { code, up_ms: (std.sys.Clock.now() - opened) / 1_000_000 }
+        }
+    }
+}
+
+/// A request being answered in its own task. `over`: cancelled, or answered for it, so what it still says is dropped.
+priv linear struct Call { n: u64, id: str, started: u64, over: bool, task: std.tasks.Task<(), std.tasks.NoError> }
+
+/// Answers one request from `inbox`, and gives up on it once its number is among the `cancelled`. What it says comes back
+/// through `outbox`, by the request's number, and then an empty text when it has ended.
+priv fn serve(l: Line, n: u64, inbox: std.sync.Channel<Frame>, outbox: std.sync.Channel<(u64, str)>, cancelled: Mutex<Set<u64>>)
+    needs { ag.All }
+{
+    if (try inbox.recv()) is .Ok(f) {
+        race {
+            { let _ = outbox.send((n, answer(l, f))) },
+            wait_for_cancel(n, cancelled),
+        }
+    }
+    let _ = outbox.send((n, ""))
+}
+priv fn wait_for_cancel(n: u64, cancelled: Mutex<Set<u64>>) needs { std.tasks.Tasks } {
+    // The sleep ends early once the answer is there.
+    while !cancelled.with({ mut s => s.contains(n) }) { if (try std.tasks.sleep(std.time.millis(50))) is .Err(_) { return } }
+}
+
+/// Serves an open socket until it closes or is not wanted, and returns the close code. Requests still running then are
+/// cancelled, as the relay fails them.
+priv fn converse(l: Line, mut conn: http.WsConn) -> u16 needs { ag.All } {
+    let inbox: std.sync.Channel<Frame> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move inbox)
+    let outbox: std.sync.Channel<(u64, str)> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move outbox)
+    let cancelled: Mutex<Set<u64>> = Mutex.new(Set.new())
+    defer { let _ = Mutex.into_inner(move cancelled) }
+    scope {
+        let calls = Vec.new_linear<Call>()
+        let n: u64 = 0
+        let code: u16 = 0
+        let pinged = std.sys.Clock.now()
+        let heard = pinged
+        let open = true
+        while open && is_wanted(l) {
+            let now = std.sys.Clock.now()
+            if now - pinged >= PING_NS {
+                pinged = now
+                open = now - heard <= 2 * PING_NS && say(mut conn, "ping")
+            }
+            while outbox.try_recv() is .Ok(said) {
+                if said.1.is_empty() { end(mut calls, said.0) } else if is_running(calls, said.0) { open = open && say(mut conn, said.1) }
+            }
+            for c in mut calls {
+                if c.over || !(l is .Endpoint { .. }) || now - c.started < remote.TIMEOUT_NS { continue }
+                give_up(mut c, cancelled)
+                if l is .Endpoint { project, serial } { open = open && say(mut conn, remote.late(project, serial, c.id)) }
+            }
+            if !open { break }
+            match (try conn.next_event(now + (if calls.len_linear() > 0 { BUSY_NS } else { IDLE_NS }))) {
+                .Ok(.Some(.Message(.Text(text)))) => {
+                    if text == "pong" { heard = std.sys.Clock.now(); continue }
+                    // Not a frame this version understands.
+                    let .Some(f) = (try std.json.decode<Frame>(text)).ok() else { continue }
+                    if f.t == "cancel" { for c in mut calls { if c.id == f.id { give_up(mut c, cancelled) } } }
+                    if f.t != "req" { continue }
+                    if l is .Endpoint { .. } && calls.len_linear() >= remote.IN_FLIGHT { open = say(mut conn, remote.busy(f.id)); continue }
+                    n += 1
+                    let id = f.id.clone()
+                    let _ = inbox.send(f)
+                    calls.push_linear(Call { n, id, started: now, over: false, task: fork { serve(l, n, inbox, outbox, cancelled) } })
+                },
+                .Ok(.Some(.Closed(how))) => {
+                    if how is .Clean(.Status { code: c, .. }) { code = c }
+                    open = false
+                },
+                .Ok(.Some(_)) => (),
+                .Ok(.None) => { open = false },
+                .Err(e) => { open = e is .Transport(.Timeout { .. }) },
+            }
+        }
+        std.tasks.scope_token().cancel()
+        Vec.drain_with(move calls) { move c => join(move c) }
+        code
+    }
+}
+priv fn say(mut conn: http.WsConn, text: str) -> bool
+    needs { web.Sockets, std.sys.Clock, std.sys.Random } { (try conn.send_text(text, std.sys.Clock.now() + SEND_NS)) is .Ok(_) }
+
+priv fn give_up(mut c: Call, cancelled: Mutex<Set<u64>>) {
+    c.over = true
+    let n = c.n
+    cancelled.with { mut s => let _ = s.insert(n) }
+}
+priv fn is_running(calls: Vec<Call>, n: u64) -> bool {
+    for i in 0..calls.len_linear() { if calls[i].n == n { return !calls[i].over } }
+    false
+}
+priv fn end(mut calls: Vec<Call>, n: u64) needs { std.tasks.Tasks } {
+    for i in 0..calls.len_linear() {
+        if calls[i].n != n { continue }
+        match move (try calls.swap_remove(i)) { .Ok(c) => join(move c), .Err(_) => () }
+        return
+    }
+}
+priv fn join(move c: Call) needs { std.tasks.Tasks } {
+    let Call { task, .. } = move c
+    std.tasks.Task.join_ok(move task)
+}

@@ -1,0 +1,170 @@
+/// Signing in to a provider: in the browser from the app, in the terminal with the provider's own tool, or by taking over a
+/// login a tool already has. What differs per provider is in its adapter.
+namespace sign_in
+
+/// A label someone typed for an account. One without is named by its email.
+pub fn label(raw: str) -> str fails { kit.Error } {
+    let name = raw.trim()
+    protocol.need(!name.is_empty() && name.len() <= 320, "label", "must have 1 to 320 characters")?
+    name
+}
+priv fn optional(raw: Option<str>) -> Option<str> fails { kit.Error } { if raw is .Some(l) { .Some(label(l)?) } else { .None } }
+/// What another server said, as a refusal of this operation.
+priv fn worded(e: kit.Error) -> kit.Error { if e is .Call { reason, .. } { kit.user(reason) } else { e.clone() } }
+/// The same for a code that a token endpoint did not take.
+pub fn refused(e: kit.Error) -> kit.Error {
+    kit.user(if credentials.is_invalid_grant(e) { "the code is no longer valid; start again" } else { llm.why(e) })
+}
+
+/// Takes over the login in a tool's config folder and returns the account's id.
+pub fn take_over(by: protocol.Provider, dir: str, name: Option<str>) -> str
+    needs { kit.Machine, store.Writes, http.Client, cooldown.Timers, routing.Sessions, std.sys.Random } fails { kit.Error }
+{
+    protocol.need(!dir.is_empty() && dir.len() <= 4096, "dir", "must have 1 to 4096 characters")?
+    provider.import_from(by, home.expand(dir), optional(name)?) catch { e => fail worded(e) }
+}
+
+// In the browser
+
+/// One the app started and has not finished.
+@derive(Eq)
+pub struct Attempt { by: protocol.Provider, verifier: str, label: Option<str>, at: i64 }
+/// How long someone may take to sign in.
+const PATIENCE_MS: i64 = 1_800_000
+const MOST: u64 = 128
+
+/// The attempts under way, by OAuth state (Cursor: the UUID it polls on).
+pub shareable service Attempts {
+    /// False when too many are pending.
+    fn add(state: str, a: Attempt) -> bool
+    /// None for one that is unknown or too old. `take` also forgets it.
+    fn get(state: str, now: i64) -> Option<Attempt>
+    fn take(state: str, now: i64) -> Option<Attempt>
+}
+pub layer Attempts.Live: Attempts {
+    let pending: Mutex<Map<str, Attempt>> = no_attempts()
+
+    fn add(state: str, a: Attempt) -> bool {
+        pending.with { mut m =>
+            forget_old(mut m, a.at)
+            if m.len() >= MOST { false } else { m.insert(state.clone(), a.clone()); true }
+        }
+    }
+    fn get(state: str, now: i64) -> Option<Attempt> { pending.with { mut m => forget_old(mut m, now); m.lookup(state) } }
+    fn take(state: str, now: i64) -> Option<Attempt> { pending.with { mut m => forget_old(mut m, now); m.remove(state) } }
+}
+priv fn no_attempts() -> Mutex<Map<str, Attempt>> { Mutex.new(Map.new()) }
+priv fn forget_old(mut m: Map<str, Attempt>, now: i64) { m.retain({ _, a => now - a.at <= PATIENCE_MS }) }
+
+/// `state` names the attempt; `url` is the page to sign in on.
+@derive(std.Json)
+pub struct Started { pub state: str, pub provider: protocol.Provider, pub url: str }
+/// The account's id, or `pending: true` when the browser is not done: ask again.
+@derive(std.Json)
+pub struct Finished {
+    @std.Json(omit_empty: true) pub id: Option<str> = .None
+    @std.Json(omit_empty: true) pub pending: Option<bool> = .None
+}
+
+/// `email` pre-selects that account where the provider can.
+pub fn start(by: protocol.Provider, name: Option<str>, email: Option<str>) -> Started
+    needs { Attempts, std.sys.Clock, std.sys.Random } fails { kit.Error }
+{
+    let label = optional(name)?
+    if email is .Some(e) { protocol.need(e.len() <= 320 && e.contains("@") && !e.contains(" "), "email", "is not an email address")? }
+    let p = pkce()
+    // Cursor names the attempt with a UUID that it polls on, rather than an OAuth state.
+    let state = if by == .Cursor { kit.uuid() } else { p.state }
+    if !Attempts.add(state, Attempt { by, verifier: p.verifier, label, at: kit.now() }) { fail kit.user("Too many pending logins") }
+    Started { url: provider.authorize_url(by, p.challenge, state, email), state, provider: by }
+}
+pub fn finish(state: str, code: Option<str>) -> Finished
+    needs { store.Writes, http.Client, cooldown.Timers, routing.Sessions, Attempts, std.sys.Random } fails { kit.Error }
+{
+    let expired = kit.user("That login expired; start again")
+    let a = Attempts.get(state, kit.now()) ?? fail expired
+    if a.by == .Cursor {
+        // Cursor has no code to paste: waits for the browser sign-in, and answers before the app's request times out.
+        let id = cursor.finish(state, a.verifier, a.label) catch { e => fail worded(e) }
+        if id is .None { return Finished { pending: .Some(true) } }
+        cancel(state)
+        return Finished { id }
+    }
+    // Its code works once, whatever comes of it.
+    let mine = Attempts.take(state, kit.now()) ?? fail expired
+    let pasted = code ?? fail kit.user("Paste the code shown after signing in")
+    protocol.need(!pasted.is_empty() && pasted.len() <= 8192, "code", "must have 1 to 8192 characters")?
+    Finished { id: .Some(provider.exchange(mine.by, pasted, mine.verifier, mine.label, state) catch { e => fail worded(e) }) }
+}
+pub fn cancel(state: str) needs { Attempts, std.sys.Clock } { let _ = Attempts.take(state, kit.now()) }
+
+/// An attempt's secret, the hash of it the provider gets first, and a state that names it.
+pub struct Pkce { pub verifier: str, pub challenge: str, pub state: str }
+pub fn pkce() -> Pkce needs { std.sys.Random } {
+    let verifier = std.enc.base64_str(kit.random_bytes(32), .UrlNoPad)
+    let state = std.enc.base64_str(kit.random_bytes(32), .UrlNoPad)
+    Pkce { challenge: std.enc.base64_str(kit.sha256(verifier), .UrlNoPad), verifier, state }
+}
+
+// Saving it
+
+/// Who a login turned out to be for, as far as the provider said. The last three tell one person's identities apart:
+/// Claude's account and organization, or a ChatGPT account.
+@derive(Eq)
+pub struct Who {
+    pub label: Option<str> = .None
+    pub email: Option<str> = .None
+    pub plan: Option<str> = .None
+    pub account_uuid: Option<str> = .None
+    pub organization_uuid: Option<str> = .None
+    pub chatgpt_account_id: Option<str> = .None
+}
+/// Saves a login under a stable id: the same account signed in again keeps its settings and gets fresh tokens.
+pub fn save(by: protocol.Provider, id: str, who: Who, t: llm.Tokens) -> str
+    needs { store.Writes, cooldown.Timers, routing.Sessions } fails { kit.Error }
+{
+    let account = store.get<protocol.Account>(id)? ?? protocol.Account { id: id.clone(), provider: by, label: who.email.clone() ?? id.clone() }
+    account.provider = by
+    if who.label is .Some(l) { account.label = l.clone() }
+    if who.email is .Some(_) { account.email = who.email.clone() }
+    if who.plan is .Some(_) { account.plan = who.plan.clone() }
+    credentials.save_account(account, protocol.Credential {
+        account_id: id.clone(), access_token: t.access.clone(), refresh_token: t.refresh.clone(), expires_at: t.expires_at,
+        account_uuid: who.account_uuid.clone(), organization_uuid: who.organization_uuid.clone(), chatgpt_account_id: who.chatgpt_account_id.clone(),
+        holder: store.node_id()?,
+    })?
+    id.clone()
+}
+
+// In the terminal
+
+/// Runs a tool's own sign-in with its config in a throwaway folder, for `import` to read. The folder is deleted only once
+/// that worked, so a failed import can be retried from it. `setting` names the environment variable for the folder.
+@inline
+pub fn in_folder(tool: str, argv: Vec<str>, setting: str, config: Option<(str, str)>, import: str -> Result<str, kit.Error> from { import }) -> str
+    needs { home.Home, std.sys.Fs, std.sys.Process, std.sys.Random } fails { kit.Error }
+{
+    let dir = temp_folder(tool)?
+    let done: Result<str, kit.Error> = try {
+        if config is .Some(c) { files.write(std.path.join(dir, c.0), c.1)? }
+        if !in_terminal(argv, [(setting.clone(), dir.clone())])? { fail kit.user("$tool login failed") }
+        match import(dir) { .Ok(id) => id, .Err(e) => fail e }
+    }
+    match move done {
+        .Ok(id) => { std.sys.Fs.remove_tree(dir) ?? (); id }
+        .Err(e) => fail kit.user("Login was not imported: ${llm.why(e)}. Temporary login retained at $dir; retry import from that folder.")
+    }
+}
+priv fn temp_folder(tool: str) -> str needs { home.Home, std.sys.Fs, std.sys.Random } fails { kit.Error } {
+    let dir = std.path.join(home.env("TMPDIR") ?? "/tmp", "agentgate-$tool-${kit.uuid()}")
+    std.sys.Fs.create_dir_mode(dir, 0x1c0) catch { e => fail kit.io(e) }
+    dir
+}
+/// Runs a command on this terminal and says whether it succeeded. Someone is typing, so it has no deadline.
+priv fn in_terminal(argv: Vec<str>, env: Vec<(str, str)>) -> bool needs { home.Home, std.sys.Fs, std.sys.Process } fails { kit.Error } {
+    let here = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    try {
+        let child = std.sys.spawn_io(proc.command(argv, proc.Options { timeout_ms: 0, env: env.clone() }), here)?
+        std.sys.IoChild.wait(move child)? == .Code(0)
+    } catch { std.sys.IoError { .. } => fail kit.user("${argv[0]} could not be started; is it installed?") }
+}

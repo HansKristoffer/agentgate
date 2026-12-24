@@ -1,0 +1,304 @@
+/// Calls to other servers, over the pooled `http.Client`. Tests provide `http.Client.Stub` instead.
+namespace web
+
+/// The policy of the daemon's client: MCP servers and paired machines may be on private addresses over plain HTTP.
+/// An idle connection is kept for a second only: the client does not see a server close one, and the next POST on it
+/// then fails (servers close them after 2 s or more).
+pub fn client_config() -> http.ClientReactorConfig {
+    http.ClientReactorConfig.default()
+        .with_allow_http(true)
+        .with_allow_private_ips(true)
+        .with_idle_pool_timeout_ms(1000)
+        .with_max_idle_per_host(32)
+        .with_max_idle_total(128)
+        .with_read_chunk_bytes(65_536)
+}
+
+// TTL-caching HostLookup so repeated requests do not re-open `/etc/hosts` or call `getaddrinfo` on every checkout.
+
+const DNS_TTL_NS: u64 = 30_000_000_000u64
+
+priv struct DnsEntry { addrs: Vec<str>, until_ns: u64 }
+priv fn dns_cache_new() -> Mutex<Map<str, DnsEntry>> { Mutex.new(Map.new()) }
+
+pub layer CachedDns: http.HostLookup needs { http.HostLookup, std.sys.Clock } {
+    let entries: Mutex<Map<str, DnsEntry>> = dns_cache_new()
+
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        let bare = if host.starts_with("[") && host.ends_with("]") && host.len() > 2 { host[1..host.len() - 1].clone() } else { host.clone() }
+        if http.parse_ip(bare) is .Some(_) { return [bare] }
+        let now = std.sys.Clock.now()
+        let hit: Option<Vec<str>> = entries.with { mut m =>
+            if m.get_view_str(host) is .Some(e) && now < e.until_ns { .Some(e.addrs.clone()) } else { .None }
+        }
+        if hit is .Some(addrs) { return addrs }
+        let addrs = http.HostLookup.resolve(host)?
+        entries.with { mut m =>
+            if m.len() >= 256 { m.clear() }
+            m.insert(host.clone(), DnsEntry { addrs: addrs.clone(), until_ns: std.sys.Clock.now() + DNS_TTL_NS })
+        }
+        addrs
+    }
+}
+
+// Eight independent `http.Client.Reactor` shards so concurrent TLS 1.3 streams run across CPU cores in parallel,
+// while least-loaded selection keeps serial traffic sticky to shard 0 so warm connections stay reused.
+
+pub shareable service Shard0 {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError }
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>>
+}
+pub shareable service Shard1 {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError }
+}
+pub shareable service Shard2 {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError }
+}
+pub shareable service Shard3 {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError }
+}
+pub shareable service Shard4 {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError }
+}
+pub shareable service Shard5 {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError }
+}
+pub shareable service Shard6 {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError }
+}
+pub shareable service Shard7 {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError }
+}
+
+pub layer Shard0.Live: Shard0 needs { http.Client } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } { http.Client.open(req)? }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } { http.Client.read_body(mut handle, max_bytes)? }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } { http.Client.close_body(move handle)? }
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> { http.Client.execute_all(reqs, max_in_flight) }
+}
+pub layer Shard1.Live: Shard1 needs { http.Client } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } { http.Client.open(req)? }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } { http.Client.read_body(mut handle, max_bytes)? }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } { http.Client.close_body(move handle)? }
+}
+pub layer Shard2.Live: Shard2 needs { http.Client } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } { http.Client.open(req)? }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } { http.Client.read_body(mut handle, max_bytes)? }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } { http.Client.close_body(move handle)? }
+}
+pub layer Shard3.Live: Shard3 needs { http.Client } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } { http.Client.open(req)? }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } { http.Client.read_body(mut handle, max_bytes)? }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } { http.Client.close_body(move handle)? }
+}
+pub layer Shard4.Live: Shard4 needs { http.Client } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } { http.Client.open(req)? }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } { http.Client.read_body(mut handle, max_bytes)? }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } { http.Client.close_body(move handle)? }
+}
+pub layer Shard5.Live: Shard5 needs { http.Client } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } { http.Client.open(req)? }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } { http.Client.read_body(mut handle, max_bytes)? }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } { http.Client.close_body(move handle)? }
+}
+pub layer Shard6.Live: Shard6 needs { http.Client } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } { http.Client.open(req)? }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } { http.Client.read_body(mut handle, max_bytes)? }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } { http.Client.close_body(move handle)? }
+}
+pub layer Shard7.Live: Shard7 needs { http.Client } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } { http.Client.open(req)? }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } { http.Client.read_body(mut handle, max_bytes)? }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } { http.Client.close_body(move handle)? }
+}
+
+pub bundle AllShards = { Shard0, Shard1, Shard2, Shard3, Shard4, Shard5, Shard6, Shard7 }
+
+priv fn shard_open(shard: u8, req: http.ClientRequest) -> http.OpenedResponse needs { AllShards } fails { http.ClientError } {
+    match shard {
+        0u8 => Shard0.open(req)?, 1u8 => Shard1.open(req)?, 2u8 => Shard2.open(req)?, 3u8 => Shard3.open(req)?,
+        4u8 => Shard4.open(req)?, 5u8 => Shard5.open(req)?, 6u8 => Shard6.open(req)?, _ => Shard7.open(req)?,
+    }
+}
+priv fn shard_read(shard: u8, mut h: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk needs { AllShards } fails { http.ClientError } {
+    match shard {
+        0u8 => Shard0.read_body(mut h, max_bytes)?, 1u8 => Shard1.read_body(mut h, max_bytes)?,
+        2u8 => Shard2.read_body(mut h, max_bytes)?, 3u8 => Shard3.read_body(mut h, max_bytes)?,
+        4u8 => Shard4.read_body(mut h, max_bytes)?, 5u8 => Shard5.read_body(mut h, max_bytes)?,
+        6u8 => Shard6.read_body(mut h, max_bytes)?, _ => Shard7.read_body(mut h, max_bytes)?,
+    }
+}
+priv fn shard_close(shard: u8, move h: http.BodyHandle) needs { AllShards } fails { http.ClientError } {
+    match shard {
+        0u8 => Shard0.close_body(move h)?, 1u8 => Shard1.close_body(move h)?,
+        2u8 => Shard2.close_body(move h)?, 3u8 => Shard3.close_body(move h)?,
+        4u8 => Shard4.close_body(move h)?, 5u8 => Shard5.close_body(move h)?,
+        6u8 => Shard6.close_body(move h)?, _ => Shard7.close_body(move h)?,
+    }
+}
+
+priv linear struct ShardSlot {
+    gen: u32
+    shard: u8
+    body: Vec<http.BodyHandle>
+}
+priv linear struct ShardState {
+    inflight: [u64; 8]
+    slots: Vec<ShardSlot>
+    free: Vec<u32>
+}
+priv fn shard_state_new() -> Mutex<ShardState> {
+    Mutex.new(ShardState { inflight: [0, 0, 0, 0, 0, 0, 0, 0], slots: Vec.new_linear<ShardSlot>(), free: [] })
+}
+priv fn shard_state_close(move m: Mutex<ShardState>) needs { AllShards } {
+    let ShardState { slots, .. } = Mutex.into_inner(move m)
+    Vec.drain_with(move slots) { move sl =>
+        let ShardSlot { shard, body, .. } = move sl
+        Vec.drain_with(move body) { move inner => let _ = try shard_close(shard, move inner) }
+    }
+}
+
+pub layer ShardedClient: http.Client needs { AllShards } {
+    let cap: http.BodyMintCap = http.next_client_issuer()
+    let state: Mutex<ShardState> = shard_state_new()
+    defer shard_state_close(move state)
+
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let shard: u8 = state.with { mut st =>
+            let best: u64 = 0
+            for i in 1..8u64 { if st.inflight[i] < st.inflight[best] { best = i } }
+            st.inflight[best] += 1
+            best.to_u8()
+        }
+        let opened = match move (try shard_open(shard, req)) {
+            .Ok(v) => move v
+            .Err(e) => {
+                state.with { mut st => if st.inflight[shard.to_u64()] > 0 { st.inflight[shard.to_u64()] -= 1 } }
+                fail e
+            }
+        }
+        let (status, headers, inner) = http.OpenedResponse.into_parts(move opened)
+        let (slot, gen): (u32, u32) = state.with { mut st =>
+            if (try st.free.pop()) is .Ok(idx) {
+                let i = idx.to_u64()
+                st.slots[i].shard = shard
+                st.slots[i].body.push_linear(move inner)
+                (idx, st.slots[i].gen)
+            } else {
+                let idx = st.slots.len_linear().to_u32()
+                let b = Vec.new_linear<http.BodyHandle>()
+                b.push_linear(move inner)
+                st.slots.push_linear(ShardSlot { gen: 1u32, shard, body: move b })
+                (idx, 1u32)
+            }
+        }
+        http.OpenedResponse.new(status, move headers, http.BodyHandle.mint(cap, slot, gen))
+    }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        let (slot, gen) = http.BodyHandle.parts(cap, handle) ?? fail http.invalid_body_handle_error(.Get, "", "unknown body handle")
+        let taken: Option<(u8, http.BodyHandle)> = state.with { mut st =>
+            let idx = slot.to_u64()
+            if idx >= st.slots.len_linear() || st.slots[idx].gen != gen { return .None }
+            match move (try st.slots[idx].body.pop_linear()) {
+                .Ok(inner) => .Some((st.slots[idx].shard, move inner))
+                .Err(_) => .None
+            }
+        }
+        let .Some((shard, inner)) = move taken else { fail http.invalid_body_handle_error(.Get, "", "body handle closed or busy") }
+        let res = try shard_read(shard, mut inner, max_bytes)
+        state.with { mut st => st.slots[slot.to_u64()].body.push_linear(move inner) }
+        match res { .Ok(chunk) => chunk, .Err(e) => fail e }
+    }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        let (slot, gen) = http.BodyHandle.unpack(cap, move handle) ?? fail http.invalid_body_handle_error(.Get, "", "unknown body handle")
+        let taken: Option<(u8, http.BodyHandle)> = state.with { mut st =>
+            let idx = slot.to_u64()
+            if idx >= st.slots.len_linear() || st.slots[idx].gen != gen { return .None }
+            let shard = st.slots[idx].shard
+            st.slots[idx].gen += 1u32
+            st.free.push(slot)
+            if st.inflight[shard.to_u64()] > 0 { st.inflight[shard.to_u64()] -= 1 }
+            match move (try st.slots[idx].body.pop_linear()) {
+                .Ok(inner) => .Some((shard, move inner))
+                .Err(_) => .None
+            }
+        }
+        if move taken is .Some((shard, inner)) { shard_close(shard, move inner)? }
+    }
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        Shard0.execute_all(reqs, max_in_flight)
+    }
+}
+
+/// Most callers want this: one clock for the headers and the body together.
+pub fn within(ms: u64) -> http.ClientTimeout {
+    http.ClientTimeout { connect_ms: std.num.min(ms, 10_000), headers_ms: ms, total_ms: ms, idle_ms: ms }
+}
+
+/// Pairs as a query string, or as the body of a form.
+pub fn query(pairs: Vec<(str, str)>) -> str {
+    let out: str = ""
+    for (k, v) in pairs {
+        if !out.is_empty() { out.push("&") }
+        std.enc.push_percent(mut out, k, .Form)
+        out.push("=")
+        std.enc.push_percent(mut out, v, .Form)
+    }
+    out
+}
+
+/// `e` in words we wrote.
+pub fn failed(e: http.ClientError) -> kit.Error {
+    match e {
+        .Request { kind: .Cancelled, .. } => kit.Error.Cancelled
+        .Request { kind, .. } => kit.Error.Call { status: 0, reason: match kind {
+            .Timeout { .. } => "timed out"
+            .InvalidUrl { .. } | .InvalidHeader { .. } => "invalid address"
+            _ => "network error"
+        } }
+        .Response { kind, status, .. } => match kind {
+            .Status => kit.Error.Call { reason: "HTTP $status", status }
+            .BodyTooLarge { .. } => kit.Error.Call { reason: "response too large", status: 0 }
+            _ => kit.Error.Call { reason: "unreadable response", status: 0 }
+        }
+    }
+}
+
+/// Sends `req` and returns the whole answer, whatever its status. Follows no redirect.
+pub fn fetch(req: http.ClientRequest) -> http.ClientResponse needs { http.Client } fails { kit.Error } {
+    http.Client.execute(req) catch { e => fail failed(e) }
+}
+
+/// The body of a 2xx answer as `T`. A refused answer fails with its status alone, since its text may echo a token.
+pub fn fetch_json<T: std.Json>(req: http.ClientRequest) -> T needs { http.Client } fails { kit.Error } {
+    let r = fetch(req)?
+    if !r.is_ok() { fail kit.Error.Call { reason: "HTTP ${r.status}", status: r.status } }
+    std.json.decode_bytes<T>(r.body) catch { std.json.Bad { .. } => fail kit.Error.Call { reason: "unreadable response", status: 0 } }
+}
+
+/// Follows redirects, for downloads: GitHub and npm answer with one.
+pub fn fetch_following(req: http.ClientRequest) -> http.ClientResponse needs { http.Client } fails { kit.Error } {
+    http.execute_with_redirects(req, http.RedirectConfig {}) catch { e => fail failed(e) }
+}
+
+/// Whether `url` names this machine, whichever machine asks.
+pub fn is_loopback(url: str) -> bool {
+    let u = (try http.parse_url(url)).ok()
+    if u is .Some(v) { v.host == "localhost" || v.host == "127.0.0.1" || v.host == "::1" || v.host == "[::1]" } else { false }
+}

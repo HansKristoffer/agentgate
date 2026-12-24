@@ -1,0 +1,248 @@
+/// Hooking the shell variables' file into this machine's shells. Once there is a variable the daemon does it by itself
+/// (`auto_setup`), until `agentgate env setup --undo` turns that off on this machine. zsh reads ~/.zshenv in every shell,
+/// scripts and agents' commands included. Bash reads ~/.bashrc when interactive (terminals, T3 Code's setup scripts) or
+/// when stdin is a socket (Claude Code's commands), the login profile for `bash -l` (Codex), and otherwise a plain
+/// `bash -c` reads no file at all but honours BASH_ENV. On Linux, setup therefore also puts BASH_ENV in the systemd user
+/// environment, which T3 Code's service and the agent sessions it starts inherit.
+namespace shell_vars
+
+/// Set by `env setup --undo`, so the daemon stops hooking this machine's shells by itself.
+fn off() -> store.Note { store.Note.at("shellVars:off") }
+fn is_off() -> bool needs { db.Db } fails { kit.Error } { !(off().get()? ?? "").is_empty() }
+/// The services `note_stale` found.
+fn to_restart() -> store.Slot<Vec<str>> { store.Slot.at("shellVars:restart") }
+/// User services whose agent sessions run commands with bash -c, and so need BASH_ENV.
+const AGENT_SERVICES: [str; 1] = ["t3code"]
+
+const BEGIN: str = "# >>> agentgate shell variables >>>"
+const END: str = "# <<< agentgate shell variables <<<"
+fn block() -> str needs { home.Home } {
+    let at = quote(file())
+    "$BEGIN\n# Shared with every machine (agentgate env); `agentgate env setup --undo` removes this block.\nif [ -f $at ]; then . $at; fi\n$END\n"
+}
+/// `text` without the first block in it, whatever version wrote it, and the newline on either side of it.
+fn without_block(text: str) -> str {
+    let from = text.find("$BEGIN\n") ?? return text.clone()
+    let end = text.find_from(END, from) ?? return text.clone()
+    let to = end + END.len()
+    if text[to..].starts_with("\n") { to += 1 }
+    if from > 0 && text.byte(from - 1) == '\n' { from -= 1 }
+    "${text[0..from]}${text[to..]}"
+}
+
+/// The user's shell, as Bun reads it.
+fn shell() -> str needs { home.Home } { let s = home.env("SHELL") ?? ""; let parts = s.split("/"); parts[parts.len() - 1].clone() }
+/// The startup files that should load the file, for the shells this user has.
+fn hook_paths() -> Vec<str> needs { home.Home, logins.Machine, std.sys.Fs } {
+    let has = [n.clone() for n in ALL_HOOKS]
+    has.retain({ n => files.exists(home.under(n)) })
+    let out: Vec<str> = []
+    if shell() == "zsh" || logins.Machine.is_mac() || has.contains(".zshenv") { out.push(home.under(".zshenv")) }
+    if shell() == "bash" || has.contains(".bashrc") {
+        out.push(home.under(".bashrc"))
+        // Bash's login shell reads the first of these that exists.
+        let login = if has.contains(".bash_profile") { ".bash_profile" } else if has.contains(".bash_login") { ".bash_login" } else { ".profile" }
+        out.push(home.under(login))
+    }
+    out
+}
+const ALL_HOOKS: [str; 5] = [".zshenv", ".bashrc", ".bash_profile", ".bash_login", ".profile"]
+
+fn env_conf() -> str needs { home.Home } { home.under(".config/environment.d/agentgate.conf") }
+fn bash_env_line() -> str needs { home.Home } { "BASH_ENV=${file()}" }
+
+/// `systemctl --user` output, or none where it fails or there is no user manager.
+fn systemctl(args: Vec<str>) -> Option<str> needs { kit.Machine } {
+    let argv: Vec<str> = [proc.which("systemctl")?, "--user"]
+    argv.append_cloned(args)
+    let r = (try proc.run(argv, proc.Options { timeout_ms: 5000 })).ok()?
+    if r.ok { .Some(r.out.clone()) } else { .None }
+}
+
+/// Linux: whether the systemd user environment points BASH_ENV at the file; `Taken` when the user set it to something
+/// else.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum BashEnv { On, Off, Taken }
+/// As environment.d says. None where it does not apply.
+fn bash_env() -> Option<BashEnv> needs { home.Home, logins.Machine, std.sys.Fs } {
+    if logins.Machine.is_mac() { return .None }
+    let dir = std.path.parent(env_conf()) ?? ""
+    let on = false
+    for e in std.sys.Fs.list(dir) ?? [] {
+        if !e.name.ends_with(".conf") { continue }
+        let lines = (files.text("$dir/${e.name}") ?? "").split("\n")
+        let set = lines.find({ l => kit.split_once(l, "=") is .Some(p) && p.0.trim() == "BASH_ENV" }) ?? continue
+        if e.name != "agentgate.conf" || set.trim() != bash_env_line() { return .Some(.Taken) }
+        on = true
+    }
+    .Some(if on { .On } else { .Off })
+}
+
+/// Linux: notes which agent services started before BASH_ENV was set. environment.d and `systemctl set-environment` reach
+/// only services started afterwards, so a T3 Code service running since before keeps giving its agent sessions a bash -c
+/// without the variables until it restarts. Runs on a timer, so a restart clears the note.
+pub fn note_stale() needs { kit.Machine, store.Writes, logins.Machine } fails { kit.Error } {
+    let stale: Vec<str> = []
+    if bash_env() == .Some(.On) {
+        for service in AGENT_SERVICES {
+            let pid = (systemctl(["show", service.clone(), "-p", "MainPID", "--value"]) ?? "").trim()
+            if pid.is_empty() || pid == "0" { continue }
+            // Not UTF-8 for certain, and unreadable when it is another user's.
+            let raw = (try std.sys.Fs.read("/proc/$pid/environ")).ok() ?? continue
+            if !std.text.from_utf8_lossy(raw).split("\0").contains(bash_env_line()) { stale.push(service.clone()) }
+        }
+    }
+    if to_restart().set(if stale.is_empty() { .None } else { .Some(stale) })? { store.Watcher.changed(.Status) }
+}
+
+@derive(Eq, std.Json)
+pub struct Hook { pub path: str, pub on: bool }
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Setup {
+    pub file: str
+    pub hooks: Vec<Hook>
+    @std.Json(omit_empty: true) pub bash_env: Option<BashEnv>
+    /// Services to restart before the agent sessions they start get the variables.
+    @std.Json(omit_empty: true) pub restart: Option<Vec<str>>
+    /// The user took the hooks out here, so the daemon no longer puts them in by itself.
+    @std.Json(omit_empty: true) pub off: Option<bool>
+}
+/// How this machine's shells read the file.
+fn current_setup() -> Setup needs { home.Home, db.Db, logins.Machine, std.sys.Fs } fails { kit.Error } {
+    Setup {
+        file: file(), hooks: [Hook { path: path.clone(), on: (files.text(path) ?? "").contains(BEGIN) } for path in hook_paths()],
+        bash_env: bash_env(), restart: to_restart().get()?, off: if is_off()? { .Some(true) } else { .None },
+    }
+}
+
+/// What `setup` changed, and what still needs the user.
+@derive(Eq, std.Json)
+pub struct Changes { pub changes: Vec<str>, pub notes: Vec<str> }
+
+/// Writes a startup file in place, so a symlinked dotfile stays a symlink and keeps its mode.
+fn write_in_place(path: str, content: str) needs { std.sys.Fs } fails { kit.Error } {
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 0x1b6)?
+        let wrote = try std.sys.Fs.write_all(fd, content)
+        std.sys.Fs.close(move fd)?
+        if wrote is .Err(e) { fail e }
+    } catch { e => fail kit.io(e) }
+}
+
+/// Claude Code runs its Bash tool with a plain `bash -c` on Linux, which reads only BASH_ENV, and it gives its commands
+/// the `env` of its settings.json. Setting BASH_ENV there reaches every session at once, without restarting the service
+/// that started Claude Code. Covers the user's own Claude Code and the one agentgate configures beside the file.
+fn claude_bash_env(undo: bool, mut out: Changes) needs { home.Home, db.Db, std.sys.Fs, std.sys.Random } {
+    for dir in [home.under(".claude"), "${home.dir()}/claude"] {
+        if !files.exists(dir) { continue }
+        let path = "$dir/settings.json"
+        let r = try {
+            let settings = files.editable(path)?
+            if !settings.is_object() { fail kit.Error.Unreadable }
+            let now = (foreign.field(settings, "env") ?? .Null).get_view("BASH_ENV")
+            let ours = now is .Some(.Str(v)) && v == file()
+            if undo && ours {
+                setup.edit_claude_env(dir, [], ["BASH_ENV"])?
+                out.changes.push("$path no longer sets BASH_ENV")
+            } else if !undo && now is .None {
+                setup.edit_claude_env(dir, [("BASH_ENV", file())], [])?
+                out.changes.push("$path sets BASH_ENV for Claude Code's commands")
+            } else if !undo && !ours { out.notes.push("$path already sets BASH_ENV, so agentgate left it alone.") }
+        }
+        if r is .Err(_) && !undo { out.notes.push("$path is not a JSON object, so Claude Code there was left without BASH_ENV.") }
+    }
+}
+
+/// Hooks the file into this machine's shells, or with `undo` takes every hook out again and keeps the daemon from putting
+/// them back.
+pub fn setup_shell(undo: bool) -> Changes needs { kit.Machine, db.Db, logins.Machine, std.sys.Random } fails { kit.Error } {
+    home.live_only(if undo { "Taking shell variables out of your shells" } else { "Hooking shell variables into your shells" })?
+    let out = Changes { changes: [], notes: [] }
+    // Asked before the files are edited, since no other program may run while the store is held.
+    let manager = if logins.Machine.is_mac() { "" } else { manager_bash_env() }
+    let state = bash_env()
+    // The daemon and the CLI can both ask for this. Each edit reads the file it writes, so one goes after the other.
+    db.tx({ =>
+        if undo { unhook(mut out)? } else { let _ = write()?; hook(mut out)? }
+        claude_bash_env(undo, mut out)
+        let _ = off().set(if undo { .Some("1") } else { .None })?
+    })?
+    if state is .Some(is) { set_bash_env(undo, is, manager, mut out)? } else if !undo && shell() == "bash" {
+        out.notes.push("Agent sessions run commands with your shell; with bash they read no startup file, so use zsh for them.")
+    }
+    if !undo && !out.changes.is_empty() { out.notes.push("Terminals opened from now on have the variables.") }
+    out
+}
+/// What the running user manager has for BASH_ENV; empty when it has none.
+fn manager_bash_env() -> str needs { kit.Machine } {
+    for l in (systemctl(["show-environment"]) ?? "").split("\n") { if l.starts_with("BASH_ENV=") { return l["BASH_ENV=".len()..].clone() } }
+    ""
+}
+/// Points the systemd user environment at the file, or with `undo` no longer.
+fn set_bash_env(undo: bool, now: BashEnv, manager: str, mut out: Changes) needs { kit.Machine } fails { kit.Error } {
+    let (conf, line) = (env_conf(), bash_env_line())
+    if undo {
+        if !(files.text(conf) ?? "").contains(line) { return }
+        files.remove(conf)?
+        if manager == file() { let _ = systemctl(["unset-environment", "BASH_ENV"]) }
+        out.changes.push("$conf no longer sets BASH_ENV")
+    } else if now == .Taken || (!manager.is_empty() && manager != file()) {
+        out.notes.push("BASH_ENV is already set to something else, so agentgate left it alone. Agent sessions that run commands with bash -c won't get the variables.")
+    } else if now == .Off {
+        files.make_dirs(std.path.parent(conf) ?? "", 0x1ff)?
+        write_in_place(conf, "# agentgate: bash -c reads the shared shell variables (agentgate env)\n$line\n")?
+        let is_set = systemctl(["set-environment", line]).is_some()
+        out.changes.push("$conf sets BASH_ENV for user services")
+        out.notes.push(if is_set { "Restart T3 Code (systemctl --user restart t3code) and other services so the agent sessions they start get the variables." }
+            else { "Log out and in again so user services, and the agent sessions they start, get the variables." })
+    }
+}
+fn unhook(mut out: Changes) needs { home.Home, std.sys.Fs } fails { kit.Error } {
+    for name in ALL_HOOKS {
+        let path = home.under(name)
+        let text = files.to_edit(path) catch { e => { out.notes.push("${e.shown() ?? path}, so agentgate left it alone."); continue } }
+        if !text.contains(BEGIN) { continue }
+        let rest = without_block(text)
+        if rest.trim().is_empty() { files.remove(path)? } else { write_in_place(path, rest)? }
+        out.changes.push("$path no longer loads the shell variables")
+    }
+}
+fn hook(mut out: Changes) needs { home.Home, logins.Machine, std.sys.Fs } fails { kit.Error } {
+    let ours = block()
+    for path in hook_paths() {
+        let text = files.to_edit(path) catch { e => { out.notes.push("${e.shown() ?? path}, so agentgate left it alone."); continue } }
+        if path.ends_with("/.bashrc") {
+            // First, above the `case $- in *i*) ;; *) return;; esac` Ubuntu's .bashrc starts with: bash reads .bashrc
+            // instead of BASH_ENV when stdin is a socket and SHLVL < 2 (its rshd/sshd case), which is how Claude Code runs
+            // its commands, and that non-interactive shell returns at the guard before a block at the end.
+            if text.starts_with(ours) { continue }
+            write_in_place(path, "$ours${without_block(text)}")?
+        } else {
+            if text.contains(ours) { continue }
+            let base = without_block(text)
+            let gap = if base.is_empty() { "" } else if base.ends_with("\n") { "\n" } else { "\n\n" }
+            write_in_place(path, "$base$gap$ours")?
+        }
+        out.changes.push("$path loads the shell variables")
+    }
+}
+
+/// The daemon's, at start and on every change: writes the file, and once there is a variable hooks this machine's
+/// shells, unless the user took them out here. Setting a variable is the ask; until then no startup file is touched. A
+/// checkout's dev daemon writes its own file and leaves the shells alone.
+pub fn refresh() needs { kit.Machine, db.Db, logins.Machine, std.sys.Random, std.sys.Stdio } {
+    try {
+        let _ = write()?
+        if auto_setup()? is .Some(c) && !c.changes.is_empty() {
+            let said = c.changes.clone()
+            said.append_cloned(c.notes)
+            kit.log("shell variables: ${std.text.join(said, ". ")}")
+        }
+    } catch { e => kit.log("shell variables: ${e.logged()}") }
+}
+pub fn auto_setup() -> Option<Changes> needs { kit.Machine, db.Db, logins.Machine, std.sys.Random } fails { kit.Error } {
+    if home.is_dev() || store.list<protocol.ShellVar>()?.is_empty() || is_off()? { return .None }
+    .Some(setup_shell(false)?)
+}

@@ -1,0 +1,94 @@
+/// `/api/status`: what the app shows of this machine, each part as its own area tells it. Credentials never appear in it.
+namespace status
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Status {
+    pub api_version: u64
+    pub daemon: About
+    pub node: str
+    pub nodes: Vec<Node>
+    pub settings: protocol.Settings
+    pub settings_revision: str
+    pub accounts: Vec<pool.AccountStatus>
+    pub unknown_quota: Map<str, str>
+    /// This machine's own Claude Code login, while it needs the user.
+    @std.Json(omit_empty: true) pub local_claude_login: Option<claude_local.Login>
+    pub detected: Vec<Detected>
+    pub servers: Vec<servers.Status>
+    @std.Json(flatten: true) pub library: skills.Status
+    @std.Json(omit_empty: true) pub relay: Option<relay.Status>
+    pub logins: Vec<logins.Listed>
+    pub shell_vars: shell_vars.Status
+}
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct About {
+    pub version: str
+    pub build: str
+    pub project_assignments: bool
+    pub providers: Map<str, provider.Capabilities>
+    @std.Json(omit_empty: true) pub lag: Option<lag.Reading>
+}
+/// A machine as this one sees it.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Node {
+    @std.Json(flatten: true) pub record: protocol.Node
+    pub last_seen: i64
+    pub online: bool
+    @std.Json(omit_empty: true) pub sync_error: Option<str>
+    pub via: Vec<relay.Path>
+    @std.Json(omit_empty: true) pub update: Option<update.State>
+}
+/// A coding tool's own login on this machine that is not in the pool yet.
+@derive(std.Json)
+pub struct Detected { @std.Json(flatten: true) pub who: provider.Detected, pub provider: protocol.Provider, pub source: str }
+
+pub fn read() -> Status
+    needs { kit.Machine, store.Writes, cooldown.Timers, lag.Lag, logins.Machine, logins.Memory, remote.Endpoints, skills.Memory } fails { kit.Error }
+{
+    let own = claude_local.login()?
+    let all_accounts = store.list<protocol.Account>()?
+    Status {
+        api_version: protocol.API_VERSION,
+        daemon: About {
+            version: update.VERSION, build: home.Home.config().build, project_assignments: true, providers: provider.capabilities(),
+            lag: lag.Lag.read(),
+        },
+        node: store.node_id()?, nodes: nodes()?, settings: store.settings()?, settings_revision: store.revision(.Setting, "settings")?,
+        accounts: accounts_of(all_accounts)?, unknown_quota: pool.unknown_quota()?, detected: detected(own.is_some(), all_accounts), local_claude_login: own,
+        servers: servers.statuses()?, library: skills.status()?, relay: relay.status()?, logins: logins.list()?, shell_vars: shell_vars.status()?,
+    }
+}
+pub fn accounts() -> Vec<pool.AccountStatus>
+    needs { db.Db, cooldown.Timers, std.sys.Clock } fails { kit.Error } { accounts_of(store.list<protocol.Account>()?)? }
+priv fn accounts_of(all: Vec<protocol.Account>) -> Vec<pool.AccountStatus>
+    needs { db.Db, cooldown.Timers, std.sys.Clock } fails { kit.Error } { [pool.account_status(a)? for a in all] }
+
+pub fn nodes() -> Vec<Node> needs { db.Db, std.sys.Clock } fails { kit.Error } {
+    let me = store.node_id()?
+    let out: Vec<Node> = []
+    for n in store.list<protocol.Node>()? {
+        let here = n.id == me
+        out.push(Node {
+            last_seen: if here { kit.now() } else { sync.last_seen(n.id)? }, online: here || sync.is_online(n.id)?,
+            sync_error: if sync.is_failing(n.id)? { .Some("Sync failed") } else { .None },
+            via: if here { [] } else { relay.via(n.id)? }, update: update.node_update(n.id)?, record: n.clone(),
+        })
+    }
+    out
+}
+
+/// A Claude login shown as this machine's own (`has_own`) is left out.
+fn detected(has_own: bool, pooled: Vec<protocol.Account>) -> Vec<Detected> needs { home.Home, std.sys.Fs } {
+    let out: Vec<Detected> = []
+    for by in protocol.PROVIDERS {
+        if by == .Claude && has_own { continue }
+        let .Some(who) = provider.detect(by) else { continue }
+        let email = std.text.lower(who.email)
+        if pooled.any({ a => a.provider == by && std.text.lower(a.email ?? "") == email }) { continue }
+        out.push(Detected { who, provider: by, source: "~/.${by.id()}" })
+    }
+    out
+}

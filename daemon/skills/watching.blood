@@ -1,0 +1,134 @@
+/// The folders this area watches, so a change is picked up at once instead of by the next 30-second pass, which repairs
+/// whatever is missed here.
+///
+/// Among them is where T3 Code makes worktrees (`<root>/<repo>/<worktree>`), so one gets its skills, env files and
+/// Infisical profile while its setup script still runs, instead of when its first session starts.
+namespace watching
+
+@derive(Copy, Eq)
+enum Of {
+    /// The global AGENTS.md, which editors save by renaming a new file over it, and repositories' worktree lists.
+    Links
+    /// Buncargo's file stores.
+    Stores
+    /// T3 Code's worktrees folder.
+    Worktrees
+}
+
+/// How long a watch waits before it looks again whether there are other folders to watch.
+const LOOK_MS: u64 = 1000
+
+/// Watches until the daemon stops. One long task for the daemon to start.
+pub fn run() needs { home.Home, db.Db, work.Queue, skills.Memory, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.os.Libc } {
+    scope {
+        let links = fork { follow(.Links) }
+        let stores = fork { follow(.Stores) }
+        let trees = fork { follow(.Worktrees) }
+        std.tasks.Task.join_ok(move links)
+        std.tasks.Task.join_ok(move stores)
+        std.tasks.Task.join_ok(move trees)
+    }
+}
+
+fn is_over() -> bool needs { work.Queue } { work.Queue.is_stopping() || std.tasks.scope_cancelled() }
+
+/// What to watch now. A checkout's dev daemon leaves the real worktrees alone.
+fn roots(of: Of) -> Vec<str> needs { home.Home, db.Db, skills.Memory, std.sys.Fs } {
+    let out: Vec<str> = []
+    match of {
+        .Links => { out.push(home.dir()); out.append_cloned(skills.memory({ mut k => k.watched.clone() })) }
+        .Stores => out.push(checkout.root())
+        .Worktrees => if !home.is_dev() && (try handoff.worktrees_dir()) is .Ok(.Some(dir)) { out.push(dir.clone()) }
+    }
+    out.filter { dir => files.is_dir(dir) }
+}
+/// Everything else in those folders. In a Git folder `git status` alone rewrites `index`, and a watch never looks inside
+/// a worktree, which holds a repository's whole tree.
+fn ignored(of: Of) -> Vec<str> {
+    match of {
+        .Links => ["/*", "!/AGENTS.md", "!/worktrees", "/worktrees/*/*", "!/worktrees/*/gitdir"]
+        .Stores => []
+        .Worktrees => ["/*/*/*", "!/*/*/.git"]
+    }
+}
+fn noticed(of: Of, roots: Vec<str>, path: str) needs { work.Queue, skills.Memory, std.sys.Fs } {
+    match of {
+        .Links => skill_links.soon()
+        .Stores => checkout.soon()
+        .Worktrees => for root in roots { changed(root, path) }
+    }
+}
+
+/// A folder and which one it is, so one replaced under the same name is watched anew.
+fn marks(roots: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    [if disk.followed(r) is .Some(s) { "$r ${s.inode}" } else { r.clone() } for r in roots]
+}
+
+fn follow(of: Of) needs { home.Home, db.Db, work.Queue, skills.Memory, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    while !is_over() {
+        let now = roots(of)
+        if now.is_empty() { std.sys.Clock.sleep(std.time.millis(LOOK_MS.to_i64())); continue }
+        let opened = try watch.Watch.open(watch.Config { ignore: ignored(of), coalesce_ms: 50, gitignore: false })
+        match move opened {
+            .Ok(w) => {
+                watch_these(mut w, of, now)
+                watch.Watch.close(move w)
+            },
+            // Out of watches, or none on this system: the periodic pass is enough.
+            .Err(_) => {
+                if of == .Links { skills.memory { mut k => k.unwatchable = now.clone() } }
+                std.sys.Clock.sleep(std.time.millis(30_000))
+            },
+        }
+    }
+}
+/// Reports changes until other folders are to be watched.
+fn watch_these(mut w: watch.Watch, of: Of, now: Vec<str>)
+    needs { home.Home, db.Db, work.Queue, skills.Memory, std.sys.Fs, std.sys.Clock, std.os.Libc }
+{
+    let failed: Vec<str> = []
+    for dir in now { if w.attach(dir) is .None { failed.push(dir.clone()) } }
+    if of == .Links {
+        let news = skills.memory { mut k => let was = k.unwatchable != failed; k.unwatchable = failed.clone(); was }
+        // What changed before the watch began.
+        if news || now.len() > 1 { skill_links.soon() }
+    }
+    if of == .Stores { checkout.soon() }
+    let was = marks(now)
+    let batch: Vec<watch.Event> = []
+    let lost: Vec<watch.Overflow> = []
+    while !is_over() && marks(roots(of)) == was {
+        if (try w.next_batch(mut batch, LOOK_MS)) is .Err(_) { return }
+        if w.take_overflow(mut lost) > 0 { for dir in now { noticed(of, now, dir) } }
+        for e in batch { noticed(of, now, e.path) }
+        batch.clear()
+        lost.clear()
+    }
+}
+
+// T3 Code's worktrees
+
+/// An entry at `path` appeared or changed. Only the first two levels under `root` matter: the repository's folder, which
+/// `git worktree add` may have made for the worktree now in it, and the worktree.
+fn changed(root: str, path: str) needs { work.Queue, skills.Memory, std.sys.Fs } {
+    let parts = std.path.relative(root, path).split("/")
+    if parts[0] == ".." || parts[0].is_empty() || parts[0] == "." { return }
+    let repo = std.path.join(root, parts[0])
+    if parts.len() > 1 { appeared(std.path.join(repo, parts[1])); return }
+    for name in disk.names(repo) ?? [] { appeared(std.path.join(repo, name)) }
+}
+
+/// Bounded retries give `git worktree add` time to write the worktree's `.git`.
+fn appeared(tree: str) needs { work.Queue, skills.Memory, std.sys.Fs } {
+    if !files.is_dir(tree) { skills.memory { mut k => let _ = k.reported.remove(tree) }; return }
+    if skills.memory({ mut k => k.reported.contains(tree) }) { return }
+    for ms in [150u64, 1000, 5000] { work.Queue.later(.LookAtWorktree { path: tree.clone(), after: ms }, ms) }
+}
+
+/// A folder counts as a worktree once its `.git` is there, and is handled once.
+pub fn look(tree: str) needs { skills.All, work.Queue } {
+    if !disk.leads("$tree/.git") || !skills.memory({ mut k => k.reported.insert(tree.clone()) }) { return }
+    let r = try skills.register(tree, .None)
+    skills.fill_checkouts()
+    if r is .Err(e) && !(e is .Cancelled) { kit.log("worktrees: $tree: ${skills.why(e)}") }
+}

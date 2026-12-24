@@ -1,0 +1,133 @@
+/// Which Infisical profile a repository uses. Directory bindings (`infisical profile bind`) name one machine's
+/// directories, so each machine keeps its own, and a binding on the sharing machine that covers a checkout of a repository
+/// becomes a repository binding: every machine, the sharing one included, binds its checkouts and worktrees of that
+/// repository to the same profile.
+namespace logins.infisical
+
+/// Directory to profile, for each binding agentgate wrote into this machine's CLI config.
+fn bound() -> store.Slot<Map<str, str>> { store.Slot.at("infisicalBindings") }
+/// Repository to profile, for each repository this machine's own bindings covered when it last shared.
+fn own_repos() -> store.Slot<Map<str, str>> { store.Slot.at("infisicalOwnRepos") }
+fn some(m: Map<str, str>) -> Option<Map<str, str>> { if m.is_empty() { .None } else { .Some(m.clone()) } }
+
+/// The repository bindings of the shared login.
+fn repos() -> Map<str, str> needs { db.Db } fails { kit.Error } {
+    if logins.get(.Infisical)? is .Some(.Infisical { repos: .Some(r), .. }) { r.clone() } else { Map.new() }
+}
+/// A CLI config with these directory bindings, or none at all.
+fn with_bindings(config: std.json.Value, dirs: Map<str, str>) -> std.json.Value {
+    foreign.with(config, "directoryProfiles", if dirs.is_empty() { .None } else { .Some(js.of(dirs)) })
+}
+/// The user's own directory bindings in a CLI config: every one but those agentgate wrote.
+fn own_bindings(config: std.json.Value) -> Map<str, str> needs { db.Db } fails { kit.Error } {
+    let ours = bound().get()? ?? Map.new()
+    let out: Map<str, str> = Map.new()
+    for (dir, name) in foreign.members_in(config, "directoryProfiles") {
+        if name is .Str(n) && ours.lookup(dir) != .Some(n.clone()) { out.insert(dir.clone(), n.clone()) }
+    }
+    out
+}
+/// The binding the CLI applies in `dir`: the nearest bound directory at or above it.
+fn governing(bindings: Map<str, str>, dir: str) -> Option<str> {
+    let at = dir.clone()
+    loop {
+        if bindings.lookup(at) is .Some(p) && !p.is_empty() { return .Some(p) }
+        let up = std.path.parent(at) ?? return .None
+        if up == at || up.is_empty() { return .None }
+        at = up
+    }
+}
+/// Each repository whose checkout here a binding to a shared profile covers, with that profile.
+fn bound_repos(trees: Vec<skills.Tree>, bindings: Map<str, str>, sessions: Map<str, str>) -> Map<str, str> {
+    let sorted = trees.clone()
+    sorted.sort_by { a, b => logins.by_locale(a.trees[0], b.trees[0]) }
+    let out: Map<str, str> = Map.new()
+    for t in sorted {
+        if out.contains(t.project) { continue }
+        for tree in t.trees {
+            if governing(bindings, tree) is .Some(p) && sessions.contains(p) { out.insert(t.project.clone(), p); break }
+        }
+    }
+    out
+}
+/// The repository bindings to share: the shared login's, updated with the repositories this machine's own bindings
+/// cover. A repository whose binding the user removed here drops out; the rest stay, so signing in again from a machine
+/// that never had them, such as a server, keeps them.
+fn shared_repos(trees: Vec<skills.Tree>, bindings: Map<str, str>, sessions: Map<str, str>) -> Map<str, str>
+    needs { db.Db } fails { kit.Error }
+{
+    let mine = bound_repos(trees, bindings, sessions)
+    let before = own_repos().get()? ?? Map.new()
+    let out = repos()?
+    out.retain({ p, _ => mine.contains(p) || !before.contains(p) })
+    let _ = own_repos().set(some(mine))?
+    for (p, n) in mine.entries() { out.insert(p.clone(), n.clone()) }
+    out.retain({ _, n => sessions.contains(n) })
+    out
+}
+
+/// Binds this machine's checkouts and worktrees of each repository the shared login names to its profile, in the CLI's
+/// own config, so `infisical` there picks that profile with no flag. A directory the user bound themselves keeps their
+/// profile; a binding agentgate wrote goes when its worktree, repository binding or the login does.
+pub fn bind_checkouts() needs { home.Home, db.Db, std.sys.Fs, std.sys.Random } fails { kit.Error } {
+    // The config here is the real home's, which a checkout's dev daemon leaves alone.
+    if home.is_dev() || (repos()?.is_empty() && bound().get()? is .None) { return }
+    bind(skills.checkout_trees()?)?
+}
+fn bind(trees: Vec<skills.Tree>) needs { home.Home, db.Db, std.sys.Fs, std.sys.Random } fails { kit.Error } {
+    // One transaction, since a round that signs in here writes the same config.
+    db.tx({ =>
+        let profile_of: Map<str, str> = Map.new()
+        for (p, n) in repos()?.entries() { profile_of.insert(std.text.lower(p), n.clone()) }
+        if local() is .Some(config) && (!profile_of.is_empty() || bound().get()? is .Some(_)) {
+            let own = own_bindings(config)?
+            let known = names(config)
+            let want: Map<str, str> = Map.new()
+            for t in trees {
+                let .Some(profile) = profile_of.lookup(std.text.lower(t.project)) else { continue }
+                if !known.contains(profile) { continue }
+                for tree in t.trees { if !own.contains(tree) { want.insert(tree.clone(), profile.clone()) } }
+            }
+            let rows = own.entries()
+            rows.append_cloned(want.entries())
+            rows.sort_by { a, b => logins.by_locale(a.0, b.0) }
+            let all: Map<str, str> = Map.new()
+            for (dir, name) in rows { all.insert(dir.clone(), name.clone()) }
+            let before = foreign.field(config, "directoryProfiles") ?? .Null
+            if !foreign.is_same(js.of(all), if before.is_object() { before } else { std.json.object().finish() }) {
+                files.write_json(config_file(), with_bindings(config, all))?
+            }
+            let _ = bound().set(some(want))?
+        }
+    })?
+}
+
+/// Binds every machine's checkouts and worktrees of `project` to the shared profile `profile`, or with none, lets them
+/// use the CLI's default again. It changes the shared login's repository bindings, which `bind_checkouts` applies on each
+/// machine; the sharing machine keeps them when it shares again. A repository its own `infisical profile bind` covers
+/// there follows that binding instead, so it is refused here.
+pub fn bind_repo(project: str, profile: Option<str>) needs { store.Writes } fails { kit.Error } {
+    db.tx({ =>
+        let .Some(.Infisical { from, account, config, keyring, sessions, .. }) = logins.get(.Infisical)? else {
+            fail kit.user("Infisical is not shared; share it from the machine with its login first")
+        }
+        let .Some(known) = sessions else { fail kit.user("update agentgate on every machine to bind repositories to Infisical profiles") }
+        if profile is .Some(p) && !known.contains(p) {
+            fail kit.user("$p is not a shared Infisical profile; the shared ones are ${std.text.join(known.keys(), ", ")}")
+        }
+        let key = std.text.lower(project)
+        if from == store.node_id()? {
+            for (p, own) in (own_repos().get()? ?? Map.new()).entries() {
+                if std.text.lower(p) == key && profile != .Some(own.clone()) {
+                    fail kit.user("a checkout of $project here is bound to $own with infisical profile bind; run infisical profile unbind in it first")
+                }
+            }
+        }
+        let next = repos()?
+        next.retain({ p, _ => std.text.lower(p) != key })
+        if profile is .Some(p) { next.insert(project.clone(), p.clone()) }
+        let _ = store.put<protocol.Login>(.Infisical {
+            from: from.clone(), account: account.clone(), config: config.clone(), keyring: keyring.clone(), sessions: .Some(known.clone()), repos: some(next),
+        })?
+    })?
+}

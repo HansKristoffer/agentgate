@@ -1,0 +1,132 @@
+/// The one file that names every area: its operations, commands and routes, and what it does when records change
+/// (`work` has what it does beside that, and `status` what it shows).
+namespace areas
+
+// Control operations and CLI commands: one variant per family, and its line in each `match` below.
+
+@derive(Copy, Eq)
+pub enum Family { Accounts, ClaudeCode, Desktop, Env, Logins, Nodes, Projects, Servers, Skills, System, T3 }
+/// In the order `agentgate help` lists the operations.
+pub const FAMILIES: [Family; 11] = [
+    Family.ClaudeCode, Family.Accounts, Family.Desktop, Family.Env, Family.Logins, Family.Nodes, Family.Projects, Family.Servers,
+    Family.Skills, Family.System, Family.T3,
+]
+/// The families with commands that are not operations, in the order it lists them, which is before the operations.
+pub const COMMANDS: [Family; 9] = [
+    Family.System, Family.Accounts, Family.Logins, Family.Servers, Family.Skills, Family.Projects, Family.Nodes, Family.T3, Family.Desktop,
+]
+
+pub fn Family.operations(f: Family) -> Vec<ops.Operation> {
+    match f {
+        .Accounts => control.Accounts.operations()
+        .ClaudeCode => control.ClaudeCode.operations()
+        .Desktop => control.Desktop.operations()
+        .Env => control.Env.operations()
+        .Logins => control.Logins.operations()
+        .Nodes => control.Nodes.operations()
+        .Projects => control.Projects.operations()
+        .Servers => control.Servers.operations()
+        .Skills => control.Skills.operations()
+        .System => control.System.operations()
+        .T3 => control.T3.operations()
+    }
+}
+/// Does what `name` says with the JSON it takes. None for an operation of another family.
+pub fn Family.answer(f: Family, name: str, input: std.json.Value) -> Option<std.json.Value> needs { control.All } fails { kit.Error } {
+    match f {
+        .Accounts => control.Accounts.answer(name, input)?
+        .ClaudeCode => control.ClaudeCode.answer(name, input)?
+        .Desktop => control.Desktop.answer(name, input)?
+        .Env => control.Env.answer(name, input)?
+        .Logins => control.Logins.answer(name, input)?
+        .Nodes => control.Nodes.answer(name, input)?
+        .Projects => control.Projects.answer(name, input)?
+        .Servers => control.Servers.answer(name, input)?
+        .Skills => control.Skills.answer(name, input)?
+        .System => control.System.answer(name, input)?
+        .T3 => control.T3.answer(name, input)?
+    }
+}
+/// Does what the CLI words after `name` say, and prints. Returns the exit status.
+pub fn Family.typed(f: Family, name: str, args: Vec<str>) -> u8 needs { cli.All } fails { kit.Error } {
+    match f {
+        .Accounts => cli.accounts(name, args)?
+        .ClaudeCode => cli.claude_code(name, args)?
+        .Env => cli.env(name, args)?
+        .Nodes => cli.nodes(name, args)?
+        .Projects => cli.projects(name, args)?
+        .Servers => cli.servers(name, args)?
+        .Skills => cli.skills(name, args)?
+        // The CLI's own commands call these.
+        .Desktop | .Logins | .System | .T3 => fail ops.usage()
+    }
+}
+pub fn Family.commands(f: Family) -> Vec<ops.Command> {
+    match f {
+        .Accounts => ops.accounts.commands()
+        .Desktop => [cli.desktop_command()]
+        .Logins => [cli.logins_command()]
+        .Nodes => ops.nodes.commands()
+        .Projects => cli.project_commands()
+        .Servers => cli.mcp_commands()
+        .Skills => cli.skill_commands()
+        .System => ops.system.commands()
+        .T3 => cli.t3_commands()
+        .ClaudeCode | .Env => []
+    }
+}
+pub fn Family.command(f: Family, name: str, words: ops.Words) -> u8 needs { cli.All } fails { kit.Error } {
+    match f {
+        .Accounts => ops.accounts.command(name, words)?
+        .Desktop => cli.desktop_typed(words)?
+        .Logins => cli.logins_typed(words)?
+        .Nodes => ops.nodes.command(name, words)?
+        .Projects => cli.project_command(name, words)?
+        .Servers => cli.mcp(words)?
+        .Skills => cli.skill_command(name, words)?
+        .System => ops.system.command(name, words)?
+        .T3 => cli.t3_command(name, words)?
+        .ClaudeCode | .Env => fail ops.usage()
+    }
+}
+
+/// Answers a request that passed the daemon's checks, or returns false. Provider proxies, /mcp, /api/session, /api/shim
+/// and /api/checkout only get here from this machine.
+pub fn route(mut x: web.Exchange) -> bool needs { ag.All } fails { kit.Error } {
+    pool.route(mut x) || mcp.route(mut x)? || sync.route(mut x)? || llm.api.route(mut x)? || skills.route(mut x)? || projects.route(mut x)?
+        || handoff.app_route(mut x)? || desktop.route(mut x)?
+}
+/// The most a body may have where it is not the usual 16 MiB. A model request resends the whole conversation; one over
+/// the proxy's own limit still gets there, for a message that the coding tool shows.
+pub fn body_limit(path: str) -> u64 { if pool.is_proxied(path) { pool.READ_LIMIT } else { web.MAX_BODY } }
+
+/// Once the port is ours no other daemon serves this store, and this one has served nothing yet: anything pending
+/// belonged to a daemon that is gone.
+pub fn started() needs { logins.All } fails { kit.Error } {
+    telemetry.interrupt_pending()?
+    logins.changed(true)?
+    // Before anything is served, as a session may start a shell at once.
+    shell_vars.refresh()
+    work.soon(.WatchSkills)
+}
+
+/// Reacts to records that were written here, by the CLI or by another machine.
+pub fn changed(kinds: Vec<store.Kind>)
+    needs { db.Db, work.Queue, link.Links, mcp.Sessions, std.sys.Clock, std.sys.Stdio } fails { kit.Error }
+{
+    let any = Set.new<store.Kind>()
+    for k in kinds { let _ = any.insert(k) }
+    sync.poke()
+    // As soon as a peer asks, through the ordinary refresh with its lease.
+    if any.contains(.RefreshRequest) { work.soon(.AnswerRefreshRequests) }
+    if any.contains(.Login) { work.soon(.LoginsChanged) }
+    if any.contains(.Mcp) || any.contains(.McpCredential) || any.contains(.Project) || any.contains(.Login) { mcp.tools_changed() }
+    if any.contains(.Skill) || any.contains(.Project) { skill_links.soon() }
+    if any.contains(.Project) { work.soon(.ReconcileEndpoints); checkout.soon() }
+    // A project another machine's T3 Code has, or the sync switch, arrived: add it now rather than next round.
+    if any.contains(.Project) || any.contains(.Setting) { work.soon(.SyncT3Projects) }
+    if any.contains(.ShellVar) { work.soon(.RefreshShellVars) }
+}
+
+/// The daemon stops: closes what sessions hold open. Sockets to other machines end with the jobs that keep them.
+pub fn stop() needs { link.All, web.Sockets, stdio.Spawner } { mcp.close() }

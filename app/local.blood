@@ -1,0 +1,314 @@
+/// This machine: which daemon is its own, the files the app keeps, and the agentgate program the app brings with it.
+namespace local
+
+/// What the app read about this machine when it started.
+pub struct Facts {
+    /// The user's home folder.
+    pub home: str
+    /// The agentgate home, where the installed program lives.
+    pub dir: str
+    /// Where the app keeps its connection and its own state.
+    pub config: str
+    pub port: u16
+    /// Running from a source checkout, or told to leave this machine's real setup alone.
+    pub dev: bool
+    /// This program's own file.
+    pub exe: str
+    pub env: Vec<(str, str)>
+}
+pub shareable service Machine { fn facts() -> Facts }
+pub layer Machine.Of(move f: Facts): Machine { fn facts() -> Facts { f.clone() } }
+
+pub const VERSION: str = "0.57.2" // x-release-please-version
+const APP_ID: str = "dev.agentgate.desktop"
+
+fn crc32(data: [u8]) -> u32 {
+    let crc: u32 = 0xffff_ffff
+    for b in data {
+        crc = crc ^ b.to_u32()
+        for _ in 0..8 { crc = if crc & 1 == 1 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 } }
+    }
+    ~crc
+}
+/// The checkout this program was built in. Its daemon keeps its state and port to itself (`home.blood` in the daemon),
+/// and so must an app built there: it never finds the installed daemon by default.
+fn checkout_of(exe: str) -> Option<str> needs { std.sys.Fs } {
+    let at = exe.clone()
+    loop {
+        let up = std.path.parent(at) ?? return .None
+        if up == at || up.is_empty() { return .None }
+        at = up
+        if { std.sys.Fs.exists("$at/.git") ?? false } && { std.sys.Fs.exists("$at/workspace.blood") ?? false } { return .Some(at) }
+    }
+}
+fn value(env: Vec<(str, str)>, name: str) -> Option<str> {
+    for (k, v) in env { if k == name && !v.is_empty() { return .Some(v.clone()) } }
+    .None
+}
+pub fn read_facts() -> Facts needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let env = [(std.text.from_utf8_lossy(e.key), std.text.from_utf8_lossy(e.value)) for e in std.sys.Env.vars_bytes()]
+    let exe = std.sys.Process.self_path() ?? ""
+    let home = value(env, "HOME") ?? "/"
+    let checkout = checkout_of(exe)
+    let dir = value(env, "AGENTGATE_HOME") ?? (if checkout is .Some(c) { "$c/.agentgate" } else { "$home/.config/agentgate" })
+    let own: u64 = if checkout is .Some(c) { (17_000 + crc32(c) % 1000).to_u64() } else { 7878 }
+    let port = if value(env, "AGENTGATE_PORT") is .Some(p) { std.num.parse_u64(p) ?? own } else { own }
+    let dev = value(env, "AGENTGATE_DEV") == .Some("1") || checkout is .Some(_)
+    let config = if std.os.target() is .MacOs { "$home/Library/Application Support/$APP_ID" } else { "${value(env, "XDG_CONFIG_HOME") ?? "$home/.config"}/$APP_ID" }
+    Facts { home, dir, config: value(env, "AGENTGATE_APP_CONFIG") ?? config, port: port.to_u16(), dev, exe, env }
+}
+
+pub fn own_url(f: Facts) -> str { "http://127.0.0.1:${f.port}" }
+/// The connection to this machine's own daemon, which its loopback needs no token for.
+pub fn own(f: Facts) -> data.Connection { data.Connection { url: own_url(f), token: .None } }
+/// Whether `c` is this machine's own daemon. Its service, coding tools and backups are managed only then.
+pub fn is_own(c: data.Connection, own: str) -> bool {
+    let u = std.url.parse(c.url) ?? return false
+    let mine = std.url.parse(own) ?? return false
+    u.scheme == "http" && (u.host == "127.0.0.1" || u.host == "localhost") && u.port == mine.port
+}
+
+/// An address with nothing but a scheme, a host and a port.
+pub fn origin(url: str, example: str) -> str fails { work.Failed } {
+    let bad = work.failed("Use an origin such as $example")
+    let u = std.url.parse(url) catch { _ => fail bad }
+    if (u.scheme != "http" && u.scheme != "https") || u.host.is_empty() || !u.username().is_empty() || !u.password().is_empty() { fail bad }
+    if (u.path != "/" && !u.path.is_empty()) || u.query is .Some(_) || u.fragment is .Some(_) { fail bad }
+    u.origin()
+}
+/// The address of `path` in the daemon's control API, and nowhere else.
+pub fn endpoint(url: str, path: str) -> str fails { work.Failed } {
+    let base = origin(url, "http://127.0.0.1:7878")?
+    let bad = work.failed("Invalid API path")
+    if !path.starts_with("/") || path.starts_with("//") || path.contains("#") || path.contains("\\") { fail bad }
+    let name = path[0..path.find("?") ?? path.len()].clone()
+    for part in name.split("/") { if part == ".." || part == "." || std.text.lower(part).contains("%2e") { fail bad } }
+    "$base/api$path"
+}
+
+// Files
+
+fn io(e: std.sys.IoError) -> work.Failed { work.failed("${e.path}: ${e.kind}") }
+pub fn read(path: str) -> str needs { std.sys.Fs } fails { work.Failed } {
+    std.sys.Fs.read_text(path) catch { std.sys.IoError { kind, .. } => fail work.failed("$path: $kind"), std.Malformed { .. } => fail work.failed("$path is not text") }
+}
+/// Replaces a file once its whole contents are on disk. Only the user can read it, from the moment it exists.
+pub fn private_write(path: str, text: [u8]) needs { std.sys.Fs, std.sys.Random } fails { work.Failed } {
+    replace(path, text, 0x180)?
+}
+fn replace(path: str, content: [u8], mode: u32) needs { std.sys.Fs, std.sys.Random } fails { work.Failed } {
+    let seed: Vec<u8> = std.sys.Random.bytes(8) ?? []
+    let temp = "$path.${std.enc.hex_str(seed)}.tmp"
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .CreateNew, mode)?
+        let wrote = try { std.sys.Fs.write_all(fd, content)?; std.sys.Fs.sync(fd, .Stable)? }
+        std.sys.Fs.close(move fd)?
+        if wrote is .Err(e) { fail e }
+        std.sys.Fs.rename(temp, path)?
+    } catch { e => { std.sys.Fs.remove(temp) ?? (); fail io(e) } }
+}
+/// JSON text indented by two spaces.
+pub fn pretty(text: str) -> str {
+    let out = std.text.with_capacity(text.len() * 2)
+    let b = std.bytes.of_str(text)
+    let depth: u64 = 0
+    let quoted = false
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if quoted {
+            if c == '\\' { i += 1 } else if c == '"' { quoted = false }
+        } else if c == '"' { quoted = true }
+        else if c == '{' || c == '[' || c == ',' || c == '}' || c == ']' || c == ':' {
+            let closes = c == '}' || c == ']'
+            let empty = !closes && c != ',' && c != ':' && i + 1 < b.len() && (b[i + 1] == '}' || b[i + 1] == ']')
+            if closes {
+                out.push(text[from..i])
+                depth -= 1
+                out.push("\n${std.text.repeat("  ", depth)}")
+                out.push(text[i..i + 1])
+            } else if empty {
+                out.push(text[from..i + 2])
+                i += 1
+            } else {
+                out.push(text[from..i + 1])
+                if c == ':' { out.push(" ") } else {
+                    if c != ',' { depth += 1 }
+                    out.push("\n${std.text.repeat("  ", depth)}")
+                }
+            }
+            from = i + 1
+        }
+        i += 1
+    }
+    out.push(text[from..])
+    out
+}
+
+/// A dev app keeps its connection apart from the installed one's.
+fn connection_file(f: Facts) -> str { "${f.config}/${if f.dev { "connection.dev.json" } else { "connection.json" }}" }
+pub fn load_connection(f: Facts) -> data.Connection needs { std.sys.Fs } fails { work.Failed } {
+    let file = connection_file(f)
+    if !{ std.sys.Fs.exists(file) ?? false } { return own(f) }
+    std.json.decode<data.Connection>(read(file)?) catch { _ => fail work.failed("Connection settings could not be read") }
+}
+pub fn save_connection(c: data.Connection) needs { Machine, std.sys.Fs, std.sys.Random } fails { work.Failed } {
+    let _ = endpoint(c.url, "/status")?
+    let f = Machine.facts()
+    std.sys.Fs.make_dir_all(f.config) catch { e => fail io(e) }
+    private_write(connection_file(f), std.json.encode<data.Connection>(c))?
+}
+
+/// Takes the lock that says this app runs, for as long as the descriptor is open. None when another copy has it.
+pub fn only_one(f: Facts) -> Option<std.os.Fd> needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(f.config) ?? ()
+    let fd = std.sys.Fs.open("${f.config}/${if f.dev { "app.dev.lock" } else { "app.lock" }}", .Append) ?? return .None
+    if (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)) is .Ok(_) { return .Some(move fd) }
+    std.sys.Fs.close_quiet(move fd)
+    .None
+}
+
+/// What the app itself remembers on this machine.
+@derive(Eq, std.Json)
+pub struct Memory {
+    /// The answer to "Where do you use Claude?", once given.
+    pub onboarding: str = ""
+    /// The user knows that switching accounts restarts Claude Desktop.
+    pub restart_ok: bool = false
+    /// Notifications already sent, newest last.
+    @std.Json(default: true) pub notified: Vec<str>
+    pub width: f64 = 1120.0
+    pub height: f64 = 760.0
+    /// The machine whose Factory page was open last.
+    pub factory_machine: str = ""
+}
+pub fn load_memory(f: Facts) -> Memory needs { std.sys.Fs } {
+    let fresh = Memory { notified: [] }
+    let text = std.sys.Fs.read_text("${f.config}/state.json") ?? return fresh
+    std.json.decode<Memory>(text) ?? fresh
+}
+pub fn save_memory(f: Facts, m: Memory) needs { std.sys.Fs, std.sys.Random } {
+    std.sys.Fs.make_dir_all(f.config) ?? ()
+    private_write("${f.config}/state.json", std.json.encode<Memory>(m)) ?? ()
+}
+
+// Programs
+
+/// Runs a program and returns what it printed. Its errors are its own words, so only programs that never print a secret
+/// on failure are run here.
+fn command(argv: Vec<str>, timeout_ms: u64) -> str needs { Machine, std.sys.Process } fails { work.Failed } {
+    let f = Machine.facts()
+    let c = std.sys.command(argv[0])
+    c.args = argv.slice(1, argv.len())
+    // An app starts with a minimal PATH, so the usual install locations go in front of it.
+    let path = "${f.dir}/bin:${f.home}/.local/bin:${f.home}/.bun/bin:${f.home}/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:${value(f.env, "PATH") ?? "/usr/bin:/bin"}"
+    let env = ["$k=$v" for (k, v) in f.env if k != "PATH"]
+    env.push("PATH=$path")
+    c.env = .Some(env)
+    c.timeout_ns = timeout_ms * 1_000_000
+    let done = try {
+        let child = std.sys.spawn_io(c, std.sys.SpawnOptions.piped())?
+        child.close_stdin()
+        std.sys.IoChild.close(move child)?
+    } catch { e => fail work.failed(if e.kind is .TimedOut { "The command timed out; check Agentgate service logs" } else { "${argv[0]} could not be started" }) }
+    if !(done.status is .Code(0)) { fail work.failed(done.stderr.trim()) }
+    done.stdout.trim().clone()
+}
+
+/// The agentgate program beside this one, which the app installs and keeps up to date.
+fn bundled(f: Facts) -> str { std.path.join(std.path.parent(f.exe) ?? "", "agentgate") }
+fn installed(f: Facts) -> str { "${f.dir}/bin/agentgate" }
+
+/// Services and tool settings point at the installed copy, so quitting or removing the app leaves Agentgate running and
+/// its CLI usable.
+fn install_binary(f: Facts) -> str needs { std.sys.Fs, std.sys.Random } fails { work.Failed } {
+    let program = std.sys.Fs.read(bundled(f)) catch { e => fail work.failed("Bundled daemon could not be installed: ${e.kind}") }
+    std.sys.Fs.make_dir_all("${f.dir}/bin") catch { e => fail io(e) }
+    replace(installed(f), program, 0x1ed)?
+    installed(f)
+}
+
+/// The commands the app runs with this machine's own CLI.
+pub fn action(c: data.Connection, name: str) -> str needs { Machine, std.sys.Fs, std.sys.Random, std.sys.Process } fails { work.Failed } {
+    let f = Machine.facts()
+    if !is_own(c, own_url(f)) { fail work.failed("Connect to this app's local daemon before managing its service or coding-tool settings") }
+    let args: Vec<str> = match name {
+        "install" => ["service", "install"], "start" => ["service", "start"], "stop" => ["service", "stop"], "setup" => ["setup"],
+        "primary-on" => ["setup", "--primary"], "primary-off" => ["setup", "--primary", "off"], "mcp-on" => ["setup", "--mcp"], "mcp-off" => ["setup", "--mcp", "off"],
+        "admin-token" => ["admin-token"], _ => fail work.failed("Unknown local action"),
+    }
+    let program = install_binary(f)?
+    if name == "install" { let _ = command([program.clone(), "init"], 60_000)? }
+    let argv: Vec<str> = [program]
+    argv.append_move(args)
+    command(argv, 60_000)?
+}
+
+/// An app update replaces the bundled daemon but not the copy the service runs. When the service runs that copy and it
+/// differs, installs the new one and restarts. Never from a checkout, which would push its daemon into the real service.
+pub fn refresh_daemon() needs { Machine, std.sys.Fs, std.sys.Random, std.sys.Process } fails { work.Failed } {
+    let f = Machine.facts()
+    if f.dev { return }
+    let service = if std.os.target() is .MacOs { "Library/LaunchAgents/dev.agentgate.plist" } else { ".config/systemd/user/agentgate.service" }
+    let text = std.sys.Fs.read_text("${f.home}/$service") ?? return
+    if !text.contains(installed(f)) { return }
+    let new = std.sys.Fs.read(bundled(f)) ?? return
+    if (try std.sys.Fs.read(installed(f))) is .Ok(old) && old == new { return }
+    // Not `service install`: that writes this app's short PATH into the service, and a Node from nvm or fnm would no
+    // longer be found by servers that start with npx.
+    let _ = command([install_binary(f)?, "service", "restart"], 60_000)?
+}
+
+/// Puts the app in `archive`, a `.tar.gz`, where `app` is now. The old one comes back if the new one can't take its place.
+pub fn swap_app(app: str, archive: [u8]) needs { Machine, std.sys.Fs, std.sys.Random, std.sys.Process } fails { work.Failed } {
+    let folder = std.path.parent(app) ?? ""
+    let name = std.path.file_name(app) ?? "Agentgate.app"
+    // Beside the app, so that both renames stay on one disk.
+    let seed: Vec<u8> = std.sys.Random.bytes(8) ?? []
+    let temp = "$folder/.agentgate-update-${std.enc.hex_str(seed)}"
+    std.sys.Fs.make_dir_all(temp) catch { _ => fail work.failed("Agentgate can't write to $folder. Move the app to your Applications folder and try again.") }
+    let done = try {
+        private_write("$temp/app.tar.gz", archive)?
+        let _ = command(["/usr/bin/tar", "-xzf", "$temp/app.tar.gz", "-C", temp.clone()], 300_000)?
+        let incoming = if (std.sys.Fs.exists("$temp/Agentgate.app") ?? false) { "$temp/Agentgate.app" } else { "$temp/$name" }
+        std.sys.Fs.rename(app, "$temp/old") catch { e => fail io(e) }
+        std.sys.Fs.rename(incoming, app) catch { e => { std.sys.Fs.rename("$temp/old", app) ?? (); fail io(e) } }
+    }
+    std.sys.Fs.remove_tree(temp) ?? ()
+    done?
+}
+/// Opens the app again once this process has ended. The caller quits.
+pub fn reopen(app: str) needs { Machine, std.sys.Process } fails { work.Failed } {
+    let own = std.sys.Process.pid()
+    let _ = command(["/bin/sh", "-c", "(while kill -0 $own; do sleep 0.2; done; /usr/bin/open \"$$0\") >/dev/null 2>&1 &", app.clone()], 10_000)?
+}
+
+/// Opens a web page in the user's browser.
+pub fn browse(url: str) needs { Machine, std.sys.Process } fails { work.Failed } {
+    if !url.starts_with("https://") && !url.starts_with("http://") { fail work.failed("Only web pages can be opened") }
+    let _ = command([if std.os.target() is .MacOs { "/usr/bin/open" } else { "xdg-open" }, url.clone()], 15_000)?
+}
+
+/// A file dialog of the Linux desktop, through the program it comes with. Empty when the user cancels.
+pub fn dialog(kind: native.Pick, name: str) -> str needs { Machine, std.sys.Process } fails { work.Failed } {
+    let args: Vec<str> = match kind {
+        .Folder => ["--file-selection", "--directory"]
+        .File => if name.is_empty() { ["--file-selection"] } else { ["--file-selection", "--filename=$name/"] }
+        .Open => ["--file-selection", "--file-filter=JSON backup | *.json"]
+        .Save => ["--file-selection", "--save", "--confirm-overwrite", "--filename=$name", "--file-filter=JSON backup | *.json"]
+    }
+    let argv: Vec<str> = ["zenity"]
+    argv.append_move(args)
+    let got = try command(argv, 600_000)
+    if got is .Ok(path) { return path.clone() }
+    // It says nothing when the user cancels.
+    if got is .Err(e) && !e.why.is_empty() { fail if e.why.contains("could not be started") { work.failed("Choosing a file needs zenity on Linux. Install it, or use the agentgate command.") } else { e.clone() } }
+    ""
+}
+pub fn notify_send(title: str, body: str) needs { Machine, std.sys.Process } { let _ = command(["notify-send", "--app-name=Agentgate", title.clone(), body.clone()], 5_000) ?? "" }
+/// Whether the Linux desktop asks for dark windows.
+pub fn prefers_dark() -> bool needs { Machine, std.sys.Process } {
+    let got = command(["gsettings", "get", "org.gnome.desktop.interface", "color-scheme"], 2_000) ?? ""
+    got.contains("dark")
+}

@@ -1,0 +1,203 @@
+/// What is left of each account's allowance.
+namespace quota
+
+/// How often the credential's holder reads an account's usage.
+const POLL_MS: i64 = 600_000
+/// Usage counts as out of date once a poll round was missed: the holder is asleep or offline, or its poll failed.
+pub const STALE_MS: i64 = 1_200_000
+
+/// Reads a window's duration and family from names such as `5h`, `7d` or `5h:opus`, for windows from before those were
+/// fields of their own. A window without a scope is the whole account's.
+pub fn normalized(w: protocol.QuotaWindow) -> protocol.QuotaWindow {
+    let (span, rest) = kit.split_once(w.name, ":") ?? (w.name.clone(), "")
+    let family = rest.split(":")[0].clone()
+    let minutes = if span.ends_with("m") { std.num.parse_i64(span[0..span.len() - 1]) ?? 0 } else { 0 }
+    let known: Option<i64> = if span == "5h" { .Some(5 * 3_600_000) } else if span == "7d" { .Some(7 * 86_400_000) }
+        else if minutes > 0 && minutes < 1_000_000_000 { .Some(minutes * 60_000) } else { .None }
+    let out = w.clone()
+    if out.duration_ms is .None { out.duration_ms = known }
+    if out.duration_ms is .Some(ms) { out.duration_ms = .Some(std.num.min(ms, llm.FAR)) }
+    if out.resets_at is .Some(at) { out.resets_at = .Some(std.num.min(at, llm.FAR)) }
+    if out.scope is .None { out.scope = .Some(if family.is_empty() { .Account } else { .Family { family } }) }
+    out
+}
+pub fn is_account_wide(w: protocol.QuotaWindow) -> bool { normalized(w).scope is .Some(.Account) }
+/// Whether a request for `model` spends this window. A family is a whole part of the name: "notopus" is not "opus".
+pub fn covers(w: protocol.QuotaWindow, model: Option<str>) -> bool {
+    match normalized(w).scope ?? .Account {
+        .Account => true
+        .Model(only) => model == .Some(only)
+        .Family(family) => {
+            let parts = std.text.lower(model ?? return false)
+            for sep in [".", "_", "/"] { parts = std.text.replace(parts, sep, "-") }
+            parts.split("-").contains(std.text.lower(family))
+        }
+    }
+}
+
+/// The windows a request for `model` spends. One that has reset since it was read counts as empty.
+pub fn relevant(u: Option<protocol.Usage>, model: Option<str>, now: i64) -> Vec<protocol.QuotaWindow> {
+    let .Some(usage) = u else { return [] }
+    [if is_over(w, now) { protocol.QuotaWindow { used_pct: 0.0, ..w.clone() } } else { w.clone() } for w in usage.windows if covers(w, model)]
+}
+/// Whether it has reset since it was read.
+pub fn is_over(w: protocol.QuotaWindow, now: i64) -> bool { (w.resets_at ?? 0) > 0 && (w.resets_at ?? 0) <= now }
+pub fn is_exhausted(u: Option<protocol.Usage>, model: Option<str>, now: i64) -> bool {
+    if u is .Some(usage) && (usage.exhausted_until ?? 0) > now { return true }
+    relevant(u, model, now).any({ w => w.used_pct >= 100.0 })
+}
+
+/// Rounding near 100 must never hide exhaustion or a reset from routing. `status` follows from the rest.
+priv fn same(a: protocol.Usage, b: protocol.Usage, now: i64) -> bool {
+    if a.exhausted_until != b.exhausted_until || a.source != b.source || a.windows.len() != b.windows.len() { return false }
+    for i in 0..a.windows.len() {
+        let (x, y) = (a.windows[i].clone(), b.windows[i].clone())
+        let level = x.name == y.name && (x.used_pct >= 100.0) == (y.used_pct >= 100.0) && round(x.used_pct) == round(y.used_pct)
+            && minute(x.resets_at, now) == minute(y.resets_at, now) && x.scope == y.scope
+        if !level { return false }
+    }
+    true
+}
+priv fn round(x: f64) -> i64 { (x + 0.5).to_i64() }
+priv fn minute(at: Option<i64>, now: i64) -> i64 { let ms = std.num.min(at ?? 0, llm.FAR); if ms > now { (ms + 30_000) / 60_000 } else { 0 } }
+
+priv fn merged(id: str, previous: Option<protocol.Usage>, seen: llm.Observation, until: Option<i64>, source: protocol.UsageSource, now: i64, node: str) -> protocol.Usage {
+    let windows: Vec<protocol.QuotaWindow> = if previous is .Some(p) { [normalized(w) for w in p.windows] } else { [] }
+    for each in seen.windows {
+        let w = normalized(each)
+        if w.used_pct >= 100.0 && (w.resets_at ?? 0) == 0 {
+            w.resets_at = .Some(until ?? (now + 60_000))
+            w.inferred_reset = .Some(true)
+        }
+        if windows.find_index({ o => o.name == w.name }) is .Some(i) {
+            // Model responses can arrive late; a fresh usage poll can confirm an early reset.
+            let held = windows[i].used_pct >= 100.0 && (windows[i].resets_at ?? (now + 1)) > now
+            if source == .Headers && held && w.used_pct < 100.0 { continue }
+            windows[i] = w
+        } else { windows.push(w) }
+    }
+    windows.sort_by { a, b => a.name.cmp(b.name) }
+    let before: Option<i64> = if previous is .Some(p) { p.exhausted_until } else { .None }
+    protocol.Usage {
+        account_id: id.clone(), observed_at: now, observed_by: node.clone(), windows, status: seen.status, source: .Some(source),
+        exhausted_until: if until is .Some(_) { until } else if source == .Headers && (before ?? 0) > now { before } else { .None },
+    }
+}
+
+/// Keeps what was seen of an account's quota, merged with what was known.
+pub fn record(id: str, seen: llm.Observation, until: Option<i64>, source: protocol.UsageSource) needs { store.Writes } fails { kit.Error } {
+    // Fast path outside a write transaction: skip `begin immediate` when cached usage is unchanged and fresh.
+    if !store.has(.Account, id)? { return }
+    let now = kit.now()
+    if store.get<protocol.Usage>(id)? is .Some(p) {
+        let next = merged(id, .Some(p.clone()), seen, until, source, now, store.node_id()?)
+        if same(p, next, now) && now - p.observed_at < 300_000 { return }
+    }
+    db.tx({ =>
+        if store.has(.Account, id)? {
+            let previous = store.get<protocol.Usage>(id)?
+            let next = merged(id, previous.clone(), seen, until, source, kit.now(), store.node_id()?)
+            // An unchanged observation is skipped, but one is still written every five minutes so `observedAt` stays fresh.
+            let known = if previous is .Some(p) { same(p, next, next.observed_at) && next.observed_at - p.observed_at < 300_000 } else { false }
+            if !known { let _ = store.put(next)? }
+        }
+    })?
+}
+
+/// The last read of an account's usage, and why the latest one failed.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Health {
+    @std.Json(omit_empty: true) pub attempted_at: Option<i64> = .None
+    @std.Json(omit_empty: true) pub succeeded_at: Option<i64> = .None
+    @std.Json(omit_empty: true) pub error: Option<str> = .None
+}
+/// How this machine's reads of an account's usage went.
+pub fn health(id: str) -> store.Slot<Health> { store.Slot.at("quotaHealth:$id") }
+
+/// Whether the account still has the login a check started from, so the check's result or error still applies.
+pub fn is_unchanged(id: str, credential_revision: str) -> bool needs { db.Db } fails { kit.Error } {
+    store.has(.Account, id)? && store.revision(.Credential, id)? == credential_revision
+}
+
+/// Whether it is time to read an account's usage. The holder polls, and again as soon as a window has reset. Another
+/// machine steps in once the holder has missed a round, so usage never waits for a click; only with a token that has
+/// long to live, so it never starts a refresh.
+priv fn is_due(u: Option<protocol.Usage>, last: i64, is_holder: bool, expires_at: i64, now: i64) -> bool {
+    let observed: i64 = if u is .Some(usage) { usage.observed_at } else { 0 }
+    if is_holder && u is .Some(usage) {
+        let resets = [w.resets_at ?? continue for w in usage.windows]
+        if usage.exhausted_until is .Some(at) { resets.push(at) }
+        if resets.any({ at => at > last && at <= now }) { return true }
+    }
+    let age = now - observed
+    let missed = if is_holder { age >= POLL_MS } else { age >= STALE_MS && expires_at - now > 900_000 }
+    missed && now - last >= POLL_MS
+}
+
+/// How long one read may take, waiting for a token included.
+const READ_MS: i64 = 15_000
+
+/// Reads an account's usage from its provider. False when nothing was due (`force` reads anyway). A second caller waits
+/// for a running read.
+pub fn refresh(id: str, force: bool) -> bool needs { credentials.Renewal } fails { kit.Error } {
+    flights.once(.ReadUsage(id.clone()), { => try { flights.Landing.Did(read(id, force)?) } })?.did()
+}
+
+priv fn read(id: str, force: bool) -> bool needs { credentials.Renewal } fails { kit.Error } {
+    let unusable = kit.Error.Internal("Account has no usable login or is disabled")
+    let .Some(account) = store.get<protocol.Account>(id)? else { fail unusable }
+    let .Some(credential) = store.get<protocol.Credential>(id)? else { fail unusable }
+    if credential.is_dead() || !account.enabled { fail unusable }
+    if !force && account.provider == .Codex && !store.settings()?.codex_quota_polling { return false }
+    let prior = health(id).get()? ?? Health {}
+    let usage_revision = store.revision(.Usage, id)?
+    let now = kit.now()
+    let due = is_due(store.get<protocol.Usage>(id)?, prior.attempted_at ?? 0, credential.holder == store.node_id()?, credential.expires_at, now)
+    if !force && !due { return false }
+
+    let started = store.revision(.Credential, id)?
+    let said = try { with_timeout(std.time.millis(READ_MS)) { ask(id, account.provider) } } catch {
+        std.tasks.Timeout { .. } => Answer { login: started, usage: .Err(llm.timed_out()) }
+    }
+    let failed: kit.Error = match said.usage {
+        .Ok(.Some(seen)) => {
+            if !is_unchanged(id, said.login)? { return false }
+            db.tx({ => if store.revision(.Usage, id)? == usage_revision { record(id, seen, .None, .Poll)? } })?
+            llm.tell(health(id).put(Health { attempted_at: .Some(now), succeeded_at: .Some(kit.now()) })?)
+            return true
+        }
+        .Ok(.None) => kit.user("no recognizable quota windows")
+        .Err(e) => e.clone()
+    }
+    if !std.tasks.scope_cancelled() && is_unchanged(id, said.login)? {
+        llm.tell(health(id).put(Health {
+            attempted_at: .Some(now), succeeded_at: prior.succeeded_at,
+            error: .Some("Usage refresh failed (${llm.why(failed)}); last observation retained"),
+        })?)
+    }
+    fail failed
+}
+
+/// What the provider said, and the revision of the login it was asked with.
+priv struct Answer { login: str, usage: Result<Option<llm.Observation>, kit.Error> }
+priv fn ask(id: str, by: protocol.Provider) -> Answer needs { credentials.Renewal } {
+    let login = store.revision(.Credential, id) ?? ""
+    let c = credentials.current(id) catch { e => return Answer { login, usage: .Err(e) } }
+    login = store.revision(.Credential, id) ?? ""
+    let usage = try provider.fetch_quota(by, c)
+    if !(usage is .Err(e) && e.refused() == 401) { return Answer { login, usage } }
+    // The provider refused this access token before its expiry, so it is never sent again: refresh once, as the proxy
+    // does, unless a peer or request already replaced it.
+    let next = credentials.replace_refused(id, c.access_token) catch { e => return Answer { login, usage: .Err(e) } }
+    Answer { login: store.revision(.Credential, id) ?? "", usage: try provider.fetch_quota(by, next) }
+}
+
+/// Every minute: reads the usage of the accounts that are due, four at a time.
+pub fn poll() needs { credentials.Renewal } fails { kit.Error } {
+    let ids = [a.id.clone() for a in store.list<protocol.Account>()? if a.enabled]
+    let _ = std.tasks.for_n_bounded(ids.len(), 4, { i => poll_one(ids[i]) })
+}
+priv fn poll_one(id: str) -> bool needs { credentials.Renewal } {
+    if work.Queue.is_stopping() { false } else { refresh(id, false) ?? false }
+}

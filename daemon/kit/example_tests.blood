@@ -1,0 +1,32 @@
+/// How a module's tests get the whole daemon around them: a store in memory, answers for other servers, no real home.
+namespace kit
+
+priv fn example() needs { ag.All, http.ClientStubCtrl, std.sys.Clock.TestControl } fails { kit.Error } {
+    store.prepare()?
+    store.set_local("node", "me")?
+    http.ClientStubCtrl.on_get("/v1/thing", 200, "{\"id\":\"a\",\"value\":\"b\"}")
+    let v = web.fetch_json<protocol.ShellVar>(http.ClientRequest.get("https://example.com/v1/thing"))?
+    assert v.value == "b"
+    assert http.ClientStubCtrl.requests().len() == 1
+    let before = store.Changes.snapshot(false)
+    let _ = store.put(v)?
+    assert store.Changes.snapshot(false).token != before.token
+    work.soon(.SyncPull("x"))
+    assert work.Queue.next() == .Some(.SyncPull("x"))
+    let x = web.call("GET", "/nowhere", "")
+    x.error(404, "No such thing")
+    assert web.reply_of(move x) == (404, "{\"error\":\"No such thing\"}")
+    // Time is a service too, so a test moves it.
+    let now = kit.now()
+    std.sys.Clock.Test.advance(std.time.millis(5000))
+    assert kit.now() >= now + 5000
+}
+test "a module test runs against the whole daemon in memory" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
+        let c = test_home("/tmp/none")
+        let d = db.open(":memory:")?
+        provide { std.sys.Clock.Test } {
+            provide { home.Home.Of(move c), db.Db.Live(move d), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh } { example()? }
+        }
+    }
+}

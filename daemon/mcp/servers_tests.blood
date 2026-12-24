@@ -1,0 +1,47 @@
+namespace servers
+
+priv fn words() needs { ag.All, control.All } fails { kit.Error } {
+    store.prepare()?
+    store.set_local("node", "me")?
+    assert cli.typed_words(["mcp", "add", "My Files", "--command", "npx -y 'a b' c\\ d", "--per-session", "--project", "o/r"])? == "added my-files|used in o/r"
+    let m = named("my-files")?
+    assert m.label == .Some("My Files") && m.mode == .PerSession && m.command == .Some("npx") && m.args == .Some(["-y", "a b", "c d"])
+    assert cli.typed("mcp add my-files --command x")? == "failed: my-files already exists; choose another name"
+    assert cli.typed("mcp add x --command 'x")? == "failed: unfinished quote or escape in command"
+    assert cli.typed("mcp add x")?.starts_with("2 usage: agentgate mcp add <name> (<url|preset> ") && cli.typed("mcp rm")? == "2 usage: agentgate mcp rm <name>"
+    assert cli.typed("mcp rm --force")?.starts_with("2 Unknown option --force for \"agentgate mcp rm\"|usage: ")
+
+    assert cli.typed("mcp projects my-files --add * --remove O/R")? == "my-files is used in *"
+    assert cli.typed("mcp projects my-files @grok")? == "failed: my-files starts in each session's worktree, which @grok does not have"
+    assert cli.typed("mcp rename my-files files")? == "renamed my-files to files" && cli.typed("mcp label files F")? == "files is shown as F"
+    assert cli.typed("mcp tools files a b")? == "files offers agents a, b" && cli.typed("mcp instructions files --hide")? == "files's instructions are hidden"
+    assert cli.typed("mcp limit files many")? == "2 limit: a number of characters, off, or default|usage: agentgate mcp limit <name> <chars|off|default> [--tool <tool>]"
+    // A record nested as deep as the parser goes would be saved and never read again.
+    let deep = "{\"a\":${std.text.repeat("[", 60)}1${std.text.repeat("]", 60)}}"
+    assert cli.typed_words(["mcp", "defaults", "files", "a", deep])? == "failed: defaults: nested too deeply"
+    assert cli.typed_words(["mcp", "defaults", "files", "a", "{\"a\":[[1]]}"])?.starts_with("failed") == false
+    assert cli.typed("mcp limit files 00")? == "files: results never cut"
+    assert cli.typed("mcp limit files 500 --tool a")? == "files a: results cut past 500 characters" && cli.typed("mcp limit files off")? == "files: results never cut"
+    assert cli.typed("mcp ls")? == "files                F  Local command                                    perSession  (2 tools offered, instructions hidden, limit off, 1 tool settings)  *"
+    // A tool's setting with nothing left in it goes away.
+    assert cli.typed("mcp defaults files a {\"n\":1}")? == "files a defaults to {\"n\":1}" && cli.typed("mcp defaults files a")? == "files a: no defaults"
+    assert cli.typed("mcp limit files default --tool a")? == "files a: default limit" && named("files")?.tool_options is .None
+    assert cli.typed("mcp test files")?.starts_with("failed: agentgate is not running")
+    assert cli.typed("mcp presets")?.contains("||Google|firebase             npx -y firebase-tools@latest mcp  (runs in")
+
+    assert cli.answered("mcp label", "{\"id\":\"files\"}")?.starts_with("400 label: ") && cli.answered("mcp rm", "{\"id\":\"files\",\"x\":1}")? == "400 x: not a field of this operation"
+    assert cli.answered("mcp tools", "{\"id\":\"files\",\"tools\":[]}")? == "400 tools: must have 1 to 1000 tools"
+    assert cli.typed("mcp rm files")? == "removed files" && store.get<protocol.Project>("*")? is .Some(p) && p.mcp.is_empty()
+}
+/// Quotes and escapes as a shell has them.
+test "a command is split as a shell would, without running or expanding anything" {
+    assert parse_command("a  'b \"c' \"d\\\"e\" f\\ g '' $$HOME")? == ["a", "b \"c", "d\"e", "f g", "", "$$HOME"]
+    for bad in ["", "'a", "a\\", "''"] { assert (try parse_command(bad)) is .Err(_) }
+}
+test "the words for servers" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
+        let c = kit.test_home("/tmp/none")
+        let d = db.open(":memory:")?
+        provide { home.Home.Of(move c), db.Db.Live(move d), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh, control.Live } { words()? }
+    }
+}

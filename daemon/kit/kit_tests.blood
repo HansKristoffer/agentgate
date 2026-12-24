@@ -1,0 +1,199 @@
+namespace kit
+
+pub fn test_home(dir: str) -> home.Config needs { std.sys.Env } {
+    let env: Map<str, str> = Map.new()
+    env.insert("PATH", std.sys.Env.var("PATH") ?? "/usr/bin:/bin")
+    env.insert("HOME", dir.clone())
+    home.Config { dir: "$dir/agentgate", port: 1, dev: true, user: dir.clone(), hostname: "test", env, exe: "" }
+}
+
+priv fn processes() needs { home.Home, Sys } fails { kit.Error } {
+    let r = proc.run(["sh", "-c", "read x; echo \"got $$x $$EXTRA\"; echo oops >&2; exit 3"], proc.Options { timeout_ms: 5000, input: "hello\n", env: [("EXTRA", "more")] })?
+    assert r.out == "got hello more\n" && r.err == "oops\n"
+    assert r.code == .Some(3) && !r.ok && !r.timed_out
+    let t = std.time.Timer.start()
+    let late = proc.run(["sh", "-c", "sleep 20 & sleep 20"], proc.Options { timeout_ms: 200 })?
+    assert late.timed_out && !late.ok && t.elapsed_ms() < 3000
+    t = std.time.Timer.start()
+    // Input that fills the pipe of a program that never reads it.
+    let deaf = proc.run(["sh", "-c", "sleep 5"], proc.Options { timeout_ms: 200, input: std.text.repeat("x", 300_000) })?
+    assert deaf.timed_out && t.elapsed_ms() < 3000
+    assert proc.which("sh") is .Some(_)
+    assert proc.which("no-such-program") is .None
+    assert (try proc.run(["no-such-program"], proc.Options { timeout_ms: 200 })) is .Err(_)
+    // Multi-byte UTF-8 across pipe reads stays intact on exit, and output past max_output fails early.
+    let euro = std.text.repeat("€", 96_000)
+    let big = proc.run(["cat"], proc.Options { timeout_ms: 5000, input: euro.clone() })?
+    assert big.ok && big.out == euro && !big.out.contains("\u{fffd}")
+    assert (try proc.run(["cat"], proc.Options { timeout_ms: 5000, input: std.text.repeat("a", 4096), max_output: 1024 })) is .Err(_)
+}
+
+priv fn on_disk(dir: str) needs { Sys } fails { kit.Error } {
+    let f = "$dir/a/b.json"
+    files.write(f, "one")?
+    files.write(f, "two", 0x1ed)?
+    assert files.text(f) == .Some("two")
+    assert (std.sys.Fs.stat(f) catch { e => fail kit.io(e) }).mode & 0x1ff == 0x1ed
+    assert (std.sys.Fs.list("$dir/a") ?? []).len() == 1
+    files.backup_original(f)?
+    files.write(f, "three")?
+    files.backup_original(f)?
+    assert files.text("$f.before-agentgate") == .Some("two")
+    assert files.text("$dir/none") is .None
+}
+
+test "commands get input and environment, and a deadline ends the whole group" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
+        let c = test_home("/tmp")
+        provide { home.Home.Of(move c) } { processes()? }
+    }
+}
+
+test "files are replaced whole, keep their mode and their first original" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
+        let t = std.r#test.TempDir.with_prefix("ag")?
+        let r = try on_disk(t.path())
+        std.r#test.TempDir.close(move t)?
+        if r is .Err(e) { fail e }
+    }
+}
+
+test "error text loses tokens, credentials and escapes" {
+    assert proc.output_line("a\n\x1b[31mfatal: https://me:pw@github.com/x ghp_abc123\x1b[0m\n\n") == "fatal: https://github.com/x [redacted]"
+    assert proc.output_line("one\ntwo\nthree", 300, 2) == "two; three"
+}
+
+test "a checkout's port and the hashes match the TypeScript daemon's" {
+    assert home.dev_port("/home/dev/x") == 17354
+    assert sha256_hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert db.NULL_REVISION == sha256_hex("null")
+}
+
+/// Whether each of two calls ran on although its scope was cancelled.
+priv fn cut_off(ready: Atomic<bool>, out: Atomic<u64>) needs { Sys } {
+    ready.store(true, .Release)
+    while !std.tasks.scope_cancelled() { std.sys.Clock.sleep(std.time.millis(5)) }
+    let refused = http.ClientRequest.get("http://127.0.0.1:1/x")
+    if to_the_end({ => try web.fetch(refused) }) is .Err(.Call { .. }) { let _ = out.fetch_add(1, .AcqRel) }
+    if (try web.fetch(refused)) is .Err(.Cancelled) { let _ = out.fetch_add(2, .AcqRel) }
+}
+priv fn cancelled() -> u64 needs { Sys } {
+    let ready: Atomic<bool> = Atomic.new(false)
+    let out: Atomic<u64> = Atomic.new(0u64)
+    scope {
+        let t = fork { cut_off(ready, out) }
+        while !ready.load(.Acquire) { std.sys.Clock.sleep(std.time.millis(5)) }
+        std.tasks.scope_token().cancel()
+        std.tasks.Task.join_ok(move t)
+    }
+    out.load(.Acquire)
+}
+test "work that must finish runs on in a cancelled scope" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(web.client_config()) } { assert cancelled() == 3 }
+}
+
+test "a UUID has its version and variant" {
+    provide { std.sys.Random.Live } {
+        let u = uuid()
+        assert u.len() == 36 && u[14..15] == "4" && u != uuid()
+    }
+}
+
+/// Another process's connection, as the CLI's is.
+priv fn elsewhere(path: str, sql: str) needs { std.sys.Fs } fails { Error } {
+    let d = db.open(path)?
+    let r = try d.exec(sql)
+    bsqlite.Database.close(move d)
+    if r is .Err(e) { fail Error.Db("$e") }
+}
+priv fn sees_others(path: str) needs { db.Db, std.sys.Fs } fails { Error } {
+    let _ = db.Db.query("pragma journal_mode = wal", [])?
+    let _ = db.Db.run("create table t (n integer)", [])?
+    let start = db.Db.outside()?
+    let _ = db.Db.run("insert into t values (1)", [])?
+    let _ = db.Db.run("delete from t where n = 9", [])?
+    db.tx({ => let _ = db.Db.run("insert into t values (2)", [])?; let _ = db.Db.run("insert into t values (3)", [])? })?
+    db.tx({ => let _ = db.Db.query("select * from t", [])? })?
+    assert (try db.tx({ => let _ = db.Db.run("insert into t values (4)", [])?; fail user("no") })) is .Err(_)
+    assert db.Db.outside()? == start
+    elsewhere(path, "insert into t values (5)")?
+    let after = db.Db.outside()?
+    assert after != start
+    let _ = db.Db.run("insert into t values (6)", [])?
+    assert db.Db.outside()? == after
+    assert (std.sys.Fs.stat(path) catch { e => fail io(e) }).mode & 0o777 == 0o600
+}
+test "another process's commits are told from ours" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("ag")?
+        let path = "${t.path()}/x.db"
+        let r = try {
+            let d = db.open(path)?
+            provide { db.Db.Live(move d) } { sees_others(path)? }
+        }
+        std.r#test.TempDir.close(move t)?
+        if r is .Err(e) { fail e }
+    }
+}
+/// A commit the database refuses, as a full disk makes it, leaves no transaction behind for the next one to trip over.
+priv fn refused_commit() needs { db.Db } fails { Error } {
+    for sql in ["pragma foreign_keys = on", "create table p (id integer primary key)", "create table c (p integer references p (id) deferrable initially deferred)"] { let _ = db.Db.run(sql, [])? }
+    assert (try db.tx({ => let _ = db.Db.run("insert into c values (9)", [])? })) is .Err(_)
+    db.tx({ => let _ = db.Db.run("insert into p values (1)", [])? })?
+    assert store.int_at(db.Db.query("select (select count(*) from c) * 10 + (select count(*) from p)", [])?, 0, 0) == 1
+}
+test "a transaction whose commit fails is undone" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let d = db.open(":memory:")?
+        provide { db.Db.Live(move d) } { refused_commit()? }
+    }
+}
+
+/// A cancelled task waiting for the database gate still waits until the active transaction finishes.
+priv fn cancelled_db_writer(start: view std.sync.Channel<()>, ran: Atomic<bool>) needs { db.Db, std.tasks.Tasks } {
+    let _ = try start.recv()
+    scope {
+        std.tasks.scope_token().cancel()
+        let _ = try db.Db.run("insert into gate_t values (2)", [])
+    }
+    ran.store(true, .Release)
+}
+priv fn gate_holds_cancelled() needs { db.Db, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let _ = db.Db.run("create table gate_t (n integer)", [])?
+    let start: std.sync.Channel<()> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move start)
+    let ran: Atomic<bool> = Atomic.new(false)
+    scope {
+        let t = fork { cancelled_db_writer(start, ran) }
+        let rolled = try db.tx({ =>
+            let _ = db.Db.run("insert into gate_t values (1)", [])?
+            let _ = start.send(())
+            std.sys.Clock.sleep(std.time.millis(30))
+            assert !ran.load(.Acquire)
+            fail user("rollback")
+        })
+        assert rolled is .Err(_)
+        std.tasks.Task.join_ok(move t)
+    }
+    assert ran.load(.Acquire)
+    // Row 1 rolled back and row 2 ran after the transaction, so only row 2 remains.
+    assert store.int_at(db.Db.query("select count(*) from gate_t where n = 2", [])?, 0, 0) == 1
+    assert store.int_at(db.Db.query("select count(*) from gate_t where n = 1", [])?, 0, 0) == 0
+}
+test "a cancelled task cannot bypass the database gate" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let d = db.open(":memory:")?
+        provide { db.Db.Live(move d) } { gate_holds_cancelled()? }
+    }
+}
+
+test "a time reads as JavaScript writes it, and one no clock can hold as the nearest" {
+    assert iso(1_798_000_000_005) == "2026-12-23T04:26:40.005Z" && iso(-500) == "1969-12-31T23:59:59.500Z" && iso(0) == "1970-01-01T00:00:00.000Z"
+    assert iso(9_007_199_254_740_991).starts_with("2262-04-11T") && iso(-9_007_199_254_740_991).starts_with("1677-09-21T")
+}
+
+namespace home
+test "without HOME the user's folder comes from the password file" {
+    let passwd = "root:x:0:0:root:/root:/bin/bash\nbroken\nme:x:1000:1000:Me,,,:/home/me:/bin/zsh\n"
+    assert home_in(passwd, 1000) == .Some("/home/me") && home_in(passwd, 0) == .Some("/root") && home_in(passwd, 5) is .None
+}

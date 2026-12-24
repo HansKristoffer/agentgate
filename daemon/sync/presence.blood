@@ -1,0 +1,79 @@
+/// Who is there: whether this machine was awake and hearing from the others, and when each of them was last heard of.
+namespace sync
+
+/// A node that slept or could not sync for a while holds no fresh news of the others: a holder it has not heard from
+/// may well be alive, with tokens newer than its own. Every pull that catches up marks a round, and pulls run every
+/// PULL_INTERVAL, so a gap between rounds means it was not listening. A failed pull is no round: an awake node whose
+/// relay or peers do not answer hears no more than a sleeping one.
+const ROUND_GAP: i64 = 60_000
+
+/// Something that happens over and over: when it last did, and since when without a gap.
+priv struct Stretch { last: store.Slot<i64>, since: store.Slot<i64> }
+const LISTENING: Stretch = Stretch { last: store.Slot.at("sync:round"), since: store.Slot.at("sync:listeningSince") }
+const AWAKE: Stretch = Stretch { last: store.Slot.at("sync:turn"), since: store.Slot.at("sync:awakeSince") }
+
+priv fn mark(s: Stretch) needs { store.Writes, work.Queue, Memory } fails { kit.Error } {
+    db.tx({ =>
+        let now = kit.now()
+        if now - (s.last.get()? ?? 0) > ROUND_GAP { let _ = s.since.put(now)? }
+        let _ = s.last.put(now)?
+    })?
+    check_presence()?
+}
+/// How long it has gone on, or 0 after a gap.
+priv fn length(s: Stretch) -> i64 needs { db.Db, std.sys.Clock } fails { kit.Error } {
+    let now = kit.now()
+    if now - (s.last.get()? ?? 0) > ROUND_GAP { 0 } else { now - (s.since.get()? ?? now) }
+}
+pub fn note_round() needs { store.Writes, work.Queue, Memory } fails { kit.Error } { mark(LISTENING)? }
+/// How long this node has been hearing from its peers without a gap; 0 while it is not.
+pub fn listening_for() -> i64 needs { db.Db, std.sys.Clock } fails { kit.Error } { length(LISTENING)? }
+/// Every sync turn, answered or not.
+pub fn note_turn() needs { store.Writes, work.Queue, Memory } fails { kit.Error } { mark(AWAKE)? }
+/// How long this daemon has been running without a gap: a machine back from sleep or a daemon just started reads 0.
+pub fn awake_for() -> i64 needs { db.Db, std.sys.Clock } fails { kit.Error } { length(AWAKE)? }
+
+/// When the others heard of a machine, by its name, so one that is paired only through a middle machine is not seen as
+/// offline.
+const HEARD_OF: store.Slots<i64> = store.Slots.at("seen:")
+/// Another machine heard of `node` at that time by its own clock, which may be ahead.
+pub fn heard_of(node: str, at: i64) needs { db.Db, std.sys.Clock } fails { kit.Error } {
+    let time = std.num.min(at, kit.now())
+    if node != store.node_id()? && time > last_seen(node)? { let _ = HEARD_OF.of(node).put(time)? }
+}
+pub fn last_seen(node: str) -> i64 needs { db.Db, std.sys.Clock } fails { kit.Error } {
+    if node == store.node_id()? { return kit.now() }
+    std.num.max(if peer(node)? is .Some(p) { p.last_seen } else { 0 }, HEARD_OF.of(node).get()? ?? 0)
+}
+pub fn is_online(node: str) -> bool needs { db.Db, std.sys.Clock } fails { kit.Error } { kit.now() - last_seen(node)? < ROUND_GAP }
+
+/// When this node last heard of each machine, itself included, for the peers behind it.
+priv fn heartbeats() -> Map<str, i64> needs { db.Db, std.sys.Clock } fails { kit.Error } {
+    let now = kit.now()
+    let out: Map<str, i64> = Map.new()
+    out.insert(store.node_id()?, now)
+    for p in peers()? { if p.last_seen > 0 { out.insert(p.node.clone(), p.last_seen) } }
+    for (node, at) in HEARD_OF.all()? {
+        // A reader takes a thousand at most.
+        if out.len() < 1000 || out.contains(node) { out.insert(node.clone(), std.num.max(out.lookup(node) ?? 0, std.num.min(at, now))) }
+    }
+    out
+}
+
+/// An otherwise quiet machine comes online with a heartbeat and goes offline through time alone. Checks both, without
+/// waking the app on every pull or writing another synced record.
+priv fn check_presence() needs { store.Writes, work.Queue, Memory } fails { kit.Error } {
+    if !work.Queue.is_daemon() { return }
+    if Memory.moved([n.id.clone() for n in store.list<protocol.Node>()? if is_online(n.id)?]) {
+        store.Watcher.changed(.Status)
+        store.Watcher.changed(.Threads)
+    }
+}
+
+/// Why the last pull from a peer failed.
+const FAILURE: store.Notes = store.Notes.at("syncError:")
+/// Shown per peer in `/status`; a pull that fails the same way again changes nothing.
+priv fn note_failure(node: str, why: Option<str>) needs { db.Db, store.Watcher } fails { kit.Error } {
+    if FAILURE.of(node).set(why)? { store.Watcher.changed(.Status) }
+}
+pub fn is_failing(node: str) -> bool needs { db.Db } fails { kit.Error } { FAILURE.of(node).get()?.is_some() }

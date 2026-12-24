@@ -1,0 +1,71 @@
+namespace stdio
+
+/// Where the program runs and what it has, its answer over the pipes, and its end with all it started.
+priv fn program() needs { ag.All } fails { kit.Error } {
+    let script = "pwd; echo $$A; sleep 100 & echo $$!; echo no >&2; trap '' TERM; cat; wait"
+    let child = Spawner.start(["/bin/sh", "-c", script], ["A=1", "PATH=/bin:/usr/bin"], "/tmp")?
+    let rx = std.bytes.Bytes.new()
+    for _ in 0..200 {
+        let _ = take(child.output, mut rx)
+        if (rx.to_str() ?? "").split("\n").len() > 3 { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    let lines = (rx.to_str() ?? "").split("\n")
+    let started = std.num.parse_u64(lines.get_cloned(2) ?? "") ?? 0
+    assert lines[0] == "/tmp" && lines[1] == "1" && started > 0 && is_running(started)
+    // It ignores its closed stdin and SIGTERM.
+    end(Pipe.new(1, move child, std.sync.Channel.unbounded()))
+    for _ in 0..100 { if is_running(started) { std.sys.Clock.sleep(std.time.millis(10)) } }
+    assert !is_running(started)
+}
+/// A place on the board for a program that answers each line with one that says how often it was asked, and one that says
+/// why it stops.
+priv fn seated(script: str) -> u64 needs { ag.All } fails { kit.Error } {
+    let inst = templates.command_server("a", "/bin/sh", [], .Shared)?
+    let spec = link.Spec { owner: .Shared(kit.uuid()), inst, config: "x" }
+    let .Starting { n, .. } = link.Links.claim(spec, 0, false) else { fail kit.user("claim") }
+    let child = Spawner.start(["/bin/sh", "-c", script.clone()], ["PATH=/bin:/usr/bin"], "/tmp")?
+    let desk: std.sync.Channel<link.Command> = std.sync.Channel.unbounded()
+    let _ = link.Links.seat(n, desk.sink())
+    link.Links.hand_over(Pipe.new(n, move child, move desk))
+    n
+}
+/// Asks `n` and returns the answer's text, or an empty one when the connection ended first.
+priv fn answer(n: u64) -> str needs { ag.All } {
+    let events: std.sync.Channel<link.Event> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move events)
+    let .Some(id) = link.Links.expect(n, events.sink()) else { return "" }
+    let _ = link.Links.tell(n, .Send("$id"))
+    if events.recv_timeout(5_000_000_000) is .Ok(.Answer(r)) { r.clone() } else { "" }
+}
+/// One thread passes the messages of many programs, and each ends by itself.
+priv fn together() needs { ag.All } fails { kit.Error } {
+    let echo = "while read id; do echo \"{\\\"id\\\":$$id,\\\"result\\\":\\\"$$id\\\"}\"; done"
+    let ids: Vec<u64> = []
+    for _ in 0..20 { ids.push(seated(echo)?) }
+    let dying = seated("read id; echo no more >&2; exit 3")?
+    let left: Result<(), kit.Error> = scope {
+        let passing = fork { pump(Vec.new_linear<Pipe>()) }
+        let late = try seated(echo)
+        for n in ids { for _ in 0..3 { assert !answer(n).is_empty() } }
+        assert late is .Ok(n) && !answer(n).is_empty()
+        // What it said last is there by the time its callers hear that it is over, and the others go on.
+        link.Links.hold(dying)
+        assert answer(dying).is_empty() && link.Links.tail(dying).contains("no more")
+        link.Links.over(dying)
+        assert !answer(ids[0]).is_empty()
+        link.Links.end_all()
+        std.tasks.Task.join_ok(move passing)
+        if late is .Err(e) { .Err(e.clone()) } else { .Ok(()) }
+    }
+    if left is .Err(e) { fail e }
+    assert link.Links.count() == 0
+}
+priv fn is_running(pid: u64) -> bool needs { std.sys.Process } { (try std.sys.Process.kill(pid, 0)) is .Ok(_) }
+test "programs run in their folder and end with all they started, and one thread serves many" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
+        let c = kit.test_home("/tmp/none")
+        let d = db.open(":memory:")?
+        provide { home.Home.Of(move c), db.Db.Live(move d), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh } { program()?; together()? }
+    }
+}

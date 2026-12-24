@@ -1,0 +1,74 @@
+/// Gateway mode: Claude Desktop's Code tab sends its requests through the pool, from a profile of its own.
+namespace desktop
+
+/// The id of agentgate's entry in Desktop's gateway configuration library.
+fn gateway_entry() -> store.Note { store.Note.at("desktop:gatewayEntry") }
+/// The gateway files as they were before a change that has not finished (`gateway_paths` order; null for none).
+fn gateway_before() -> store.Slot<Vec<Option<str>>> { store.Slot.at("desktop:gatewayBefore") }
+
+fn gateway_url() -> str needs { home.Home } { "${home.local_url()}/anthropic" }
+fn gateway_paths() -> [str; 2] needs { home.Home } { [gateway_file(), library("_meta.json")] }
+
+/// Agentgate in Desktop's library: the configuration, and its line in the list of them.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Configuration {
+    inference_provider: str = "gateway"
+    inference_gateway_base_url: str
+    inference_gateway_api_key: str = "agentgate"
+    inference_gateway_auth_scheme: str = "bearer"
+}
+@derive(std.Json)
+priv struct Entry { id: str, name: str = "Agentgate", provider: str = "gateway" }
+
+pub fn gateway(on: bool) needs { home.Home, db.Db, App, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { kit.Error } {
+    change(.Gateway(on))?
+    say("", if on { "Claude Desktop now uses the pool (gateway mode)" } else { "Claude Desktop uses its own sign-in again" })
+}
+
+/// Writes the gateway profile's mode. Desktop must not be running. A failed write puts the user's previous gateway setup
+/// back.
+fn set_gateway(on: bool) needs { home.Home, db.Db, App, std.sys.Fs, std.sys.Random } fails { kit.Error } {
+    let _ = gateway_before().put([files.text(p) for p in gateway_paths()])?
+    if (try write_gateway(on)) is .Err(e) { restore_gateway()?; fail e }
+    gateway_before().clear()?
+}
+/// Puts the gateway files back as recorded before a change that failed or was cut short by a crash.
+fn restore_gateway() needs { home.Home, db.Db, std.sys.Fs, std.sys.Random } fails { kit.Error } {
+    let .Some(before) = gateway_before().get()? else { return }
+    let paths = gateway_paths()
+    for i in 0..paths.len() {
+        if before.get_view(i) is .Some(.Some(text)) { files.write(paths[i], text)? } else { files.remove(paths[i])? }
+    }
+    gateway_before().clear()?
+}
+fn write_gateway(on: bool) needs { home.Home, db.Db, App, std.sys.Fs, std.sys.Random } fails { kit.Error } {
+    let config = read_json(gateway_file())?
+    if !on {
+        if store.str_in(config, "deploymentMode") == .Some("3p") { write_json(gateway_file(), foreign.with(config, "deploymentMode", .Some(.Str("1p"))))? }
+        return
+    }
+    let id = gateway_entry().get()? ?? kit.uuid()
+    gateway_entry().put(id)?
+    write_json(library("$id.json"), js.of(Configuration { inference_gateway_base_url: gateway_url() }))?
+    // Keep any other configurations the user has; only add ours and select it.
+    let meta = read_json(library("_meta.json"))?
+    let entries = foreign.items(meta, "entries")
+    entries.retain({ e => store.str_in(e, "id") != .Some(id.clone()) })
+    entries.push(js.of(Entry { id: id.clone() }))
+    write_json(library("_meta.json"), foreign.with(foreign.with(meta, "appliedId", .Some(.Str(id))), "entries", .Some(foreign.list(entries))))?
+    write_json(gateway_file(), foreign.with(config, "deploymentMode", .Some(.Str("3p"))))?
+}
+
+/// How Claude Desktop uses Claude: its own sign-in, agentgate's pool, or another gateway.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "kebab-case")
+pub enum Mode { SignedIn, Pool, OtherGateway }
+pub fn mode() -> Mode needs { home.Home, std.sys.Fs } fails { kit.Error } {
+    if store.str_in(read_json(gateway_file())?, "deploymentMode") != .Some("3p") { return .SignedIn }
+    let url = try {
+        let id = store.str_in(read_json(library("_meta.json"))?, "appliedId") ?? ""
+        store.str_in(read_json(library("${id.replace("/", "").replace("\\", "")}.json"))?, "inferenceGatewayBaseUrl")
+    }
+    if url is .Ok(u) && u == .Some(gateway_url()) { .Pool } else { .OtherGateway }
+}

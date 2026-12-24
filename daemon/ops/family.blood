@@ -1,0 +1,83 @@
+/// The control plane's operations. A family is a plain service. Its `Live` layer does the work, in the daemon or in the
+/// CLI's own process when no daemon answers, and `@derive(ops.Family)` writes the rest: its lines in the help, its answer
+/// to `POST /api/ops/<name>`, and its `Remote` layer, with which the CLI makes the same typed calls through the daemon.
+namespace ops
+
+/// Marks an operation: `@ops.op(usage: "env set NAME < value")`. The words before the first argument name it, and the
+/// doc comment is what `agentgate help` says.
+///   app: true     only the app calls it: the CLI has no words for it, and `usage` is just its name
+///   daemon: true  only the running daemon can do it
+///   local: true   refused on the tailnet listener
+/// Its parameters are the fields of the JSON it takes; a single one named `input` is that whole object.
+pub trait op {}
+
+@derive(Eq, Show)
+pub struct Operation {
+    /// The CLI words, such as "nodes always-on".
+    pub name: str
+    /// How it is typed. Empty: the CLI has no words for it.
+    pub usage: str
+    pub summary: str
+    pub daemon: bool = false
+    pub local: bool = false
+}
+
+/// Carries an operation to where it runs.
+pub shareable service Wire { fn call(name: str, input: std.json.Value) -> std.json.Value fails { kit.Error } }
+
+@deriver(
+    ops.derive_family,
+    outputs: ["fn {T}.operations", "fn {T}.answer", "layer {T}.Remote"],
+    uses: [
+        op, Operation, Wire, kit.Error, std.json.Value, std.Option, std.Vec,
+        ops.internal.add, ops.internal.none, ops.internal.only, ops.internal.field, ops.internal.whole, ops.internal.answered,
+        ops.internal.nothing, ops.internal.unasked, std.json.object, std.json.ObjectBuilder, ops.internal.put, ops.internal.put_whole, ops.internal.called, ops.internal.sent,
+    ],
+)
+pub trait Family {}
+
+// What the derived code calls
+
+pub fn ops.internal.none() -> Vec<Operation> { [] }
+pub fn ops.internal.add(mut to: Vec<Operation>, name: str, usage: str, summary: str, daemon: bool, local: bool) {
+    to.push(Operation { name: name.clone(), usage: usage.clone(), summary: summary.clone(), daemon, local })
+}
+/// Refuses a field the operation does not have: `names` holds those it does, separated by spaces.
+pub fn ops.internal.only(input: std.json.Value, names: str) fails { kit.Error } {
+    let known = names.split(" ")
+    let .Object { keys, .. } = input else { fail kit.Error.Invalid { path: "", message: "expected an object" } }
+    for i in 0..keys.len() {
+        if !known.any({ k => k == keys.get(i) }) { fail kit.Error.Invalid { path: keys.get(i).clone(), message: "not a field of this operation" } }
+    }
+}
+priv fn misfit(at: str, b: std.json.Bad) -> kit.Error {
+    let inner = b.path() ?? ""
+    kit.Error.Invalid { path: if inner.is_empty() { at.clone() } else if at.is_empty() { inner } else { "$at.$inner" }, message: "expected ${b.expected}" }
+}
+pub fn ops.internal.field<T: std.Json>(input: std.json.Value, name: str) -> T fails { kit.Error } {
+    let text = if input.get_view(name) is .Some(v) { v.encode() } else { "null" }
+    std.json.decode<T>(text) catch { b => fail misfit(name, b) }
+}
+pub fn ops.internal.whole<T: std.Json>(input: std.json.Value) -> T fails { kit.Error } {
+    std.json.decode<T>(input.encode()) catch { b => fail misfit("", b) }
+}
+pub fn ops.internal.answered<T: std.Json>(result: T) -> Option<std.json.Value> { .Some(std.json.Value.parse(std.json.encode<T>(result)) ?? .Null) }
+/// The answer of an operation that has none.
+pub fn ops.internal.nothing() -> Option<std.json.Value> { .Some(.Null) }
+pub fn ops.internal.unasked() -> Option<std.json.Value> { .None }
+pub fn ops.internal.put<T: std.Json>(mut to: std.json.ObjectBuilder, name: str, value: T) {
+    let v = std.json.Value.parse(std.json.encode<T>(value)) ?? .Null
+    if !(v is .Null) { to.push(name, v) }
+}
+pub fn ops.internal.put_whole<T: std.Json>(mut to: std.json.ObjectBuilder, value: T) {
+    let v = std.json.Value.parse(std.json.encode<T>(value)) ?? .Null
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() { to.push(keys.get(i), values.get(i)) }
+    }
+}
+pub fn ops.internal.called<T: std.Json>(name: str, move fields: std.json.ObjectBuilder) -> T needs { Wire } fails { kit.Error } {
+    let answer = Wire.call(name, fields.finish())?
+    std.json.decode<T>(answer.encode()) catch { _ => fail kit.Error.Internal("$name answered in another shape") }
+}
+pub fn ops.internal.sent(name: str, move fields: std.json.ObjectBuilder)
+    needs { Wire } fails { kit.Error } { let _ = Wire.call(name, fields.finish())? }

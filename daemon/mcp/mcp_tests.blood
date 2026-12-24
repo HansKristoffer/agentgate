@@ -1,0 +1,182 @@
+namespace mcp
+
+priv fn hosted(id: str) -> protocol.Mcp fails { kit.Error } { templates.hosted_server(id, "https://$id.example/mcp")? }
+priv fn project(id: str, servers: Vec<(str, str)>) -> protocol.Project {
+    let p = protocol.Project.new(id)
+    for (alias, server) in servers { p.mcp.insert(alias.clone(), server.clone()) }
+    p
+}
+priv fn login(id: str, login_id: str, access: str) -> protocol.McpCredential fails { std.json.Bad } {
+    protocol.McpCredential {
+        redirect_uri: .None, client: .None, tokens: .Some(std.json.Value.parse("{\"access_token\":\"$access\",\"token_type\":\"Bearer\"}")?),
+        instance_id: id.clone(), holder: "me", expires_at: .None, needs_login: .None, login_id: .Some(login_id.clone()),
+    }
+}
+
+test "long and unusual tool names fit, and stay apart" {
+    let a = tool_name("posthog_legacy", std.text.repeat("x", 80))
+    let b = tool_name("posthog_legacy", "${std.text.repeat("x", 79)}y")
+    assert a.len() == 64 && b.len() == 64 && a != b
+    assert tool_name("posthog", "query") == "posthog__query" && tool_name("", "query") == "query"
+    let agy = tool_name("directory", "organizationgroup.member-invitation-cancel", "antigravity-client")
+    assert agy.len() <= 50 && !agy.contains(".")
+    assert by_name("a__b", "a__B") is .Less && by_name("a__b", "ab__a") is .Less && by_name("B", "a") is .Greater
+}
+
+test "each forwarded call names the client that made it, but never the shim" {
+    let caller = caller_of("{\"name\":\"claude-code\",\"icons\":[]}")
+    assert meta_for(caller, "", .None) == "{\"dev.agentgate/client\":{\"name\":\"claude-code\"}}"
+    assert meta_for(caller, "{\"progressToken\":\"p\",\"dev.agentgate/client\":{\"name\":\"x\"}}", .Some(7)) == "{\"dev.agentgate/client\":{\"name\":\"x\"},\"progressToken\":7}"
+    assert meta_for(caller_of("{\"name\":\"agentgate-shim\"}"), "{\"a\":1}", .None) == "{\"a\":1}"
+}
+
+priv fn mappings() needs { ag.All } fails { kit.Error } {
+    let _ = store.put(project("*", [("github", "github-main"), ("docs", "context7")]))?
+    let _ = store.put(project("o/r", [("posthog", "posthog-r"), ("docs", "docs-r")]))?
+    let mine = aliases_for("O/R")?
+    assert mine.len() == 3 && mine.lookup("docs") == .Some("docs-r") && mine.lookup("github") == .Some("github-main")
+    assert aliases_for("other/repo")?.lookup("docs") == .Some("context7")
+    // A public endpoint gets only what it names itself.
+    assert aliases_for("@grok")?.is_empty()
+    let p = store.get<protocol.Project>("o/r")? ?? protocol.Project.new("")
+    p.inherit_defaults = false
+    let _ = store.put(p)?
+    assert aliases_for("o/r")?.len() == 2
+}
+
+priv fn health_of_a_server() needs { ag.All } fails { kit.Error, std.json.Bad } {
+    let m = store.put(hosted("up")?)?
+    record_health("up", .NeedsLogin)?
+    let before = store.Changes.snapshot(false).token
+    // The same outcome again is no news.
+    record_health("up", .NeedsLogin)?
+    assert store.Changes.snapshot(false).token == before && server_health("up")? is .Some(_)
+    // A new sign-in makes the last check say nothing; a renewed token does not.
+    let _ = store.put(login("up", "one", "a")?)?
+    assert server_health("up")? is .None
+    record_health("up", .Reached)?
+    let bound = binding("up")?
+    let _ = store.put(login("up", "one", "b")?)?
+    assert server_health("up")? is .Some(_) && binding("up")? == bound
+    let labelled = m.clone()
+    labelled.label = .Some("Up")
+    labelled.tools = .Some(["a"])
+    let _ = store.put(labelled)?
+    assert binding("up")? == bound
+    let moved = m.clone()
+    moved.url = .Some("https://other.example/mcp")
+    let _ = store.put(moved)?
+    assert binding("up")? != bound
+}
+
+priv fn redaction() needs { ag.All } fails { kit.Error, std.json.Bad } {
+    let m = hosted("up")?
+    m.url = .Some("https://us:passw0rd@up.example/mcp?key=query-secret")
+    m.headers = .Some(Map.new())
+    m.secrets.insert("k", "secret-1")
+    let _ = store.put(m)?
+    let _ = store.put(login("up", "one", "access-1")?)?
+    let place = link.Place { cwd: "/", env: Map.new() }
+    place.env.insert("X", "session-env")
+    assert redact("passw0rd query-secret secret-1 access-1 session-env us fine", m, .Some(place)) == "[redacted] [redacted] [redacted] [redacted] [redacted] us fine"
+}
+
+priv fn sessions() needs { ag.All } {
+    let place: Option<link.Place> = .Some(link.Place { cwd: "/", env: Map.new() })
+    for (id, p) in [("a", place), ("b", .None)] { assert Sessions.add(Session { id: id.clone(), project: "*", place: p.clone(), client: "", caller: "", tools_key: "k" }, 0) }
+    // Only a different tool list is news, and it is told once.
+    Sessions.notify("a", "k")
+    assert Sessions.take_notice("a") == .Some(false)
+    Sessions.notify("a", "k2")
+    assert Sessions.take_notice("a") == .Some(true) && Sessions.take_notice("a") == .Some(false) && Sessions.take_notice("none") is .None
+    assert Sessions.open_stream("a") && !Sessions.open_stream("a")
+    // While its program listens or a call runs it is not left; a session without servers of its own never is.
+    assert Sessions.left(100).is_empty()
+    Sessions.close_stream("a", 50)
+    assert Sessions.left(49).is_empty() && Sessions.left(50) == ["a"]
+    Sessions.begin_call("a", 60)
+    assert Sessions.left(100).is_empty() && Sessions.idle(100, []) == ["b"]
+    Sessions.cancel("a", "7")
+    assert Sessions.is_cancelled("a", "7") && !Sessions.is_cancelled("a", "8")
+    Sessions.end_call("a", "7", 60)
+    assert !Sessions.is_cancelled("a", "7")
+    // One that still listens keeps its servers however long nobody calls them.
+    let _ = Sessions.open_stream("a")
+    assert Sessions.idle(100, ["a"]) == ["b"] && Sessions.idle(100, []).len() == 2
+    for i in 0..300 { let _ = Sessions.add(Session { id: "s$i", project: "*", place: .None, client: "", caller: "", tools_key: "" }, 0) }
+    assert Sessions.all().len() == MAX_SESSIONS
+    for s in Sessions.all() { Sessions.remove(s.id) }
+}
+
+priv fn without_gcloud() needs { ag.All } fails { kit.Error } {
+    let m = store.put((templates.preset("firestore") ?? fail kit.user("preset")).server("firestore")?)?
+    assert google.is_used_by(m) && google.login_command(m) == google.SIGN_IN
+    let refused = try google.open(http.ClientRequest.post(m.url ?? ""))
+    match move refused { .Ok(r) => { http.OpenedResponse.close_quiet(move r); assert false }, .Err(e) => { assert link.Failure.of(e).needs_login() } }
+    assert (try oauth.start_login("firestore", "http://127.0.0.1/oauth/callback")) is .Err(.User(why)) && why.contains("Shared logins")
+    // A new gcloud login forgets that Google's servers needed one, and leaves the others alone.
+    let _ = store.put(hosted("linear")?)?
+    record_health("firestore", .NeedsLogin)?
+    record_health("linear", .NeedsLogin)?
+    gcloud_login_changed()
+    assert server_health("firestore")? is .None && server_health("linear")? is .Some(_)
+}
+
+priv fn skill(id: str, files: Vec<(str, str)>) -> protocol.Skill {
+    protocol.Skill {
+        id: id.clone(), source: .None, selector: .None, hash: .None, content_hash: .None, size: .None, updated_at: 0,
+        files: [protocol.SkillFile { path: p.clone(), data: std.enc.base64_str(d, .Standard), executable: .None } for (p, d) in files],
+    }
+}
+priv fn said(tool: str, args: str) -> str needs { ag.All } fails { kit.Error, std.json.Bad } { rpc.text_at(rpc.elements(rpc.member(skill_tools.call("@grok", tool, std.json.Value.parse(args)?)?.encode(), "content"))[0], ["text"]) }
+priv fn skills_of_an_endpoint() needs { ag.All } fails { kit.Error, std.json.Bad } {
+    let long = std.text.repeat("æ", 131_073)
+    let _ = store.put(skill("pdf", [("SKILL.md", "Read it."), ("a/long.md", long), ("bin", "\u{0}")]))?
+    let _ = store.put(skill("hidden", [("SKILL.md", "x")]))?
+    let p = protocol.Project.new("@grok")
+    p.skills = ["pdf", "gone"]
+    let _ = store.put(p)?
+    let everywhere = protocol.Project.new("*")
+    everywhere.skills = ["hidden"]
+    let _ = store.put(everywhere)?
+    assert said("list", "{}")? == "{\"skills\":[{\"id\":\"pdf\",\"description\":\"\"}]}"
+    assert said("read", "{\"id\":\"pdf\"}")? == "Read it.\n\n---\nFiles in this skill (read with skills__read):\na/long.md\nbin"
+    assert said("read", "{\"id\":\"pdf\",\"path\":\"a/long.md\"}")?.ends_with("æ\n\n[truncated: call skills__read again with offset 131072]")
+    assert said("read", "{\"id\":\"pdf\",\"path\":\"a/long.md\",\"offset\":\"131072\"}")? == "æ"
+    assert said("read", "{\"id\":\"hidden\"}")? == "no skill hidden" && said("read", "{\"id\":\"pdf\",\"path\":\"../x\"}")? == "invalid path"
+    assert said("read", "{\"id\":\"pdf\",\"offset\":-1}")? == "invalid offset" && said("write", "{}")? == "unknown tool write"
+}
+
+test "mappings, health, redaction, sessions, Google's servers and skills" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
+        let c = kit.test_home("/tmp/none")
+        let d = db.open(":memory:")?
+        provide { home.Home.Of(move c), db.Db.Live(move d), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh } {
+            store.prepare()?
+            store.set_local("node", "me")?
+            mappings()?
+            health_of_a_server()?
+            redaction()?
+            sessions()
+            without_gcloud()?
+            skills_of_an_endpoint()?
+        }
+    }
+}
+
+/// What a client on a public endpoint passes, however large, is an answer and not the end of the daemon.
+priv fn far_pages() needs { ag.All } fails { kit.Error } {
+    store.prepare()?
+    let _ = store.put(project("@grok", []))?
+    for cursor in ["\"18446744073709551615\"", "18446744073709551615", "9007199254740991"] {
+        let args = std.json.Value.parse("{\"cursor\":$cursor}") ?? .Null
+        assert skill_tools.call("@grok", "list", args)?.encode().contains("skills")
+    }
+}
+test "the skills' pages end, whatever page is asked for" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
+        let c = kit.test_home("/tmp/none")
+        let d = db.open(":memory:")?
+        provide { home.Home.Of(move c), db.Db.Live(move d), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh } { far_pages()? }
+    }
+}

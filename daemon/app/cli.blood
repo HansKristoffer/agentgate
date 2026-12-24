@@ -1,0 +1,196 @@
+/// `agentgate <words>`: finds what they mean, and runs it here or in the running daemon.
+namespace cli
+
+pub fn initialized() needs { db.Db } fails { kit.Error } {
+    if !store.is_initialized()? { fail kit.user("Run `agentgate init` first.") }
+}
+
+/// What a command may use: the machine, and the operations, each of which asks the daemon first (`Daemon` below).
+pub bundle All = { ag.All, control.All, ops.Wire }
+
+/// An operation and the family it is in.
+pub struct Found { pub family: areas.Family, pub op: ops.Operation }
+fn operations() -> Vec<Found> {
+    let out: Vec<Found> = []
+    for f in areas.FAMILIES { for op in f.operations() { out.push(Found { family: f, op: op.clone() }) } }
+    out
+}
+pub fn op_named(name: str) -> Option<Found> { operations().find({ f => f.op.name == name }) }
+/// The operation the CLI words name.
+pub fn op_for(words: Vec<str>) -> Option<Found> {
+    let all = operations()
+    all.retain({ f => !f.op.usage.is_empty() })
+    let at = ops.longest([f.op.name.clone() for f in all], words) ?? return .None
+    .Some(all[at].clone())
+}
+pub fn Found.answer(f: Found, input: std.json.Value) -> std.json.Value needs { control.All } fails { kit.Error } {
+    f.family.answer(f.op.name, input)? ?? fail kit.Error.Internal("${f.op.name} is listed but not answered")
+}
+
+// The running daemon
+
+/// Longer than the daemon's 90 s limit on account checks, so the CLI never gives up first.
+const DAEMON_TIMEOUT_MS: u64 = 100_000
+
+/// Nothing listens on the daemon's port.
+pub fn no_daemon() -> kit.Error { kit.Error.Status { status: 503, message: "agentgate is not running (agentgate serve or service start)" } }
+
+/// Calls the control API of this machine's daemon: `cli.api("GET", "/status", .None)`.
+pub fn api(method: str, path: str, body: Option<str>) -> std.json.Value needs { home.Home, http.Client } fails { kit.Error } {
+    let url = "${home.local_url()}/api$path"
+    let req = match method {
+        "GET" => http.ClientRequest.get(url), "PUT" => http.ClientRequest.put(url), "DELETE" => http.ClientRequest.delete(url),
+        _ => http.ClientRequest.post(url),
+    }
+    if body is .Some(b) { req = req.with_json_body(b) }
+    let r = http.Client.execute(req.with_timeout(web.within(DAEMON_TIMEOUT_MS))) catch {
+        e => { if e is .Request { kind: .Connect { .. }, .. } { fail no_daemon() } else { fail web.failed(e) } }
+    }
+    let v = std.json.Value.parse(std.text.from_utf8_lossy(r.body)) catch { _ => fail kit.user("Daemon rejected the operation") }
+    if !r.is_ok() { fail kit.user(store.str_in(v, "error") ?? "Daemon rejected the operation") }
+    v
+}
+
+/// Set once no daemon answered: every later call in the same run goes through this process too, so a skill preview and
+/// the install that takes its token happen in the same place.
+pub shareable service Alone { fn set(); fn is() -> bool }
+pub layer Alone.Live: Alone {
+    let on: Atomic<bool> = Atomic.new(false)
+    fn set() { on.store(true, .Release) }
+    fn is() -> bool { on.load(.Acquire) }
+}
+
+/// Runs an operation through the running daemon, so its memory and the app's change feed see it at once. When none
+/// answers, one that needs only the store runs in this process, and so does every later one: a skill preview and the
+/// install that takes its token have to happen in the same place.
+pub layer ops.Wire.Daemon: ops.Wire needs { control.All, home.Home, db.Db, http.Client, Alone } {
+    fn call(name: str, input: std.json.Value) -> std.json.Value fails { kit.Error } {
+        let f = op_named(name) ?? fail kit.Error.Internal("no operation $name")
+        if !Alone.is() {
+            match (try api("POST", "/ops/${std.text.replace(name, " ", "%20")}", .Some(input.encode()))) {
+                .Ok(v) => return v.clone()
+                .Err(e) => { if e != no_daemon() || f.op.daemon { fail e.clone() }; Alone.set() }
+            }
+        }
+        if f.op.daemon { fail no_daemon() }
+        initialized()?
+        f.answer(input) catch { e => fail kit.user(e.shown() ?? "The operation failed (${e.logged()})") }
+    }
+}
+
+/// `agentgate <words>` for an operation. Returns the exit status.
+fn type_op(f: Found, words: Vec<str>) -> u8 needs { All } fails { kit.Error } {
+    if !f.op.daemon { initialized()? }
+    f.family.typed(f.op.name, words.slice(f.op.name.split(" ").len(), words.len())) catch {
+        kit.Error.Usage(message) => {
+            if !message.is_empty() { say(message) }
+            say("usage: agentgate ${f.op.usage}")
+            2
+        }
+        _ => ?
+    }
+}
+
+// What the families' commands share
+
+/// Prints one line.
+pub fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line\n") ?? () }
+pub fn print(lines: Vec<str>) needs { std.sys.Stdio } { for l in lines { say(l) } }
+/// The words of a command that takes none, or exactly one.
+pub fn none(args: Vec<str>) fails { kit.Error } { if !args.is_empty() { fail ops.usage() } }
+pub fn one(args: Vec<str>) -> str fails { kit.Error } { if args.len() != 1 || args[0].is_empty() { fail ops.usage() }; args[0].clone() }
+/// `s` with spaces after it up to `width`.
+pub fn pad(s: str, width: u64) -> str { let out = ""; out.push_pad_end(s, width, std.text.Char(' ')); out }
+/// What was piped in, exactly. None at a terminal, where `typed_secret` can ask. Only a command that takes a value reads
+/// it: run by an agent or a cron job, stdin stays open and silent, and any other would wait on it for ever.
+pub fn piped() -> Option<str> needs { std.sys.Stdio } { if std.sys.Stdio.is_tty(0) { .None } else { .Some(all_input()) } }
+/// A value piped in, without the newline that echo or a file added, or else asked for with `prompt` and without echo.
+pub fn secret(prompt: str) -> str needs { home.Home, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let .Some(given) = piped() else { return typed_secret(prompt) }
+    let line = std.text.strip_suffix(given, "\n") ?? given
+    (std.text.strip_suffix(line, "\r") ?? line).clone()
+}
+
+pub fn all_input() -> str needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+    while (std.sys.Stdio.read_in(mut out) ?? 0) > 0 {}
+    std.text.from_utf8_lossy(out)
+}
+/// A secret typed at the terminal without echo, so it stays out of shell history, process lists and the screen.
+pub fn typed_secret(label: str) -> str needs { home.Home, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let _ = proc.hand_over(["stty", "-echo"], 5000) ?? .None
+    std.sys.Stdio.write_out("$label ") ?? ()
+    let typed = std.bytes.Bytes.new()
+    let _ = std.sys.Stdio.read_in(mut typed) ?? 0
+    let _ = proc.hand_over(["stty", "echo"], 5000) ?? .None
+    say("")
+    std.text.from_utf8_lossy(typed).trim_matches("\r\n").clone()
+}
+
+/// Every command's help lines, the CLI's own and then the operations', grouped by their first word.
+pub fn help_text() -> str {
+    let lines: Vec<(str, str)> = [("version | --version", "print this copy's version")]
+    for c in commands() { lines.append_cloned(c.command.help) }
+    lines.push(("env", "the same as env ls"))
+    for f in operations() { if !f.op.usage.is_empty() { lines.push((f.op.usage.clone(), f.op.summary.clone())) } }
+    let groups = protocol.unique([l.0.split(" ")[0].clone() for l in lines])
+    let out: Vec<str> = []
+    for g in groups { for (usage, summary) in lines {
+        if usage.split(" ")[0] != g { continue }
+        let line = "  "
+        line.push_pad_end(usage, 43, std.text.Char(' '))
+        out.push("$line $summary".trim_end())
+    } }
+    "agentgate — pooled Claude, Codex and Cursor subscriptions and per-repo MCP servers, shared over Tailscale or a relay\n\n${std.text.join(out, "\n")}"
+}
+
+/// A command of the CLI's own, and the family it is in.
+pub struct Chosen { pub family: areas.Family, pub command: ops.Command }
+fn commands() -> Vec<Chosen> {
+    let out: Vec<Chosen> = []
+    for f in areas.COMMANDS { for c in f.commands() { out.push(Chosen { family: f, command: c.clone() }) } }
+    out
+}
+/// A command and its words, read by its name first and only with the options it takes, plus `--help` and `-h`.
+pub struct Parsed { pub chosen: Option<Chosen>, pub words: ops.Words }
+pub fn read_command(argv: Vec<str>) -> Parsed fails { kit.Error } {
+    let all = commands()
+    let first = argv.find({ a => !a.is_empty() && !a.starts_with("-") }) ?? ""
+    let flags: Vec<ops.Flag> = [ops.Flag { name: "help", takes_value: false, short: "h" }]
+    let .Some(i) = ops.longest([c.command.name.clone() for c in all], argv) else { return Parsed { chosen: .None, words: ops.words(argv, flags, first)? } }
+    let c = all[i].clone()
+    flags.append_cloned(c.command.flags)
+    Parsed { words: ops.words(argv.slice(c.command.name.split(" ").len(), argv.len()), flags, first)?, chosen: .Some(c) }
+}
+
+/// Bare `env` lists, like `env ls`.
+fn full(argv: Vec<str>) -> Vec<str> { if argv == ["env"] { ["env", "ls"] } else { argv.clone() } }
+
+/// Answers what needs no store, such as the help, and returns the exit status; none for a command to run. Apart from
+/// `run_argv`, so asking for the help makes no store.
+pub fn answer_without_store(given: Vec<str>) -> Option<u8> needs { std.sys.Stdio } {
+    let argv = full(given)
+    // An operation reads its own words.
+    if op_for(argv) is .Some(_) { return .None }
+    let p = read_command(argv) catch { e => { std.sys.Stdio.eprintln(e.shown() ?? ""); return .Some(2) } }
+    if p.words.has("help") || (p.chosen.is_none() && p.words.args.is_empty()) { std.sys.Stdio.write_out("${help_text()}\n") ?? (); return .Some(0) }
+    let known = p.chosen is .Some(c) && (c.command.subs.is_empty() || p.words.args.is_empty() || c.command.subs.contains(p.words.args[0]))
+    if !known { std.sys.Stdio.eprintln(help_text()); return .Some(1) }
+    .None
+}
+
+/// `agentgate <argv>`, all but `serve` and what `answer_without_store` answers. Returns the exit status.
+pub fn run_argv(given: Vec<str>) -> u8 needs { All } fails { kit.Error }
+{
+    let argv = full(given)
+    if op_for(argv) is .Some(f) { return type_op(f, argv)? }
+    let p = read_command(argv)?
+    let .Some(Chosen { family, command: c }) = p.chosen else { return 1 }
+    // The daemon writes its version on its node record when it starts.
+    let me = store.get<protocol.Node>(store.node_id()?)?
+    if me is .Some(n) && n.version is .Some(v) && v != update.VERSION && c.name != "init" && c.name != "update" {
+        std.sys.Stdio.eprintln(update.version_notice(v, update.VERSION, home.Home.config().exe))
+    }
+    if !c.bare { initialized()? }
+    family.command(c.name, p.words)?
+}

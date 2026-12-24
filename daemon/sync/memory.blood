@@ -1,0 +1,106 @@
+/// What this process knows of its peers: whose pull runs, who was online, and whose threads are followed.
+namespace sync
+
+/// What a pull brought: how many records were taken, and whether it caught up with the peer.
+@derive(Copy, Eq, Show)
+pub struct Pulled { pub total: u64, pub complete: bool }
+
+/// A peer's pull. `serial` tells those who wait for it when it ended.
+priv struct Running { serial: u64, busy: bool, again: bool, last: Result<Pulled, kit.Error> }
+
+priv struct Remembered {
+    pulls: Map<str, Running>
+    /// The machines last seen online, or none before the first look.
+    online: Option<Vec<str>>
+    /// Peers whose threads are followed, when to try one again that failed, and each one's last answer. That is kept
+    /// between runs, so a change made while no app waited still shows when one returns.
+    following: Set<str>
+    retry_at: Map<str, i64>
+    known: Map<str, str>
+    /// Rounds of `sync_all`: how many asks there were, how many the last round that ended had seen when it began, and
+    /// whether everyone answered it.
+    asked: u64
+    answered: u64
+    heard: bool
+}
+
+/// What this daemon remembers of its peers.
+pub shareable service Memory {
+    /// Takes the peer's pull, or, while one runs, asks for one more after it and returns that pull's serial.
+    fn begin(node: str) -> Option<u64>
+    /// After a round. True when another was asked for meanwhile; otherwise the pull has ended with `out`.
+    fn again(node: str, out: Pulled) -> bool
+    fn end(node: str, out: Result<Pulled, kit.Error>)
+    fn is_pulling(node: str) -> bool
+    /// How the pull with this serial ended, or none while it runs.
+    fn outcome(node: str, serial: u64) -> Option<Result<Pulled, kit.Error>>
+    /// Whether other machines are online than at the last call. The first call only learns who is.
+    fn moved(online: Vec<str>) -> bool
+    /// Numbers an ask for a round of pulls. `begin_round` returns the last ask the round will answer.
+    fn ask_round() -> u64
+    fn begin_round() -> u64
+    fn end_round(ask: u64, heard: bool)
+    /// Whether everyone answered in a round that began after this ask, or none until one has ended.
+    fn heard(ask: u64) -> Option<bool>
+    fn may_follow(node: str, now: i64) -> bool
+    fn follow(node: str)
+    fn unfollow(node: str, retry_at: i64)
+    fn known(node: str) -> Option<str>
+    fn know(node: str, token: str)
+}
+
+priv fn remembered() -> Mutex<Remembered> {
+    Mutex.new(Remembered { pulls: Map.new(), online: .None, following: Set.new(), retry_at: Map.new(), known: Map.new(), asked: 0, answered: 0, heard: false })
+}
+
+pub layer Memory.Live: Memory {
+    let m: Mutex<Remembered> = remembered()
+
+    fn begin(node: str) -> Option<u64> {
+        m.with { mut s =>
+            let r = s.pulls.lookup(node) ?? Running { serial: 0, busy: false, again: false, last: .Err(.Cancelled) }
+            let ahead: Option<u64> = if r.busy { .Some(r.serial) } else { .None }
+            if r.busy { r.again = true } else { r.busy = true; r.serial += 1 }
+            s.pulls.insert(node.clone(), r)
+            ahead
+        }
+    }
+    fn again(node: str, out: Pulled) -> bool {
+        m.with { mut s =>
+            let was = s.pulls.lookup(node) ?? return false
+            let more = was.again
+            was.again = false
+            if !more { was.busy = false; was.last = .Ok(out) }
+            s.pulls.insert(node.clone(), was)
+            more
+        }
+    }
+    fn end(node: str, out: Result<Pulled, kit.Error>) {
+        m.with { mut s =>
+            if s.pulls.lookup(node) is .Some(was) {
+                s.pulls.insert(node.clone(), Running { serial: was.serial, busy: false, again: false, last: out.clone() })
+            }
+        }
+    }
+    fn is_pulling(node: str) -> bool { m.with { mut s => if s.pulls.get_view_str(node) is .Some(r) { r.busy } else { false } } }
+    fn outcome(node: str, serial: u64) -> Option<Result<Pulled, kit.Error>> {
+        m.with { mut s =>
+            if s.pulls.get_view_str(node) is .Some(r) { if r.busy && r.serial == serial { .None } else { .Some(r.last.clone()) } } else { .None }
+        }
+    }
+    fn moved(online: Vec<str>) -> bool {
+        m.with { mut s =>
+            let before = std.mem.replace(mut s.online, .Some(online.clone()))
+            before is .Some(b) && b != online
+        }
+    }
+    fn ask_round() -> u64 { m.with { mut s => s.asked += 1; s.asked } }
+    fn begin_round() -> u64 { m.with { mut s => s.asked } }
+    fn end_round(ask: u64, heard: bool) { m.with { mut s => s.answered = ask; s.heard = heard } }
+    fn heard(ask: u64) -> Option<bool> { m.with { mut s => if s.answered >= ask { .Some(s.heard) } else { .None } } }
+    fn may_follow(node: str, now: i64) -> bool { m.with { mut s => !s.following.contains(node) && now >= (s.retry_at.lookup(node) ?? 0) } }
+    fn follow(node: str) { m.with { mut s => let _ = s.following.insert(node.clone()) } }
+    fn unfollow(node: str, retry_at: i64) { m.with { mut s => s.following.remove(node); s.retry_at.insert(node.clone(), retry_at) } }
+    fn known(node: str) -> Option<str> { m.with { mut s => s.known.lookup(node) } }
+    fn know(node: str, token: str) { m.with { mut s => s.known.insert(node.clone(), token.clone()) } }
+}

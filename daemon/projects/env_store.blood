@@ -1,0 +1,182 @@
+/// Checkout files (docs/internals/checkout-files.md): buncargo's per-machine file store of a repository's gitignored
+/// files, carried between machines on the synced `project` record. Buncargo owns what happens inside a checkout; this
+/// namespace owns the store's format on disk (here), its sync (`env_sync.blood`), filling checkouts of repositories
+/// without buncargo (`env_checkouts.blood`) and the `project files` commands (`env_files.blood`).
+///
+/// The files are secrets. Only their names ever reach a log, an error or status.
+namespace checkout
+
+const LOCK_STALE_MS: i64 = 30_000
+/// The most one env file may hold, as `files add` and `files set` refuse more.
+const MAX_FILE_BYTES: u64 = 1024 * 1024
+
+/// Where buncargo's per-machine file stores are. A checkout's dev daemon keeps its own under its own HOME, which
+/// buncargo then runs with.
+pub fn root() -> str needs { home.Home } {
+    if home.is_dev() { "${home.dir()}/home/.buncargo/files" } else { home.under(".buncargo/files") }
+}
+
+/// The folder of the store with this key.
+fn store_dir(key: str) -> str needs { home.Home } { "${root()}/$key" }
+
+/// `host/path` as a store key names it. A `.` or `..` part would lead out of the root.
+fn is_key(key: str) -> bool {
+    let parts = key.split("/")
+    if parts.len() < 2 || !protocol.all(parts[0], 512, { b => protocol.is_lower(b) || protocol.is_digit(b) || b == '.' || b == '-' }) { return false }
+    for p in parts {
+        if p == "." || p == ".." || !protocol.all(p, 512, { b => protocol.is_lower(b) || protocol.is_digit(b) || b == '.' || b == '_' || b == '-' }) { return false }
+    }
+    true
+}
+/// The store key of a remote URL: `host/path`, lowercase, without user, port or `.git`; none when it is not one.
+fn repo_key(url: str) -> Option<str> {
+    let text = url.trim()
+    let m = git.captured(r"^(?i:[a-z][a-z0-9+.-]*)://(?:[^/]*@)?([^/:]+)(?::\d*)?/(.*)$", text)
+    if m is .None && !text.contains("://") { m = git.captured(r"^(?:[^@/:]+@)?([^/:]+):(.+)$", text) }
+    let g = m?
+    let key = "${g[1]}/${g[2]}"
+    while key.ends_with("/") { key = key[0..key.len() - 1].clone() }
+    key = std.text.lower(std.text.strip_suffix(key, ".git") ?? key.clone())
+    if is_key(key) { .Some(key) } else { .None }
+}
+/// The store key of the repository `cwd` is in. Without a usable origin the store belongs to this machine and never syncs.
+pub fn key(cwd: str) -> str needs { kit.Machine } fails { kit.Error } {
+    if repo_key(git.output(cwd, ["remote", "get-url", "origin"], 10_000) ?? "") is .Some(k) { return k }
+    let common = git.output(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"], 10_000) ?? ""
+    "local/${kit.sha256_hex(disk.real(if common.is_empty() { cwd.clone() } else { common })?)[0..16]}"
+}
+/// Projects are GitHub `owner/repo`, so only github.com stores sync; other hosts stay on their machine.
+fn project_for_key(k: str) -> Option<str> needs { db.Db } fails { kit.Error } {
+    let id = std.text.strip_prefix(k, "github.com/") ?? return .None
+    if id.split("/").len() != 2 || !protocol.is_project_id(id) { return .None }
+    .Some(store.canonical_project(id)?)
+}
+fn key_for_project(id: str) -> Option<str> {
+    let k = std.text.lower("github.com/$id")
+    if is_key(k) { .Some(k) } else { .None }
+}
+
+/// A file as the store's manifest has it. Without data it is for this machine only.
+struct Stored { sha256: str, updated_at: str, data: Option<Vec<u8>> }
+fn Stored.is_shared(f: Stored) -> bool { f.data is .Some(_) }
+@derive(Copy, Eq, Show)
+enum StoreState {
+    /// Every file that may leave this machine is here with its data.
+    Whole
+    Missing
+    /// A write is in progress: read again shortly.
+    Pending
+    /// A newer format than this agentgate knows.
+    Unsupported
+}
+struct Shelf { state: StoreState, files: Map<str, Stored> }
+/// The files that may leave this machine.
+fn Shelf.shared(s: Shelf) -> Vec<str> { [path.clone() for (path, f) in s.files.entries() if f.is_shared()] }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Entry { sha256: str, updated_at: str, machine: bool = false }
+@derive(std.Json)
+struct Head { version: f64, @std.Json(default: true) files: Map<str, std.json.Value> }
+
+fn read_store(dir: str) -> Shelf needs { std.sys.Fs } fails { kit.Error } {
+    let out = Shelf { state: .Whole, files: Map.new() }
+    let .Some(text) = files.text("$dir/manifest.json") else { out.state = .Missing; return out }
+    let .Ok(m) = try std.json.decode<Head>(text) else { out.state = .Pending; return out }
+    if m.version != 1.0 { out.state = .Unsupported; return out }
+    for (path, value) in m.files.entries() {
+        let e = std.json.decode<Entry>(value.encode()) catch { _ => continue }
+        if !protocol.is_safe_path(path) { continue }
+        let data: Option<Vec<u8>> = .None
+        if !e.machine {
+            data = disk.file("$dir/data/$path")?
+            // A data file that does not match its entry yet is being written.
+            if !(data is .Some(bytes) && digest(bytes) == e.sha256) { out.state = .Pending; continue }
+        }
+        out.files.insert(path.clone(), Stored { sha256: e.sha256, updated_at: e.updated_at, data })
+    }
+    out
+}
+fn digest(bytes: [u8]) -> str { std.enc.hex_32(kit.sha256(bytes)) }
+
+/// Someone else is writing the store. The sync tries again; a person is told.
+fn busy(message: str) -> kit.Error { kit.Error.Status { status: 400, message: message.clone() } }
+fn is_busy(e: kit.Error) -> bool { e is .Status { .. } }
+
+/// Makes `<dir>/.lock` with an owner file, as buncargo does. A lock whose process is gone or that is older than 30
+/// seconds is taken over, once.
+fn lock_store(dir: str) needs { kit.Machine } fails { kit.Error } {
+    let lock = "$dir/.lock"
+    let now = kit.now()
+    files.make_dirs(dir)?
+    if (try std.sys.Fs.create_dir_mode(lock, 0x1c0)) is .Err(e) {
+        if !(e.kind is .Exists) || !is_stale(lock, now) { fail busy("the file store in $dir is busy") }
+        disk.remove_all(lock)?
+        std.sys.Fs.create_dir_mode(lock, 0x1c0) catch { _ => fail busy("the file store in $dir is busy") }
+    }
+    let owner = Owner { pid: .Some(std.sys.Process.pid().to_i64()), host: .Some(home.Home.config().hostname), created_at: .Some(kit.iso(now)) }
+    let wrote = try disk.put("$lock/owner.json", std.json.encode(owner), 0x180)
+    if wrote is .Err(e) { unlock_store(dir); fail e.clone() }
+}
+fn unlock_store(dir: str) needs { std.sys.Fs } { disk.remove_all("$dir/.lock") ?? () }
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Owner { @std.Json(omit_empty: true) pid: Option<i64>, @std.Json(omit_empty: true) host: Option<str>, @std.Json(omit_empty: true) created_at: Option<str> }
+
+fn is_stale(lock: str, now: i64) -> bool needs { home.Home, std.sys.Fs, std.sys.Process } {
+    let o = files.json<Owner>("$lock/owner.json") ?? {
+        // Made but not yet written, or abandoned in between.
+        let made: i64 = if (try std.sys.Fs.stat(lock)) is .Ok(s) { s.modified.ns / 1_000_000 } else { 0 }
+        return now - made > LOCK_STALE_MS
+    }
+    let at = std.time.parse_rfc3339(o.created_at ?? "") catch { _ => return true }
+    if now - at.ns / 1_000_000 > LOCK_STALE_MS { return true }
+    let pid = o.pid ?? return false
+    if o.host != .Some(home.Home.config().hostname) || pid <= 0 { return false }
+    let asked = try std.sys.Process.kill(pid.to_u64(), 0)
+    if asked is .Err(e) { e.code == std.os.ESRCH } else { false }
+}
+
+struct Put { path: str, data: Vec<u8>, updated_at: str }
+/// A file saved now.
+fn Put.now(path: str, data: [u8]) -> Put
+    needs { std.sys.Clock } { Put { path: path.clone(), data: data.to_vec(), updated_at: kit.iso(kit.now()) } }
+
+/// A file's entry in the manifest, the last one when it is given twice.
+fn entry_of(put: Vec<Put>, path: str) -> std.json.Value {
+    let out: std.json.Value = .Null
+    for f in put { if f.path == path { out = js.of(Entry { sha256: digest(f.data), updated_at: f.updated_at.clone() }) } }
+    out
+}
+
+/// Writes and removes files under the lock: data first, then the manifest, then removed data files. Other entries,
+/// machine ones included, and fields we do not know stay as they are.
+fn write_store(dir: str, put: Vec<Put>, remove: Vec<str>) needs { kit.Machine, std.sys.Random } fails { kit.Error } {
+    lock_store(dir)?
+    defer unlock_store(dir)
+    let file = "$dir/manifest.json"
+    let manifest = std.json.object()
+    manifest.push("version", js.of<u64>(1))
+    let entries = std.json.object()
+    let known: Set<str> = Set.new()
+    if disk.text(file)? is .Some(text) {
+        let head = std.json.decode<Head>(text) catch { _ => fail kit.Error.Io { path: file, why: "is not a file store's manifest" } }
+        if head.version != 1.0 { fail kit.user("the file store in $dir has a newer format; update agentgate") }
+        let whole = std.json.Value.parse(text) ?? .Null
+        manifest = std.json.object()
+        if whole is .Object { keys, values } { for i in 0..keys.len() { if keys.get(i) != "files" { manifest.push(keys.get(i), values.get(i)) } } }
+        for (path, value) in head.files.entries() {
+            // One that is written again keeps its place.
+            if put.any({ f => f.path == path }) { entries.push(path, entry_of(put, path)) } else if !remove.contains(path) { entries.push(path, value) }
+            let _ = known.insert(path.clone())
+        }
+    }
+    for f in put {
+        if !protocol.is_safe_path(f.path) { fail kit.user("unsafe checkout file path ${f.path}") }
+        files.write("$dir/data/${f.path}", f.data)?
+        if known.insert(f.path.clone()) { entries.push(f.path, entry_of(put, f.path)) }
+    }
+    manifest.push("files", entries.finish())
+    files.write_json(file, manifest.finish())?
+    for path in remove { if protocol.is_safe_path(path) { disk.remove_all("$dir/data/$path")? } }
+}

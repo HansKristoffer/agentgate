@@ -1,0 +1,92 @@
+/// Google's MCP servers (*.googleapis.com) sign in through accounts.google.com, which offers no dynamic client
+/// registration, so MCP OAuth cannot log in to them. They use the gcloud login under Shared logins instead (an
+/// application-default refresh token): Google does not rotate it, so each machine turns its copy into access tokens on
+/// its own, without a holder.
+namespace google
+
+pub const SIGN_IN: str = "agentgate logins signin gcloud"
+fn needs_login() -> kit.Error { credentials.needs_login("needs a login: sign in to gcloud under Shared logins ($SIGN_IN)") }
+fn unavailable(message: str) -> kit.Error { kit.Error.Call { reason: message.clone(), status: 0 } }
+fn changed() -> kit.Error { unavailable("The gcloud login changed. List tools again.") }
+
+@derive(Eq)
+pub struct Token { pub token: str, pub expires_at: i64 }
+/// The access token per login, reused until a minute before it expires. `gcloud.token` shares pending exchanges.
+pub shareable service Tokens {
+    fn get(key: str) -> Option<Token>
+    fn set(key: str, t: Token)
+    /// Drops `token`, unless another took its place.
+    fn drop(key: str, token: str)
+}
+priv fn table() -> Mutex<Map<str, Token>> { Mutex.new(Map.new()) }
+pub layer Tokens.Live: Tokens {
+    let m: Mutex<Map<str, Token>> = table()
+    fn get(key: str) -> Option<Token> { m.with { mut s => s.lookup(key) } }
+    fn set(key: str, t: Token) { m.with { mut s => s.insert(key.clone(), t.clone()) } }
+    fn drop(key: str, token: str) { m.with { mut s => s.retain({ k, v => !(k == key && v.token == token) }) } }
+}
+
+/// The gcloud login signs in to this server: a Google API the user gave no credential header of their own.
+pub fn signs_in(url: str, headers: Map<str, str>) -> bool {
+    let u = std.url.parse(url) ?? return false
+    if !u.host.ends_with(".googleapis.com") { return false }
+    for k in headers.keys() { if std.text.lower(k) == "authorization" || std.text.lower(k) == "x-goog-api-key" { return false } }
+    true
+}
+pub fn is_used_by(m: protocol.Mcp) -> bool {
+    if m.url is .None { return false }
+    let r = templates.resolve(m)
+    signs_in(r.url, r.headers)
+}
+/// The command that signs a server in.
+pub fn login_command(m: protocol.Mcp) -> str { if is_used_by(m) { SIGN_IN } else { "agentgate mcp login ${m.id}" } }
+
+/// A shared sign-in can be replaced while Google is answering. The pending call belongs to the old login.
+fn check_login(adc: gcloud.Adc) needs { home.Home, db.Db, std.sys.Fs } fails { kit.Error } {
+    let now = gcloud.local_adc()?
+    let same = if now is .Some(a) { a.refresh_token == adc.refresh_token && a.quota_project_id == adc.quota_project_id } else { false }
+    if !same { fail changed() }
+}
+/// An access token, never `rejected` (one the server just answered 401 to).
+fn access_token(adc: gcloud.Adc, key: str, rejected: str) -> str
+    needs { home.Home, db.Db, http.Client, flights.Flights, Tokens, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { kit.Error }
+{
+    if Tokens.get(key) is .Some(t) {
+        if t.expires_at > kit.now() && t.token != rejected && !gcloud.is_refused(adc)? { return t.token.clone() }
+        Tokens.drop(key, t.token)
+    }
+    let asked = kit.now()
+    let got = gcloud.token(adc)?
+    check_login(adc)?
+    if got.refused { fail needs_login() }
+    let .Some(token) = got.token else { fail unavailable("Google's token endpoint did not answer") }
+    if token == rejected { fail unavailable("Google did not replace the refused access token") }
+    Tokens.set(key, Token { token: token.clone(), expires_at: asked + (std.num.min(got.expires_in ?? 3600, 86_400) - 60) * 1000 })
+    token
+}
+
+fn send(req: http.ClientRequest, token: str, adc: gcloud.Adc) -> http.OpenedResponse needs { http.Client } fails { kit.Error } {
+    let r = req.clone()
+    r.headers.set("Authorization", "Bearer $token") catch { _ => fail unavailable("Google's access token is not valid") }
+    // Google refuses user logins without a quota project; `gcloud auth application-default set-quota-project` sets it.
+    if adc.quota_project_id is .Some(p) { if !r.headers.contains("x-goog-user-project") { r.headers.set("x-goog-user-project", p) ?? () } }
+    wire.open(r)?
+}
+/// Sends a request with an access token from the gcloud login, and the project Google bills for it.
+pub fn open(req: http.ClientRequest) -> http.OpenedResponse
+    needs { home.Home, db.Db, http.Client, flights.Flights, Tokens, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { kit.Error }
+{
+    let .Some(adc) = gcloud.local_adc()? else { fail needs_login() }
+    let key = kit.sha256_hex(adc.refresh_token)
+    let first = access_token(adc, key, "")?
+    let answer = send(req, first, adc)?
+    if answer.status != 401 { return move answer }
+    http.OpenedResponse.close_quiet(move answer)
+    check_login(adc)?
+    let second = access_token(adc, key, first)?
+    // A 401 guarantees that the operation was not accepted, so it may be sent once more.
+    let retried = send(req, second, adc)?
+    // A replacement the server refused as well is not used again.
+    if retried.status == 401 { Tokens.drop(key, second) }
+    move retried
+}

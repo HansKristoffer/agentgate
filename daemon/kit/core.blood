@@ -1,0 +1,133 @@
+/// What every module of the daemon leans on: the host services, errors a caller may see, time, ids and hashes.
+namespace kit
+
+/// The host as every task may use it. `Env`, `Signals` and `Tty` are not shareable, so only `main` holds them and
+/// passes on what it read (`home.Home`).
+pub bundle Sys = {
+    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dns,
+    std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks,
+    std.os.Libc, std.sys.ProcSys
+}
+
+/// This machine's files and programs, and where agentgate's own are.
+pub bundle Machine = { home.Home, std.sys.Fs, std.sys.Process, std.sys.Clock }
+
+/// Every way our own code fails. One type, so a function's signature says only that it can, and the variant says who
+/// may see the text and which status a route answers.
+@derive(Eq, Show)
+pub enum Error {
+    /// For the person or program that asked: 400. Never put a token, a header value, a command's environment or a URL
+    /// with credentials in one. An empty message asks for the command's usage.
+    User(str),
+    /// Words typed at the CLI that do not fit. It prints this, if anything, and the command's usage.
+    Usage(str),
+    /// Input that does not fit, by field: 400.
+    Invalid { path: str, message: str },
+    /// A write refused because what it was based on changed meanwhile, or clashes with what is there: 409.
+    Conflict(str),
+    /// Any other status, with a message for the caller.
+    Status { status: u16, message: str },
+    /// Another server gave no usable answer. `reason` is in our words; `status` is 0 when it did not answer at all.
+    Call { reason: str, status: u16 },
+    /// Data another machine or version wrote that this one refuses. Callers skip it.
+    Unreadable,
+    Cancelled,
+    /// A file or a program. Logged, never shown.
+    Io { path: str, why: str },
+    /// The database. Logged, never shown.
+    Db(str),
+    /// Anything else, for the log.
+    Internal(str),
+}
+
+pub fn user(message: str) -> Error { Error.User(message.clone()) }
+pub fn conflict() -> Error { Error.Conflict("Configuration changed. Reload or reapply your draft.") }
+pub fn not_found(what: str) -> Error { Error.Status { status: 404, message: "No such $what" } }
+pub fn io(e: std.sys.IoError) -> Error { Error.Io { path: e.path.clone(), why: "${e.kind}" } }
+pub fn is_missing(e: std.sys.IoError) -> bool { e.kind is .NotFound }
+
+/// The text a caller may see, or none for an error whose text could hold another program's output, a path or a secret.
+pub fn Error.shown(e: Error) -> Option<str> {
+    match e {
+        .User(m) | .Usage(m) | .Conflict(m) => .Some(m.clone())
+        .Invalid { path, message } => .Some(if path.is_empty() { message.clone() } else { "$path: $message" })
+        .Status { message, .. } => .Some(message.clone())
+        .Call { reason, .. } => .Some(reason.clone())
+        _ => .None
+    }
+}
+/// The status a route answers with.
+pub fn Error.status(e: Error) -> u16 {
+    match e { .User(_) | .Usage(_) | .Invalid { .. } => 400, .Conflict(_) => 409, .Status { status, .. } => status, .Call { .. } => 502, _ => 500 }
+}
+/// Fit for the log: what kind it was, and detail only where it cannot hold a secret.
+pub fn Error.logged(e: Error) -> str {
+    match e {
+        .Io { path, why } => "file error: $path: $why"
+        .Db(m) => "database error: $m"
+        .Internal(m) => m.clone()
+        .Unreadable => "unreadable data"
+        .Cancelled => "cancelled"
+        _ => e.shown() ?? "failed"
+    }
+}
+/// The server refused with this status.
+pub fn Error.refused(e: Error) -> u16 { if e is .Call { status, .. } { status } else { 0 } }
+
+/// Unix time in milliseconds, as every record and log line has it.
+pub fn now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+/// One line for the daemon's log. Never a secret.
+pub fn log(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
+
+/// Random bytes from the operating system. A machine without randomness cannot serve safely, so this traps then.
+pub fn random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } {
+    let out: Vec<u8> = std.sys.Random.bytes(n) ?? []
+    assert out.len() == n
+    out
+}
+
+/// A random (version 4) UUID.
+pub fn uuid() -> str needs { std.sys.Random } {
+    let b = random_bytes(16)
+    b[6] = (b[6] & 0x0f) | 0x40
+    b[8] = (b[8] & 0x3f) | 0x80
+    let h = std.enc.hex_str(b)
+    "${h[0..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..32]}"
+}
+
+pub fn sha256(data: [u8]) -> [u8; 32] {
+    let h = std.crypto.Sha256.new()
+    h.update(data)
+    h.finish()
+}
+pub fn sha256_hex(data: str) -> str { std.enc.hex_32(sha256(data)) }
+
+/// The text before and after the first `sep`.
+pub fn split_once(s: str, sep: str) -> Option<(str, str)> {
+    let at = s.find(sep) ?? return .None
+    .Some((s[0..at].clone(), s[at + sep.len()..].clone()))
+}
+
+/// Unix milliseconds as JavaScript's `toISOString` writes them: UTC, always with three digits. A time from another
+/// machine may be any number: past the years 1677 to 2262, which are all a `Timestamp` holds, it reads as the nearest.
+pub fn iso(ms: i64) -> str {
+    let near = std.num.clamp(ms, -9_223_372_036_000, 9_223_372_036_000)
+    let part = ((near % 1000 + 1000) % 1000).to_u64()
+    let at = std.time.format_rfc3339(std.time.Timestamp { ns: (near - part.to_i64()) * 1_000_000 })
+    let pad = if part < 10 { "00" } else if part < 100 { "0" } else { "" }
+    "${at[0..at.len() - 1]}.$pad${part}Z"
+}
+
+/// Runs `body` to its end even when the daemon stops meanwhile: `kit.to_the_end({ => try exchange(token) })?`. For a
+/// token refresh, whose answer is the only copy of the next refresh token. Its calls keep their own deadlines, which
+/// is how long a stop can wait for it.
+@inline
+pub fn to_the_end<T>(body: () -> T from { body }) -> T {
+    let out: Option<T> = .None
+    {
+        // A deferred block runs outside the cancellation of the scope around it.
+        defer { out = .Some(body()) }
+    }
+    match move out { .Some(v) => v, .None => assert false }
+}

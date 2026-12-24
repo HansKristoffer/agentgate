@@ -1,0 +1,125 @@
+/// What changed in this daemon, per topic, so `/api/changes` waiters wake the moment it changes. The daemon's own
+/// writes arrive through `Watcher`; the CLI writes the store from its own process, which only `db.Db.outside`
+/// notices (`Changes.tick`, called by the daemon every 250 ms).
+namespace store
+
+/// What the app fetches, one topic each, so a change refetches only what moved.
+@derive(Copy, Eq, Show)
+pub enum Topic { Status, Desktop, Threads, Activity }
+
+/// Told of every change, possibly inside a transaction: a listener defers its own work.
+pub shareable service Watcher { fn changed(topic: Topic) }
+/// For the CLI, whose writes the daemon notices by itself.
+pub layer Watcher.None: Watcher { fn changed(_topic: Topic) {} }
+
+pub const TOPICS: [Topic; 4] = [Topic.Status, Topic.Desktop, Topic.Threads, Topic.Activity]
+pub fn Topic.id(t: Topic) -> str { match t { .Status => "status", .Desktop => "desktop", .Threads => "threads", .Activity => "activity" } }
+
+@derive(Eq, std.Json)
+pub struct Snapshot { pub token: str, pub versions: Map<str, u64> }
+
+priv struct Hub {
+    versions: [u64; 4]
+    /// This machine's own thread changes, which paired machines follow. Only its own: one heard from a peer and served
+    /// on to it would bounce between the two forever.
+    own_threads: u64
+    /// Apps waiting on `/api/changes`: the peer feed runs only while one does.
+    apps: u64
+    seq: i64
+    data_version: i64
+    cache_gen: u64
+    closed: bool
+}
+
+pub shareable service Changes {
+    /// A paired machine's threads changed, which this machine's app shows too.
+    fn from_peer()
+    fn snapshot(peer: bool) -> Snapshot
+    /// Sum of all local topic counters without allocating a snapshot map.
+    fn version() -> u64
+    /// Waits until the token differs from `after`, for at most `ms`. `peer` waits on this machine's own threads, and
+    /// never counts as an app, or two machines would keep each other polling.
+    fn wait(after: str, ms: u64, peer: bool)
+    fn app_waiting() -> bool
+    /// Notices what other processes wrote, and returns the record kinds written since the last call.
+    fn tick() -> Vec<Kind>
+    fn close()
+}
+
+priv fn hub_new() -> Mutex<Hub> { Mutex.new(Hub { versions: [0, 0, 0, 0], own_threads: 0, apps: 0, seq: -1, data_version: -1, cache_gen: 0, closed: false }) }
+fn slot(t: Topic) -> u64 { match t { .Status => 0, .Desktop => 1, .Threads => 2, .Activity => 3 } }
+
+/// How soon a waiter sees a change. A few waiters looking this often cost nothing one can measure.
+const WAKE_NS: u64 = 25_000_000
+
+fn snapshot_of(boot: str, versions: [u64; 4], own: u64, peer: bool) -> Snapshot {
+    let out: Map<str, u64> = Map.new()
+    if peer {
+        out.insert("threads", own)
+        return Snapshot { token: "$boot.$own", versions: out }
+    }
+    let sum: u64 = 0
+    for t in TOPICS { sum += versions[slot(t)]; out.insert(t.id(), versions[slot(t)]) }
+    Snapshot { token: "$boot.$sum", versions: out }
+}
+
+/// `boot` is random per start, so a client holding a token from before a restart sees everything as changed.
+pub layer Changes.Live(move boot: str): Changes, Watcher needs { db.Db, std.sys.Clock, std.sys.Stdio } {
+    let hub: Mutex<Hub> = hub_new()
+
+    fn changed(topic: Topic) {
+        hub.with { mut h =>
+            h.versions[slot(topic)] += 1
+            if topic == .Threads { h.own_threads += 1 }
+        }
+    }
+    fn from_peer() {
+        hub.with { mut h => h.versions[2] += 1 }
+    }
+    fn snapshot(peer: bool) -> Snapshot {
+        let (versions, own) = hub.with { mut h => (h.versions, h.own_threads) }
+        snapshot_of(boot, versions, own, peer)
+    }
+    fn version() -> u64 {
+        hub.with { mut h => h.versions[0] + h.versions[1] + h.versions[2] + h.versions[3] }
+    }
+    fn wait(after: str, ms: u64, peer: bool) {
+        if !peer { hub.with { mut h => h.apps += 1 } }
+        let until = std.sys.Clock.now() + ms * 1_000_000
+        loop {
+            let now = std.sys.Clock.now()
+            let (versions, own) = hub.with { mut h => (h.versions, h.own_threads) }
+            let token = snapshot_of(boot, versions, own, peer).token
+            if token != after || now >= until || std.tasks.scope_cancelled() || hub.with({ mut h => h.closed }) { break }
+            std.sys.Clock.sleep(std.time.nanos(std.num.min(until - now, WAKE_NS)))
+        }
+        if !peer { hub.with { mut h => h.apps -= 1 } }
+    }
+    fn app_waiting() -> bool { hub.with { mut h => h.apps > 0 } }
+    fn tick() -> Vec<Kind> {
+        try {
+            let version = db.Db.outside()?
+            let gen = db.Db.cache_gen()
+            let (from, before, prev_gen) = hub.with { mut h => (h.seq, h.data_version, h.cache_gen) }
+            if from >= 0 && version == before && gen != 0u64 && gen == prev_gen { return [] }
+            let high = seq()?
+            hub.with { mut h => h.seq = high; h.data_version = version; h.cache_gen = gen }
+            // The first call only learns where the feed is.
+            if from < 0 { return [] }
+            let kinds: Vec<Kind> = []
+            if high != from {
+                let r = db.Db.query("select distinct kind from records where seq > ? and seq <= ?", [int(from), int(high)])?
+                for i in 0..r.len() { if Kind.from_id(str_at(r, i, 0)) is .Some(k) { kinds.push(k) } }
+            }
+            if version != before {
+                // Another process committed. Status also covers node-local state, which has no kind.
+                let tokens = kinds.contains(.Tokens)
+                hub.with { mut h => h.versions[0] += 1; if tokens { h.versions[3] += 1 } }
+            }
+            kinds
+        } catch { e => { kit.log("change hub: ${e.logged()}"); [] } }
+    }
+    fn close() {
+        hub.with { mut h => h.closed = true }
+    }
+}

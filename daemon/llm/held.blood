@@ -1,0 +1,94 @@
+/// A record whose tokens one holder refreshes for every machine: a pool account's, an MCP server's, or a shared login
+/// with a rotating refresh token (Vercel's).
+namespace credentials
+
+@derive(Eq)
+pub enum Held { Account(protocol.Credential), Mcp(protocol.McpCredential), Shared(protocol.Login) }
+
+/// The held record, or none; a login that carries no refresh token or holder (yet) is none.
+pub fn held(kind: store.Kind, id: str) -> Option<Held> needs { db.Db } fails { kit.Error } {
+    match kind {
+        .Credential => .Some(.Account((store.get<protocol.Credential>(id)?)?))
+        .McpCredential => .Some(.Mcp((store.get<protocol.McpCredential>(id)?)?))
+        .Login => {
+            let l = (store.get<protocol.Login>(id)?)?
+            if is_held(l) { .Some(.Shared(l)) } else { .None }
+        }
+        _ => .None
+    }
+}
+/// Whether a shared login is one a holder refreshes.
+pub fn is_held(l: protocol.Login) -> bool {
+    if l is .Vercel { refresh_token, holder, .. } { (refresh_token ?? "") != "" && (holder ?? "") != "" } else { false }
+}
+
+pub fn Held.access(h: Held) -> str {
+    match h {
+        .Account(c) => c.access_token.clone(),
+        .Mcp(c) => if c.tokens is .Some(t) { store.str_in(t, "access_token") ?? "" } else { "" },
+        .Shared(l) => if l is .Vercel { token, .. } { token.clone() } else { "" },
+    }
+}
+pub fn Held.refresh(h: Held) -> str {
+    match h {
+        .Account(c) => c.refresh_token.clone(),
+        .Mcp(c) => if c.tokens is .Some(t) { store.str_in(t, "refresh_token") ?? "" } else { "" },
+        .Shared(l) => if l is .Vercel { refresh_token, .. } { refresh_token.clone() ?? "" } else { "" },
+    }
+}
+pub fn Held.holder(h: Held) -> str {
+    match h {
+        .Account(c) => c.holder.clone(), .Mcp(c) => c.holder.clone(),
+        .Shared(l) => if l is .Vercel { holder, .. } { holder.clone() ?? "" } else { "" },
+    }
+}
+/// None: the token does not expire.
+pub fn Held.expires_at(h: Held) -> Option<i64> {
+    match h {
+        .Account(c) => .Some(c.expires_at), .Mcp(c) => c.expires_at,
+        .Shared(l) => if l is .Vercel { expires_at, .. } { expires_at } else { .None },
+    }
+}
+/// What was last decided about the login: `true` when it is dead.
+pub fn Held.verdict(h: Held) -> Option<bool> {
+    match h {
+        .Account(c) => c.needs_login, .Mcp(c) => c.needs_login,
+        .Shared(l) => if l is .Vercel { needs_login, .. } { needs_login } else { .None },
+    }
+}
+pub fn Held.is_dead(h: Held) -> bool { h.verdict() == .Some(true) }
+pub fn Held.is_valid(h: Held, now: i64) -> bool { (h.expires_at() ?? now + 1) > now }
+/// A change in either the tokens or the login id is a new login, whoever holds it.
+pub fn Held.is_login_of(a: Held, b: Held) -> bool {
+    let same_id = if a is .Mcp(x) && b is .Mcp(y) { x.login_id == y.login_id } else { true }
+    a.access() == b.access() && a.refresh() == b.refresh() && same_id
+}
+/// Unless it is, another machine acted on this credential.
+pub fn Held.is_same(a: Held, b: Held) -> bool { a.is_login_of(b) && a.holder() == b.holder() }
+
+/// Saves the record with another holder or verdict, and returns it as kept.
+pub fn Held.save(h: Held, by: str, dead: Option<bool>) -> Held needs { store.Writes } fails { kit.Error } {
+    match h {
+        .Account(c) => .Account(store.put(protocol.Credential { holder: by.clone(), needs_login: dead, ..c.clone() })?),
+        .Mcp(c) => .Mcp(store.put(protocol.McpCredential { holder: by.clone(), needs_login: dead, ..c.clone() })?),
+        .Shared(l) => match l {
+            .Vercel { from, account, token, expires_at, refresh_token, .. } => .Shared(store.put(protocol.Login.Vercel {
+                from: from.clone(), account: account.clone(), token: token.clone(), expires_at, refresh_token: refresh_token.clone(),
+                holder: .Some(by.clone()), needs_login: dead,
+            })?),
+            other => .Shared(other.clone()),
+        },
+    }
+}
+/// Names these tokens without telling them.
+pub fn Held.hash(h: Held) -> str { kit.sha256_hex(h.access()) }
+/// Names the refresh token, or the access token of a record without one.
+pub fn Held.refresh_id(h: Held) -> str { if h.refresh().is_empty() { h.hash() } else { kit.sha256_hex(h.refresh()) } }
+/// sha256 of a held record's access token, which a refresh request names.
+pub fn token_hash(kind: store.Kind, data: str) -> Option<str> {
+    let h: Held = match kind {
+        .Credential => .Account(store.decoded<protocol.Credential>(data)?), .McpCredential => .Mcp(store.decoded<protocol.McpCredential>(data)?),
+        .Login => .Shared(store.decoded<protocol.Login>(data)?), _ => return .None,
+    }
+    .Some(h.hash())
+}

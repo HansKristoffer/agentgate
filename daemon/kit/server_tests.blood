@@ -1,0 +1,149 @@
+namespace web
+
+priv layer Echo: App needs { kit.Sys } {
+    fn limit(path: str) -> u64 { if path == "/small" { 4 } else { MAX_BODY } }
+    fn handle(mut x: Exchange) {
+        if matches("/items/:id", x.req.path) is .Some(m) {
+            let q = x.req.param("q") ?? "-"
+            let body = std.text.from_utf8_lossy(x.req.body)
+            x.text(200, "${x.req.method} ${m[0]} $q $body")
+        } else if x.req.path == "/stream" {
+            try {
+                x.start(200, headers([("Content-Type", "text/event-stream")]))?
+                for i in 0..3 { x.chunk("data: $i\n\n")? }
+                x.finish()
+            } catch { Gone {} => () }
+        } else if x.req.path == "/slow" {
+            std.sys.Clock.sleep(std.time.millis(150))
+            x.text(200, "slept")
+        }
+    }
+}
+
+priv fn many(url: str) -> u64 needs { kit.Sys } {
+    let reqs: Vec<http.ClientRequest> = [http.ClientRequest.get(url) for _ in 0..50]
+    let ok: u64 = 0
+    for r in http.Client.execute_all(reqs, 50) { if r is .Ok(v) { if v.status == 200 { ok += 1 } } }
+    ok
+}
+
+priv fn exercise(url: str) needs { kit.Sys } fails { kit.Error } {
+    let one = fetch(http.ClientRequest.post("$url/items/a%20b?q=x+y").with_text_body("hi"))?
+    assert one.status == 200
+    assert std.text.from_utf8_lossy(one.body) == "POST a b x y hi"
+    let events = fetch(http.ClientRequest.get("$url/stream"))?
+    assert std.text.from_utf8_lossy(events.body) == "data: 0\n\ndata: 1\n\ndata: 2\n\n"
+    assert fetch(http.ClientRequest.post("$url/small").with_text_body("12345"))?.status == 413
+    assert fetch(http.ClientRequest.get("$url/none"))?.status == 500
+    let t = std.time.Timer.start()
+    assert many("$url/slow") == 50
+    assert t.elapsed_ms() < 2000
+}
+
+/// Runs `exercise` against an `App` served on a free loopback port.
+priv fn over_socket() needs { kit.Sys, App } fails { std.sys.IoError, kit.Error } {
+    let fd = listen(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), 0)?
+    defer std.sys.Net.close_quiet(move fd)
+    let stop: Atomic<bool> = Atomic.new(false)
+    let url = "http://127.0.0.1:${port_of(fd)}"
+    let out: Result<(), kit.Error> = scope {
+        let server = fork { serve(fd, .Loopback, stop) ?? () }
+        let r = try exercise(url)
+        stop.store(true, .Release)
+        std.tasks.Task.join_ok(move server)
+        r
+    }
+    if out is .Err(e) { fail e }
+}
+
+test "requests, streams, limits and fallbacks over a socket" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(client_config()), Echo } {
+        over_socket()?
+    }
+}
+
+test "a path pattern takes its parts decoded" {
+    assert matches("/a/:x/b", "/a/1%2F2/b") == .Some(["1/2"])
+    assert matches("/a/:x", "/a") is .None
+    assert is_loopback("http://127.0.0.1:80/x") && !is_loopback("https://example.com")
+}
+
+/// What the server asked of `Lounge`: how many streams ended, and what it may say.
+priv shareable service Notes { fn end(); fn ended() -> u64; fn open(); fn is_open() -> bool }
+priv fn none() -> Atomic<u64> { Atomic.new(0u64) }
+priv fn shut_door() -> Atomic<bool> { Atomic.new(false) }
+priv layer Notes.Live: Notes {
+    let n: Atomic<u64> = none()
+    let door: Atomic<bool> = shut_door()
+    fn end() { let _ = n.fetch_add(1, .AcqRel) }
+    fn ended() -> u64 { n.load(.Acquire) }
+    fn open() { door.store(true, .Release) }
+    fn is_open() -> bool { door.load(.Acquire) }
+}
+/// Streams that say `hello` once the door is open, and then end.
+priv layer Lounge: App needs { kit.Sys, Notes } {
+    fn limit(_path: str) -> u64 { MAX_BODY }
+    fn handle(mut x: Exchange) {
+        x.start(200, headers([("Content-Type", "text/event-stream")])) ?? ()
+        x.chunk("data: start\n\n") ?? ()
+        if !x.stay(x.req.path) { x.finish() }
+    }
+    fn is_long(req: Request) -> bool { req.path == "/long" }
+    fn more(key: str) -> Option<str> { if key == "/quiet" || !Notes.is_open() { .Some("") } else { .None } }
+    fn left(_key: str) { Notes.end() }
+}
+/// Reads a stream to its end, and returns whether it had a start and one.
+priv fn hears(url: str) -> bool needs { http.Client } {
+    let r = fetch(http.ClientRequest.get(url)) catch { _ => return false }
+    std.text.from_utf8_lossy(r.body) == "data: start\n\n"
+}
+priv fn opens() needs { kit.Sys, Notes } { std.sys.Clock.sleep(std.time.millis(500)); Notes.open() }
+priv fn lounging(url: str) needs { kit.Sys, Notes } fails { kit.Error } {
+    // A client that leaves is noticed though nothing is said.
+    let quiet = http.Client.open(http.ClientRequest.get("$url/quiet")) catch { e => fail failed(e) }
+    http.OpenedResponse.close_quiet(move quiet)
+    for _ in 0..300 { if Notes.ended() == 1 { break }; std.sys.Clock.sleep(std.time.millis(10)) }
+    assert Notes.ended() == 1
+    let t = std.time.Timer.start()
+    let heard = scope {
+        let door = fork { opens() }
+        let all = std.tasks.for_n_bounded(30, 30, { _ => hears("$url/told") })
+        std.tasks.Task.join_ok(move door)
+        all
+    }
+    assert heard.all({ ok => ok }) && t.elapsed_ms() >= 400 && Notes.ended() == 31
+}
+/// With one place for a long request, the next is refused at once and a short one still gets in.
+priv fn one_long() needs { kit.Sys, App } {
+    let long = std.sync.Semaphore.new(1)
+    let first = call("POST", "/long", "")
+    answer(mut first, long)
+    assert reply_of(move first).0 == 200 && long.try_acquire_one()
+    let second = call("POST", "/long", "")
+    answer(mut second, long)
+    let (status, sent, _) = into_reply(move second)
+    let short = call("GET", "/short", "")
+    answer(mut short, long)
+    let let_in = reply_of(move short).0
+    assert status == 503 && sent.get("Retry-After") == .Some("2") && let_in == 200
+}
+priv fn lounge() needs { kit.Sys, Notes, App } fails { std.sys.IoError, kit.Error } {
+    one_long()
+    let fd = listen(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), 0)?
+    defer std.sys.Net.close_quiet(move fd)
+    let stop: Atomic<bool> = Atomic.new(false)
+    let url = "http://127.0.0.1:${port_of(fd)}"
+    let out: Result<(), kit.Error> = scope {
+        let server = fork { serve(fd, .Loopback, stop) ?? () }
+        let r = try lounging(url)
+        stop.store(true, .Release)
+        std.tasks.Task.join_ok(move server)
+        r
+    }
+    if out is .Err(e) { fail e }
+}
+test "a stream outlives its handler, and long requests keep to their share" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(client_config()), Notes.Live, Lounge } {
+        lounge()?
+    }
+}

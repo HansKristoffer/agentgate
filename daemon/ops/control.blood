@@ -1,0 +1,14 @@
+/// Every operation family there is, each a service: `Live` does the work, `Remote` asks the daemon.
+namespace control
+
+pub bundle All = {
+    Accounts, ClaudeCode, Desktop, Env, Logins, Nodes, Projects, Servers, Skills, System, T3
+}
+pub bundle Live = {
+    Accounts.Live, ClaudeCode.Live, Desktop.Live, Env.Live, Logins.Live, Nodes.Live, Projects.Live, Servers.Live,
+    Skills.Live, System.Live, T3.Live
+}
+pub bundle Remote = {
+    Accounts.Remote, ClaudeCode.Remote, Desktop.Remote, Env.Remote, Logins.Remote, Nodes.Remote, Projects.Remote,
+    Servers.Remote, Skills.Remote, System.Remote, T3.Remote
+}

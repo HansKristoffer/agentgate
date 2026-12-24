@@ -1,0 +1,129 @@
+/// A server at a URL (MCP's streamable HTTP): posts, the event streams that answer them, and the stream of what it says
+/// on its own account.
+namespace link
+
+/// How a hosted server is reached.
+pub struct Hosted { pub url: str, pub headers: Map<str, str>, pub auth: Auth }
+pub enum Auth {
+    None
+    /// The server's own login, as the connection was made with it.
+    OAuth(oauth.Login)
+    /// The machine's gcloud login.
+    Gcloud
+}
+
+/// Messages nobody waits for.
+const ASIDE_MS: u64 = 10_000
+const END_MS: u64 = 2000
+
+/// Sends one HTTP request, signed in as the server wants. `head_ms` is how long it may take to send response headers.
+priv fn Client.send(c: Client, h: Hosted, method: http.Method, body: str, head_ms: u64, last_event: str = "") -> http.OpenedResponse
+    needs { credentials.Renewal, google.Tokens, Links, std.sys.Fs } fails { Failure }
+{
+    let req = http.ClientRequest.new(method, h.url)
+    try {
+        req.headers.set("User-Agent", "agentgate/${rpc.VERSION}")?
+        for (k, v) in h.headers.entries() { req.headers.set(k, v)? }
+        let session = Links.session(c.n)
+        if !session.is_empty() { req.headers.set("mcp-session-id", session)? }
+        if !c.protocol.is_empty() { req.headers.set("mcp-protocol-version", c.protocol)? }
+        if !last_event.is_empty() { req.headers.set("last-event-id", last_event)? }
+        req.headers.set("Accept", if method == .Post { "application/json, text/event-stream" } else { "text/event-stream" })?
+    } catch { _ => fail Failure.Broken("a header is not valid") }
+    if method == .Post { req.body = .Json(body.clone()) }
+    // Once the head is here the body may take its time: whoever waits for it has the clock.
+    req.timeout = http.ClientTimeout { connect_ms: 10_000, headers_ms: head_ms, total_ms: 0, idle_ms: 0 }
+    let opened = try {
+        match h.auth {
+            .None => wire.open(req)?
+            .OAuth(login) => oauth.open(req, login)?
+            .Gcloud => google.open(req)?
+        }
+    }
+    match move opened { .Ok(r) => move r, .Err(e) => fail Failure.of(e) }
+}
+priv fn check_ok(status: u16) fails { Failure } { if status < 200 || status > 299 { fail Failure.Http(status) } }
+
+/// Reads an event stream to its end, or until the request `id` has its answer (0: no request).
+priv fn Client.follow(c: Client, mut body: http.BodyHandle, mut events: wire.Events, id: u64) needs { All } fails { Failure } {
+    loop {
+        let chunk = http.Client.read_body(mut body, 65_536) catch { e => fail Failure.of(web.failed(e)) }
+        events.feed(chunk.data)
+        while events.pop() is .Some(e) {
+            if !e.data.is_empty() && (e.event.is_empty() || e.event == "message") { c.receive(e.data) }
+            if id != 0 && !Links.is_waiting(c.n, id) { return }
+        }
+        if events.is_too_large() { fail Failure.Broken("response too large") }
+        if chunk.done { break }
+    }
+}
+/// Opens the server's notification stream, or resumes the one `events` was reading. False when it has none.
+priv fn Client.stream(c: Client, h: Hosted, mut events: wire.Events, id: u64) -> bool needs { All } fails { Failure } {
+    // No deadline for the head: some servers send it with the first event, which may come hours later.
+    let (status, _headers, body) = http.OpenedResponse.into_parts(c.send(h, .Get, "", 0, events.last_id)?)
+    defer http.Client.close_body_quiet(move body)
+    if status == 405 { return false }
+    check_ok(status)?
+    c.follow(mut body, mut events, id)?
+    true
+}
+/// Comes back to a stream that ended, after what the server asked for or a second, and gives up after two failures in a
+/// row. With `id`, only until that request has its answer.
+priv fn Client.resume(c: Client, h: Hosted, mut events: wire.Events, id: u64) needs { All } fails { std.tasks.Cancelled } {
+    let failures: u64 = 0
+    while failures < 2 && (id == 0 || Links.is_waiting(c.n, id)) {
+        std.tasks.sleep(std.time.millis((events.retry_ms ?? (if failures == 0 { 1000 } else { 1500 })).to_i64()))?
+        match (try c.stream(h, mut events, id)) { .Ok(true) => { failures = 0 }, .Ok(false) => return, .Err(_) => { failures += 1 } }
+    }
+}
+/// Hears what the server says on its own account, for as long as it lets us.
+pub fn Client.listen(c: Client) needs { All } {
+    let .Some(h) = c.hosted.clone() else { return }
+    let events = wire.Events.new()
+    if (try c.stream(h, mut events, 0)) is .Ok(true) { c.resume(h, mut events, 0) ?? () }
+}
+
+/// Posts the request `id` and hands on its answer.
+pub fn Client.post(c: Client, h: Hosted, id: u64, body: str) needs { All } fails { Failure } {
+    // A server answering in JSON sends its head only when the tool is done, so it may take as long as a call may run:
+    // failing it earlier reports a tool that did run as failed, and agents then run it again.
+    let (status, headers, answer) = http.OpenedResponse.into_parts(c.send(h, .Post, body, CALL_MS)?)
+    let events = wire.Events.new()
+    let read: Result<(), Failure> = try {
+        check_ok(status)?
+        if is_greeting(c) { Links.set_session(c.n, headers.get("mcp-session-id") ?? "") }
+        match wire.media_type(headers) {
+            "text/event-stream" => c.follow(mut answer, mut events, id)?
+            "application/json" => {
+                let text = wire.read_text(mut answer) catch { e => fail Failure.of(e) }
+                let messages: Vec<str> = if text.trim().starts_with("[") { rpc.elements(text) } else { [text] }
+                for message in messages { c.receive(message) }
+            }
+            _ => fail Failure.Broken("The server's answer has an unexpected content type")
+        }
+    }
+    http.Client.close_body_quiet(move answer)
+    // A stream that broke off is resumed where the server offers it, which never sends the request again.
+    if !events.last_id.is_empty() { c.resume(h, mut events, id) catch { _ => fail Failure.Cancelled } }
+    else if read is .Err(f) { fail f }
+    if Links.is_waiting(c.n, id) { fail Failure.Closed }
+}
+
+/// Sends a message without an answer, and returns the HTTP status it got (0 for a program here).
+pub fn Client.notify(c: Client, message: str) -> u16 needs { credentials.Renewal, google.Tokens, Links, std.sys.Fs } fails { Failure } {
+    let .Some(h) = c.hosted.clone() else {
+        if !Links.tell(c.n, .Send(message.clone())) { fail Failure.Closed }
+        return 0
+    }
+    let r = c.send(h, .Post, message, ASIDE_MS)?
+    let status = r.status
+    http.OpenedResponse.close_quiet(move r)
+    check_ok(status)?
+    status
+}
+/// Ends the server's session with us, if it keeps one.
+pub fn Client.end_session(c: Client) needs { credentials.Renewal, google.Tokens, Links, std.sys.Fs } {
+    let .Some(h) = c.hosted.clone() else { return }
+    if Links.session(c.n).is_empty() { return }
+    match (try c.send(h, .Delete, "", END_MS)) { .Ok(r) => http.OpenedResponse.close_quiet(move r), .Err(_) => () }
+}

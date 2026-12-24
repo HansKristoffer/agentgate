@@ -1,0 +1,73 @@
+/// Agentgate's own tools in every session, under the `agentgate` alias: an agent can read and change the global
+/// AGENTS.md and hand its own thread to another machine.
+namespace handoff
+
+fn tool(name: str, description: str, schema: str) -> mcp.Tool {
+    mcp.Tool { name: name.clone(), description: .Some(description.clone()), input_schema: std.json.Value.parse(schema) ?? .Null, annotations: .None }
+}
+const NO_INPUT: str = "{\"type\":\"object\",\"properties\":{}}"
+
+pub fn tools() -> Vec<mcp.Tool> needs { db.Db, std.sys.Clock } {
+    let out: Vec<mcp.Tool> = [
+        tool("agents_md_read",
+            "Read the user's global AGENTS.md: instructions every Claude Code and Codex session reads, in every project, on all of the user's machines. Returns its text, the file it lives in on this machine, and the revision to pass to agents_md_write.",
+            NO_INPUT),
+        tool("agents_md_write",
+            "Replace the user's global AGENTS.md on all of their machines; new sessions read it. Only when the user asks for a change to it. Call agents_md_read first and send the whole new text with its revision; empty text removes it.",
+            "{\"$$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\",\"maxLength\":${protocol.MAX_AGENTS_MD}},\"revision\":{\"type\":\"string\",\"maxLength\":1024}},\"required\":[\"text\"],\"additionalProperties\":false}"),
+    ]
+    // Only once T3 Code is connected here: other sessions have no thread to hand off.
+    if !(t3.state() ?? t3.NodeState { connected: false }).url.is_some() { return out }
+    out.push(tool("handoff_targets",
+        "List the machines a T3 Code thread on this machine can be handed to, and why the others are unavailable. Servers are always-on machines.", NO_INPUT))
+    out.push(tool("handoff_thread",
+        "Hand a T3 Code thread, with its Claude Code or Codex session and its code (unpushed commits and uncommitted files), to another machine and continue it there. To hand off yourself, get your thread id from T3's t3_thread_configure tool (called without arguments). Handing off the calling thread interrupts it right after this returns; it then continues on the other machine.",
+        "{\"type\":\"object\",\"required\":[\"threadId\"],\"properties\":{\"threadId\":{\"type\":\"string\",\"description\":\"The T3 Code thread id\"},\"to\":{\"type\":\"string\",\"description\":\"\\\"server\\\" (default: the first available always-on machine), \\\"here\\\", or a machine name\"}}}"))
+    out
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+struct AgentsMdWrite { text: str, @std.Json(omit_empty: true) revision: Option<str> }
+
+/// A result for an agent to read: JSON, indented.
+fn shown<T: std.Json>(v: T) -> std.json.Value {
+    let text = std.json.encode<T>(v)
+    mcp.tool_text(std.json.format_pretty(text) ?? text)
+}
+fn agents_md_revision() -> str needs { db.Db } fails { kit.Error } { store.revision(.Project, "*")? }
+
+/// Runs one of the tools. A failure is a tool result that says why.
+pub fn call_tool(name: str, args: std.json.Value) -> std.json.Value needs { All } fails { kit.Error } {
+    match try run_tool(name, args) {
+        .Ok(v) => v
+        .Err(e) => if e is .Cancelled { fail e } else { mcp.tool_fail(e.shown() ?? "the tool failed") }
+    }
+}
+@derive(std.Json)
+struct Text { text: str, path: str, revision: str }
+@derive(std.Json)
+struct Saved { status: str, revision: str }
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Moving { status: str, handoff_id: str, node: str, to: str }
+fn run_tool(name: str, args: std.json.Value) -> std.json.Value needs { All } fails { kit.Error } {
+    match name {
+        "agents_md_read" => shown(Text { text: skills.agents_md()?, path: skills.agents_md_path(), revision: agents_md_revision()? })
+        "agents_md_write" => {
+            let w = js.input<AgentsMdWrite>(if args.is_object() { args.clone() } else { std.json.object().finish() })?
+            protocol.need(protocol.units(w.text) <= protocol.MAX_AGENTS_MD, "text", "at most ${protocol.MAX_AGENTS_MD} characters")?
+            protocol.need((w.revision.clone() ?? "").len() <= 1024, "revision", "at most 1024 characters")?
+            skills.set_agents_md(w.text, w.revision)?
+            shown(Saved { status: if w.text.is_empty() { "removed" } else { "saved" }, revision: agents_md_revision()? })
+        }
+        "handoff_targets" => shown(targets(all_nodes()?, store.node_id()?))
+        "handoff_thread" => {
+            let thread = store.str_in(args, "threadId") ?? ""
+            if thread.is_empty() { fail kit.user("threadId is required") }
+            let s = hand_off(thread, .None, store.str_in(args, "to"))?
+            shown(Moving { status: "started", handoff_id: s.handoff_id, node: s.node, to: s.to })
+        }
+        _ => fail kit.user("unknown tool $name")
+    }
+}

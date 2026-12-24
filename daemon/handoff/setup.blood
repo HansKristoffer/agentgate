@@ -1,0 +1,69 @@
+/// A checkout's setup script on the receiving machine: started once the code is there, while the session is placed and
+/// imported, and waited for before the agent goes on. `Memory` knows how it stands; a restart starts it over.
+namespace handoff.destination
+
+/// Starts it in the background, unless it is under way.
+fn start_setup(j: Job)
+    needs { work.Queue, handoff.Memory } { if j.repo is .Some(r) && r.setup_command.is_some() && handoff.Memory.begin_setup(j.row.id) { work.soon(.HandoffSetup(j.row.id.clone())) } }
+/// Stops it and waits until it has, so a next attempt in the same checkout never runs beside it.
+fn stop_setup(id: str) needs { handoff.Memory, std.sys.Clock } {
+    handoff.Memory.stop_setup(id)
+    let until = std.sys.Clock.now() + 2_000_000_000
+    while handoff.Memory.setup(id).is_some() && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(5)) }
+}
+
+/// Runs a job's setup script, until it ends, its deadline, the job fails or the daemon stops (a restart runs it again). A
+/// failure is a warning, not a failed handoff.
+pub fn run_setup(id: str) needs { kit.Machine, store.Writes, work.Queue, handoff.Memory } fails { kit.Error } {
+    // Whatever ends this early, nobody waits for it any longer.
+    defer { if !(handoff.Memory.setup(id) is .Some(.Ended { .. })) { handoff.Memory.forget_setup(id) } }
+    let .Some(j) = Job.load(id)? else { return }
+    if j.step == .Failed || !(handoff.Memory.setup(id) is .Some(.Running)) { return }
+    let cwd = j.known.cwd.clone() ?? ""
+    let t = std.time.Timer.start()
+    let warnings: Vec<str> = []
+    match try run_script(id, handoff.left(j.repo)?, cwd) {
+        .Ok(.None) => return
+        .Ok(.Some(e)) => if e.code != 0 {
+            let last = proc.output_line(e.err)
+            warnings.push("Setup in $cwd failed (exit ${e.code})${if last.is_empty() { "" } else { ": $last" }}")
+        }
+        .Err(e) => warnings.push("Setup in $cwd could not start: ${e.logged()}")
+    }
+    handoff.Memory.end_setup(id, warnings, [handoff.took("setup", t)?])
+}
+struct Exited { code: u64, err: str }
+/// The script as T3 Code runs it. None when it was stopped for good or until the next start.
+fn run_script(id: str, repo: Repo, cwd: str) -> Option<Exited> needs { kit.Machine, work.Queue, handoff.Memory } fails { kit.Error } {
+    let env: Vec<(str, str)> = [("T3CODE_PROJECT_ROOT", repo.main.clone()), ("COLORTERM", "")]
+    if cwd != repo.main { env.push(("T3CODE_WORKTREE_PATH", cwd.clone())) }
+    let shell = home.env("SHELL") ?? ""
+    let c = proc.command([if shell.is_empty() { "/bin/sh" } else { shell }, "-lc", repo.setup_command.clone() ?? ""], proc.Options { timeout_ms: 0, cwd: cwd.clone(), env })
+    // In its own process group, so what the script started stops with it.
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Capture, own_group: true, reset_sigpipe: true }
+    let child = std.sys.spawn_io(c, options) catch { _ => fail kit.user("its shell could not be started") }
+    let limit = std.sys.Clock.now() + handoff.Memory.pace().setup_ms * 1_000_000
+    loop {
+        let exited = child.wait_within(50_000_000) ?? .None
+        if exited is .Some(x) {
+            // Done when the script exits: something it left running in the background may hold stderr open for good.
+            let err = std.bytes.Bytes.new()
+            let until = std.sys.Clock.now() + 1_000_000_000
+            loop {
+                let now = std.sys.Clock.now()
+                if now >= until || (child.read_stderr_within(mut err, until - now) ?? 0) == 0 { break }
+            }
+            // Not ended: what the script left running, such as a server, stays.
+            match std.sys.IoChild.detach(move child) { .Ok(_) => (), .Err(std.sys.IoDetachError { child: left, .. }) => std.sys.IoChild.abort(move left) }
+            return .Some(Exited { code: code_of(x), err: std.text.from_utf8_lossy(err) })
+        }
+        let wanted = handoff.Memory.setup(id) is .Some(.Running)
+        let late = std.sys.Clock.now() > limit
+        if !wanted || late || handoff.is_stopping() {
+            std.sys.IoChild.abort(move child)
+            return if wanted && late { .Some(Exited { code: 137, err: "" }) } else { .None }
+        }
+    }
+}
+/// As a shell has it: a signal is 128 and its number.
+fn code_of(x: std.sys.Exit) -> u64 { match x { .Code(c) => c.to_u64(), .Signal(n) => 128 + n.to_u64(), _ => 1 } }

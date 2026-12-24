@@ -1,0 +1,55 @@
+/// Entries of the user's where a skill or the global AGENTS.md of ours should go.
+namespace skill_links
+
+const CONFLICTS: store.Slot<Vec<str>> = store.Slot.at("skillConflicts")
+const KEPT: store.Slot<Vec<str>> = store.Slot.at("skillKept")
+/// Clashes that wait for the user.
+pub fn conflicts() -> Vec<str> needs { db.Db } fails { kit.Error } { CONFLICTS.get()? ?? [] }
+/// Clashes the user settled by keeping what was there: no link of ours there on this machine, and no report.
+pub fn kept() -> Vec<str> needs { db.Db } fails { kit.Error } { KEPT.get()? ?? [] }
+
+/// Whose copy stays: ours, or what is there.
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Winner { Agentgate, Keep }
+
+/// Settles a clash at `path`. When ours wins, what is there moves into skill-backups next to the store and our copy is
+/// linked; else it stays and ours is no longer linked there. Only reported or kept clashes are touched, never a folder
+/// the repository tracks. Returns where the old entry went.
+pub fn resolve(path: str, winner: Winner) -> Option<str> needs { skills.All } fails { kit.Error } { resolve_in(places(), path, winner)? }
+fn resolve_in(to: Vec<Place>, path: str, winner: Winner) -> Option<str> needs { skills.All } fails { kit.Error } {
+    skills.Memory.begin(.Links)
+    defer skills.Memory.end(.Links)
+    let was = kept()?
+    if !conflicts()?.contains(path) && !was.contains(path) { fail kit.user("$path is not a skill that clashes with Agentgate's") }
+    let backup: Option<str> = .None
+    match winner {
+        .Keep => if !was.contains(path) { was.push(path.clone()) }
+        .Agentgate => { backup = .Some(moved_away(path)?); was.retain { k => k != path } }
+    }
+    skills.keep(KEPT, skills.some(was))?
+    pass(to)?
+    backup
+}
+/// Moves an entry into a folder of its own in skill-backups, and returns where it is now.
+fn moved_away(path: str) -> str needs { kit.Machine, std.sys.Random } fails { kit.Error } {
+    if !path.starts_with("${home.dir()}/") { home.live_only("Replacing a skill folder")? }
+    let name = disk.name(path)
+    match tracked(disk.parent(path), name, 10_000)? {
+        .Unknown => fail kit.user("git did not say in time whether the repository tracks $path. Try again.")
+        .Yes => fail kit.user("$path is part of its repository. Rename or remove it there, or keep it.")
+        .No => ()
+    }
+    let backups = "${home.dir()}/skill-backups"
+    disk.make(backups)?
+    let into = "$backups/$name-${kit.uuid()}"
+    std.sys.Fs.create_dir_mode(into, 0x1c0) catch { e => fail kit.io(e) }
+    let backup = "$into/$name"
+    if (try std.sys.Fs.rename(path, backup)) is .Err(e) {
+        // Another file system: copy, then remove.
+        if !(e.kind is .Other { code } && code == std.os.EXDEV) { fail kit.io(e) }
+        if (try disk.copy(path, backup)) is .Err(why) { disk.remove_all(into) ?? (); fail why }
+        disk.remove_all(path)?
+    }
+    backup
+}

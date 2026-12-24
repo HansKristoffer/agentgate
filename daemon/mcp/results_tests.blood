@@ -1,0 +1,13 @@
+namespace results
+
+test "a result past the limit is cut, keeps other content, and says how to ask for less" {
+    let long = std.text.repeat("x", 60_000)
+    let r = "{\"content\":[{\"type\":\"text\",\"text\":\"$long\"},{\"type\":\"image\",\"data\":\"aGk=\"},{\"type\":\"text\",\"text\":\"$long\"}],\"structuredContent\":{},\"_meta\":{\"n\":1.50}}"
+    for max in [200_000u64, 0] {
+        let whole = cap(r.clone(), max)
+        assert whole.result == r && whole.chars == 120_000 && whole.cut_to is .None
+    }
+    let cut = cap(r, 20_000)
+    assert cut.chars == 120_000 && cut.cut_to == .Some(20_000) && cut.result.len() < 20_500
+    assert cut.result.contains("cut this result at 20000 of 120000 characters") && cut.result.contains("\"image\"") && !cut.result.contains("structuredContent") && cut.result.contains("1.50")
+}

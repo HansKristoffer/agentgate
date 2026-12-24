@@ -1,0 +1,433 @@
+/// The open connections to MCP servers, and what everyone needs to know about them. A job makes each (`link.run`). A
+/// hosted server's lasts as long as the connection; a child process goes on to the one job that passes messages for all
+/// of them (`stdio.pump`). Both hear from the rest of the daemon only through this service.
+namespace link
+
+/// A connection in use, with the calls it has under way.
+pub struct Brief { pub n: u64, pub owner: Owner, pub config: str, pub calls: u64 }
+
+/// What comes back for one request.
+pub enum Event { Progress(str), Answer(str), Failed(Failure) }
+/// What a connection's job is told.
+pub enum Command { Send(str), Close { now: bool } }
+
+pub enum Claim {
+    Ready(Client),
+    /// Being made. `fresh`: by the caller, who asks for its job.
+    Starting { n: u64, fresh: bool },
+    /// It failed a moment ago and is not tried again yet.
+    Resting(i64),
+}
+pub enum Look { Starting, Ready(Client), Failed(Failure), Gone }
+/// Where the listing of a connection's tools stands, by its number.
+pub enum Turn {
+    Kept(Vec<Listed>)
+    /// For the caller to list.
+    Mine(u64)
+    Busy(u64)
+    /// They changed while they were listed: ask again.
+    Changed
+    Failed(Failure)
+    Gone
+}
+
+/// The bytes kept of what a program writes on stderr.
+const TAIL: u64 = 2048
+
+priv struct Listing {
+    turn: u64 = 0
+    running: bool = false
+    /// The server said its tools changed while it was being asked.
+    stale: bool = false
+    /// What came of the last one, unless it is no longer true.
+    last: Option<Result<Vec<Listed>, Failure>> = .None
+}
+priv struct Link {
+    n: u64
+    spec: Spec
+    client: Option<Client>
+    /// The id a hosted server gave the connection, or empty.
+    session: str
+    /// Taken out of use: it closes once its last call ends.
+    retired: bool
+    /// Ending, or ended by itself.
+    closing: bool
+    /// Its job is making it.
+    started: bool
+    /// Who still needs it on the board: its job, and what passes its child's messages.
+    holds: u64
+    calls: u64
+    last_used: i64
+    next_id: u64
+    /// The end of what the program wrote on stderr.
+    tail: str
+    tools: Listing
+}
+/// An owner whose last connect failed.
+priv struct Rest { owner: Owner, config: str, n: u64, failures: u64, retry_at: i64, failure: Failure }
+priv linear struct Waiter { n: u64, id: u64, sink: std.sync.Sink<Event> }
+priv linear struct Desk { n: u64, sink: std.sync.Sink<Command> }
+/// Wakes a job that waits on programs' pipes rather than on a desk. Bell 0 is rung for children handed over.
+priv linear struct Bell { n: u64, waker: std.sys.Waker }
+priv struct Board {
+    last: u64
+    links: Vec<Link>
+    rests: Vec<Rest>
+    waiters: Vec<Waiter>
+    desks: Vec<Desk>
+    bells: Vec<Bell>
+    /// Children on their way to the job that passes their messages.
+    pipes: Vec<stdio.Pipe>
+}
+
+pub shareable service Links {
+    /// The connection for `spec.owner`: the one there is, or a new one. One made from other settings is retired. With
+    /// `retry`, a failed connect is tried again now.
+    fn claim(spec: Spec, now: i64, retry: bool) -> Claim
+    fn look(n: u64) -> Look
+    fn spec(n: u64) -> Option<Spec>
+    /// Its job starts to make it. False while `most` others are being made.
+    fn begin(n: u64, most: u64) -> bool
+    /// The job is there to be told things. False when it is no longer wanted.
+    fn seat(n: u64, move sink: std.sync.Sink<Command>) -> bool
+    fn hang(n: u64, move waker: std.sys.Waker)
+    fn unhang(n: u64)
+    /// Gives a child to whoever runs `stdio.pump`, which calls `over` once it is through with it.
+    fn hand_over(move p: stdio.Pipe)
+    fn arrived() -> Option<stdio.Pipe>
+    fn tell(n: u64, c: Command) -> bool
+    fn ready(n: u64, c: Client, now: i64)
+    /// The connect failed. It is tried again after `base_ms`, doubling to 5 minutes.
+    fn failed(n: u64, f: Failure, now: i64, base_ms: i64)
+    /// The connection is over: whoever still waits on it hears so.
+    fn gone(n: u64)
+    /// Someone else needs it on the board until they call `over`.
+    fn hold(n: u64)
+    /// The job, or who called `hold`, is through with it. The last one takes it off the board.
+    fn over(n: u64)
+
+    /// Registers a request, whose events go to `sink`, and gives it its number.
+    fn expect(n: u64, move sink: std.sync.Sink<Event>) -> Option<u64>
+    fn deliver(n: u64, id: u64, e: Event)
+    fn is_waiting(n: u64, id: u64) -> bool
+    fn forget(n: u64, id: u64)
+    fn set_session(n: u64, session: str)
+    fn session(n: u64) -> str
+    fn wrote(n: u64, text: str)
+    fn tail(n: u64) -> str
+
+    /// Counts a call, which keeps the connection open. False when the connection is not the one for `config` any more.
+    fn begin_call(n: u64, config: str, now: i64) -> bool
+    fn end_call(n: u64, now: i64)
+    fn list_turn(n: u64, fresh: bool) -> Turn
+    fn list_look(n: u64, turn: u64) -> Turn
+    fn list_done(n: u64, result: Result<Vec<Listed>, Failure>)
+    fn list_changed(n: u64)
+
+    fn all() -> Vec<Brief>
+    fn retire(n: u64)
+    fn retire_idle(before: i64)
+    /// Retires a session's own servers but for those under these prefixes.
+    fn retire_others(session: str, keep: Vec<str>)
+    /// Whether this session currently owns any active per-session server link.
+    fn has_session(session: str) -> bool
+    /// Ends a session's own servers now, whatever they do.
+    fn end_session(session: str)
+    fn end_all()
+    /// Whether no earlier connection of `n`'s owner is still there.
+    fn is_alone(n: u64) -> bool
+    fn count() -> u64
+}
+
+priv fn board() -> Mutex<Board> {
+    Mutex.new(Board { last: 0, links: [], rests: [], waiters: Vec.new_linear<Waiter>(), desks: Vec.new_linear<Desk>(), bells: Vec.new_linear<Bell>(), pipes: Vec.new_linear<stdio.Pipe>() })
+}
+priv fn clear_board(move m: Mutex<Board>) needs { std.sys.Net } {
+    let Board { waiters, desks, bells, pipes, .. } = Mutex.into_inner(move m)
+    Vec.drain_with(move pipes) { move p => stdio.drop_pipe(move p) }
+    Vec.drain_with(move waiters) { move w => drop_waiter(move w) }
+    Vec.drain_with(move desks) { move d => drop_desk(move d) }
+    Vec.drain_with(move bells) { move x => drop_bell(move x) }
+}
+priv fn drop_waiter(move w: Waiter) {
+    let Waiter { sink, .. } = move w
+    std.sync.Sink.release(move sink)
+}
+priv fn drop_desk(move d: Desk) {
+    let Desk { sink, .. } = move d
+    std.sync.Sink.release(move sink)
+}
+priv fn drop_bell(move x: Bell) {
+    let Bell { waker, .. } = move x
+    std.sys.Waker.release(move waker)
+}
+
+priv fn at(b: Board, n: u64) -> Option<u64> { b.links.find_index({ l => l.n == n }) }
+/// Changes the link `n`, if it is on the board.
+priv fn Board.change(mut b: Board, n: u64, f: (mut Link) -> ()) { if at(b, n) is .Some(i) { f(mut b.links[i]) } }
+priv fn ring(mut b: Board, n: u64) { for i in 0..b.bells.len_linear() { if b.bells[i].n == n { b.bells[i].waker.wake() } } }
+priv fn drop_bells(mut b: Board, n: u64) {
+    let i: u64 = 0
+    while i < b.bells.len_linear() {
+        if b.bells[i].n == n { drop_bell(move (b.bells.swap_remove(i) ?? { assert false })) } else { i += 1 }
+    }
+}
+priv fn tell_desk(mut b: Board, n: u64, c: Command) -> bool {
+    let told = false
+    for i in 0..b.desks.len_linear() { if b.desks[i].n == n { told = b.desks[i].sink.send(c.clone()) is .Ok(_) } }
+    ring(mut b, n)
+    told
+}
+priv fn close_link(mut b: Board, i: u64, now: bool) {
+    b.links[i].retired = true
+    b.links[i].closing = true
+    let n = b.links[i].n
+    let _ = tell_desk(mut b, n, .Close { now })
+}
+priv fn retire_at(mut b: Board, i: u64) {
+    b.links[i].retired = true
+    if b.links[i].calls == 0 { close_link(mut b, i, false) }
+}
+/// Ends what waits on `n`, or only the request `id`.
+priv fn release_waiters(mut b: Board, n: u64, id: Option<u64>) {
+    let i: u64 = 0
+    while i < b.waiters.len_linear() {
+        if b.waiters[i].n == n && (id is .None || id == .Some(b.waiters[i].id)) { drop_waiter(move (b.waiters.swap_remove(i) ?? { assert false })) } else { i += 1 }
+    }
+}
+/// Doubles from `base_ms` to 5 minutes.
+pub fn retry_delay(failures: u64, base_ms: i64) -> i64 {
+    let wait = base_ms
+    for _ in 1..failures { if wait < 300_000 { wait *= 2 } }
+    std.num.min(wait, 300_000)
+}
+
+pub layer Links.Live: Links needs { std.sys.Net } {
+    let m: Mutex<Board> = board()
+    defer clear_board(move m)
+
+    fn claim(spec: Spec, now: i64, retry: bool) -> Claim {
+        m.with { mut b =>
+            for i in 0..b.links.len() {
+                if b.links[i].spec.owner != spec.owner || b.links[i].retired || b.links[i].closing { continue }
+                if b.links[i].spec.config != spec.config { retire_at(mut b, i); break }
+                b.links[i].last_used = now
+                // A new label, tool filter or result limit keeps the connection.
+                b.links[i].spec.inst = spec.inst.clone()
+                if b.links[i].client is .Some(c) { return Claim.Ready(c.clone()) }
+                return Claim.Starting { n: b.links[i].n, fresh: false }
+            }
+            for r in b.rests {
+                if r.owner == spec.owner && r.config == spec.config && now < r.retry_at && !retry { return Claim.Resting((r.retry_at - now + 999) / 1000) }
+            }
+            b.last += 1
+            b.links.push(Link {
+                n: b.last, spec: spec.clone(), client: .None, session: "", retired: false, closing: false, started: false, holds: 1,
+                calls: 0, last_used: now, next_id: 1, tail: "", tools: Listing {},
+            })
+            Claim.Starting { n: b.last, fresh: true }
+        }
+    }
+    fn look(n: u64) -> Look {
+        m.with { mut b =>
+            for r in b.rests { if r.n == n { return Look.Failed(r.failure.clone()) } }
+            let .Some(i) = at(b, n) else { return Look.Gone }
+            if b.links[i].retired { return Look.Gone }
+            // One that ended before it was up is about to say why.
+            let .Some(c) = b.links[i].client else { return Look.Starting }
+            if b.links[i].closing { Look.Gone } else { Look.Ready(c.clone()) }
+        }
+    }
+    fn spec(n: u64) -> Option<Spec> {
+        m.with { mut b => if at(b, n) is .Some(i) { Option.Some(b.links[i].spec.clone()) } else { Option.None } }
+    }
+    fn begin(n: u64, most: u64) -> bool {
+        m.with { mut b =>
+            let .Some(i) = at(b, n) else { return true }
+            let busy: u64 = 0
+            for l in b.links { if l.started && !l.closing && l.client is .None { busy += 1 } }
+            if busy >= most { return false }
+            b.links[i].started = true
+            true
+        }
+    }
+    fn seat(n: u64, move sink: std.sync.Sink<Command>) -> bool {
+        // First the desk, so that whoever closes the connection from here on tells it.
+        m.with { mut b => b.desks.push_linear(Desk { n, sink: move sink }) }
+        m.with { mut b => if at(b, n) is .Some(i) { !b.links[i].closing } else { false } }
+    }
+    fn hang(n: u64, move waker: std.sys.Waker) { m.with { mut b => b.bells.push_linear(Bell { n, waker: move waker }) } }
+    fn unhang(n: u64) { m.with { mut b => drop_bells(mut b, n) } }
+    fn hand_over(move p: stdio.Pipe) { m.with { mut b => b.pipes.push_linear(move p); ring(mut b, 0) } }
+    fn arrived() -> Option<stdio.Pipe> { m.with { mut b => (try b.pipes.pop_linear()).ok() } }
+    fn tell(n: u64, c: Command) -> bool { m.with { mut b => tell_desk(mut b, n, c) } }
+    fn ready(n: u64, c: Client, now: i64) {
+        m.with { mut b =>
+            let .Some(i) = at(b, n) else { return }
+            b.links[i].client = .Some(c.clone())
+            b.links[i].last_used = now
+            let owner = b.links[i].spec.owner.clone()
+            b.rests.retain({ r => r.owner != owner })
+        }
+    }
+    fn failed(n: u64, f: Failure, now: i64, base_ms: i64) {
+        m.with { mut b =>
+            let .Some(i) = at(b, n) else { return }
+            // One taken out of use while it was being made says nothing about the settings there are now.
+            if b.links[i].retired { return }
+            let owner = b.links[i].spec.owner.clone()
+            let config = b.links[i].spec.config.clone()
+            let failures: u64 = 1
+            for r in b.rests { if r.owner == owner && r.config == config { failures = r.failures + 1 } }
+            b.rests.retain({ r => r.owner != owner })
+            b.rests.push(Rest { owner, config, n, failures, retry_at: now + retry_delay(failures, base_ms), failure: f.clone() })
+            b.links[i].retired = true
+        }
+    }
+    fn gone(n: u64) {
+        m.with { mut b =>
+            b.change(n) { mut l => l.closing = true }
+            release_waiters(mut b, n, .None)
+        }
+    }
+    fn hold(n: u64) { m.with { mut b => b.change(n) { mut l => l.holds += 1 } } }
+    fn over(n: u64) {
+        m.with { mut b =>
+            if at(b, n) is .Some(k) { b.links[k].holds -= 1; if b.links[k].holds > 0 { return } }
+            release_waiters(mut b, n, .None)
+            let i: u64 = 0
+            while i < b.desks.len_linear() {
+                if b.desks[i].n == n { drop_desk(move (b.desks.swap_remove(i) ?? { assert false })) } else { i += 1 }
+            }
+            drop_bells(mut b, n)
+            b.links.retain({ l => l.n != n })
+        }
+    }
+
+    fn expect(n: u64, move sink: std.sync.Sink<Event>) -> Option<u64> {
+        let id = m.with { mut b =>
+            let .Some(i) = at(b, n) else { return 0 }
+            b.links[i].next_id += 1
+            b.links[i].next_id
+        }
+        m.with { mut b => b.waiters.push_linear(Waiter { n, id, sink: move sink }) }
+        // A connection that ended before the line above told nobody of this one.
+        m.with { mut b =>
+            if at(b, n) is .Some(i) { if !b.links[i].closing { return Option.Some(id) } }
+            release_waiters(mut b, n, .Some(id))
+            Option.None
+        }
+    }
+    fn deliver(n: u64, id: u64, e: Event) {
+        m.with { mut b =>
+            for i in 0..b.waiters.len_linear() { if b.waiters[i].n == n && b.waiters[i].id == id { let _ = b.waiters[i].sink.send(e.clone()); break } }
+            if !(e is .Progress(_)) { release_waiters(mut b, n, .Some(id)) }
+        }
+    }
+    fn is_waiting(n: u64, id: u64) -> bool {
+        m.with { mut b =>
+            for i in 0..b.waiters.len_linear() { if b.waiters[i].n == n && b.waiters[i].id == id { return true } }
+            false
+        }
+    }
+    fn forget(n: u64, id: u64) { m.with { mut b => release_waiters(mut b, n, .Some(id)) } }
+    fn set_session(n: u64, session: str) { m.with { mut b => b.change(n) { mut l => l.session = session.clone() } } }
+    fn session(n: u64) -> str { m.with { mut b => if at(b, n) is .Some(i) { b.links[i].session.clone() } else { "" } } }
+    fn wrote(n: u64, text: str) {
+        m.with { mut b => b.change(n) { mut l =>
+            let all = "${l.tail}$text"
+            let from = if all.len() > TAIL { all.floor_char_boundary(all.len() - TAIL) } else { 0 }
+            l.tail = all[from..].clone()
+        } }
+    }
+    fn tail(n: u64) -> str { m.with { mut b => if at(b, n) is .Some(i) { b.links[i].tail.clone() } else { "" } } }
+
+    fn begin_call(n: u64, config: str, now: i64) -> bool {
+        m.with { mut b =>
+            let .Some(i) = at(b, n) else { return false }
+            if b.links[i].retired || b.links[i].closing || b.links[i].spec.config != config || b.links[i].client is .None { return false }
+            b.links[i].calls += 1
+            b.links[i].last_used = now
+            true
+        }
+    }
+    fn end_call(n: u64, now: i64) {
+        m.with { mut b =>
+            let .Some(i) = at(b, n) else { return }
+            b.links[i].calls -= 1
+            b.links[i].last_used = now
+            if b.links[i].retired && b.links[i].calls == 0 && !b.links[i].closing { close_link(mut b, i, false) }
+        }
+    }
+    fn list_turn(n: u64, fresh: bool) -> Turn {
+        m.with { mut b =>
+            let .Some(i) = at(b, n) else { return Turn.Gone }
+            if b.links[i].tools.running { return Turn.Busy(b.links[i].tools.turn) }
+            if !fresh && b.links[i].tools.last is .Some(.Ok(t)) { return Turn.Kept(t.clone()) }
+            b.links[i].tools.running = true
+            b.links[i].tools.turn += 1
+            Turn.Mine(b.links[i].tools.turn)
+        }
+    }
+    fn list_look(n: u64, turn: u64) -> Turn {
+        m.with { mut b =>
+            let .Some(i) = at(b, n) else { return Turn.Gone }
+            if b.links[i].tools.running && b.links[i].tools.turn == turn { return Turn.Busy(turn) }
+            match b.links[i].tools.last { .Some(.Ok(t)) => Turn.Kept(t.clone()), .Some(.Err(f)) => Turn.Failed(f.clone()), .None => Turn.Changed }
+        }
+    }
+    fn list_done(n: u64, result: Result<Vec<Listed>, Failure>) {
+        m.with { mut b => b.change(n) { mut l =>
+            l.tools.running = false
+            // One whose caller went away says nothing about the server.
+            let says = match result { .Ok(_) => !l.tools.stale, .Err(f) => f != .Cancelled }
+            l.tools.last = if says { .Some(result.clone()) } else { .None }
+            l.tools.stale = false
+        } }
+    }
+    fn list_changed(n: u64) {
+        m.with { mut b => b.change(n) { mut l => l.tools.last = .None; l.tools.stale = l.tools.running } }
+    }
+
+    fn all() -> Vec<Brief> {
+        m.with { mut b => [Brief { n: l.n, owner: l.spec.owner.clone(), config: l.spec.config.clone(), calls: l.calls }
+            for l in b.links if !l.retired && !l.closing] }
+    }
+    fn retire(n: u64) { m.with { mut b => if at(b, n) is .Some(i) { retire_at(mut b, i) } } }
+    fn retire_idle(before: i64) {
+        m.with { mut b =>
+            for i in 0..b.links.len() {
+                if b.links[i].spec.owner is .Shared(_) && !b.links[i].retired && b.links[i].calls == 0 && b.links[i].client is .Some(_)
+                    && b.links[i].last_used < before { retire_at(mut b, i) }
+            }
+        }
+    }
+    fn retire_others(session: str, keep: Vec<str>) {
+        m.with { mut b => for i in 0..b.links.len() {
+            if !b.links[i].retired && b.links[i].spec.owner is .Session { id, alias } && id == session && !keep.contains(alias) { retire_at(mut b, i) }
+        } }
+    }
+    fn has_session(session: str) -> bool {
+        m.with { mut b => b.links.any({ l => !l.retired && l.spec.owner is .Session { id, .. } && id == session }) }
+    }
+    fn end_session(session: str) {
+        m.with { mut b =>
+            for i in 0..b.links.len() { if b.links[i].spec.owner is .Session { id, .. } && id == session { close_link(mut b, i, true) } }
+            b.rests.retain({ r => !(r.owner is .Session { id, .. } && id == session) })
+        }
+    }
+    fn end_all() {
+        m.with { mut b =>
+            for i in 0..b.links.len() { close_link(mut b, i, true) }
+            // No job comes any more for those that still wait for one.
+            b.links.retain({ l => l.started || l.spec.owner is .Once(_) })
+        }
+    }
+    fn is_alone(n: u64) -> bool {
+        m.with { mut b =>
+            let .Some(i) = at(b, n) else { return true }
+            !b.links.any({ l => l.n < n && l.spec.owner == b.links[i].spec.owner })
+        }
+    }
+    fn count() -> u64 { m.with { mut b => b.links.len() } }
+}

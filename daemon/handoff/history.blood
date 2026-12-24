@@ -1,0 +1,317 @@
+/// A thread that comes back to a machine reuses the T3 Code thread it had there, which lacks the messages it got
+/// elsewhere. T3 Code cannot add history to an existing thread (its session import only creates threads), so these are
+/// written into T3 Code's own SQLite state, the way that import writes them: per message a `message.updated` and a
+/// `turn-item.updated` event, their projection rows and turn-item position, and the projection high-water mark, in one
+/// transaction. Upstream T3 Code does not support this; the `t3HandoffHistory` setting turns it off.
+namespace handoff.history
+
+@derive(Eq, Show)
+pub struct Message { pub user: bool, pub text: str, pub created_at: str }
+
+/// T3's session import keeps this many messages of a session.
+const MAX_MESSAGES: u64 = 200
+const PREFIX: str = "agentgate-handoff"
+/// T3 sends a moved thread's first message with its context handoff for the agent in front of what the user wrote.
+const HANDOFF_CONTEXT: str = "Context handoff ("
+const USER_MESSAGE: str = "\n\nUser message:\n"
+
+// Reading a transcript
+
+/// One entry of the conversation as the transcript has it.
+struct Visible { user: bool, body: str, at: Option<str> }
+
+@derive(std.Json)
+struct Block { r#type: str, text: Option<str> }
+/// The text of a record's content, a string or blocks; none when it is neither.
+fn text_of(content: Option<std.json.Value>) -> Option<str> {
+    match content {
+        .None | .Some(.Null) => .Some("")
+        .Some(.Str(s)) => .Some(handoff.trimmed(s))
+        .Some(v) => {
+            let blocks = std.json.decode<Vec<Block>>(v.encode()) ?? return .None
+            let said: Vec<str> = []
+            for b in blocks {
+                if b.r#type != "text" && b.r#type != "input_text" && b.r#type != "output_text" { continue }
+                let t = handoff.trimmed(b.text.clone() ?? "")
+                if !t.is_empty() { said.push(t) }
+            }
+            .Some(std.text.join(said, "\n"))
+        }
+    }
+}
+
+@derive(std.Json)
+struct ClaudeMessage { content: Option<std.json.Value> }
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct ClaudeRecord {
+    r#type: str
+    is_sidechain: Option<bool>
+    is_meta: Option<bool>
+    is_compact_summary: Option<bool>
+    timestamp: Option<str>
+    message: Option<ClaudeMessage>
+}
+fn claude_visible(line: str) -> Option<Visible> {
+    let r = std.json.decode<ClaudeRecord>(line) ?? return .None
+    // Sub-agent, meta and compaction records are not part of the conversation T3 shows.
+    if r.is_sidechain == .Some(true) || r.is_meta == .Some(true) || r.is_compact_summary == .Some(true) { return .None }
+    if r.r#type != "user" && r.r#type != "assistant" { return .None }
+    let content: Option<std.json.Value> = if r.message is .Some(m) { m.content.clone() } else { .None }
+    let body = text_of(content) ?? return .None
+    .Some(Visible { user: r.r#type == "user", body, at: r.timestamp })
+}
+
+@derive(std.Json)
+struct CodexPayload {
+    r#type: Option<str>
+    role: Option<str>
+    message: Option<str>
+    content: Option<std.json.Value>
+    internal_chat_message_metadata_passthrough: Option<std.json.Value>
+}
+@derive(std.Json)
+struct CodexRecord { r#type: str, timestamp: Option<str>, payload: Option<CodexPayload> }
+
+/// `item`: it came as an item rather than an event; `turn` is that item's turn id.
+struct Entry { user: bool, body: str, at: Option<str>, item: bool, turn: str }
+
+/// Codex records a typed message twice, as a `user_message` event and a user `message` item, and adds items of its own
+/// (AGENTS.md, a delegated task's prompt). Like T3's import, a turn shows each event, and an item only when no event in
+/// its turn repeats an item of the same turn id, and no event before it in the turn says the same. A turn ends at the
+/// assistant's reply, so its messages wait in `turn` until then.
+fn codex_visible(line: str, mut turn: Vec<Entry>) -> Vec<Visible> {
+    let r = std.json.decode<CodexRecord>(line) ?? return []
+    let .Some(p) = r.payload else { return [] }
+    if !(p.content is .None | .Some(.Null | .List(_))) { return [] }
+    let body = text_of(p.content.clone()) ?? return []
+    let kind = p.r#type.clone() ?? ""
+    if r.r#type == "event_msg" && kind == "user_message" {
+        let said = handoff.trimmed(p.message.clone() ?? "")
+        if !said.is_empty() { turn.push(Entry { user: true, body: said, at: r.timestamp, item: false, turn: "" }) }
+        return []
+    }
+    if r.r#type != "response_item" || kind != "message" { return [] }
+    if p.role == .Some("user") && !body.is_empty() {
+        let id = if p.internal_chat_message_metadata_passthrough is .Some(m) { store.str_in(m, "turn_id") ?? "" } else { "" }
+        turn.push(Entry { user: true, body, at: r.timestamp, item: true, turn: id })
+        return []
+    }
+    if p.role != .Some("assistant") { return [] }
+    let out = codex_turn(mut turn)
+    out.push(Visible { user: false, body, at: r.timestamp })
+    out
+}
+fn codex_turn(mut turn: Vec<Entry>) -> Vec<Visible> {
+    let entries = std.mem.replace(mut turn, [])
+    let repeated: Vec<str> = []
+    for e in entries { if e.item && !e.turn.is_empty() && entries.any({ o => !o.item && o.body == e.body }) { repeated.push(e.turn.clone()) } }
+    let shown: Vec<Entry> = []
+    for e in entries {
+        if e.item {
+            if repeated.contains(e.turn) || shown.any({ o => !o.item && o.body == e.body }) { continue }
+        } else {
+            // The item it repeats, when that came first.
+            let i = shown.len()
+            while i > 0 {
+                i -= 1
+                if shown[i].item && shown[i].body == e.body { let _ = try shown.remove(i); break }
+            }
+        }
+        shown.push(e.clone())
+    }
+    [Visible { user: true, body: e.body.clone(), at: e.at.clone() } for e in shown]
+}
+
+/// The complete records in a session file. Claude Code and Codex only append, so a count marks what a thread had.
+pub fn session_lines(path: str) -> u64 needs { std.sys.Fs } fails { kit.Error } {
+    let n: u64 = 0
+    handoff.session.each_line(path, { _line, last => if !last { n += 1 } })?
+    n
+}
+
+/// The messages T3's import would show for the records after the first `from`; none when the file has fewer records,
+/// because then it was rewritten and what is new is unknown.
+pub fn session_messages(path: str, from: u64, now: str, driver: handoff.session.Driver) -> Option<Vec<Message>>
+    needs { std.sys.Fs } fails { kit.Error }
+{
+    let out: Vec<Message> = []
+    let turn: Vec<Entry> = []
+    let pieces: u64 = 0
+    handoff.session.each_line(path, { line, _last =>
+        pieces += 1
+        if pieces > from {
+            if driver == .Codex { keep(mut out, codex_visible(line, mut turn), now) } else if claude_visible(line) is .Some(v) { keep(mut out, [v], now) }
+        }
+    })?
+    keep(mut out, codex_turn(mut turn), now)
+    // One piece more than records: the one after the last newline.
+    if pieces - 1 < from { .None } else { .Some(out) }
+}
+fn keep(mut out: Vec<Message>, visible: Vec<Visible>, now: str) {
+    for v in visible {
+        let body = v.body.clone()
+        // The user's own text follows the last marker of T3's handoff context.
+        if v.user && body.starts_with(HANDOFF_CONTEXT) && (try std.text.rfind(body, USER_MESSAGE)) is .Ok(at) { body = handoff.trimmed(body[at + USER_MESSAGE.len()..].clone()) }
+        // Tool results and thinking have none.
+        if body.is_empty() { continue }
+        let created_at = if handoff.millis_of(v.at) is .Some(ms) { kit.iso(ms) } else { now.clone() }
+        out.push(Message { user: v.user, text: body, created_at })
+        // Only the newest are kept, as T3's own import keeps them.
+        if out.len() > MAX_MESSAGES { let _ = try out.remove(0) }
+    }
+}
+
+// Writing T3 Code's database
+
+@derive(std.Json)
+struct Runtime { port: std.json.Value }
+/// The database of the T3 Code agentgate is connected to: its state folder must belong to the server on that port.
+pub fn t3_database(state_dir: str, url: Option<str>) -> str needs { std.sys.Fs } fails { kit.Error } {
+    let r = files.json<Runtime>("$state_dir/server-runtime.json") ?? fail kit.user("T3 Code's state was not found in $state_dir")
+    let port = if (try std.url.parse(url.clone() ?? "")) is .Ok(u) { if u.port is .Some(p) { "$p" } else { "" } } else { "none" }
+    let mine = if r.port is .Str(s) { s.clone() } else { r.port.encode() }
+    if mine != port { fail kit.user("the T3 Code at ${url ?? "undefined"} keeps its state outside $state_dir") }
+    "$state_dir/statev2.sqlite"
+}
+
+/// The columns written or read, by table. A T3 Code whose tables lack one has changed shape: write nothing.
+fn columns() -> Vec<(str, str)> {
+    [("orchestration_events", "sequence event_id aggregate_kind stream_id stream_version event_type occurred_at command_id causation_event_id correlation_id actor_kind payload_json metadata_json application_event_version"),
+     ("orchestration_v2_projection_messages", "message_id thread_id run_id node_id role streaming created_at updated_at payload_json"),
+     ("orchestration_v2_projection_turn_items", "turn_item_id thread_id run_id node_id provider_thread_id provider_turn_id parent_item_id ordinal type status updated_at payload_json"),
+     ("orchestration_v2_turn_item_positions", "thread_id turn_item_id ordinal"),
+     ("orchestration_v2_projection_metadata", "projection_name schema_version last_sequence updated_at"),
+     ("orchestration_v2_projection_threads", "thread_id deleted_at")]
+}
+
+/// T3 numbers a run's turn items from `run ordinal × this`; items after the thread's last one stay in its last band.
+const RUN_BAND: i64 = 1_000_000
+
+// The payloads T3 Code keeps, with every field it writes in its order; what a copied message has none of is null.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct MessagePayload {
+    created_by: str, creation_source: str = "server", id: str, thread_id: str, run_id: Option<str> = .None, node_id: Option<str> = .None,
+    role: str, text: str, attachments: Vec<str>, streaming: bool = false, created_at: str, updated_at: str,
+}
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct ItemCommon {
+    id: str, thread_id: str, run_id: Option<str> = .None, node_id: Option<str> = .None, provider_thread_id: Option<str> = .None,
+    provider_turn_id: Option<str> = .None, native_item_ref: Option<str> = .None, parent_item_id: Option<str> = .None, ordinal: i64,
+    status: str = "completed", title: Option<str> = .None, started_at: str, completed_at: str, updated_at: str,
+}
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct UserItem {
+    @std.Json(flatten: true) common: ItemCommon
+    created_by: str = "user", creation_source: str = "server", r#type: str = "user_message", message_id: str,
+    input_intent: str = "turn_start", text: str, attachments: Vec<str>,
+}
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct AssistantItem { @std.Json(flatten: true) common: ItemCommon, r#type: str = "assistant_message", message_id: str, text: str, streaming: bool = false }
+
+/// How long to wait for T3's write lock; its own writer waits this long too.
+const LOCK_WAIT_MS: i64 = 5_000
+
+/// Appends `messages` to the end of thread `thread`'s history. `key` names this copy: a repeated call writes nothing.
+/// Returns how many messages were added.
+pub fn append_to_thread(path: str, thread: str, key: str, messages: Vec<Message>, now: str) -> u64
+    needs { std.sys.Fs } fails { kit.Error }
+{
+    if messages.is_empty() { return 0 }
+    // Opening would create a missing one.
+    if !files.exists(path) { fail kit.user("T3 Code's database $path could not be opened") }
+    let d = bsqlite.Database.open_rw_trusted(path) catch { _ => fail kit.user("T3 Code's database $path could not be opened") }
+    d.set_busy_timeout(std.time.millis(LOCK_WAIT_MS))
+    let done = try write(mut d, thread, key, messages, now)
+    bsqlite.Database.close(move d)
+    match done { .Ok(n) => n, .Err(e) => fail e }
+}
+fn ask(mut d: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> bsqlite.RowSet needs { std.sys.Fs } fails { kit.Error } {
+    d.returning_params(sql, params) catch { e => fail kit.user("T3 Code's database: ${bsqlite.error_text(e)}") }
+}
+/// T3 takes its write lock with BEGIN IMMEDIATE, and so does this, before it looks at anything.
+fn write(mut d: bsqlite.Database, thread: str, key: str, messages: Vec<Message>, now: str) -> u64 needs { std.sys.Fs } fails { kit.Error } {
+    let _ = ask(mut d, "BEGIN IMMEDIATE", [])?
+    let done = false
+    defer { if !done { let _ = try ask(mut d, "ROLLBACK", []) } }
+    let added = append(mut d, thread, key, messages, now)?
+    let _ = ask(mut d, "COMMIT", [])?
+    done = true
+    added
+}
+fn append(mut d: bsqlite.Database, thread: str, key: str, messages: Vec<Message>, now: str) -> u64
+    needs { std.sys.Fs } fails { kit.Error }
+{
+    for (table, wanted) in columns() {
+        let r = ask(mut d, "PRAGMA table_info($table)", [])?
+        let have = [store.str_at(r, i, 1) for i in 0..r.len()]
+        for c in wanted.split(" ") { if !have.contains(c) { fail kit.user("T3 Code's $table table has changed") } }
+    }
+
+    let meta = ask(mut d, "SELECT schema_version, last_sequence FROM orchestration_v2_projection_metadata WHERE projection_name = 'thread-projections'", [])?
+    if meta.is_empty() || store.int_at(meta, 0, 0) != 2 { fail kit.user("T3 Code's thread projections have changed") }
+    let latest = ask(mut d, "SELECT MAX(sequence) FROM orchestration_events WHERE application_event_version = 2 AND aggregate_kind = 'thread'", [])?
+    // T3 rebuilds its projections at startup when they lag its events; writing now could be lost or replayed out of order.
+    if store.int_at(meta, 0, 1) != store.int_at(latest, 0, 0) { fail kit.user("T3 Code's thread projections are behind its events") }
+    let id = store.text(thread)
+    if ask(mut d, "SELECT 1 FROM orchestration_v2_projection_threads WHERE thread_id = ? AND deleted_at IS NULL", [id.clone()])?.is_empty() {
+        fail kit.user("the thread is not in T3 Code's database")
+    }
+
+    // The first message's event is written with the rest, so finding it means this copy is in already.
+    if !ask(mut d, "SELECT 1 FROM orchestration_events WHERE event_id = ?", [store.text(name("message", thread, key, 0))])?.is_empty() { return 0 }
+
+    // New items continue after the thread's highest ordinal, in either table.
+    let positions = ask(mut d, "SELECT MAX(ordinal) FROM orchestration_v2_turn_item_positions WHERE thread_id = ?", [id.clone()])?
+    let items = ask(mut d, "SELECT MAX(ordinal) FROM orchestration_v2_projection_turn_items WHERE thread_id = ?", [id.clone()])?
+    let last = std.num.max(store.int_at(positions, 0, 0), store.int_at(items, 0, 0))
+    if last % RUN_BAND + messages.len().to_i64() >= RUN_BAND { fail kit.user("the thread has no room for more items in its last turn") }
+
+    let sequence: i64 = 0
+    for i in 0..messages.len() {
+        let m = messages[i]
+        let at = store.text(m.created_at)
+        let ordinal = last + 1 + i.to_i64()
+        let role = if m.user { "user" } else { "assistant" }
+        let message_id = name("msg", thread, key, i)
+        let item_id = name("turn-item", thread, key, i)
+        let message = std.json.encode(MessagePayload {
+            created_by: if m.user { "user" } else { "agent" }, id: message_id.clone(), thread_id: thread.clone(), role: role.clone(), text: m.text.clone(),
+            attachments: [], created_at: m.created_at.clone(), updated_at: m.created_at.clone(),
+        })
+        let common = ItemCommon {
+            id: item_id.clone(), thread_id: thread.clone(), ordinal, started_at: m.created_at.clone(), completed_at: m.created_at.clone(), updated_at: m.created_at.clone(),
+        }
+        let item = if m.user { std.json.encode(UserItem { common, message_id: message_id.clone(), text: m.text.clone(), attachments: [] }) }
+            else { std.json.encode(AssistantItem { common, message_id: message_id.clone(), text: m.text.clone() }) }
+
+        // The event pair goes first, then the projection rows T3 reads.
+        let _ = event(mut d, name("message", thread, key, i), thread, "message.updated", m.created_at, message)?
+        sequence = event(mut d, name("turn-item", thread, key, i), thread, "turn-item.updated", m.created_at, item)?
+        let _ = ask(mut d,
+            "INSERT INTO orchestration_v2_projection_messages (message_id, thread_id, run_id, node_id, role, streaming, created_at, updated_at, payload_json) VALUES (?, ?, NULL, NULL, ?, 0, ?, ?, ?)",
+            [store.text(message_id), id.clone(), store.text(role), at.clone(), at.clone(), store.text(message)])?
+        let _ = ask(mut d,
+            "INSERT INTO orchestration_v2_projection_turn_items (turn_item_id, thread_id, run_id, node_id, provider_thread_id, provider_turn_id, parent_item_id, ordinal, type, status, updated_at, payload_json) VALUES (?, ?, NULL, NULL, NULL, NULL, NULL, ?, ?, 'completed', ?, ?)",
+            [store.text(item_id), id.clone(), store.int(ordinal), store.text("${role}_message"), at.clone(), store.text(item)])?
+        let _ = ask(mut d, "INSERT INTO orchestration_v2_turn_item_positions (thread_id, turn_item_id, ordinal) VALUES (?, ?, ?)", [id.clone(), store.text(item_id), store.int(ordinal)])?
+    }
+    let _ = ask(mut d, "UPDATE orchestration_v2_projection_metadata SET last_sequence = ?, updated_at = ? WHERE projection_name = 'thread-projections'", [store.int(sequence), store.text(now)])?
+    messages.len()
+}
+fn name(kind: str, thread: str, key: str, i: u64) -> str {
+    let n: str = ""
+    std.text.push_u64_pad_start(mut n, i, 6, std.text.Char('0'))
+    "$PREFIX:$kind:$thread:$key:$n"
+}
+/// Adds one event at the end of the thread's stream, and returns its sequence.
+fn event(mut d: bsqlite.Database, id: str, thread: str, kind: str, at: str, payload: str) -> i64 needs { std.sys.Fs } fails { kit.Error } {
+    let last = ask(mut d, "SELECT MAX(stream_version) + 1 FROM orchestration_events WHERE aggregate_kind = 'thread' AND stream_id = ?", [store.text(thread)])?
+    let r = ask(mut d, "INSERT INTO orchestration_events (event_id, aggregate_kind, stream_id, stream_version, event_type, occurred_at, command_id, causation_event_id, correlation_id, actor_kind, payload_json, metadata_json, application_event_version) VALUES (?, 'thread', ?, ?, ?, ?, NULL, NULL, NULL, 'server', ?, '{}', 2) RETURNING sequence",
+        [store.text(id), store.text(thread), store.int(store.int_at(last, 0, 0)), store.text(kind), store.text(at), store.text(payload)])?
+    store.int_at(r, 0, 0)
+}

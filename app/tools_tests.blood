@@ -1,0 +1,160 @@
+/// Servers, skills and shell variables in the window, with the daemon's answers put in by hand (`app_tests.Desk`).
+namespace app_tests
+
+fn with(more: Vec<(str, str)>) -> str {
+    let text = status(two(), "")
+    for (key, value) in more { text = std.text.replace(text, "\"$key\":[]", "\"$key\":[$value]") }
+    std.text.replace(text, "\"build\":\"x\"", "\"build\":\"x\",\"projectAssignments\":true")
+}
+const SERVER: str = "{\"id\":\"docs\",\"label\":\"Docs\",\"template\":\"custom\",\"transport\":\"http\",\"mode\":\"shared\",\"endpoint\":\"https://docs.example/mcp\",\"loggedIn\":false,\"needsLogin\":true}"
+const PROJECTS: str = "{\"id\":\"*\",\"mcp\":{\"docs\":\"other\"},\"agentsMd\":\"Be nice\",\"revision\":\"g1\"},{\"id\":\"org/app\",\"mcp\":{\"d\":\"docs\"}},{\"id\":\"org/web\"},{\"id\":\"group:team\",\"members\":[\"org/app\",\"org/web\"]}"
+fn at(p: app.Page, text: str) -> Desk {
+    let d = desk()
+    assert answer(mut d, "status", text) == 1
+    send(mut d, .Go(p))
+    d
+}
+/// The status after an action, which ends it.
+fn done(mut d: Desk, text: str) { assert answer(mut d, "status", text) == 1 }
+fn sent(job: work.Job) -> str { if job is .Op(o) { "${o.name} ${o.input}" } else if job is .Chain { ops, .. } { std.text.join(["${o.name} ${o.input}" for o in ops], "\n") } else { "" } }
+
+test "a server is added with its projects, and one that needs a login opens the browser" {
+    let d = at(.Servers, with([("servers", SERVER), ("projects", PROJECTS)]))
+    assert says(d, "Tool prefix docs · https://docs.example/mcp") && says(d, "Used in org/app") && says(d, "Sign in")
+    assert press(mut d, "Connect server") && answer(mut d, "presets", "[{\"id\":\"linear\",\"label\":\"Linear\",\"url\":\"https://mcp.linear.app/mcp\"},{\"id\":\"files\",\"label\":\"Files\",\"mode\":\"perSession\"}]") == 1
+    // The name follows the preset until someone writes one.
+    send(mut d, .Input { key: "server.preset", value: "linear" })
+    assert d.m.val("server.name") == "Linear" && says(d, "https://mcp.linear.app/mcp")
+    send(mut d, .Input { key: "server.preset", value: "files" })
+    assert d.m.val("server.name") == "Files" && !says(d, "Extra headers")
+    send(mut d, .Input { key: "server.name", value: "My Files" })
+    send(mut d, .Input { key: "server.preset", value: "" })
+    send(mut d, .Input { key: "server.url", value: "docs.example" })
+    assert d.m.val("server.name") == "My Files" && press(mut d, "Group · team") && says(d, "Use in · 1 selected")
+    send(mut d, .Servers(.Connect))
+    assert says(d, "Enter an address, such as https://example.com/mcp.")
+    send(mut d, .Input { key: "server.url", value: "https://files.example/mcp" })
+    send(mut d, .Servers(.Connect))
+    assert sent(finish(mut d, .Ok("{\"id\":\"my-files\",\"needsLogin\":true}"))) == "mcp add {\"name\":\"My Files\",\"perSession\":false,\"headers\":\"\",\"target\":\"https://files.example/mcp\",\"projects\":[\"group:team\"]}"
+    assert d.m.dialog is .None && d.m.is_pending("login:my-files")
+    assert finish(mut d, .Ok("{\"url\":\"https://login.example\"}")) == work.Job.Send { method: "POST", path: "/servers/my-files/login", body: "" }
+    assert d.m.tasks.any({ t => t.job == work.Job.Browse("https://login.example") })
+}
+test "the picker shows what can't be chosen, and saves only what was changed in it" {
+    let d = at(.Servers, with([("servers", SERVER), ("projects", PROJECTS)]))
+    send(mut d, .Assign(.Open(.Server("docs"))))
+    assert says(d, "Where Docs is used") && says(d, "Prefix docs is in use by other") && says(d, "Tool prefix d") && press(mut d, "Global defaults")
+    assert d.m.assign.chosen == ["org/app"]
+    assert press(mut d, "Group · team") && says(d, "Via group team")
+    // The repository has a prefix of its own for it, so the group does not replace it.
+    assert !says(d, "Clear duplicates")
+    // Another machine takes the server off org/app and adds it elsewhere: neither is this dialog's doing.
+    d.m.feed.reload("status")
+    assert answer(mut d, "status", with([("servers", SERVER), ("projects", "{\"id\":\"org/web\",\"mcp\":{\"docs\":\"docs\"}},{\"id\":\"group:team\",\"members\":[\"org/web\"]}")])) == 1
+    assert says(d, "Unavailable · org/app") && press(mut d, "Save") && says(d, "Remove unavailable selections before saving.")
+    assert press(mut d, "Remove unavailable") && press(mut d, "Save")
+    assert sent(finish(mut d, .Ok("{}"))) == "mcp projects {\"id\":\"docs\",\"add\":[\"group:team\"],\"remove\":[\"org/app\"]}" && d.m.dialog is .None
+}
+test "Enter in a dialog's search filters and never saves, and a new group comes back chosen" {
+    let many = std.text.join(["{\"id\":\"org/r$i\"}" for i in 0..8u64], ",")
+    let d = at(.Skills, with([("skills", "{\"id\":\"plan\",\"updatedAt\":1}"), ("projects", many)]))
+    assert press(mut d, "Assign") && press(mut d, "Search groups and projects")
+    write(mut d, "r3")
+    key(mut d, .Enter)
+    assert d.m.tasks.all({ t => t.kind is .Read(_) }) && says(d, "org/r3") && !says(d, "org/r4") && press(mut d, "org/r3")
+    send(mut d, .Assign(.NewGroup))
+    assert says(d, "New project group") && press(mut d, "Create group") && says(d, "Please fill out this field.")
+    send(mut d, .Input { key: "assign.group.name", value: "Team" })
+    assert says(d, "A group's name has lowercase letters, digits and dashes, 64 at most, and starts with a letter or digit.")
+    // Giving up goes back to the picker as it was.
+    key(mut d, .Escape)
+    assert says(d, "Where plan is used") && d.m.assign.chosen == ["org/r3"]
+    send(mut d, .Assign(.NewGroup))
+    send(mut d, .Input { key: "assign.group.name", value: "team" })
+    assert press(mut d, "Create group")
+    assert sent(finish(mut d, .Ok("{\"id\":\"group:team\"}"))) == "project set {\"id\":\"group:team\",\"members\":[\"org/r3\"],\"inheritDefaults\":false}"
+    assert says(d, "Where plan is used") && d.m.assign.chosen == ["org/r3", "group:team"]
+}
+test "a tool's settings are saved one operation each, and only those that changed" {
+    let d = at(.Servers, with([("servers", SERVER)]))
+    send(mut d, .Servers(.Tools("docs")))
+    let _ = finish(mut d, .Ok("{\"tools\":[{\"name\":\"find\",\"chars\":9000},{\"name\":\"drop\",\"description\":\"Deletes\",\"chars\":400}],\"tuning\":{\"id\":\"docs\",\"tools\":[\"find\"],\"instructions\":\"\",\"toolOptions\":{\"find\":{\"maxResultChars\":50,\"defaults\":{\"limit\":3}}}}}"))
+    done(mut d, with([("servers", SERVER)]))
+    assert says(d, "docs · 2 tools") && says(d, "1 of 2 offered · 9.0 KB of definitions") && says(d, "9.0 KB definition") && says(d, "Hide them")
+    send(mut d, .Input { key: "tool.defaults.drop", value: "[1]" })
+    assert press(mut d, "Save") && says(d, "drop: default arguments are a JSON object, such as {\"limit\": 30}")
+    for (k, v) in [("tool.defaults.drop", ""), ("tool.limit.find", "x")] { send(mut d, .Input { key: k.clone(), value: v.clone() }) }
+    assert press(mut d, "Save") && says(d, "A limit is a whole number of characters")
+    for (k, v) in [("tool.limit.find", ""), ("tools.limit", "0"), ("tools.instructions", "own")] { send(mut d, .Input { key: k.clone(), value: v.clone() }) }
+    assert press(mut d, "Select all") && press(mut d, "Save")
+    assert sent(finish(mut d, .Ok("{}"))) == "mcp tools {\"id\":\"docs\"}\nmcp instructions {\"id\":\"docs\"}\nmcp limit {\"id\":\"docs\",\"chars\":0}\nmcp limit {\"id\":\"docs\",\"tool\":\"find\"}"
+    // Nothing changed, nothing sent.
+    done(mut d, with([("servers", SERVER)]))
+    send(mut d, .Servers(.Tools("docs")))
+    let _ = finish(mut d, .Ok("{\"tools\":[{\"name\":\"find\"}],\"tuning\":{\"id\":\"docs\"}}"))
+    done(mut d, with([("servers", SERVER)]))
+    assert says(d, "1 of 1 offered") && press(mut d, "None") && press(mut d, "Save") && says(d, "Offer agents at least one tool")
+    assert press(mut d, "Select all") && press(mut d, "Save") && d.m.dialog is .None && d.m.tasks.all({ t => t.kind is .Read(_) })
+}
+test "a preview ticks what is new, never what conflicts, and installs into the chosen projects" {
+    let d = at(.Skills, with([("projects", PROJECTS)]))
+    send(mut d, .Skills(.Preview { source: "o/r", skill: "" }))
+    let found = "{\"id\":\"a\",\"files\":1,\"size\":900,\"security\":{\"gen\":\"safe\",\"details\":\"https://x\"}},{\"id\":\"b\",\"files\":2,\"size\":4096,\"installed\":true},{\"id\":\"c\",\"files\":2,\"size\":1,\"installed\":true,\"conflict\":\"installed from t3dotgg\"}"
+    assert sent(finish(mut d, .Ok("{\"token\":\"t\",\"skills\":[$found]}"))) == "skills preview {\"source\":\"o/r\"}"
+    done(mut d, with([("projects", PROJECTS)]))
+    assert says(d, "gen: safe") && !says(d, "details: https://x") && says(d, "Installed · updates it") && says(d, "installed from t3dotgg") && says(d, "1 file · 900 B") && says(d, "2 files · 4 KB")
+    assert press(mut d, "c") && press(mut d, "b") && press(mut d, "Every session") && press(mut d, "Install")
+    assert sent(finish(mut d, .Ok("{}"))) == "skills add {\"token\":\"t\",\"ids\":[\"a\",\"b\"],\"projects\":[\"*\"]}" && d.m.dialog is .None
+}
+test "a written skill is named after its id, and an edit another machine overtook is refused and kept" {
+    let d = at(.Skills, with([("skills", "{\"id\":\"plan\",\"updatedAt\":1}"), ("projects", PROJECTS)]))
+    send(mut d, .Skills(.Add))
+    send(mut d, .Input { key: "skill.add", value: "write" })
+    send(mut d, .Input { key: "skill.name", value: "Plan" })
+    assert press(mut d, "Save skill") && says(d, "plan already exists")
+    send(mut d, .Input { key: "skill.name", value: "Ship It" })
+    assert says(d, "Agents see it as ship-it.") && press(mut d, "Save skill")
+    assert finish(mut d, .Ok("null")) is .Op(o) && o.name == "skills new" && work.text_of(o.input, "id") == "ship-it" && work.text_of(o.input, "skillMd").starts_with("---\nname: ship-it\ndescription: ")
+    let text = with([("skills", "{\"id\":\"plan\",\"updatedAt\":1}"), ("projects", PROJECTS)])
+    done(mut d, text)
+    send(mut d, .Skills(.Edit("plan")))
+    assert finish(mut d, .Ok("{\"skillMd\":\"old\",\"revision\":\"r7\"}")) == work.Job.Get("/skills/plan")
+    done(mut d, text)
+    send(mut d, .Edit { key: "skill.md", change: .Insert("new ") })
+    assert press(mut d, "Save skill")
+    assert sent(finish(mut d, .Err("This skill changed while you were working."))) == "skills edit {\"id\":\"plan\",\"skillMd\":\"new old\",\"revision\":\"r7\"}"
+    assert says(d, "This skill changed while you were working.") && says(d, "Edit plan") && d.m.val("skill.md") == "new old"
+    // Another page has no part of this one's dialog.
+    send(mut d, .Go(.Accounts))
+    assert d.m.dialog is .None
+}
+
+const SHELL: str = ",\"shellVars\":{\"vars\":[{\"name\":\"TOKEN\",\"from\":\"server\",\"updatedAt\":0}],\"setup\":{\"file\":\"/f\",\"hooks\":[{\"path\":\"/home/me/.bashrc\",\"on\":false}],\"bashEnv\":\"taken\"}}"
+test "pasted lines become shell variables, a save sends only what differs, and the values are gone after it" {
+    let d = loaded(two(), SHELL)
+    send(mut d, .Go(.Machines))
+    assert says(d, "TOKEN") && says(d, "Not set up") && says(d, "BASH_ENV is set to something else here, so commands agents run with bash -c miss them.")
+    send(mut d, .Act(view.shell_variables.read()))
+    assert sent(finish(mut d, .Ok("{\"vars\":{\"TOKEN\":\"s3cret\",\"OLD\":\"x\"}}"))) == "env get {}"
+    done(mut d, status(two(), SHELL))
+    assert says(d, "Shell variables") && says(d, "••••••") && !says(d, "s3cret") && d.m.reply.is_empty()
+    assert press(mut d, "Show values") && says(d, "s3cret") && press(mut d, "Add variable") && press(mut d, "NAME")
+    let field = d.m.focused.clone()
+    send(mut d, .Edit { key: field, change: .Pasted("export A=\"1 2\"\nB=3\n") })
+    assert says(d, "1 2") && says(d, "B") && !says(d, "NAME")
+    // A value takes pasted text on one line, whatever is in it.
+    assert press(mut d, "3")
+    send(mut d, .Edit { key: d.m.focused.clone(), change: .Pasted("X=1\nY") })
+    assert env_rows.now(d.m).any({ r => r.key == "B" && r.value.contains("X=1Y") })
+    send(mut d, .Env(.Remove(1)))
+    assert press(mut d, "Save")
+    assert finish(mut d, .Ok("{}")) is .Op(o) && o.name == "env set" && o.input.starts_with("{\"vars\":{\"A\":\"1 2\",\"B\":\"") && o.input.ends_with("\",\"OLD\":null}}") && !o.input.contains("TOKEN")
+    assert d.m.dialog is .None && env_rows.now(d.m).is_empty() && !d.m.form.values().any({ x => x == "s3cret" })
+}
+test "a remote machine's shell variables are listed, not shown or edited" {
+    let d = desk()
+    send(mut d, .Connected(data.Connection { url: "http://server:7878", token: .Some("t") }))
+    assert answer(mut d, "status", status(two(), SHELL)) == 1
+    send(mut d, .Go(.Machines))
+    assert says(d, "TOKEN") && !says(d, "Edit") && !says(d, "Set up") && says(d, "Values can only be seen and edited on that machine: in the app there, or with agentgate env set in a terminal.")
+}

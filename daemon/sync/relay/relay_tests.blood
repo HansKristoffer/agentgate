@@ -1,0 +1,318 @@
+namespace relay
+
+/// Published in docs/operations/relay.md.
+test "crypto vectors are pinned" {
+    let secret: Vec<u8> = [i.to_u8() for i in 0u64..32]
+    let keys = Keys.of(secret)?
+    assert keys.group == "8f6ba714a69c73f1fbdcd8efe342493a"
+    assert keys.auth == "ZxB1Uo3DlItacW62HpLUewhYoxYs8G2M_1fl8d29AnE"
+    let key = keys.entry("account", "acc")
+    assert key == "NNCRaladXbAr90_nFfOrCIEaQCc_oJCok1Y_XxZsqY0"
+    let at = Place { group: keys.group.clone(), generation: std.text.repeat("0", 32), node: "a", key, pusher_seq: 1 }
+    let nonce: [u8; 12] = [0; 12]
+    let blob = keys.seal_with(at.aad(), "{\"x\":1}", nonce)?
+    assert blob == "AAAAAAAAAAAAAAAAKBuJeHcyQw_EGr_uWJywDTfraf7zwOQ"
+    assert std.text.from_utf8_lossy(keys.open(at.aad(), blob)?) == "{\"x\":1}"
+    for other in [
+        Place { pusher_seq: 2, ..at.clone() }, Place { node: "b", ..at.clone() }, Place { key: std.text.repeat("x", 43), ..at.clone() },
+        Place { generation: std.text.repeat("1", 32), ..at.clone() },
+    ] { assert (try keys.open(other.aad(), blob)) is .Err(.Unreadable) }
+}
+
+/// A machine named `me` in memory and a relay that answers what the test says.
+priv fn on_machine(case: str) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Error } {
+    provide { http.DnsLookup, http.Client.Stub(.empty()) } {
+        let c = kit.test_home("/tmp/none")
+        c.env.insert("AGENTGATE_RELAY_URL", "https://relay.self-hosted.example/")
+        let d = db.open(":memory:")?
+        provide { std.sys.Clock.Test } {
+            provide { home.Home.Of(move c), db.Db.Live(move d), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh } {
+                std.sys.Clock.Test.advance(std.time.millis(1_798_000_000_000))
+                store.prepare()?
+                store.this_node().put("me")?
+                match case {
+                    "invites" => invites()?, "turn" => whole_turn()?, "replay" => replay()?, "busy" => busy_lease()?, "keys" => service_keys()?,
+                    "status" => shown()?, "names" => names()?, "rotation" => rotation_waits()?, "leftovers" => leftovers()?, "rows" => rows()?, _ => { assert false },
+                }
+            }
+        }
+    }
+}
+
+priv fn refused(text: str) -> str needs { home.Home } {
+    match (try parse_join(text)) { .Err(e) => e.shown() ?? "", .Ok(_) => "accepted" }
+}
+priv fn invites() needs { home.Home, std.sys.Random } fails { kit.Error } {
+    let tail = std.text.repeat("A", 43)
+    let invite = "agr1.${std.enc.base64_str("https://relay.example", .UrlNoPad)}.$tail"
+    assert parse_invite(invite)?.url == "https://relay.example"
+    assert parse_join("agentgate join $invite")? == .Relay { invite: invite.clone(), force: false }
+    assert parse_join("agentpool join $invite --force")? == .Relay { invite: invite.clone(), force: true }
+    assert parse_join(install_and_join(invite, .Some("mac")))? == .Relay { invite: invite.clone(), force: false }
+    let code = "amber-anchor-apple-arrow-basil-beacon-birch"
+    assert parse_join(install_and_join("http://mac.tail.ts.net:7878 $code", .None))? == .Tailnet { url: "http://mac.tail.ts.net:7878", code: code.clone() }
+    let broken = "${invite[0..invite.len() - 1]}!"
+    for bad in ["$invite; rm -rf /", "agentgate join $invite extra", "agentgate join", "join ftp://x a-b-c-d-e-f-g", broken, std.text.repeat("x", 4097)] {
+        let why = refused(bad)
+        assert why != "accepted" && !why.is_empty() && !why.contains("AAAA")
+    }
+    for url in ["http://relay.example", "https://u:p@relay.example", "https://relay.example/?q=1", "https://relay.example/#f", "nope"] {
+        assert (try check_url(url)) is .Err(.User(_))
+    }
+    // As the TypeScript version normalizes it, so both make the same invite.
+    assert check_url("HTTPS://Relay.Example:443/base//")? == "https://relay.example/base"
+    let made = make_invite("https://relay.example/")?
+    assert parse_invite(made)?.secret.len() == 32 && made != make_invite("https://relay.example")?
+}
+test "invites and pairing commands are checked without echoing secrets" { provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_machine("invites")? } }
+
+const GENERATION: str = "0123456789abcdef0123456789abcdef"
+/// Puts this machine in a group on `relay.test`.
+priv fn in_group() -> Group needs { ag.All } fails { kit.Error } {
+    let invite = make_invite("https://relay.test")?
+    Target.Active.put(Membership { invite: invite.clone() })?
+    group(invite)?
+}
+priv fn answers(g: Group, method: http.Method, path: str, status: u16, body: str) needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.on(method, .Exact { path: "/g/${g.keys.group}$path" }, status, body)
+}
+priv fn entry(g: Group, seq: i64, pusher_seq: i64, r: store.Rec) -> str needs { std.sys.Random } fails { kit.Error } {
+    let at = Place { group: g.keys.group.clone(), generation: GENERATION, node: "other", key: g.keys.entry(r.kind, r.id), pusher_seq }
+    let blob = g.keys.seal(at.aad(), std.json.encode(Payload { protocol: sync.SYNC_PROTOCOL, record: r.clone() }))?
+    std.json.encode(Entry { node: "other", key: at.key, seq, pusher_seq, blob })
+}
+priv fn page(entries: Vec<str>, head: i64) -> str {
+    "{\"protocol\":1,\"generation\":\"$GENERATION\",\"nextCursor\":$head,\"headSeq\":$head,\"more\":false,\"entries\":[${std.text.join(entries, ",")}],\"seen\":{\"other\":${1_798_000_000_000i64},\"me\":1}}"
+}
+priv fn variable(value: str, rev: i64) -> store.Rec {
+    store.Rec { kind: "shellVar", id: "A", rev, node: "other", updated_at: 1, deleted: 0, data: "{\"id\":\"A\",\"value\":\"$value\"}", seq: .None }
+}
+priv fn value() -> str needs { ag.All } fails { kit.Error } { if store.get<protocol.ShellVar>("A")? is .Some(v) { v.value } else { "" } }
+
+priv fn whole_turn() needs { ag.All, http.ClientStubCtrl } fails { kit.Error } {
+    let g = in_group()?
+    let _ = store.put(protocol.ShellVar { id: "MINE", value: "secret-value" })?
+    answers(g, .Post, "", 200, "{\"protocol\":1,\"generation\":\"$GENERATION\",\"headSeq\":3,\"blobBytes\":5242880}")
+    let broken = Entry { node: "other", key: std.text.repeat("k", 43), seq: 3, pusher_seq: 1, blob: std.text.repeat("b", 40) }
+    answers(g, .Get, "/changes", 200, page([entry(g, 1, 4, variable("theirs", 2))?, std.json.encode(broken)], 3))
+    answers(g, .Post, "/push", 200, "{\"protocol\":1,\"generation\":\"$GENERATION\",\"headSeq\":5}")
+    sync(Want { pull: false })
+    let s = status()? ?? fail kit.Error.Unreadable
+    assert !s.reconciling && s.push_error is .None && s.pull_error is .None && s.skipped == .Some(1) && s.cursor == 3 && s.pushed == store.seq()?
+    assert value()? == "theirs" && via("other")? == [.Relay] && via("me")?.is_empty() && sync.is_online("other")?
+
+    // What went up is this node's whole feed, sealed: both records, counters from 1, nothing readable.
+    let push = Push { protocol: 0, generation: "", node: "", entries: [] }
+    for r in http.ClientStubCtrl.requests() {
+        assert r.headers.get("authorization") == .Some("Bearer ${g.keys.auth}")
+        if r.url.ends_with("/push") { if r.body is .Json(text) { push = std.json.decode<Push>(text) catch { _ => fail kit.Error.Unreadable }; assert !text.contains("secret-value") } }
+    }
+    assert push.protocol == 1 && push.node == "me" && push.entries.len() == 2
+    for e in push.entries {
+        let back = unsealed(g, Place { group: g.keys.group.clone(), generation: GENERATION, node: "me", key: e.key.clone(), pusher_seq: e.pusher_seq }, e.blob)?
+        assert e.pusher_seq == 1 && back is .Some(r) && r.kind == "shellVar" && r.seq is .None
+    }
+    assert work.Queue.next() is .None
+    // Later writes of its own ask the members seen lately to pull; what it only passes on would not.
+    let _ = store.merge(store.Rec { id: "B", data: "{\"id\":\"B\",\"value\":\"x\"}", ..variable("x", 1) })?
+    sync(Want { pull: false })
+    assert work.Queue.next() is .None
+    let _ = store.put(protocol.ShellVar { id: "MINE", value: "again" })?
+    sync(Want { pull: false })
+    let poked = false
+    while work.Queue.next() is .Some(j) { if j == work.Work.ChannelPoke("other") { poked = true } }
+    assert poked && pending(g.keys.group)? is .None
+}
+test "a first turn reads the group, uploads this node's records sealed, and later pokes the others" { provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_machine("turn")? } }
+
+priv fn replay() needs { ag.All, http.ClientStubCtrl } fails { kit.Error } {
+    let g = in_group()?
+    Target.Active.edit({ mut m => m.generation = .Some(GENERATION.clone()) })?
+    let read_one = { entry(g, 1, 7, variable("seventh", 7))? }
+    answers(g, .Get, "/changes", 200, page([read_one], 1))
+    assert !pull_page(.Active, g, false)? && value()? == "seventh"
+    // The relay hands out an older counter with a record that would win: it is an old one it kept.
+    for (counter, head) in [(6i64, 2i64), (7i64, 3i64)] {
+        http.ClientStubCtrl.clear_routes()
+        answers(g, .Get, "/changes", 200, page([entry(g, head, counter, variable("replayed", 99))?], head))
+        assert !pull_page(.Active, g, false)? && value()? == "seventh" && Target.Active.get()? is .Some(m) && m.cursor == head
+    }
+    http.ClientStubCtrl.clear_routes()
+    answers(g, .Get, "/changes", 200, page([entry(g, 4, 8, variable("eighth", 100))?], 4))
+    assert !pull_page(.Active, g, false)? && value()? == "eighth"
+    assert status()? is .Some(s) && s.skipped is .None
+}
+test "an entry counts only with a counter newer than any seen" { provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_machine("replay")? } }
+
+priv fn busy_lease() needs { ag.All, http.ClientStubCtrl } fails { kit.Error } {
+    let g = in_group()?
+    answers(g, .Post, "", 200, "{\"protocol\":1,\"generation\":\"$GENERATION\",\"headSeq\":0,\"blobBytes\":5242880}")
+    answers(g, .Get, "/changes", 200, page([], 0))
+    answers(g, .Post, "/push", 200, "{}")
+    assert store.acquire_lease(LEASE, "other process")?
+    // A turn that did not happen cannot clear a waking credential holder to refresh.
+    assert sync.sync_all()? == ["Relay pull incomplete"] && http.ClientStubCtrl.request_count() == 0
+    assert (try exclusively(0, { => 1u64 })) == .Err(busy())
+    store.release_lease(LEASE, "other process")?
+    assert sync.sync_all()?.is_empty()
+    assert exclusively(0, { => 2u64 })? == 2
+    // It was let go of after each.
+    assert store.acquire_lease(LEASE, "other process")?
+}
+test "another process's lease skips a turn, and that is no pull" { provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_machine("busy")? } }
+
+priv fn service_keys() needs { ag.All } fails { kit.Error } {
+    set_service_key(.Some("deploy-secret"))?
+    assert url()? == "https://relay.self-hosted.example/"
+    assert service_key_for("https://relay.self-hosted.example")? == .Some("deploy-secret")
+    assert service_key_for(DEFAULT_URL)? is .None && service_key_for("$DEFAULT_URL/")? is .None
+    Target.Active.put(Membership { invite: make_invite(DEFAULT_URL)? })?
+    assert service_key_for(DEFAULT_URL)? == .Some("deploy-secret")
+    set_service_key(.Some(""))?
+    assert service_key()? is .None
+}
+test "a service key never goes to the hosted relay unless this node uses it" { provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_machine("keys")? } }
+
+priv fn shown() needs { ag.All } fails { kit.Error } {
+    assert status()? is .None
+    let g = in_group()?
+    let before = store.Changes.snapshot(false).token
+    Target.Active.edit({ mut m => m.cursor = 9; m.pull_error = .None })?
+    assert store.Changes.snapshot(false).token == before
+    Target.Active.edit({ mut m => m.oversize = ["mcp a", "mcp b", "skill c", "skill d"] })?
+    assert store.Changes.snapshot(false).token != before
+    let s = status()? ?? fail kit.Error.Unreadable
+    assert s.url == "https://relay.test" && !s.hosted && s.reconciling && s.cursor == 9
+    assert s.push_error == .Some("mcp a, mcp b, skill c and 1 more: larger than the relay's 1 MiB record limit, so it reaches no machine through the relay")
+    let text = std.json.encode(s)
+    assert !text.contains(invite()? ?? "none") && !text.contains(g.keys.auth)
+    // Leaving keeps nothing of the group but a deletion that failed.
+    Target.Active.clear()?
+    queue_cleanup(make_invite("https://relay.test")?)?
+    assert status()? is .Some(left) && left.url.is_empty() && left.cleanup_pending && !left.reconciling
+}
+test "status names what does not fit and never shows the invite" { provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_machine("status")? } }
+
+priv fn rows() needs { ag.All } fails { kit.Error } {
+    let invite = make_invite("https://relay.test")?
+    // As another version left them, some never written.
+    for (key, value) in [("relay:invite", invite), ("relay:generation", GENERATION.clone()), ("relay:phase", "done"), ("relay:pushed", "7"), ("relay:pullError", "Could not reach the relay")] { store.set_local(key, value)? }
+    let m = Target.Active.get()? ?? fail kit.Error.Unreadable
+    assert m.phase == .Done && m.pushed == 7 && m.cursor == 0 && m.problem() == .Some("Could not reach the relay") && Target.Replacement.get()? is .None
+    // And as this one leaves them to it.
+    Target.Replacement.put(Membership { phase: .Upload, read_cursor: 3, skipped: .Some(Skipped { count: 2, at: 5 }), oversize: ["mcp a"], blob_bytes: .Some(9), ..m.clone() })?
+    let kept = [(key["relay:rot:".len()..].clone(), value.clone()) for (key, value) in store.locals("relay:rot:")?]
+    assert kept == [
+        ("blobBytes", "9"), ("cursor", "0"), ("generation", GENERATION.clone()), ("invite", m.invite.clone()), ("oversize", "[\"mcp a\"]"), ("phase", "upload"),
+        ("pullError", "Could not reach the relay"), ("pushed", "7"), ("readCursor", "3"), ("skipped", "{\"count\":2,\"at\":5}"),
+    ]
+    Target.Replacement.clear()?
+    assert store.locals("relay:rot:")?.is_empty() && Target.Active.get()? is .Some(_)
+}
+test "a membership is kept as every version reads it" { provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_machine("rows")? } }
+
+priv fn leftovers() needs { ag.All, http.ClientStubCtrl } fails { kit.Error } {
+    let g = in_group()?
+    // A refused deletion was asked to wait an hour, which says nothing about the group in use.
+    Turns.asked_to_wait(3600)
+    http.ClientStubCtrl.on_error(.Post, .Any, .Connect { detail: "" })
+    sync(Want { force: true })
+    assert status()? is .Some(s) && s.pull_error == .Some("Could not reach the relay")
+    assert Turns.is_ready(g.keys.group, .Reconcile, kit.now() + 19_000)
+
+    // A deletion queued before this relay asked for a service key goes out with the key there is now.
+    let old = make_invite("https://relay.test")?
+    queue_cleanup(old)?
+    set_service_key(.Some("later"))?
+    http.ClientStubCtrl.on(.Delete, .Any, 200, "{}")
+    assert !cleanup(false)?
+    let sent = http.ClientStubCtrl.requests()
+    assert sent[sent.len() - 1].headers.get("x-relay-key") == .Some("later")
+}
+test "a refusal's wait and an old deletion's missing key stay their own" { provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_machine("leftovers")? } }
+
+priv fn names() needs { ag.All } fails { kit.Error } {
+    let _ = store.put(protocol.Node { id: "taken", url: .None, protocol: .None, version: .None, routing: .None, login_problems: .None, login_checked: .None, t3: .None })?
+    // The name lands in a shell line the user pastes, and must not collide with an existing machine.
+    for bad in ["Mac Mini", "x;rm -rf ~", "-x", "", "taken"] { assert (try new_node_name(bad)) is .Err(.User(_)) }
+    assert new_node_name("mac-mini")? == "mac-mini"
+    assert install_and_join("agr1.x", .Some("mac-mini")).contains("| AGENTGATE_NAME=mac-mini sh -s -- join agr1.x")
+}
+test "a new machine's name is safe in a shell and free" { provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_machine("names")? } }
+
+priv fn rotation_waits() needs { ag.All, http.ClientStubCtrl } fails { kit.Error } {
+    let g = in_group()?
+    let next = make_invite("https://relay.test")?
+    let _ = ROTATION.put(Rotation { invite: next.clone(), started_at: 1 })?
+    answers(g, .Post, "", 200, "{\"protocol\":1,\"generation\":\"$GENERATION\",\"headSeq\":0}")
+    answers(g, .Get, "/changes", 200, page([entry(g, 1, 1, variable("theirs", 1))?], 1))
+    http.ClientStubCtrl.on(.Post, .Any, 503, "{\"error\":\"x\",\"code\":\"disabled\"}")
+    let _ = store.put(protocol.ShellVar { id: "MINE", value: "x" })?
+    sync(Want { force: true })
+    let s = status()? ?? fail kit.Error.Unreadable
+    assert s.rotating && s.push_error == .Some("Uploads wait for the new relay group: This relay is not accepting new groups")
+    // Downloads continue, and nothing goes up to the group whose secret is being retired.
+    assert value()? == "theirs" && !http.ClientStubCtrl.requests().any({ r => r.url.ends_with("/push") })
+}
+test "a pending rotation holds uploads back and says why" { provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_machine("rotation")? } }
+
+test "a page is refused unless its entries climb to its cursor" {
+    let e = Entry { node: "n", key: std.text.repeat("k", 43), seq: 2, pusher_seq: 1, blob: std.text.repeat("b", 38) }
+    let p = Page { protocol: 1, generation: GENERATION, next_cursor: 2, head_seq: 2, more: false, entries: [e.clone()], seen: Map.new() }
+    assert problem(p, GENERATION, 1) is .None
+    assert problem(p, GENERATION, 2) == .Some(" (entries out of order)") && problem(p, GENERATION, 3) == .Some(" (cursor out of range)")
+    assert problem(p, std.text.repeat("0", 32), 1) is .Some(_)
+    assert problem(Page { head_seq: 3, ..p.clone() }, GENERATION, 1) == .Some(" (final page does not reach the head)")
+    assert problem(Page { more: true, entries: [], ..p.clone() }, GENERATION, 1) == .Some(" (page made no progress)")
+    assert problem(Page { more: true, next_cursor: 3, head_seq: 4, ..p.clone() }, GENERATION, 1) == .Some(" (page made no progress)")
+    for bad in [Entry { node: "a\nb", ..e.clone() }, Entry { key: "short", ..e.clone() }, Entry { pusher_seq: 0, ..e.clone() }, Entry { blob: "x", ..e.clone() }] {
+        assert problem(Page { entries: [bad.clone()], ..p.clone() }, GENERATION, 1) is .Some(_)
+    }
+}
+
+test "a refusal is told by status and code, never the relay's text" {
+    assert described(401, "relayKey").shown() == .Some("The relay requires a service key (AGENTGATE_RELAY_KEY)")
+    assert described(409, "counter") == counter_conflict() && !is_reset(counter_conflict())
+    assert is_reset(described(409, "reset")) && is_reset(described(404, "missing")) && !is_reset(described(409, "tooManyNodes"))
+    assert described(507, "quota").shown() == .Some("The relay group is out of storage") && described(418, "").shown() == .Some("The relay returned 418")
+}
+
+test "turns share what is wanted, and failures back off until the machine slept" {
+    provide { std.sys.Random.Live, std.sys.Clock.Live, Turns.Live } {
+        assert Turns.ask(Want { pull: false }) is .None
+        assert Turns.take() == .Some(Want { pull: false })
+        let mine = Turns.ask(Want { push: false }) ?? 0
+        assert Turns.ask(Want { push: false, force: true }) == .Some(mine) && !Turns.is_over(mine)
+        assert Turns.take() == .Some(Want { push: false, force: true })
+        assert Turns.take() is .None && Turns.is_over(mine)
+
+        assert [backoff(1, 15_000, 600_000), backoff(2, 15_000, 600_000), backoff(7, 15_000, 600_000), backoff(90, 15_000, 600_000)] == [15_000i64, 30_000, 600_000, 600_000]
+        Turns.woke(1_000_000)
+        Turns.failed("s", .Push, 1_000_000, 0)
+        assert Turns.is_ready("s", .Pull, 1_000_000) && !Turns.is_ready("s", .Push, 1_011_249) && Turns.is_ready("s", .Push, 1_011_250) && Turns.is_ready("other", .Push, 1_000_000)
+        Turns.failed("s", .Push, 1_000_000, 499)
+        assert !Turns.is_ready("s", .Push, 1_037_469) && Turns.is_ready("s", .Push, 1_037_470)
+        Turns.asked_to_wait(100)
+        Turns.failed("s", .Push, 1_000_000, 0)
+        assert !Turns.is_ready("s", .Push, 1_074_999) && Turns.is_ready("s", .Push, 1_075_000)
+        Turns.woke(1_015_000)
+        assert !Turns.is_ready("s", .Push, 1_015_000)
+        Turns.woke(1_075_001)
+        assert Turns.is_ready("s", .Push, 1_000_000)
+    }
+}
+
+priv fn wait_for_turn() needs { Turns, std.tasks.Tasks } {
+    // A login that is refreshed for a model request waits this long for the others.
+    race { { if Turns.enter() { Turns.leave() } }, { std.tasks.sleep(std.time.millis(50)) ?? () } }
+}
+priv fn hold_turn() needs { Turns, std.tasks.Tasks } { std.tasks.sleep(std.time.millis(1500)) ?? (); Turns.leave() }
+test "whoever gives up no longer waits for the relay work under way" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Turns.Live } {
+        assert Turns.enter()
+        let from = std.sys.Clock.now()
+        let (waited, _) = all { { wait_for_turn(); std.sys.Clock.now() - from }, hold_turn() }
+        assert waited < 1_000_000_000
+        assert Turns.enter()
+    }
+}

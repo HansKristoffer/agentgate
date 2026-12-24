@@ -1,0 +1,180 @@
+/// The user service that keeps the daemon running: a launchd agent on macOS, a systemd user unit on Linux.
+namespace service
+
+const LABEL: str = "dev.agentgate"
+/// launchctl, systemctl and loginctl answer in moments; one that hangs must not hang the CLI with it.
+const DEADLINE_MS: u64 = 30_000
+
+fn logs() -> str needs { home.Home } { std.path.join(home.dir(), "logs") }
+fn plist_file() -> str needs { home.Home } { home.under("Library/LaunchAgents/$LABEL.plist") }
+fn unit_file() -> str needs { home.Home } { home.under(".config/systemd/user/agentgate.service") }
+fn domain() -> str { "gui/${std.os.current_euid() ?? 0}" }
+fn job() -> str { "${domain()}/$LABEL" }
+
+/// The service gets the PATH of the shell that installed it, so stdio MCP servers find npx and uvx.
+fn environment() -> Vec<(str, str)> needs { home.Home } {
+    let out = [("PATH", home.env("PATH") ?? "")].to_vec()
+    out.append_move(setup.agent_environment())
+    out
+}
+
+fn xml(s: str) -> str { std.text.replace(std.text.replace(s, "&", "&amp;"), "<", "&lt;") }
+
+pub fn plist(command: Vec<str>, env: Vec<(str, str)>, log_dir: str) -> str {
+    let args = std.text.join(["<string>${xml(a)}</string>" for a in command], "")
+    let variables = std.text.join(["<key>${xml(e.0)}</key><string>${xml(e.1)}</string>" for e in env], "")
+    """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0"><dict>
+          <key>Label</key><string>$LABEL</string>
+          <key>ProgramArguments</key><array>$args<string>serve</string></array>
+          <key>EnvironmentVariables</key><dict>$variables</dict>
+          <key>RunAtLoad</key><true/>
+          <key>KeepAlive</key><true/>
+          <key>StandardOutPath</key><string>${xml(log_dir)}/agentgate.log</string>
+          <key>StandardErrorPath</key><string>${xml(log_dir)}/agentgate.log</string>
+        </dict></plist>
+
+        """
+}
+
+/// systemd expands `%` everywhere and `$` in ExecStart alone.
+pub fn unit(command: Vec<str>, env: Vec<(str, str)>) -> str {
+    let quoted = [std.text.replace(std.text.replace(std.json.encode<str>(a), "%", "%%"), "$", "$$$$") for a in command]
+    let variables = ["Environment=${std.text.replace(std.json.encode<str>("${e.0}=${e.1}"), "%", "%%")}" for e in env]
+    """
+        [Unit]
+        Description=agentgate
+        After=network-online.target
+
+        [Service]
+        ExecStart=${std.text.join(quoted, " ")} "serve"
+        ${std.text.join(variables, "\n")}
+        Restart=always
+        RestartSec=3
+
+        [Install]
+        WantedBy=default.target
+
+        """
+}
+
+fn run(argv: Vec<str>) -> Option<u8>
+    needs { home.Home, std.sys.Fs, std.sys.Process } fails { kit.Error } { proc.hand_over(argv, DEADLINE_MS)? }
+fn systemctl(verb: str) -> Option<u8>
+    needs { home.Home, std.sys.Fs, std.sys.Process } fails { kit.Error } { run(["systemctl", "--user", verb.clone(), "agentgate"])? }
+/// A command whose complaints do not matter.
+fn run_quietly(argv: Vec<str>) -> bool
+    needs { kit.Machine } fails { kit.Error } { proc.run(argv, proc.Options { timeout_ms: DEADLINE_MS })?.ok }
+
+/// launchctl and systemctl can accept a job that then fails to start, so only a daemon that answers counts: until then
+/// Claude Code and Codex get no connection.
+pub fn wait_until_ready(url: str, timeout_ms: i64) needs { home.Home, http.Client, std.sys.Clock } fails { kit.Error } {
+    let deadline = kit.now() + timeout_ms
+    while kit.now() < deadline {
+        let within = std.num.min(std.num.max(deadline - kit.now(), 1), 1000).to_u64()
+        // The listener may not have started yet.
+        if (try web.fetch(http.ClientRequest.get(url).with_timeout(web.within(within)))) is .Ok(r) { if r.is_ok() { return } }
+        let left = deadline - kit.now()
+        if left > 0 { std.sys.Clock.sleep(std.time.millis(std.num.min(100, left))) }
+    }
+    let where_to_look = if std.os.macos() { std.path.join(logs(), "agentgate.log") } else { "journalctl --user -u agentgate" }
+    fail kit.user("agentgate did not become ready at $url; check $where_to_look. Claude/Codex cannot connect until the daemon is running.")
+}
+
+/// launchd can still be tearing the old job down right after bootout; bootstrap then fails with EIO.
+fn bootstrap() needs { kit.Machine } fails { kit.Error } {
+    let argv: Vec<str> = ["launchctl", "bootstrap", domain(), plist_file()]
+    for _ in 0..4 {
+        if run_quietly(argv)? { return }
+        std.sys.Clock.sleep(std.time.millis(1000))
+    }
+    // Only the final attempt's error is worth showing; earlier ones are the expected teardown race.
+    let _ = run(argv)?
+}
+
+fn ready() -> u8 needs { home.Home, http.Client, std.sys.Clock, std.sys.Stdio } fails { kit.Error } {
+    wait_until_ready("${home.local_url()}/api/changes?wait=0", 10_000)?
+    cli.say("agentgate is running at ${home.local_url()}")
+    0
+}
+
+/// What `agentgate service <word>` does.
+@derive(Copy, Eq)
+pub enum Action { Install, Start, Restart, Stop, Logs }
+pub fn Action.from(word: str) -> Option<Action> {
+    match word { "install" => .Some(.Install), "start" => .Some(.Start), "restart" => .Some(.Restart), "stop" => .Some(.Stop), "logs" => .Some(.Logs), _ => .None }
+}
+fn Action.word(a: Action) -> str { match a { .Install => "install", .Start => "start", .Restart => "restart", .Stop => "stop", .Logs => "logs" } }
+
+/// Returns the exit status.
+pub fn Action.take(a: Action) -> u8 needs { kit.Machine, http.Client, std.sys.Random, std.sys.Stdio } fails { kit.Error } {
+    if a != .Logs { home.live_only("agentgate service ${a.word()}")? }
+    files.make_dirs(logs(), 0o777)?
+    let mac = std.os.macos()
+    match a {
+        .Install => { if mac { install_agent()? } else { install_unit()? }; ready()? }
+        .Start => { if mac { bootstrap()? } else { let _ = systemctl("start")? }; ready()? }
+        .Restart => { let _ = if mac { run(["launchctl", "kickstart", "-k", job()])? } else { systemctl("restart")? }; ready()? }
+        .Stop => (if mac { run(["launchctl", "bootout", job()])? } else { systemctl("stop")? }) ?? 1
+        // Follows the log until the user stops it, so it has no deadline.
+        .Logs => proc.hand_over(if mac { ["tail", "-n", "200", "-f", std.path.join(logs(), "agentgate.log")] } else { ["journalctl", "--user", "-u", "agentgate", "-f"] }, 0)? ?? 1
+    }
+}
+fn install_agent() needs { kit.Machine, std.sys.Random } fails { kit.Error } {
+    shared_folder(plist_file())?
+    files.write(plist_file(), plist([setup.program()?], environment(), logs()))?
+    // Fails harmlessly ("No such process") on a first install.
+    let _ = run_quietly(["launchctl", "bootout", job()])?
+    bootstrap()?
+}
+fn install_unit() needs { home.Home, std.sys.Fs, std.sys.Process, std.sys.Random } fails { kit.Error } {
+    shared_folder(unit_file())?
+    files.write(unit_file(), unit([setup.program()?], environment()))?
+    if run(["systemctl", "--user", "daemon-reload"])? != .Some(0) { fail kit.user("systemd reload failed") }
+    // Keeps the user service running with nobody logged in, and across reboots.
+    if run(["loginctl", "enable-linger", home.env("USER") ?? ""])? != .Some(0) {
+        fail kit.user("could not enable lingering; run loginctl enable-linger for this user, then retry")
+    }
+    if systemctl("enable")? != .Some(0) { fail kit.user("systemd enable failed") }
+    // Reinstalling must apply the new executable and environment to a service that already runs.
+    let _ = systemctl("restart")?
+}
+/// Makes the folder of `file`, which holds other programs' units too, so it is not private as our own folders are.
+fn shared_folder(file: str) needs { std.sys.Fs } fails { kit.Error } { files.make_dirs(std.path.parent(file) ?? "", 0o777)? }
+
+/// Whether the installed service runs the binary at `path`, so a restart picks up a new copy of it.
+pub fn runs(path: str) -> bool needs { home.Home, std.sys.Fs } {
+    let mac = std.os.macos()
+    (files.text(if mac { plist_file() } else { unit_file() }) ?? "").contains(if mac { xml(path) } else { path })
+}
+
+/// Whether this process is the service's own: only then does launchd (KeepAlive) or systemd (Restart=always) start it
+/// again after it exits. A daemon started by hand from the same binary would stay down.
+pub fn is_own_process() -> bool needs { kit.Machine } {
+    let argv: Vec<str> = if std.os.macos() { ["launchctl", "print", job()] } else { ["systemctl", "--user", "show", "-p", "MainPID", "agentgate"] }
+    let r = proc.run(argv, proc.Options { timeout_ms: DEADLINE_MS }) catch { _ => return false }
+    // launchctl prints "pid = 123" while the job runs; systemctl prints "MainPID=123", or 0 when it is stopped.
+    for line in r.out.lines() {
+        let (name, value) = kit.split_once(line, "=") ?? continue
+        if name.trim() != "MainPID" && name.trim() != "pid" { continue }
+        return (std.num.parse_u64(value.trim()) ?? 0) == std.sys.Process.pid().to_u64()
+    }
+    false
+}
+
+/// Keeps launchd's open log file while bounding what it takes on disk. Linux has the journal.
+pub fn rotate_logs() needs { home.Home, std.sys.Fs } fails { kit.Error } { rotate(logs(), 5 * 1024 * 1024)? }
+fn rotate(dir: str, max_bytes: u64) needs { std.sys.Fs } fails { kit.Error } {
+    let file = std.path.join(dir, "agentgate.log")
+    try {
+        if !files.exists(file) || std.sys.Fs.stat(file)?.len < max_bytes { return }
+        for i in 1u64..5 {
+            let n = 5 - i
+            if files.exists("$file.$n") { std.sys.Fs.rename("$file.$n", "$file.${n + 1}")? }
+        }
+        let _ = std.sys.Fs.copy_file(file, "$file.1")?
+        std.sys.Fs.close(std.sys.Fs.open(file, .Truncate)?)?
+    } catch { e => fail kit.io(e) }
+}

@@ -1,0 +1,167 @@
+namespace telemetry
+
+const H: i64 = 3_600_000
+priv fn made(model: str, account: str, outcome: llm.Outcome) -> str needs { llm.fake.Lab } {
+    let t = begin(.Claude, ["own-secret"])
+    t.models(.Some(model.clone()), .Some(model.clone()))
+    let a = t.attempt(account, "test")
+    a.status = 200
+    save_attempt(a)
+    t.finish(outcome, if outcome == .Failed { .Some(.Rate) } else { .None }, .Eof)
+    t.request.id.clone()
+}
+priv fn cursor(p: Page) -> Option<i64> { .Some(std.num.parse_i64(p.next_cursor ?? "0") ?? 0) }
+/// Requests are paged, filtered and searched.
+priv fn listing() needs { llm.fake.Lab } fails { kit.Error } {
+    let ids: Vec<str> = []
+    for i in 0..5 { ids.push(made("m_$i", if i == 2 { "x%y" } else { "acc" }, if i == 1 { .Failed } else { .Success })); llm.fake.pass(1000) }
+    let page = requests(Filter { limit: 2 })?
+    assert page.requests.len() == 2 && page.requests[0].id == ids[4] && !page.cursor_reset
+    let next = requests(Filter { limit: 2, cursor: cursor(page) })?
+    assert next.requests[0].id == ids[2]
+    let last = requests(Filter { cursor: cursor(next) })?
+    assert last.requests.len() == 1 && last.requests[0].id == ids[0] && last.next_cursor is .None && !last.cursor_reset
+    // A page after requests that were trimmed starts over.
+    assert requests(Filter { cursor: .Some(1) })?.cursor_reset
+    assert requests(Filter { failure: .Some(.Rate) })?.requests.len() == 1 && requests(Filter { outcome: .Some(.Success), account: "acc" })?.requests.len() == 3
+    // What LIKE reads as a wildcard is searched for as it is.
+    assert requests(Filter { search: "x%" })?.requests.len() == 1 && requests(Filter { search: "_" })?.requests.len() == 5 && requests(Filter { search: "%" })?.requests.len() == 1
+    assert requests(Filter { since: .Some(kit.now() - 2000) })?.requests.len() == 2
+    assert request_detail(ids[0])? is .Some(d) && d.attempts.len() == 1 && d.request.duration_ms == .Some(0)
+    assert request_detail("none")? is .None
+}
+
+/// Requests a stopped daemon left pending are marked interrupted.
+priv fn left_pending() needs { llm.fake.Lab } fails { kit.Error } {
+    let t = begin(.Codex, [])
+    interrupt_pending()?
+    assert requests(Filter {})?.requests[0].id == t.request.id && requests(Filter {})?.requests[0].outcome == .Interrupted
+    assert requests(Filter { outcome: .Some(.Pending) })?.requests.is_empty()
+}
+
+/// Old requests make room, with their attempts.
+priv fn trimmed() needs { llm.fake.Lab } fails { kit.Error } {
+    let s = store.settings()?
+    s.log_retention = 100
+    let _ = store.put(s)?
+    let pending = begin(.Claude, [])
+    for _ in 0..120 { let _ = made("m", "a", .Success) }
+    llm.fake.pass(H)
+    let _ = made("m", "a", .Success)
+    let r = db.Db.query("select (select count(*) from proxy_requests), (select count(*) from proxy_attempts)", [])?
+    // The newest hundred, and the one still pending.
+    assert store.int_at(r, 0, 0) == 101 && store.int_at(r, 0, 1) == 100 && request_detail(pending.request.id)? is .Some(_)
+}
+
+/// A model name that holds a secret is not stored.
+priv fn secrets() needs { llm.fake.Lab } fails { kit.Error } {
+    llm.fake.add("a", .Claude)?
+    for name in ["tok-a", "x-tok-a-y", "own-secret", "sk-1", "sk_ant1", "eyJhbGci.x", "https://x", "a b"] {
+        let t = begin(.Claude, ["own-secret"])
+        t.models(.Some(name.clone()), .None)
+        assert t.request.requested_model == "[redacted]"
+    }
+    let t = begin(.Claude, [""])
+    t.models(.Some(" gpt-5 "), .None)
+    assert t.request.requested_model == "gpt-5" && t.request.routed_model == ""
+}
+
+priv fn activity() -> u64 needs { store.Changes } { store.Changes.snapshot(false).versions.lookup("activity") ?? 0 }
+/// A busy proxy refreshes the app once a second, and never misses the last change.
+priv fn news() needs { llm.fake.Lab } fails { kit.Error } {
+    let before = activity()
+    for _ in 0..3 { let _ = made("m", "a", .Success) }
+    assert activity() == before + 1
+    llm.fake.pass(1000)
+    let j = work.Queue.next()
+    assert j is .Some(due) && due == work.Work.CloseMeter
+    // Something came during the window, so its end is news too, and opens the next one.
+    close_window()
+    assert activity() == before + 2
+    close_window()
+    assert activity() == before + 2
+}
+
+/// Batched writes coalesce in-flight attempt + finish into one transaction, and `requests_json` matches `requests`.
+priv fn batched_and_raw() needs { llm.fake.Lab } fails { kit.Error } {
+    enable_batching()
+    let t = start(.Claude, [])
+    t.models(.Some("claude-sonnet-4-5"), .Some("claude-sonnet-4-5"))
+    let a = t.attempt("acc-1", "test")
+    a.status = 200
+    t.mark_headers(200)
+    t.first_byte()
+    t.finish_with(.Success, .None, .Eof, .Some(a), .Some(llm.Counts { input: 10, output: 5 }))
+    let t2 = start(.Claude, [])
+    t2.models(.Some("claude-sonnet-4-5"), .Some("claude-sonnet-4-5"))
+    let a2 = t2.attempt("acc-1", "test")
+    a2.status = 200
+    t2.mark_headers(200)
+    t2.finish_with(.Success, .None, .Eof, .Some(a2), .Some(llm.Counts { input: 3, output: 2 }))
+    // Still buffered until flushed.
+    assert requests(Filter {})?.requests.is_empty()
+    flush()
+    let page = requests(Filter { limit: 1 })?
+    assert page.requests.len() == 1 && page.requests[0].id == t2.request.id && page.next_cursor is .Some(_)
+    assert std.text.from_utf8_lossy(requests_json(Filter { limit: 1 })?) == std.json.encode(page)
+    assert std.text.from_utf8_lossy(requests_json(Filter {})?) == std.json.encode(requests(Filter {})?)
+    assert request_detail(t.request.id)? is .Some(d) && d.attempts.len() == 1 && d.attempts[0].status == 200
+    assert token_history.per_model(0)? == "[{\"provider\":\"claude\",\"model\":\"claude-sonnet-4-5\",\"input\":13,\"output\":7,\"cacheRead\":0,\"cacheWrite\":0}]"
+}
+
+/// A cancelled flusher waiting behind an active flush must not bypass the gate or deadlock release.
+priv fn cancelled_flusher(start: view std.sync.Channel<()>, done: Atomic<bool>) needs { Meter, db.Db, store.Watcher, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let _ = try start.recv()
+    scope {
+        std.tasks.scope_token().cancel()
+        flush()
+    }
+    done.store(true, .Release)
+}
+priv fn flush_gate_under_cancel() needs { llm.fake.Lab } fails { kit.Error } {
+    enable_batching()
+    let start: std.sync.Channel<()> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move start)
+    let nap: std.sync.Channel<()> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move nap)
+    let done: Atomic<bool> = Atomic.new(false)
+    scope {
+        let t = fork { cancelled_flusher(start, done) }
+        Meter.begin_flush()
+        let _ = start.send(())
+        let _ = nap.recv_timeout(30_000_000)
+        assert !done.load(.Acquire)
+        Meter.end_flush()
+        std.tasks.Task.join_ok(move t)
+    }
+    assert done.load(.Acquire)
+}
+
+/// Runs scenario `n`; false when there is none.
+priv fn scenario(n: u64) -> bool needs { llm.fake.Lab } fails { kit.Error } {
+    llm.fake.begin()?
+    match n {
+        0 => listing()?,
+        1 => left_pending()?,
+        2 => trimmed()?,
+        3 => secrets()?,
+        4 => news()?,
+        5 => batched_and_raw()?,
+        6 => flush_gate_under_cancel()?,
+        _ => return false,
+    }
+    true
+}
+// Every scenario has a daemon of its own. They share one test because each test compiles all it reaches again.
+test "requests and tokens are kept" {
+    let n: u64 = 0
+    let more = true
+    while more {
+        provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()), llm.fake.ByToken } {
+            let c = kit.test_home("/tmp/none")
+            let d = db.open(":memory:")?
+            provide { std.sys.Clock.Test, home.Home.Of(move c), db.Db.Live(move d), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh } { more = scenario(n)? }
+        }
+        n += 1
+    }
+}

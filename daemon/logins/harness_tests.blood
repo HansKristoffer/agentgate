@@ -1,0 +1,60 @@
+/// A machine with fake programs on its PATH, for this area's tests. Nothing here can reach a real home: the PATH holds
+/// only the fakes, and HOME is a temporary folder.
+namespace logins
+
+pub layer Machine.Mac: Machine { fn is_mac() -> bool { true } }
+pub layer Machine.Linux: Machine { fn is_mac() -> bool { false } }
+
+pub struct Box { pub dir: str, pub name: str }
+pub fn Box.home(b: Box) -> str { "${b.dir}/${b.name}" }
+pub fn Box.config(b: Box) -> home.Config {
+    let env: Map<str, str> = Map.new()
+    env.insert("PATH", "${b.home()}/bin")
+    env.insert("HOME", b.home())
+    env.insert("SHELL", "/bin/bash")
+    home.Config { dir: "${b.home()}/agentgate", port: 7999, dev: false, user: b.home(), hostname: b.name.clone(), env, exe: "" }
+}
+pub fn Box.dev(b: Box) -> home.Config { let c = b.config(); c.dev = true; c }
+pub fn Box.store(b: Box) -> bsqlite.Database needs { std.sys.Fs, std.sys.Random } fails { kit.Error } {
+    files.make_dirs("${b.home()}/agentgate")?
+    db.open("${b.home()}/agentgate/test.db")?
+}
+
+/// Opens the store as this machine's, with every node of `nodes` on `protocol`.
+pub fn boot(protocol: u64) needs { ag.All } fails { kit.Error } {
+    store.prepare()?
+    store.set_local("node", home.Home.config().hostname)?
+    for id in ["a", "b"] { node(id, protocol)? }
+}
+pub fn node(id: str, protocol: u64) needs { ag.All } fails { kit.Error } {
+    let n = protocol.Node { id: id.clone(), url: .None, protocol: .Some(protocol), version: .None, routing: .None, login_problems: .None, login_checked: .None, t3: .None }
+    if store.get<protocol.Node>(id)? is .Some(here) { n = here.clone(); n.protocol = .Some(protocol) }
+    let _ = store.put(n)?
+}
+pub fn put_file(rest: str, text: str) needs { ag.All } fails { kit.Error } { files.write(home.under(rest), text)? }
+pub fn get_file(rest: str) -> str needs { ag.All } { files.text(home.under(rest)) ?? "" }
+pub fn value_at(rest: str) -> std.json.Value needs { ag.All } { std.json.Value.parse(get_file(rest)) ?? .Null }
+pub fn json(text: str) -> std.json.Value { std.json.Value.parse(text) ?? .Null }
+/// A fake program. It logs its arguments to `<name>.log`, and finds the real utilities itself.
+pub fn fake(name: str, body: str, folder: str = "bin") needs { ag.All } fails { kit.Error } {
+    files.write(home.under("$folder/$name"), "#!/bin/sh\nPATH=/usr/bin:/bin\necho \"$$*\" >> \"$$HOME/$name.log\"\n$body\n", 0x1c0)?
+}
+pub fn log_of(name: str) -> str needs { ag.All } { get_file("$name.log") }
+pub fn records() -> Vec<store.Rec> needs { ag.All } fails { kit.Error } { store.change_page(0)?.records }
+pub fn take(rs: Vec<store.Rec>) needs { ag.All } fails { kit.Error } { for r in rs { let _ = store.merge(r)? } }
+/// A failure's text, or what it is instead.
+pub fn why<T>(r: Result<T, kit.Error>) -> str { if r is .Err(e) { e.shown() ?? e.logged() } else { "it worked" } }
+pub fn shared(id: protocol.LoginId) -> std.json.Value needs { ag.All } fails { kit.Error } { if store.rec(.Login, id.id())? is .Some(r) { json(r.data) } else { .Null } }
+/// Runs every job that is due, as the daemon's loop would.
+pub fn run_jobs() needs { ag.All } fails { kit.Error } {
+    while work.Queue.next() is .Some(j) {
+        j.run()?
+        work.Queue.done(j)
+    }
+}
+
+const GH: str = r#"case "$1 $2" in
+"auth token") cat "$HOME/gh.token" 2>/dev/null || exit 1 ;;
+"config get") echo octocat ;;
+"auth login") cat > "$HOME/gh.token" ;;
+esac"#

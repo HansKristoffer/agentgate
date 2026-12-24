@@ -1,0 +1,81 @@
+/// Requests forwarded over a node's socket and answered by its frames, for node channels and remote endpoints. A request
+/// is never replayed after a timeout, a cancel or a dropped socket: the node may already have acted on it.
+namespace forward
+
+pub fn in_flight(s: core.State, socket: u64) -> u64 {
+    let n: u64 = 0
+    for p in s.pending { if p.socket == socket { n += 1 } }
+    n
+}
+/// Whether `id` is waiting for this socket's answer; a late, cancelled or misrouted answer is not.
+pub fn awaits(s: core.State, id: str, socket: u64) -> bool {
+    for p in s.pending { if p.id == id { return p.socket == socket } }
+    false
+}
+pub fn settle(mut x: core.Step, id: str, move reply: core.Reply) {
+    x.state.pending.retain({ p => p.id != id })
+    x.effects.push(.Settle { call: id.clone(), reply: move reply })
+}
+
+/// The newest open socket, of `node` when it is given.
+pub fn newest(sockets: Vec<core.Socket>, node: Option<str>) -> Option<u64> {
+    let best: Option<u64> = .None
+    let since: i64 = -1
+    for s in sockets {
+        let matches = if node is .Some(n) { n == s.node } else { true }
+        if matches && s.since > since {
+            best = .Some(s.id)
+            since = s.since
+        }
+    }
+    best
+}
+
+/// Sends `{t: "req", id, <extra>body}`, and waits.
+pub fn send(mut x: core.Step, socket: u64, extra: str, body: [u8], ms: u64) -> core.Next {
+    let id = uuid(x.random(16))
+    x.raw.reserve(body.len() + body.len() / 8 + 256)
+    x.raw.push_str("{\"t\":\"req\",\"id\":\"$id\",$extra\"body\":")
+    std.json.push_str_bytes(mut x.raw, body)
+    x.raw.push_str("}")
+    x.state.pending.push(core.Pending { id: id.clone(), socket })
+    x.effects.push(.Send { socket, text: "", raw: true, call: id.clone() })
+    .Wait { call: id, ms }
+}
+/// A random UUID, version 4.
+fn uuid(r: [u8; 16]) -> str {
+    let b = r
+    b[6] = b[6] & 0x0f | 0x40
+    b[8] = b[8] & 0x3f | 0x80
+    let h = std.enc.hex_str(b)
+    "${h[0..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..32]}"
+}
+
+/// Why a call has no answer, in the words of the object that forwarded it.
+fn refusal(object: str, kind: str) -> core.Reply {
+    let channel = object == "channel"
+    match kind {
+        "timeout" => if channel { core.fault(504, "that machine did not answer in time", "timeout") } else { core.rpc_fault(504, "the serving machine did not answer in time") }
+        "cancelled" => if channel { core.fault(499, "caller closed the call", "") } else { core.rpc_fault(499, "client closed the request") }
+        _ => if channel { core.fault(502, "that machine disconnected", "offline") } else { core.rpc_fault(502, "the serving machine disconnected") }
+    }
+}
+/// The call's time ran out, its caller went away, its frame could not be sent, or a socket closed.
+pub fn ended(mut x: core.Step) -> core.Next {
+    let kind = x.e.kind.clone()
+    if kind == "closed" {
+        x.state.frames.retain({ f => f.socket != x.e.socket })
+        let lost: Vec<str> = []
+        for p in x.state.pending { if p.socket == x.e.socket { lost.push(p.id.clone()) } }
+        for id in lost { settle(mut x, id, refusal(x.e.object, kind)) }
+        return .Done
+    }
+    let id = x.e.call.clone()
+    let waiting = x.state.pending.find_index({ p => p.id == id })
+    let .Some(at) = waiting else { return .Done }
+    if kind == "cancelled" {
+        x.effects.push(.Send { socket: x.state.pending[at].socket, text: "{\"t\":\"cancel\",\"id\":\"$id\"}", raw: false, call: "" })
+    }
+    settle(mut x, id, refusal(x.e.object, kind))
+    .Done
+}

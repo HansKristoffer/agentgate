@@ -1,0 +1,436 @@
+/// The pool's accounts: adding, signing in, pinning and editing them, and which one Claude Desktop uses.
+namespace view.accounts
+
+/// A browser sign-in under way.
+struct Login { provider: data.Provider, state: str, url: str }
+pub struct State {
+    login: Option<Login> = .None
+    /// Goes up with each sign-in started and each one given up, which drops what an older one finishes.
+    attempt: u64 = 0
+    /// Claude Code's own sign-in, whose tokens stay with Claude Code.
+    claude_url: str = ""
+    /// Where each provider's pin goes while it is saved: an account, or nothing.
+    pins: Map<str, str> = Map.new()
+    /// The account the edit dialog is for, as it was when the dialog opened: its revision stops a save that would undo
+    /// a change made elsewhere since.
+    editing: Option<data.AccountStatus> = .None
+    wrong: str = ""
+}
+
+pub enum Msg {
+    Start { provider: data.Provider, label: str, email: str }
+    Started { attempt: u64, provider: data.Provider }
+    Finish
+    Finished(u64)
+    Failed(u64)
+    ClaudeStarted
+    ClaudeDone
+    Pin { id: str, on: bool }
+    Pinned(str)
+    Refresh(str)
+    Refreshed
+    Add
+    ChooseFolder
+    Folder
+    Submit
+    Edit(str)
+    Save
+}
+
+fn quiet(m: app.Model, move job: work.Job) -> app.Act { app.Act { job, quiet: true, or: [.All([])], key: "quiet:${m.accounts.attempt}" } }
+/// Gives up the sign-in under way.
+fn give_up(mut m: app.Model) {
+    m.accounts.attempt += 1
+    let old = std.mem.replace(mut m.accounts.login, .None)
+    if old is .Some(l) { m.act(quiet(m, work.op("accounts login cancel", [work.s("state", l.state)]))) }
+}
+fn give_up_claude(mut m: app.Model) {
+    if m.accounts.claude_url.is_empty() { return }
+    m.accounts.claude_url = ""
+    m.act(quiet(m, work.op("accounts claude-code cancel", [])))
+}
+pub fn left(mut m: app.Model) { give_up(mut m); give_up_claude(mut m); if m.dialog is .Some(.View(_)) { m.close() } }
+pub fn closed(mut m: app.Model, name: str) { match name { "login" => give_up(mut m), "claude" => give_up_claude(mut m), _ => () } }
+pub fn status(mut m: app.Model) {
+    // Claude Code signed in, here or in a terminal.
+    if m.shows("claude") && m.status is .Some(d) && d.local_claude_login is .None { m.accounts.claude_url = ""; m.close() }
+}
+
+/// Model identifiers are typed one per line or with commas.
+fn models(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in std.text.replace(text, ",", "\n").split("\n") { let id = l.trim(); if !id.is_empty() { out.push(id.clone()) } }
+    out
+}
+fn list(ids: Vec<str>) -> std.json.Value { std.json.Value.parse(std.json.encode<Vec<str>>(ids)) ?? .Null }
+
+/// Saves what the edit dialog changed: one operation per field, each passing the revision the one before saved.
+fn save(mut m: app.Model) {
+    let a = m.accounts.editing.clone() ?? return
+    let label = m.val("edit.label").trim().clone()
+    let priority = (try std.num.parse_f64(m.val("edit.priority"))).ok()
+    let custom = m.val("edit.retry") == "custom"
+    let retries = (try std.num.parse_i64(m.val("edit.retries"))).ok()
+    let allow = models(m.val("edit.allow"))
+    let exclude = models(m.val("edit.exclude"))
+    let fits = !label.is_empty() && label.len() <= 200 && priority is .Some(_) && (!custom || (retries is .Some(n) && n >= 0 && n <= 10)) && allow.all({ x => words.is_model(x) }) && exclude.all({ x => words.is_model(x) })
+    if !fits { m.accounts.wrong = "Check the label, priority, retry count, and model identifiers."; return }
+    m.accounts.wrong = ""
+    let old = a.account.policy.clone() ?? data.ModelPolicy {}
+    let kept: Option<i64> = if custom { retries } else { .None }
+    let id = work.s("id", a.account.id)
+    let ops: Vec<work.Op> = []
+    if label != a.account.label { ops.push(work.input("accounts rename", [id.clone(), work.s("label", label)])) }
+    if priority is .Some(p) && p != a.account.priority { ops.push(work.input("accounts priority", [id.clone(), work.v("priority", std.json.Value.from_f64(p))])) }
+    if kept != old.retry_limit || allow != (old.allow_models.clone() ?? []) || exclude != (old.exclude_models.clone() ?? []) {
+        let fields: Vec<(str, std.json.Value)> = [work.v("allowModels", list(allow)), work.v("excludeModels", list(exclude))]
+        if kept is .Some(n) { fields.push(work.v("retryLimit", std.json.Value.from_i64(n))) }
+        ops.push(work.input("accounts policy", [id.clone(), work.v("policy", work.object(fields))]))
+    }
+    if ops.is_empty() { m.close(); return }
+    // The first one is refused when the account changed since the dialog opened.
+    if a.revision is .Some(r) {
+        let first = std.json.Value.parse(ops[0].input) ?? .Null
+        let fields: Vec<(str, std.json.Value)> = [work.s("revision", r)]
+        if first is .Object { keys, values } { for i in 0..keys.len() { fields.push(work.v(keys.get(i), values.get(i).clone())) } }
+        ops[0] = work.input(ops[0].name, fields)
+    }
+    m.act(app.Act { job: .Chain { ops, carry: "revision" }, say: "Account saved", then: [.CloseDialog] })
+}
+
+pub fn update(mut m: app.Model, move msg: Msg) {
+    match msg {
+        .Start { provider, label, email } => {
+            give_up(mut m)
+            m.close()
+            let fields: Vec<(str, std.json.Value)> = [work.s("provider", provider.id())]
+            work.maybe(mut fields, "label", label)
+            work.maybe(mut fields, "email", email)
+            m.act(app.Act { job: work.op("accounts login start", fields), then: [.Accounts(.Started { attempt: m.accounts.attempt, provider })] })
+        }
+        .Started { attempt, provider } => {
+            let state = work.text_of(m.reply, "state")
+            if attempt != m.accounts.attempt { m.act(quiet(m, work.op("accounts login cancel", [work.s("state", state)]))); return }
+            m.accounts.login = .Some(Login { provider, state: state.clone(), url: work.text_of(m.reply, "url") })
+            m.set("login.code", "")
+            m.open("login", "login.code", true)
+            app.update(mut m, .OpenPage)
+            // Cursor has no code to paste: the daemon waits on its sign-in and answers `pending` until it is done.
+            if provider is .Cursor {
+                m.act(app.Act { job: .Until { op: work.input("accounts login finish", [work.s("state", state)]), has: "id" }, key: "cursor:$attempt", quiet: true, then: [.Accounts(.Finished(attempt))], or: [.Accounts(.Failed(attempt))] })
+            }
+        }
+        .Finish => if m.accounts.login is .Some(l) {
+            let job = work.op("accounts login finish", [work.s("state", l.state), work.s("code", m.val("login.code").trim())])
+            m.act(app.Act { job, say: "Account added", then: [.Accounts(.Finished(m.accounts.attempt))] })
+        }
+        .Finished(attempt) => if attempt == m.accounts.attempt && m.accounts.login is .Some(l) {
+            let waited = l.provider is .Cursor
+            m.accounts.login = .None
+            m.close()
+            if waited { m.feed.reload("status"); m.say("Account added") }
+        }
+        .Failed(attempt) => if attempt == m.accounts.attempt { m.accounts.login = .None; m.close(); let why = m.reply.clone(); m.wrong(why) }
+        .ClaudeStarted => { m.accounts.claude_url = work.text_of(m.reply, "url"); m.set("claude.code", ""); m.open("claude", "claude.code", true); app.update(mut m, .OpenPage) }
+        .ClaudeDone => { m.accounts.claude_url = ""; m.close() }
+        .Pin { id, on } => {
+            let d = m.status.clone() ?? return
+            let a = d.account(id) ?? return
+            let p = a.account.provider
+            m.accounts.pins.insert(p.id(), if on { id.clone() } else { "" })
+            m.act(app.Act {
+                job: work.op(if on { "accounts pin" } else { "accounts unpin" }, [work.s("id", id)]), key: "pin:${p.id()}"
+                say: if on { "${a.account.label} pinned" } else { "${p.name()} · ${words.strategy(d.settings.strategy)}" }, then: if on { [.Accounts(.Pinned(id.clone()))] } else { [] }
+            })
+        }
+        // Claude Desktop follows once the pin is saved; its own confirmation covers the restart.
+        .Pinned(id) => if desktop_of(m) is .Some(x) && x.login_for(id) is .Some(l) && l.usable() && !(x.signed_in() is .Some(c) && c.account_uuid == l.account_uuid) {
+            let send = claude_desktop.use_login(m, l)
+            app.update(mut m, move send)
+        }
+        .Refresh(id) => m.act(app.Act { job: .Send { method: "POST", path: "/accounts/batch", body: work.object([work.v("ids", list([id.clone()])), work.s("action", "quota")]).encode() }, key: "quota:$id", then: [.Accounts(.Refreshed)] })
+        .Refreshed => {
+            let results = std.json.decode<Vec<data.BatchResult>>(m.reply) ?? []
+            if results.is_empty() || !results[0].ok { m.wrong(if results.is_empty() { "Couldn't refresh usage" } else { results[0].error.clone() ?? "Couldn't refresh usage" }) } else { m.say("Usage refreshed") }
+        }
+        .Add => { for (k, x) in [("add.mode", "login"), ("add.provider", "claude"), ("add.label", ""), ("add.folder", "")] { m.set(k, x) }; m.open("add") }
+        .ChooseFolder => m.asks.push(.Pick { kind: .Folder, name: "", then: [.Accounts(.Folder)] })
+        .Folder => { let path = m.reply.clone(); m.set("add.folder", path) }
+        .Submit => {
+            let provider = data.Provider.from_id(m.val("add.provider")) ?? .Claude
+            let label = m.val("add.label").trim().clone()
+            if m.val("add.mode") != "import" { update(mut m, .Start { provider, label, email: "" }); return }
+            let fields: Vec<(str, std.json.Value)> = [work.s("provider", provider.id()), work.s("dir", m.val("add.folder").trim())]
+            work.maybe(mut fields, "label", label)
+            m.act(app.Act { job: work.op("import", fields), say: "Account imported", then: [.CloseDialog] })
+        }
+        .Edit(id) => if m.status is .Some(d) && d.account(id) is .Some(a) {
+            let p = a.account.policy.clone() ?? data.ModelPolicy {}
+            let allow = std.text.join(p.allow_models.clone() ?? [], "\n")
+            let exclude = std.text.join(p.exclude_models.clone() ?? [], "\n")
+            let more = p.retry_limit is .Some(_) || !allow.is_empty() || !exclude.is_empty()
+            m.set("edit.label", a.account.label)
+            m.set("edit.priority", words.plain(a.account.priority))
+            m.set("edit.retry", if p.retry_limit is .Some(_) { "custom" } else { "inherit" })
+            m.set("edit.retries", "${p.retry_limit ?? 0}")
+            m.set("edit.allow", allow)
+            m.set("edit.exclude", exclude)
+            m.set("edit.more", if more { "1" } else { "" })
+            m.accounts.wrong = ""
+            m.accounts.editing = .Some(a.clone())
+            m.open("edit")
+        }
+        .Save => save(mut m)
+    }
+}
+
+// The page
+
+/// Claude Desktop when it is installed here; its parts of the page appear only then.
+fn desktop_of(m: app.Model) -> Option<data.Desktop> { if m.desktop is .Some(x) && x.available { .Some(x.clone()) } else { .None } }
+fn start(p: data.Provider, label: str, email: str) -> app.Msg { .Accounts(.Start { provider: p, label: label.clone(), email: email.clone() }) }
+fn of_provider(d: data.Status, p: data.Provider) -> Vec<data.AccountStatus> { [a.clone() for a in d.accounts if a.account.provider == p] }
+fn is_pinned(m: app.Model, a: data.AccountStatus) -> bool {
+    let p = a.account.provider.id()
+    if m.is_pending("pin:$p") { m.accounts.pins.lookup(p) == .Some(a.account.id.clone()) } else { a.account.pinned }
+}
+/// A pin comes first while its account has room; the strategy chosen in Settings applies to the rest.
+fn summary(d: data.Status, accounts: Vec<data.AccountStatus>, desktop: Option<data.Desktop>) -> str {
+    let plan = words.strategy(d.settings.strategy)
+    let picks = plan.clone()
+    for a in accounts {
+        if a.account.pinned { picks = if fixes.account_problem(a).is_empty() { "Pinned to ${a.account.label} while it has room" } else { "$plan · pin resumes when ${a.account.label} is available" }; break }
+    }
+    let app = if desktop is .Some(x) {
+        match x.mode { "pool" => " · Claude Desktop Code tab shares pool", "other-gateway" => " · Claude Desktop uses another gateway", _ => if x.current is .Some(c) { " · Claude Desktop on ${c.name()}" } else { "" } }
+    } else { "" }
+    "$picks$app"
+}
+
+pub fn actions(m: app.Model, _d: data.Status, mut v: ui.View<app.Msg>) { part.button(m, mut v, "add", "Add account", part.Button { kind: .Primary, icon: .Some(.Plus) }, .Accounts(.Add)) }
+
+/// The pool account of Claude Code's own login, when that login needs attention.
+fn local_account(d: data.Status) -> str {
+    let l = d.local_claude_login.clone() ?? return ""
+    let email = std.text.lower(l.email.clone() ?? return "")
+    for a in d.accounts { if a.account.provider is .Claude && std.text.lower(a.account.email.clone() ?? "") == email { return a.account.id.clone() } }
+    ""
+}
+fn claude_sign_in(m: app.Model, l: data.LocalClaudeLogin, mut v: ui.View<app.Msg>) {
+    let words = if l.state == "signing-in" { "Continue Claude Code sign-in" } else { "Sign in to Claude Code" }
+    part.button(m, mut v, "claude-code", words, part.Button { off: !m.is_local() }, .Act(app.Act { job: work.op("accounts claude-code login", []), then: [.Accounts(.ClaudeStarted)] }))
+}
+
+pub fn page(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
+    let desktop = desktop_of(m)
+    let here = local_account(d)
+    if desktop is .Some(x) { claude_desktop.alerts(m, d, x, mut v) }
+    if d.local_claude_login is .Some(l) && here.is_empty() {
+        let about = if m.is_local() { "Your local Claude Code login needs attention before it can start a session" } else { "Sign in on ${d.node} with agentgate accounts claude-code login" }
+        part.panel(m, mut v, "claude-code", "Claude Code needs sign-in", about) { mut v =>
+            part.item(m, mut v, "login") { mut v =>
+                part.label(m, mut v, l.email.clone() ?? "Claude Code", l.error.clone() ?? "")
+                claude_sign_in(m, l, mut v)
+            }
+        }
+    }
+    if !d.detected.is_empty() {
+        part.panel(m, mut v, "detected", if m.is_local() { "Signed in on this machine" } else { "Signed in on ${d.node}" }, "Confirm once in the browser to add to the pool without touching your local CLI login") { mut v =>
+            for x in d.detected {
+                part.item(m, mut v, x.provider.id()) { mut v =>
+                    part.provider(m, mut v, x.provider)
+                    part.label(m, mut v, x.email, "${x.provider.name()} · ${x.source}")
+                    if x.plan is .Some(p) { part.badge(m, mut v, "plan", words.plan(p)) }
+                    part.button(m, mut v, "add", "Add to pool", part.Button { kind: .Primary, icon: .Some(.ExternalLink), trailing: true }, start(x.provider, "", x.email))
+                }
+            }
+        }
+    }
+    // A provider gets a group once it has an account, and Claude whenever Claude Desktop is here.
+    let shown = [p for p in data.PROVIDERS if d.accounts.any({ a => a.account.provider == p }) || (p is .Claude && desktop is .Some(_))]
+    if shown.is_empty() { part.card(m, mut v, "none") { mut v => part.empty(m, mut v, "empty", "No accounts yet", "Add a Claude, Codex or Cursor subscription to share it across your sessions.") } }
+    for p in shown {
+        v.col(p.id(), ui.Box { gap: 8.0 }) { mut v =>
+            group(m, d, p, if p is .Claude { desktop.clone() } else { .None }, here, mut v)
+            if d.unknown_quota.get_view_str(p.id()) is .Some(_) { part.foot(m, mut v, "foot", "Quota headers were not recognized for ${p.name()}. Routing still uses provider limit responses.") }
+        }
+    }
+}
+
+fn group(m: app.Model, d: data.Status, p: data.Provider, desktop: Option<data.Desktop>, here: str, mut v: ui.View<app.Msg>) {
+    let accounts = of_provider(d, p)
+    let about = if !accounts.is_empty() { summary(d, accounts, desktop) } else { match p {
+        .Claude => "Claude subscriptions shared across your sessions", .Codex => "ChatGPT subscriptions for your Codex sessions"
+        .Cursor => "Cursor subscriptions shared across sessions pointed at this daemon"
+    } }
+    // A login Desktop runs that Agentgate hasn't saved yet: it shows on its account's row, or as its own row.
+    let unsaved: Option<data.DesktopCurrent> = if desktop is .Some(x) && x.signed_in() is .Some(c) && !c.saved { .Some(c.clone()) } else { .None }
+    let alone: Vec<data.DesktopLogin> = if desktop is .Some(x) { [l.clone() for l in x.logins if l.account_id is .None] } else { [] }
+    part.panel_with(m, mut v, "accounts", p.name(), about, { mut v =>
+        if desktop is .Some(_) { part.button(m, mut v, "help", "Claude Desktop help", part.Button { kind: .Ghost, icon: .Some(.CircleHelp) }, .Dialog(.View("help"))) }
+    }) { mut v =>
+        if accounts.is_empty() && alone.is_empty() && unsaved is .None { part.empty(m, mut v, "empty", "", "No ${p.name()} accounts yet") }
+        for a in accounts { account(m, d, a, desktop, unsaved, a.account.id == here, mut v) }
+        if desktop is .Some(x) {
+            for l in alone { login_only(m, x, l, mut v) }
+            if unsaved is .Some(u) && u.account_id is .None {
+                part.item(m, mut v, "unsaved") { mut v =>
+                    part.provider(m, mut v, .Claude)
+                    part.label(m, mut v, u.name(), "Not in Agentgate yet. Add it to switch back to it later and use it in Claude Code.")
+                    part.badge(m, mut v, "in", "In Claude Desktop", .Good)
+                    // One step: keep Desktop's login for switching, then sign in so Claude Code can use it too.
+                    part.button(m, mut v, "add", "Add", part.Button {}, claude_desktop.save([start(.Claude, u.name(), u.email.clone() ?? "")]))
+                }
+            }
+        }
+    }
+}
+
+fn account(m: app.Model, d: data.Status, a: data.AccountStatus, desktop: Option<data.Desktop>, unsaved: Option<data.DesktopCurrent>, here: bool, mut v: ui.View<app.Msg>) {
+    let id = a.account.id.clone()
+    let p = a.account.provider
+    let needs_login = fixes.needs_login(a)
+    let problem = fixes.account_problem(a)
+    let login: Option<data.DesktopLogin> = if desktop is .Some(x) { x.login_for(id) } else { .None }
+    let not_saved = unsaved is .Some(u) && u.account_id == .Some(id.clone())
+    let current = desktop is .Some(x) && x.signed_in() is .Some(c) && c.account_id == .Some(id.clone())
+    let email = a.account.email.clone() ?? ""
+    let refresh: Option<app.Msg> = if d.daemon.providers.of(p).quota { .Some(.Accounts(.Refresh(id.clone()))) } else { .None }
+    let local = d.local_claude_login.clone()
+    let about = words.dotted([
+        if email == a.account.label { "" } else { email.clone() }, if a.account.plan is .Some(x) { words.plan(x) } else { "" }
+        if desktop is .Some(x) && login is .Some(l) { claude_desktop.note(m, x, l) } else { "" }, if not_saved { "Claude Desktop login not saved" } else { "" }
+        if !here { "" } else if local is .Some(l) && l.error is .Some(e) { e.clone() } else if m.is_local() { "Claude Code needs sign-in on this machine" } else { "Claude Code needs sign-in on ${d.node}: agentgate accounts claude-code login" }
+    ])
+    part.item_stack(m, mut v, id) { mut v =>
+        v.row("row", ui.Box { gap: 8.0, align: .Center, min_h: 30.0 }) { mut v =>
+            part.provider(m, mut v, p)
+            part.label(m, mut v, a.account.label, about)
+            if a.active && a.account.enabled && problem.is_empty() && !here { part.badge(m, mut v, "active", "In ${p.tool()}", .Good) }
+            if current { part.badge(m, mut v, "desktop", "In Claude Desktop", .Good) }
+            // A missing login shows its button instead.
+            if !needs_login && !problem.is_empty() { view.quota.problem_badge(m, mut v, problem) }
+            if not_saved { part.button(m, mut v, "save", "Save login", part.Button {}, claude_desktop.save([])) }
+            view.quota.bars(m, mut v, a, refresh)
+            if here && local is .Some(l) { claude_sign_in(m, l, mut v) }
+            if needs_login { part.button(m, mut v, "sign-in", if here { "Sign in to pool" } else { "Sign in again" }, part.Button {}, start(p, a.account.label, email)) }
+            pin(m, d, a, needs_login, mut v)
+            part.menu(m, mut v, "More for ${a.account.label}") { =>
+                let items: Vec<app.Item> = [app.Item { label: "Edit", send: [.Accounts(.Edit(id.clone()))] }]
+                // Verify, model discovery, login refresh, backoff reset and probes live in `agentgate accounts`.
+                if refresh is .Some(send) { items.push(app.Item { label: "Refresh usage", send: [send.clone()] }) }
+                if desktop is .Some(_) && !(login is .Some(l) && l.usable()) { items.push(app.Item { label: if login is .Some(_) { "Connect Claude Desktop again" } else { "Connect to Claude Desktop" }, send: [claude_desktop.connect(m, email)] }) }
+                items.push(app.Item { label: if a.account.enabled { "Disable" } else { "Enable" }, send: [.Act(app.Act { job: work.op(if a.account.enabled { "accounts disable" } else { "accounts enable" }, [work.s("id", id)]) })] })
+                if login is .Some(l) && !current { items.push(app.Item { label: "Forget Claude Desktop login", send: [claude_desktop.forget(l)] }) }
+                items.push(app.Item { label: "Delete", danger: true, send: [views.confirm_delete(a.account.label, app.Act { job: work.op("accounts rm", [work.s("id", id)]), say: "Account deleted" })] })
+                items
+            }
+        }
+        view.quota.notes(m, mut v, a)
+    }
+}
+fn pin(m: app.Model, d: data.Status, a: data.AccountStatus, needs_login: bool, mut v: ui.View<app.Msg>) {
+    let on = is_pinned(m, a)
+    let off = !on && (!a.account.enabled || needs_login)
+    let name = if on { "Pinned. Click to unpin and use ${words.strategy(d.settings.strategy)}." } else if !a.account.enabled { "Enable this account to pin it" } else if needs_login { "Sign in again to pin this account" }
+        else { "Pin: ${a.account.provider.tool()} prefers this account while it has room" }
+    v.row("pin", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 6.0, hover_bg: if off { .None } else { .Some(m.look.fill) }, opacity: if off { 0.35 } else { 1.0 } }) }) { mut v =>
+        if !off { v.on_click(.Accounts(.Pin { id: a.account.id.clone(), on: !on })) }
+        v.describe(if off { ui.DISABLED } else if on { ui.CHECKED } else { 0 }, name)
+        part.icon(mut v, "icon", .Pin, 15.0, if on { m.look.accent } else { m.look.muted })
+    }
+    part.tip(m, mut v, name)
+}
+/// A login saved in Claude Desktop only.
+fn login_only(m: app.Model, x: data.Desktop, l: data.DesktopLogin, mut v: ui.View<app.Msg>) {
+    part.item(m, mut v, l.account_uuid) { mut v =>
+        part.provider(m, mut v, .Claude)
+        part.label(m, mut v, l.name(), words.dotted(["Saved in Claude Desktop only, so no usage", claude_desktop.note(m, x, l)]))
+        if x.signed_in() is .Some(c) && c.account_uuid == l.account_uuid { part.badge(m, mut v, "in", "In Claude Desktop", .Good) }
+        part.menu(m, mut v, "More for ${l.name()}") { =>
+            let items: Vec<app.Item> = [app.Item { label: "Add to subscriptions", send: [start(.Claude, l.name(), "")] }]
+            if !l.usable() { items.push(app.Item { label: "Connect Claude Desktop again", send: [claude_desktop.connect(m, l.email.clone() ?? "")] }) }
+            items.push(app.Item { label: "Forget login", danger: true, send: [claude_desktop.forget(l)] })
+            items
+        }
+    }
+}
+
+// Dialogs
+
+const WIDTH: f32 = 440.0
+const INNER: f32 = 398.0
+pub fn dialog(m: app.Model, d: data.Status, name: str, mut v: ui.View<app.Msg>) {
+    match name {
+        "add" => add(m, mut v)
+        "login" => if m.accounts.login is .Some(l) { finish_login(m, l, mut v) }
+        "claude" => finish_claude(m, d, mut v)
+        "edit" => if m.accounts.editing is .Some(a) { edit_account(m, a, mut v) }
+        "help" => claude_desktop.help(m, mut v)
+        _ => ()
+    }
+}
+fn providers() -> Vec<(str, str)> { [(p.id(), p.name()) for p in data.PROVIDERS] }
+
+fn add(m: app.Model, mut v: ui.View<app.Msg>) {
+    let import = m.val("add.mode") == "import"
+    shell.modal(m, mut v, "Add an account", WIDTH) { mut v =>
+        if m.is_local() { part.segmented(m, mut v, "add.mode", "How to add the account", [("login", "Sign in"), ("import", "Import login")]) }
+        part.choice(m, mut v, "add.provider", "Provider", "", providers())
+        part.field(m, mut v, "add.label", "Label", "", "e.g. Personal or Work")
+        if import {
+            part.labelled(m, mut v, "add.folder", "Login folder", "") { mut v =>
+                v.row("folder", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    v.col("path", ui.Box {}) { mut v => part.input(m, mut v, "add.folder", "Login folder", "~/.claude, ~/.codex or ~/.config/cursor") }
+                    part.button(m, mut v, "choose", "Choose…", part.Button {}, .Accounts(.ChooseFolder))
+                }
+            }
+            part.small(m, mut v, "note", "Agentgate takes ownership of this login. Stop using the original CLI login after importing it.")
+        }
+        shell.submit(m, mut v, if import { "Import account" } else { "Continue in browser" }, if import { ["add.folder"] } else { [] }, [.Accounts(.Submit)], if import { .None } else { .Some(.ExternalLink) })
+    }
+}
+fn open_again(m: app.Model, mut v: ui.View<app.Msg>, url: str) { part.button(m, mut v, "again", "Open login page again", part.Button { icon: .Some(.ExternalLink), trailing: true }, .Browse(url.clone())) }
+
+fn finish_login(m: app.Model, l: Login, mut v: ui.View<app.Msg>) {
+    let (about, title, hint, note) = match l.provider {
+        .Cursor => ("Finish signing in to Cursor in your browser. This window closes when you're done.", "", "", "")
+        .Claude => ("Your browser has opened the provider's login page.", "Paste the code shown after signing in", "code#state", "This login belongs to Agentgate and leaves your current CLI and Claude Desktop logins untouched.")
+        .Codex => ("Your browser has opened the provider's login page.", "Paste the full localhost:1455 callback address", "http://localhost:1455/auth/callback?code=…", "The browser may show a page that cannot load. Copy its full address from the address bar.")
+    }
+    shell.modal(m, mut v, "Sign in to ${l.provider.name()}", WIDTH) { mut v =>
+        part.para(m, mut v, "about", about)
+        open_again(m, mut v, l.url)
+        if !(l.provider is .Cursor) {
+            part.area(m, mut v, "login.code", title, "", hint, 3, INNER)
+            part.small(m, mut v, "note", note)
+            shell.submit(m, mut v, "Finish sign in", ["login.code"], [.Accounts(.Finish)], .Some(.Check))
+        }
+    }
+}
+fn finish_claude(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
+    let why = if d.local_claude_login is .Some(l) { l.error.clone() ?? "" } else { "" }
+    shell.modal(m, mut v, "Sign in to Claude Code", WIDTH) { mut v =>
+        part.para(m, mut v, "about", if why.is_empty() { "Finish signing in in your browser, then start a new thread." } else { why })
+        open_again(m, mut v, m.accounts.claude_url)
+        part.area(m, mut v, "claude.code", "If the browser shows a code, paste it here", "", "code#state", 3, INNER)
+        let job = work.op("accounts claude-code finish", [work.s("code", m.val("claude.code").trim())])
+        shell.submit(m, mut v, "Finish sign in", ["claude.code"], [.Act(app.Act { job, say: "Claude Code signed in. Start a new thread to continue.", then: [.Accounts(.ClaudeDone)] })], .Some(.Check))
+    }
+}
+fn edit_account(m: app.Model, a: data.AccountStatus, mut v: ui.View<app.Msg>) {
+    shell.modal(m, mut v, "Edit ${a.account.label}", WIDTH) { mut v =>
+        part.para(m, mut v, "about", "Changes sync to paired machines.")
+        part.field(m, mut v, "edit.label", "Label", "", "")
+        part.number(m, mut v, "edit.priority", "Priority", "Higher numbers are preferred when accounts tie.", -1_000_000.0, 1_000_000.0)
+        part.more(m, mut v, "edit.more", "Advanced routing", "Retry overrides and model allow/exclude lists") { mut v =>
+            part.choice(m, mut v, "edit.retry", "Rate-limit retries", "", [("inherit", "Inherit pool default"), ("custom", "Use account override")])
+            if m.val("edit.retry") == "custom" { part.number(m, mut v, "edit.retries", "Override retry count", "Zero disables retries on rate limits.", 0.0, 10.0) }
+            part.area(m, mut v, "edit.allow", "Allow models", "Optional. One exact model identifier per line.", "", 3, INNER - 28.0)
+            part.area(m, mut v, "edit.exclude", "Exclude models", "One exact model identifier per line.", "", 3, INNER - 28.0)
+            if a.models is .Some(s) { part.small(m, mut v, "found", "Discovered models: ${if s.models.is_empty() { "none" } else { words.joined(s.models) }}. Checked ${m.zone.full(s.at)}.") }
+        }
+        part.wrong(m, mut v, "wrong", m.accounts.wrong)
+        shell.submit(m, mut v, "Save", ["edit.label"], [.Accounts(.Save)])
+    }
+}

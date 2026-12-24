@@ -1,0 +1,271 @@
+/// The T3 Code threads of every machine, and moving one between them: here from elsewhere, or to a server from here.
+namespace view.t3
+
+/// A handoff this app started, followed until it ends: the machine that drives it may stop listing it while it runs.
+struct Started { id: str, node: str }
+struct Track { started: Vec<Started> = [], jobs: Vec<data.Handoff> = [] }
+pub struct State {
+    pub nodes: Option<Vec<data.NodeThreads>> = .None
+    /// By the daemon's address, so that coming back to the page, or to the daemon, goes on following.
+    tracks: Map<str, Track> = Map.new()
+    /// T3 Code was told to catch up with the projects of other machines since the page opened.
+    synced: bool = false
+    pub machines: view.t3_machines.State = view.t3_machines.State {}
+}
+pub enum Msg {
+    Machines(view.t3_machines.Msg)
+    Handed { title: str, to: str }
+    Cancelled
+}
+
+const THREADS: str = "threads"
+const JOB: str = "handoff:"
+/// How long a handoff that ended stays listed.
+const SHOW_FINISHED: i64 = 60_000
+
+fn track(m: app.Model) -> Track { m.t3.tracks.get_cloned(m.connection.url) ?? Track {} }
+fn keep(mut m: app.Model, move t: Track) { m.t3.tracks.insert(m.connection.url.clone(), move t) }
+
+pub fn reads(m: app.Model) -> Vec<feed.Read> {
+    let t = track(m)
+    let follows = !t.started.is_empty()
+    let out: Vec<feed.Read> = [feed.Read { key: THREADS, job: .Get("/threads"), topics: [.Threads], every: if follows { 1_500 } else { 15_000 }, fresh: if follows { 0 } else { 5_000 } }]
+    for s in t.started { out.push(feed.Read { key: "$JOB${s.id}", job: .Get("/handoffs/${words.encoded(s.id)}?node=${words.encoded(s.node)}"), every: 1_500 }) }
+    out
+}
+pub fn arrived(mut m: app.Model, key: str, text: str) -> bool {
+    if key == THREADS {
+        match try std.json.decode<Vec<data.NodeThreads>>(text) {
+            .Ok(all) => m.t3.nodes = .Some(all.clone())
+            .Err(_) => m.feed.refuse(key, "A machine returned incompatible thread data. Update Agentgate on every machine.")
+        }
+    } else if key.starts_with(JOB) && (try std.json.decode<data.Handoff>(text)) is .Ok(j) {
+        let t = track(m)
+        t.jobs.retain({ x => x.id != j.id })
+        t.jobs.push(j.clone())
+        if j.status != "running" { t.started.retain({ s => s.id != j.id }) }
+        keep(mut m, t)
+    }
+    true
+}
+/// Opening the page catches T3 Code up with projects added on other machines.
+pub fn entered(mut m: app.Model) { m.t3.synced = false; status(mut m) }
+pub fn status(mut m: app.Model) {
+    if !(m.page is .T3) || m.t3.synced { return }
+    m.t3.synced = true
+    if m.status is .Some(d) && d.settings.t3_project_sync { m.act(app.Act { job: work.op("t3 sync", []), key: "t3-catch-up", quiet: true, or: [.All([])] }) }
+}
+pub fn left(mut m: app.Model) { view.t3_machines.forget(mut m) }
+pub fn closed(mut m: app.Model, _name: str) { view.t3_machines.forget(mut m) }
+/// The app connects to another daemon; what it follows on this one is kept for when it comes back.
+pub fn forget(mut m: app.Model) {
+    let tracks = std.mem.replace(mut m.t3.tracks, Map.new())
+    m.t3 = State { tracks }
+}
+
+pub fn update(mut m: app.Model, move msg: Msg) {
+    match move msg {
+        .Machines(it) => view.t3_machines.update(mut m, it)
+        .Handed { title, to } => {
+            let id = work.text_of(m.reply, "handoffId")
+            if !id.is_empty() {
+                let t = track(m)
+                t.started.push(Started { id, node: work.text_of(m.reply, "node") })
+                keep(mut m, t)
+            }
+            m.feed.reload(THREADS)
+            m.say("Handing $title to $to")
+        }
+        .Cancelled => { let said = work.text_of(m.reply, "message"); m.feed.reload(THREADS); if !said.is_empty() { m.say(said) } }
+    }
+}
+
+pub fn dialog(m: app.Model, d: data.Status, name: str, mut v: ui.View<app.Msg>) { if name == "machines" { view.t3_machines.dialog(m, d, mut v) } }
+
+// What the page works out
+
+pub struct Target { pub node: str, pub server: bool, pub reason: str }
+/// Where a thread on `node` can go, by name; `reason` says why not, and is empty where it can.
+pub fn targets(views: Vec<data.NodeThreads>, node: str) -> Vec<Target> {
+    let out: Vec<Target> = []
+    for v in views {
+        if v.node == node { continue }
+        let up = v.t3 is .Some(t) && t.connected
+        let had = v.t3 is .Some(t) && t.url is .Some(_)
+        out.push(Target { node: v.node.clone(), server: v.server, reason: v.error.clone() ?? (if up { "" } else if had { "T3 Code token expired; pair T3 Code again there" } else { "T3 Code not connected" }) })
+    }
+    out.sort_by { a, b => std.text.lower(a.node).cmp(std.text.lower(b.node)) }
+    out
+}
+/// The one thing a thread's button does. None when there is nothing to offer: a thread here, and no server elsewhere.
+pub struct Offer { pub here: bool, pub to: str, pub reason: str }
+pub fn offer(t: data.Thread, list: Vec<Target>, here: str, moving: bool) -> Option<Offer> {
+    let to_here = t.node != here
+    if !to_here && !list.any({ x => x.server }) { return .None }
+    let at = if to_here { list.find_index({ x => x.node == here }) } else { list.find_index({ x => x.server && x.reason.is_empty() }) }
+    let target: str = if at is .Some(i) { list[i].node.clone() } else { "" }
+    let reason = if !t.claude { "Only Claude Code and Codex threads can be handed off" } else if moving { "A handoff of this thread is already running" }
+        else if at is .Some(i) { list[i].reason.clone() } else { std.text.join(["${x.node}: ${x.reason}" for x in list if x.server], "; ") }
+    .Some(Offer { here: to_here, to: target, reason })
+}
+
+fn step_name(step: str) -> str { match step { "resolve" => "Starting", "stop" => "Stopping agent", "package" => "Packing code and session", "send" => "Sending", "finish" => "Archiving here", _ => step.clone() } }
+/// What a handoff is doing, or how it ended. The other machine prepares while this one stops and packs, so those steps
+/// mention it.
+pub fn progress(j: data.Handoff, now: i64) -> str {
+    if j.status == "failed" { return "Failed: ${j.error.clone() ?? "no reason given"}" }
+    if j.status != "running" { return "Running on ${j.to} · ${words.ago(j.updated_at, now)}" }
+    let step = if j.step == "await" { "Importing on ${j.to}" } else { step_name(j.step) }
+    if j.step == "resolve" || j.step == "stop" || j.step == "package" { "$step · Preparing ${j.to}" } else { step }
+}
+pub fn timings(j: data.Handoff) -> str {
+    let names: [(str, str); 11] = [("resolve", "Resolve"), ("stop", "Stop"), ("package", "Pack"), ("send", "Send"), ("prepare", "Prepare"), ("apply", "Apply code"), ("place", "Place session"), ("import", "Import"), ("setup", "Setup"), ("ready", "Ready"), ("continue", "Continue")]
+    let out: Vec<str> = []
+    for t in j.timings { for (step, name) in names { if t.step == step { out.push("$name${if t.node == j.from { "" } else { " on ${t.node}" }} ${words.fixed(t.ms / 1000.0, 1)} s") } } }
+    std.text.join(out, " · ")
+}
+/// The handoffs worth showing: running, or ended just now. The listing and this app's own following may both have one, and
+/// then the newer wins.
+pub fn recent(views: Vec<data.NodeThreads>, followed: Vec<data.Handoff>, now: i64) -> Vec<data.Handoff> {
+    let all: Vec<data.Handoff> = []
+    let see: Vec<Vec<data.Handoff>> = [v.jobs.clone() for v in views]
+    see.push(followed.clone())
+    for jobs in see {
+        for j in jobs {
+            if all.find_index({ x => x.id == j.id }) is .Some(i) { if all[i].updated_at <= j.updated_at { all[i] = j.clone() } } else { all.push(j.clone()) }
+        }
+    }
+    all.retain({ j => j.role == "source" && (j.status == "running" || now - j.updated_at < SHOW_FINISHED) })
+    all
+}
+/// When a snoozed thread wakes, as T3 Code says it. "Indefinitely" is the year 9999 there.
+pub fn wake(m: app.Model, iso: str) -> str {
+    let at = words.instant(iso) ?? return "Snoozed"
+    if m.zone.midnight(at) == m.zone.midnight(m.now) { "Until ${m.zone.clock(at)}" } else { "Until ${m.zone.weekday(at)}" }
+}
+
+// The page
+
+pub fn actions(m: app.Model, _d: data.Status, mut v: ui.View<app.Msg>) {
+    let title = if m.t3.nodes is .Some(all) { "Machines (${all.count({ x => x.online })}/${all.len()})" } else { "Machines" }
+    part.button(m, mut v, "machines", title, part.Button { icon: .Some(.Monitor) }, open_machines())
+}
+fn open_machines() -> app.Msg { .Dialog(.View("machines")) }
+
+struct Listed { t: data.Thread, server: bool }
+pub fn page(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
+    let views = m.t3.nodes.clone() ?? []
+    let jobs = recent(views, track(m).jobs, m.now)
+    // The warning Overview shows too, from each machine's own report: the listing leaves out machines that don't answer.
+    for p in fixes.problems(d) {
+        if p.key == "t3" { part.callout(m, mut v, "no-t3", .Warn, p.title, "Projects there don't sync with your other machines, and threads there can't be handed off.") { mut v => part.button(m, mut v, "connect", "Connect", part.Button { kind: .Primary }, open_machines()) } }
+    }
+    if !jobs.is_empty() { part.panel(m, mut v, "handoffs", "Recent handoffs", "") { mut v => for j in jobs { handoff(m, j, mut v) } } }
+    v.col("threads", ui.Box { gap: 8.0 }) { mut v =>
+        part.panel(m, mut v, "panel", "Active threads", "") { mut v => threads(m, d, views, jobs, mut v) }
+        if m.t3.nodes is .Some(_) && !views.any({ x => x.server }) { part.foot(m, mut v, "foot", "Mark a machine as always on (in its ⋯ menu on Machines) to use To server.") }
+    }
+    part.panel(m, mut v, "options", "Options", "") { mut v =>
+        let (sync, history) = (d.settings.t3_project_sync, d.settings.t3_handoff_history)
+        part.toggle(m, mut v, "sync", "Keep projects in sync", "Every machine with T3 Code connected adds the GitHub projects your other machines have, cloning them into its clone folder. Removing a project stays on that machine.", sync, "t3-sync", .Act(app.Act { job: work.op("t3 sync", [work.b("on", !sync)]), key: "t3-sync" }))
+        for x in views { if x.t3 is .Some(t) && t.project_sync_error is .Some(why) { part.item(m, mut v, "sync:${x.node}") { mut v => part.wrong(m, mut v, "why", "${x.node}: $why") } } }
+        part.toggle(m, mut v, "history", "Show messages from other machines", "A thread that comes back shows the messages it got on your other machines. agentgate writes them into T3 Code's own database, which T3 Code does not support; turn this off if T3 Code misbehaves after a handoff.", history, "t3-history", .Act(app.Act { job: work.op("t3 history", [work.b("on", !history)]), key: "t3-history" }))
+    }
+}
+
+fn handoff(m: app.Model, j: data.Handoff, mut v: ui.View<app.Msg>) {
+    let ended = j.status == "imported" || j.status == "done"
+    part.item(m, mut v, j.id) { mut v =>
+        part.grow(mut v, "about") { mut v =>
+            part.strong(m, mut v, "title", j.title.clone() ?? j.thread.clone())
+            let said = "${j.from} → ${j.to} · ${progress(j, m.now)}"
+            if j.status == "failed" { part.wrong(m, mut v, "progress", said) } else { part.small(m, mut v, "progress", said) }
+            if ended { part.small(m, mut v, "timings", timings(j)) }
+            for i in 0..j.warnings.len() { part.small(m, mut v, "warning$i", j.warnings[i]) }
+        }
+        // A destination that went away leaves the source waiting; giving up lets the thread move again.
+        if j.status == "running" && j.step == "await" {
+            let key = "handoff-cancel:${j.id}"
+            part.button(m, mut v, "cancel", "Cancel", part.Button { pending: key.clone() }, .Act(app.Act { job: work.op("handoffs cancel", [work.s("id", j.id), work.s("node", j.node)]), key, then: [.T3(.Cancelled)] }))
+        }
+        if j.status == "running" { part.working(m, mut v, "state", "Moving") } else { part.badge(m, mut v, "state", if ended { "Done" } else { "Failed" }, if ended { .Good } else { .Bad }) }
+    }
+}
+
+fn threads(m: app.Model, d: data.Status, views: Vec<data.NodeThreads>, jobs: Vec<data.Handoff>, mut v: ui.View<app.Msg>) {
+    let why = m.feed.error(THREADS)
+    if !why.is_empty() { part.item_wrong(m, mut v, "why", why) }
+    if m.t3.nodes is .None {
+        // Before the first answer it is not known whether T3 Code is connected.
+        if why.is_empty() { part.empty(m, mut v, "loading", "", "Loading threads…") }
+        return
+    }
+    if !views.any({ x => !x.threads.is_empty() }) {
+        let at = views.find_index({ x => x.node == d.node })
+        let connected = at is .Some(i) && views[i].t3 is .Some(t) && t.connected
+        part.nothing(m, mut v, "none", .SquareTerminal, if connected { "No active threads" } else { "Connect T3 Code on this machine to see its threads" }, "")
+        if at is .Some(i) && view.t3_machines.cannot(views[i], m.is_local()).is_empty() && view.t3_machines.needs(views[i]) {
+            part.item_stack(m, mut v, "connect") { mut v => v.row("way", ui.Box { justify: .Center }) { mut v => part.button(m, mut v, "button", "Connect T3 Code", part.Button {}, open_machines()) } }
+        }
+        return
+    }
+    let active: Vec<Listed> = []
+    let snoozed: Vec<Listed> = []
+    for x in views { for t in x.threads { if t.snoozed_until is .Some(_) { snoozed.push(Listed { t: t.clone(), server: x.server }) } else { active.push(Listed { t: t.clone(), server: x.server }) } } }
+    let list: Map<str, Vec<Target>> = Map.new()
+    for x in views { list.insert(x.node.clone(), targets(views, x.node)) }
+    for l in active { thread(m, d, l, list, jobs, mut v) }
+    if active.is_empty() { part.empty(m, mut v, "all-snoozed", "", "Every thread is snoozed.") }
+    // Folded away like T3 Code's own Snoozed shelf, the first to wake on top.
+    if !snoozed.is_empty() {
+        snoozed.sort_by { a, b => (a.t.snoozed_until.clone() ?? "").cmp(b.t.snoozed_until.clone() ?? "") }
+        part.disclosure(m, mut v, "t3.snoozed", "Snoozed ${snoozed.len()}", "") { mut v => for l in snoozed { thread(m, d, l, list, jobs, mut v) } }
+    }
+}
+
+/// A thread: its project and state, its title, then its branch and machine.
+fn thread(m: app.Model, d: data.Status, l: Listed, list: Map<str, Vec<Target>>, jobs: Vec<data.Handoff>, mut v: ui.View<app.Msg>) {
+    let t = l.t
+    let here = d.node
+    let moving = jobs.any({ j => j.thread == t.id && j.from == t.node && j.status == "running" })
+    let can = offer(t, list.get_cloned(t.node) ?? [], here, moving)
+    let width = shell.page_width(m, v) - 28.0 - (if t.link is .Some(_) { 88.0 } else { 0.0 }) - (if can is .Some(_) { 122.0 } else { 0.0 })
+    let font = look.font(12.0)
+    let quiet = part.style(m.look.muted, 12.0)
+    part.item(m, mut v, "${t.node}:${t.id}") { mut v =>
+        v.col("about", ui.Box { gap: 3.0 }) { mut v =>
+            v.row("line", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                let project = part.cut(mut v, t.project, font, width - 130.0)
+                part.word(mut v, "project", project, quiet)
+                v.space()
+                if t.snoozed_until is .Some(until) { part.word(mut v, "state", wake(m, until), quiet) }
+                else if t.running {
+                    part.line(mut v, "state") { mut v =>
+                        part.spinner(mut v, "spin", 12.0, m.look.accent)
+                        let since = if t.working_since is .Some(s) && words.instant(s) is .Some(at) { " ${words.elapsed(at, m.now)}" } else { "" }
+                        part.word(mut v, "working", "Working$since", part.style(m.look.accent, 12.0))
+                    }
+                }
+                else if words.instant(t.last_activity) is .Some(at) { part.word(mut v, "state", words.since(at, m.now), quiet) }
+            }
+            part.strong(m, mut v, "title", t.title)
+            v.row("where", ui.Box { gap: 14.0, align: .Center }) { mut v =>
+                let machine = "${t.node}${if t.node == here { " (this machine)" } else if l.server { " (server)" } else { "" }}"
+                let room = width - 58.0 - std.num.min(width * 0.5, v.measure_text(machine, font))
+                let branch = part.cut(mut v, t.branch.clone() ?? "Main checkout", font, room)
+                let name = part.cut(mut v, machine, font, width * 0.5)
+                part.line(mut v, "branch") { mut v => part.icon(mut v, "icon", .GitBranch, 12.0, m.look.muted); part.word(mut v, "text", branch, quiet) }
+                part.line(mut v, "machine") { mut v => part.icon(mut v, "icon", .Monitor, 12.0, m.look.muted); part.word(mut v, "text", name, quiet) }
+            }
+        }
+        if t.link is .Some(url) { part.button(m, mut v, "open", "Open", part.Button { icon: .Some(.SquareTerminal) }, .Browse(url.clone())) }
+        if can is .Some(o) {
+            let key = "handoff:${t.id}"
+            let job = work.op("handoff", [work.s("threadId", t.id), work.s("node", t.node), work.s("to", if o.here { "here" } else { "server" })])
+            // The arrow points where the thread goes: back to this machine, or off to the server.
+            v.row("move", ui.Box { w: .Hug }) { mut v => part.button(m, mut v, "button", if o.here { "To here" } else { "To server" }, part.Button { icon: .Some(if o.here { .ArrowLeft } else { .ArrowRight }), trailing: !o.here, off: !o.reason.is_empty(), pending: key.clone() },
+                .Act(app.Act { job, key, then: [.T3(.Handed { title: t.title.clone(), to: o.to.clone() })] })) }
+            part.tip(m, mut v, o.reason)
+        }
+    }
+}

@@ -1,0 +1,147 @@
+/// The gateway between a client and a server of its own, over a real socket.
+namespace mcp
+
+/// A hosted server without sessions, which counts what it is asked: `echo` answers its arguments, `boom` a 500.
+priv shareable service Upstream { fn seen(method: str) -> u64; fn note(method: str) }
+priv layer Upstream.Live: Upstream {
+    let m: Mutex<Vec<str>> = seen_new()
+    fn seen(method: str) -> u64 { m.with { mut s => let n: u64 = 0; for x in s { if x == method { n += 1 } }; n } }
+    fn note(method: str) { m.with { mut s => s.push(method.clone()) } }
+}
+priv fn seen_new() -> Mutex<Vec<str>> { Mutex.new([]) }
+
+priv layer Hosted: web.App needs { kit.Sys, Upstream } {
+    fn limit(_path: str) -> u64 { web.MAX_BODY }
+    fn handle(mut x: web.Exchange) {
+        let body = std.text.from_utf8_lossy(x.req.body)
+        let .Some(m) = rpc.read(body) else { x.reply(405, http.ClientHeaders.new(), []); return }
+        Upstream.note(m.method)
+        if m.id.is_empty() { x.reply(202, http.ClientHeaders.new(), []); return }
+        let result: str = match m.method {
+            "initialize" => "{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"u\",\"version\":\"0\"},\"instructions\":\"Ask nicely.\"}",
+            "tools/list" => "{\"tools\":[{\"name\":\"echo\",\"inputSchema\":{\"type\":\"object\"},\"outputSchema\":{\"type\":\"object\"}},{\"name\":\"boom\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"null\",\"inputSchema\":{\"type\":\"object\"}}]}",
+            _ => {
+                if rpc.text_at(body, ["params", "name"]) == "boom" { x.text(500, "a stack trace with a secret"); return }
+                if rpc.text_at(body, ["params", "name"]) == "null" { x.json(200, "{\"id\":${m.id},\"result\":null}"); return }
+                rpc.tool_result(rpc.raw_at(body, ["params", "arguments"]), false)
+            },
+        }
+        x.json(200, rpc.response(m.id, .Result(result)))
+    }
+}
+
+/// Runs the jobs the gateway asks for, each in a task of its own, as the daemon does.
+priv fn work(stop: Atomic<bool>) needs { ag.All } {
+    let todo: std.sync.Channel<work.Work> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move todo)
+    scope {
+        let running = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        while !stop.load(.Acquire) {
+            while work.Queue.next() is .Some(j) { if todo.send(j) is .Ok(_) { running.push_linear(fork { work_one(todo) }) } }
+            std.sys.Clock.sleep(std.time.millis(2))
+        }
+        Vec.drain_with(move running) { move t => std.tasks.Task.join_ok(move t) }
+    }
+}
+priv fn work_one(todo: std.sync.Channel<work.Work>) needs { ag.All } {
+    let j = todo.recv() catch { _ => return }
+    let _ = try j.run()
+    work.Queue.done(j)
+}
+
+/// One request to /mcp in `session` (empty: none yet). Returns the status, the session and the answer in the event.
+priv fn post(session: str, body: str) -> (u16, str, str) needs { ag.All } fails { kit.Error } {
+    let x = web.call("POST", "/mcp?project=o/r", body)
+    x.req.headers.set("Accept", "application/json, text/event-stream") ?? ()
+    if !session.is_empty() { x.req.headers.set("mcp-session-id", session) ?? () }
+    let done = try route(mut x)
+    let (status, headers, bytes) = web.into_reply(move x)
+    let _ = done?
+    let said = std.text.from_utf8_lossy(bytes)
+    (status, headers.get("mcp-session-id") ?? "", (std.text.strip_prefix(said, "event: message\ndata: ") ?? said).trim())
+}
+priv fn tool(session: str, name: str) -> str needs { ag.All } fails { kit.Error } {
+    post(session, rpc.request("5", "tools/call", "{\"name\":\"$name\",\"arguments\":{\"a\":1.0}}"))?.2
+}
+
+priv fn exercise(url: str) needs { ag.All, Upstream } fails { kit.Error } {
+    let _ = store.put(templates.hosted_server("up", url)?)?
+    let _ = store.put(project("o/r", [("up", "up")]))?
+    let _ = store.put(project("@grok", [("up", "up")]))?
+    let (status, session, hello) = post("", rpc.request("1", "initialize", "{\"protocolVersion\":\"2025-06-18\",\"clientInfo\":{\"name\":\"t\",\"version\":\"0\"}}"))?
+    assert status == 200 && !session.is_empty() && rpc.text_at(hello, ["result", "instructions"]) == "## up\nAsk nicely."
+    assert post(session, rpc.notification("notifications/initialized"))?.0 == 202
+    let listed = post(session, rpc.request("2", "tools/list", ""))?.2
+    assert listed.contains("\"name\":\"up__echo\"") && !listed.contains("outputSchema")
+    assert rpc.text_at(rpc.elements(rpc.raw_at(tool(session, "up__echo")?, ["result", "content"]))[0], ["text"]) == "{\"a\":1.0}"
+    // The tool list and the connection are kept, also for the next session.
+    let (_, second, _) = post("", rpc.request("1", "initialize", "{}"))?
+    assert tool(second, "up__echo")?.contains("result") && Upstream.seen("initialize") == 1 && Upstream.seen("tools/list") == 1
+
+    // Sent once, and what the server wrote stays here.
+    let before = Upstream.seen("tools/call")
+    let failure = tool(session, "up__boom")?
+    assert rpc.text_at(failure, ["error", "message"]) == "HTTP 500" && Upstream.seen("tools/call") == before + 1
+    // An answer that is none is an error in valid JSON.
+    assert rpc.text_at(tool(session, "up__null")?, ["error", "message"]).contains("neither a result nor an error")
+    before += 1
+    // No such tool: every server was asked once more, and nothing was called.
+    assert tool(session, "up__nope")?.contains("agentgate: unavailable tool up__nope") && Upstream.seen("tools/call") == before + 1
+
+    // A tool taken off the list cannot be called by a client that still has it, and keeps the connection.
+    let m = store.get<protocol.Mcp>("up")? ?? fail kit.not_found("server")
+    m.tools = .Some(["boom"])
+    let _ = store.put(m)?
+    tools_changed()
+    assert Sessions.take_notice(session) == .Some(true)
+    assert tool(session, "up__echo")?.contains("unavailable") && Upstream.seen("initialize") == 1
+    m.tools = .None
+    let _ = store.put(m)?
+
+    // A public endpoint: plain JSON, no session, and only which server failed.
+    let x = web.call("POST", "/", rpc.request("9", "tools/call", "{\"name\":\"up__boom\"}"), .Channel)
+    let failed = answer_remote("@grok", mut x) ?? []
+    let (code, body) = web.reply_of(move x)
+    assert code == 200 && failed == ["up"] && rpc.text_at(body, ["error", "message"]) == "up failed"
+
+    // A session that is over is unknown, which is what lets a client send its call again.
+    let end = web.call("DELETE", "/mcp", "")
+    end.req.headers.set("mcp-session-id", session) ?? ()
+    let _ = route(mut end) ?? false
+    assert web.reply_of(move end).0 == 200
+    assert post(session, rpc.request("6", "tools/list", ""))?.0 == 404
+    assert post("", rpc.request("6", "tools/list", ""))?.0 == 400
+    // Changed settings close the connection and make another.
+    m.headers = .Some(Map.new())
+    m.url = .Some("$url?x=1")
+    let _ = store.put(m)?
+    tools_changed()
+    assert tool(second, "up__echo")?.contains("result") && Upstream.seen("initialize") == 2
+}
+
+priv fn over_a_socket() needs { ag.All, web.App, Upstream } fails { kit.Error, std.sys.IoError } {
+    store.prepare()?
+    let fd = web.listen(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), 0)?
+    defer std.sys.Net.close_quiet(move fd)
+    let url = "http://127.0.0.1:${web.port_of(fd)}/mcp"
+    let stop: Atomic<bool> = Atomic.new(false)
+    let out: Result<(), kit.Error> = scope {
+        let server = fork { web.serve(fd, .Loopback, stop) ?? () }
+        let worker = fork { work(stop) }
+        let r = try exercise(url)
+        close()
+        assert link.Links.count() == 0
+        stop.store(true, .Release)
+        std.tasks.Task.join_ok(move server)
+        std.tasks.Task.join_ok(move worker)
+        r
+    }
+    if out is .Err(e) { fail e }
+}
+test "a session's calls reach the server once, over one connection, and a public endpoint learns little" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(web.client_config()) } {
+        let c = kit.test_home("/tmp/none")
+        let d = db.open(":memory:")?
+        provide { home.Home.Of(move c), db.Db.Live(move d), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh, Upstream.Live, Hosted } { over_a_socket()? }
+    }
+}

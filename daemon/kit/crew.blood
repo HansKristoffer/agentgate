@@ -1,0 +1,30 @@
+/// Tasks started one at a time, each joined soon after it ends: a scope alone would hold on to every one until it closes.
+namespace kit
+
+pub linear struct Crew { priv tasks: Vec<Member>, priv last: u64 }
+priv linear struct Member { n: u64, task: std.tasks.Task<(), std.tasks.NoError> }
+
+pub fn Crew.new() -> Crew { Crew { tasks: Vec.new_linear<Member>(), last: 0 } }
+pub fn Crew.len(c: Crew) -> u64 { c.tasks.len_linear() }
+/// The number of the task that `add` gets next. The task sends it to `ended` as the last thing it does.
+pub fn Crew.next(mut c: Crew) -> u64 { c.last += 1; c.last }
+pub fn Crew.add(mut c: Crew, move task: std.tasks.Task<(), std.tasks.NoError>) { c.tasks.push_linear(Member { n: c.last, task }) }
+/// Joins those that ended.
+pub fn Crew.sweep(mut c: Crew, ended: std.sync.Channel<u64>) needs { std.tasks.Tasks } {
+    while ended.try_recv() is .Ok(n) {
+        for i in 0..c.tasks.len_linear() {
+            if c.tasks[i].n != n { continue }
+            join(move (c.tasks.swap_remove(i) ?? { assert false }))
+            break
+        }
+    }
+}
+/// Waits for the rest.
+pub fn Crew.finish(move c: Crew) needs { std.tasks.Tasks } {
+    let Crew { tasks, .. } = move c
+    Vec.drain_with(move tasks) { move m => join(move m) }
+}
+priv fn join(move m: Member) needs { std.tasks.Tasks } {
+    let Member { task, .. } = move m
+    std.tasks.Task.join_ok(move task)
+}

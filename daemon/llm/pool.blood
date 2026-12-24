@@ -1,0 +1,422 @@
+/// The provider proxy: sends each model request to an account that can take it, and moves to another when one is out of
+/// quota. A request whose outcome is uncertain is never sent again.
+namespace pool
+
+/// What passing on a model request takes, beside the login.
+pub bundle Serving = {
+    store.Writes, web.Sockets, work.Queue, http.Client, cooldown.Timers, routing.Sessions, telemetry.Meter, std.sys.Stdio, std.tasks.Tasks
+}
+
+/// Model requests resend the whole conversation, screenshots included, so they get far more room than control traffic.
+pub const MAX_BODY: u64 = 128 * 1024 * 1024
+/// What the server reads of a model request: above the proxy's own limit, so one that is too large fails here, with a
+/// message the coding tool shows and an activity entry.
+pub const READ_LIMIT: u64 = 2 * MAX_BODY
+/// Rate-limit waits up to this long retry the same account; longer ones move to the next account.
+const SHORT_WAIT_MS: i64 = 5000
+const REJECTION_BYTES: u64 = 1_048_576
+const LISTING_BYTES: u64 = 262_144
+
+pub struct Limits {
+    /// How long a streamed reply's headers may take. Codex can need 28 s to start a reply it then finishes.
+    pub header_ms: i64 = 120_000
+    /// How long a started reply may be silent.
+    pub idle_ms: i64 = 300_000
+    pub body: u64 = MAX_BODY
+    /// How long the whole request may take, its reply included. 0: only the settings' time to a reply's headers.
+    pub total_ms: i64 = 0
+    /// Only this account will do.
+    pub only: Option<str> = .None
+}
+
+priv fn target(path: str) -> Option<(protocol.Provider, str)> {
+    for by in protocol.PROVIDERS {
+        let prefix = match by { .Claude => "/anthropic", .Codex => "/codex", .Cursor => "/cursor" }
+        if path == prefix || path.starts_with("$prefix/") { return .Some((by, path[prefix.len()..].clone())) }
+    }
+    .None
+}
+/// Whether `path` takes bodies up to `READ_LIMIT`.
+pub fn is_proxied(path: str) -> bool { target(path) is .Some(_) }
+
+/// Answers `/anthropic/*`, `/codex/*` and `/cursor/*`. Each node serves its own clients: the proxy never goes out on the
+/// tailnet, where these paths do not exist.
+pub fn route(mut x: web.Exchange) -> bool needs { credentials.Renewal, Serving } {
+    let .Some((by, path)) = target(x.req.path) else { return false }
+    if x.req.listener != .Loopback { return false }
+    // The provider's own CORS answers pass through the proxy, so without this a web page could use the accounts and read
+    // the replies.
+    if is_from_page(x.req) { x.error(403, "Use a coding tool, not a web page"); return true }
+    let _ = proxy(by, mut x, if x.req.query.is_empty() { path } else { "$path?${x.req.query}" }, Limits {})
+    true
+}
+/// Whether a page or an extension in a browser sent this. A desktop app built on Chromium, which a coding tool may be,
+/// sends `Sec-Fetch-Site: none` or an origin with its own scheme, and no page can send either.
+fn is_from_page(r: web.Request) -> bool {
+    let origin = std.text.lower(r.header("origin") ?? "")
+    if !origin.is_empty() {
+        if origin == "null" || origin.starts_with("http:") || origin.starts_with("https:") { return true }
+        let (scheme, _) = kit.split_once(origin, ":") ?? return false
+        let vendor = std.text.strip_suffix(scheme, "-extension") ?? return false
+        return protocol.all(vendor, 64, { b => protocol.is_lower(b) || b == '-' })
+    }
+    let site = r.header("sec-fetch-site") ?? ""
+    !site.is_empty() && site != "none"
+}
+
+/// Headers of the client's own connection, and its login, which an account's replaces.
+const DROPPED: [str; 9] = [
+    "host", "connection", "content-length", "transfer-encoding", "keep-alive", "authorization", "x-api-key", "accept-encoding", "expect",
+]
+const REFRAMED: [str; 4] = ["content-length", "transfer-encoding", "connection", "keep-alive"]
+priv fn without(h: http.ClientHeaders, names: [str]) -> http.ClientHeaders {
+    let out = h.clone()
+    for n in names { out.remove(n) }
+    out
+}
+
+/// A request on its way: what the client sent, and what has happened to it.
+pub struct Run {
+    by: protocol.Provider
+    method: http.Method
+    path: str
+    headers: http.ClientHeaders
+    body: Vec<u8> = []
+    said: Option<body.Peek> = .None
+    /// The model as asked for, and as routed after the user's aliases.
+    asked: Option<str> = .None
+    model: Option<str> = .None
+    /// The client's session, hashed.
+    session: Option<str> = .None
+    settings: protocol.Settings
+    limits: Limits
+    /// When the reply's headers must be here, and when all of it must, on the clock.
+    until_ns: u64
+    trace: telemetry.Trace
+}
+pub fn Run.left_ms(r: Run) -> i64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= r.until_ns { 0 } else { ((r.until_ns - now) / 1_000_000).to_i64() }
+}
+/// A reply that is not streamed sends its headers only once the model is done (Codex compaction, non-streaming Claude
+/// calls): waiting only the short header deadline would fail a request the upstream completes and bills.
+pub fn Run.headers_until(r: Run) -> u64 needs { std.sys.Clock } {
+    if r.said is .Some(p) && !p.streams { return r.until_ns }
+    std.num.min(r.until_ns, std.sys.Clock.now() + r.limits.header_ms.to_u64() * 1_000_000)
+}
+
+/// Ends the request without a stream to deliver.
+pub fn Run.close(mut r: Run, status: u16, failure: llm.Failure) needs { store.Writes, work.Queue, telemetry.Meter, std.sys.Stdio } {
+    r.trace.mark_headers(status)
+    r.trace.finish(if failure == .Cancelled { .Cancelled } else { .Failed }, .Some(failure), .None)
+}
+/// Answers with an error of our own.
+pub fn Run.refuse(mut r: Run, mut x: web.Exchange, status: u16, message: str, failure: llm.Failure, retry_ms: Option<i64> = .None)
+    needs { store.Writes, web.Sockets, work.Queue, telemetry.Meter, std.sys.Stdio }
+{
+    r.close(status, failure)
+    let kind = if status == 429 { "rate_limit_error" } else { "api_error" }
+    answer(mut x, status, "{\"error\":{\"type\":\"$kind\",\"message\":${std.json.encode<str>("agentgate: $message")}}}", retry_ms)
+}
+priv fn answer(mut x: web.Exchange, status: u16, json: str, retry_ms: Option<i64>) needs { web.Sockets } {
+    let h = web.headers([("Content-Type", "application/json")])
+    if retry_ms is .Some(ms) { h.set("Retry-After", "${std.num.max(1i64, (ms + 999) / 1000)}") ?? () }
+    x.reply(status, h, json)
+}
+/// Every account is out of quota, in the words each coding tool knows.
+priv fn Run.refuse_exhausted(mut r: Run, mut x: web.Exchange, reset: Option<i64>)
+    needs { store.Writes, web.Sockets, work.Queue, telemetry.Meter, std.sys.Stdio }
+{
+    r.close(429, .Quota)
+    let ms: i64 = if reset is .Some(at) { std.num.max(1000, at - kit.now()) } else { 3_600_000 }
+    let seconds = (ms + 999) / 1000
+    let message = std.json.encode<str>("agentgate: every ${r.by.id()} account has reached its usage limit; resets in ${(seconds + 59) / 60} min")
+    answer(mut x, 429, match r.by {
+        .Claude => "{\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":$message}}"
+        .Codex | .Cursor => "{\"error\":{\"type\":\"usage_limit_reached\",\"message\":$message,\"resets_in_seconds\":$seconds}}"
+    }, .Some(ms))
+}
+
+/// A rejection from upstream, kept to be shown when no other account can take the request.
+pub struct Rejection { status: u16, headers: http.ClientHeaders, text: Vec<u8> }
+priv fn Rejection.pass_on(j: Rejection, mut x: web.Exchange)
+    needs { web.Sockets } { x.reply(j.status, without(j.headers, REFRAMED), j.text) }
+
+/// Sends one model request to an account that can take it, passes its reply on as it arrives, and says how it went.
+pub fn proxy(by: protocol.Provider, mut x: web.Exchange, path: str, limits: Limits) -> llm.Outcome needs { credentials.Renewal, Serving } {
+    handle(by, mut x, path, limits) catch {
+        e => {
+            kit.log("request failed: ${x.req.method} ${x.req.path}: ${e.logged()}")
+            x.error(500, "request failed")
+            .Failed
+        }
+    }
+}
+/// The login in a request, or empty.
+priv fn bearer(h: http.ClientHeaders) -> str {
+    let raw = (h.get("authorization") ?? "").trim()
+    if raw.len() > 7 && std.text.lower(raw[..7].clone()) == "bearer " { raw[7..].trim() } else { "" }
+}
+
+priv fn handle(by: protocol.Provider, mut x: web.Exchange, path: str, limits: Limits) -> llm.Outcome
+    needs { credentials.Renewal, Serving } fails { kit.Error }
+{
+    let settings = store.settings()?
+    let own = bearer(x.req.headers)
+    let sent = std.mem.take(mut x.req.body)
+    let total = settings.bootstrap_timeout_ms.to_i64()
+    if limits.total_ms > 0 { total = std.num.min(total, limits.total_ms) }
+    let headers = without(x.req.headers, DROPPED)
+    // What passes by is read for its usage, so it has to come as plain text.
+    provider.set(mut headers, "accept-encoding", "identity")?
+    let r = Run {
+        by, path: path.clone(), method: method_of(x.req.method), headers, settings: settings.clone(), limits: limits.clone(),
+        until_ns: std.sys.Clock.now() + total.to_u64() * 1_000_000,
+        // The client's own credentials: the trace keeps them out of anything it stores.
+        trace: telemetry.start(by, [own.clone(), x.req.headers.get("x-api-key") ?? ""]),
+    }
+    if sent.len() > limits.body {
+        r.refuse(mut x, 413, "request exceeds ${(limits.body + 524_288) / 1_048_576} MiB", .Request)
+        return r.trace.request.outcome
+    }
+    if !(r.method is .Get | .Head) { r.body = sent }
+    r.said = body.peek(r.body)
+    let field: Option<body.Found> = if r.said is .Some(p) { provider.requested_model(by, p) } else { .None }
+    r.asked = if field is .Some(f) { .Some(f.text.clone()) } else { .None }
+    r.model = routing.resolve(by, r.asked, settings)?
+    r.trace.models(r.asked, r.model)
+    if r.model is .Some(m) && field is .Some(f) && m != f.text { r.body = body.replace(r.body, f, m); r.said = body.peek(r.body) }
+    if provider.session(by, x.req.headers, r.said) is .Some(id) { r.session = .Some(kit.sha256_hex(id)) }
+    choose(mut r, mut x, if own.is_empty() || own == setup.PLACEHOLDER_TOKEN { .None } else { .Some(own) })?
+    r.trace.request.outcome
+}
+priv fn method_of(name: str) -> http.Method {
+    match name { "GET" => .Get, "HEAD" => .Head, "PUT" => .Put, "DELETE" => .Delete, "PATCH" => .Patch, "OPTIONS" => .Options, _ => .Post }
+}
+
+/// What the accounts tried so far said.
+priv struct Tried {
+    accounts: Vec<str> = []
+    /// Accounts whose login failed during this request: no usable token, or refused even after a refresh.
+    login_failed: Vec<str> = []
+    /// The last upstream rate-limit rejection, returned once no other account can take the request.
+    rate_limited: Option<Rejection> = .None
+    /// The last refusal of an account as a whole (a suspended or unpaid one, or a plan without the model), returned the
+    /// same way, and the accounts refused so far.
+    refused: Option<Rejection> = .None
+    refused_accounts: Vec<str> = []
+    waited: bool = false
+    count: u64 = 0
+}
+
+/// `own`: the login the client brings itself, if any.
+priv fn choose(mut r: Run, mut x: web.Exchange, own: Option<str>) needs { credentials.Renewal, Serving } fails { kit.Error } {
+    // A client's own login goes straight to a path the pool does not manage.
+    if own is .Some(login) && !provider.is_pooled(r.by, r.path) { pass_through(mut r, mut x, login)?; return }
+    // A Codex response can only be continued on the account that gave it.
+    let only = r.limits.only.clone()
+    if r.by == .Codex && only is .None && r.said is .Some(p) && p.previous is .Some(id) {
+        only = routing.Sessions.continuation(id.text, kit.now())
+        if only is .None {
+            if own is .Some(login) { pass_through(mut r, mut x, login)? }
+            else { r.refuse(mut x, 409, "continuation owner is unknown; start a new response", .Stateful) }
+            return
+        }
+    }
+    let t = Tried {}
+    loop {
+        if is_over(mut r, mut x) { return }
+        let decision = routing.route(r.by, r.asked, routing.Wanted { exclude: t.accounts.clone(), session: r.session.clone(), only: only.clone() })?
+        let account: Option<protocol.Account> = if decision.account is .Some(id) { store.get<protocol.Account>(id)? } else { .None }
+        if account is .Some(a) && t.count < r.settings.max_accounts {
+            t.count += 1
+            if attempt_account(mut r, mut x, mut t, a, decision.reason)? { return }
+            t.accounts.push(a.id.clone())
+        } else if nobody(mut r, mut x, mut t, own, only, decision)? { return }
+    }
+}
+/// Ends the request when its client left or its time to a reply ran out.
+priv fn is_over(mut r: Run, mut x: web.Exchange) -> bool needs { store.Writes, web.Sockets, work.Queue, telemetry.Meter, std.sys.Stdio } {
+    let gone = std.tasks.scope_cancelled() || !x.alive()
+    if !gone && r.left_ms() > 0 { return false }
+    r.refuse(mut x, 408, "request cancelled or bootstrap budget exhausted", if gone { .Cancelled } else { .Budget })
+    true
+}
+
+/// No account is left to try: answers with why, or waits for the soonest reset and returns false to try again.
+priv fn nobody(mut r: Run, mut x: web.Exchange, mut t: Tried, own: Option<str>, only: Option<str>, decision: routing.Route) -> bool
+    needs { Serving, std.sys.Random } fails { kit.Error }
+{
+    if t.rate_limited is .Some(j) { r.close(429, .Rate); j.pass_on(mut x); return true }
+    if only is .Some(_) && t.refused is .None {
+        r.refuse(mut x, 409, "selected account cannot serve this continuation or probe", .Stateful)
+        return true
+    }
+    if own is .Some(login) && only is .None { pass_through(mut r, mut x, login)?; return true }
+
+    let all = routing.standings(r.by, r.model)?
+    let reset = routing.earliest_reset(all)
+    let enabled = all.filter({ s => s.account.enabled })
+    let signed_in = enabled.filter({ s => !t.login_failed.contains(s.account.id) && !s.reasons.contains(.Login) })
+    let usable = signed_in.filter({ s => s.may_serve() && !t.refused_accounts.contains(s.account.id) })
+    // An account that is only out of quota or cooling can serve later, which tells the client more than the refusal.
+    if t.refused is .Some(j) && (only is .Some(_) || usable.is_empty()) { r.close(j.status, .Request); j.pass_on(mut x); return true }
+    // Only when logins are why nothing could serve: an account skipped for quota or a cooldown still owes the client its
+    // 429 and retry-after, or a wait for its reset.
+    if signed_in.is_empty() || (usable.is_empty() && enabled.any({ s => s.may_serve() })) {
+        let why = if enabled.is_empty() { "no enabled accounts configured" } else { "no valid account login available; check account status" }
+        r.refuse(mut x, 503, why, .Login)
+        return true
+    }
+    if !decision.candidates.any({ c => !c.reasons.any({ w => w.is_model() }) }) {
+        r.refuse(mut x, 400, "no eligible account for this model", .Model)
+        return true
+    }
+    if t.count >= r.settings.max_accounts { r.refuse(mut x, 429, "maximum accounts attempted", .Budget); return true }
+    // Waits for the soonest reset, at most ten minutes and within the budget, then the pool is tried again.
+    if r.settings.when_exhausted == .Wait && !t.waited && reset is .Some(at) && at - kit.now() <= std.num.min(600_000, r.left_ms()) {
+        // Cancelled during the wait: `is_over` ends the request.
+        if upstream.pause(mut x, at - kit.now()) { t.waited = true; t.accounts.clear() }
+        return false
+    }
+    if usable.is_empty() || usable.any({ s => s.reasons.contains(.Quota) }) { r.refuse_exhausted(mut x, reset); return true }
+    let wait: Option<i64> = if reset is .Some(at) { .Some(at - kit.now()) } else { .None }
+    let limited = [s.account.id.clone() for s in usable if cooldown.list(s.account.id, r.model).any({ c => c.reason == .Rate })]
+    if limited.is_empty() { r.refuse(mut x, 503, "accounts are temporarily unavailable; retry after local backoff", .Transient, wait) }
+    else { r.refuse(mut x, 429, "accounts are rate limited; retry after local backoff", .Rate, wait) }
+    true
+}
+
+/// What to do after one call.
+priv enum After {
+    /// The client has its answer.
+    Done
+    /// This account cannot take it, and nothing ran: try another.
+    Another
+    /// The provider refused the token.
+    BadToken
+    /// Rate limited for a moment.
+    Again { wait_ms: i64, rejection: Rejection }
+}
+
+/// Tries one account, and returns whether the client has its answer. If not, `t` says what came of it.
+priv fn attempt_account(mut r: Run, mut x: web.Exchange, mut t: Tried, a: protocol.Account, reason: str) -> bool
+    needs { credentials.Renewal, Serving } fails { kit.Error }
+{
+    let c = credentials.current(a.id) catch {
+        e => {
+            if !credentials.is_needs_login(e) { llm.event(r.by.id(), a.id, "credential unavailable") }
+            t.login_failed.push(a.id.clone())
+            return false
+        }
+    }
+    let renewed = false
+    let retries: u64 = 0
+    loop {
+        // Its time may have run out while the login was refreshed; `choose` answers.
+        if std.tasks.scope_cancelled() || !x.alive() || r.left_ms() == 0 { return false }
+        match call_account(mut r, mut x, mut t, a, c, reason)? {
+            .Done => return true
+            .Another => return false
+            .BadToken => {
+                if !renewed {
+                    renewed = true
+                    // A peer or another request may already have replaced the rejected token. A refresh that fails leaves
+                    // the account marked as login-failed.
+                    let next = (try credentials.replace_refused(a.id, c.access_token)).ok() ?? c.clone()
+                    if next.access_token != c.access_token { c = next; continue }
+                }
+                t.login_failed.push(a.id.clone())
+                return false
+            }
+            .Again { wait_ms, rejection } => {
+                let limit = if a.policy is .Some(p) { p.retry_limit ?? r.settings.retry_limit } else { r.settings.retry_limit }
+                if wait_ms > SHORT_WAIT_MS || retries >= limit || wait_ms >= r.left_ms() {
+                    // A 429 is a certain rejection, so another account replays nothing; the client sees it only when none is left.
+                    t.rate_limited = .Some(rejection.clone())
+                    return false
+                }
+                retries += 1
+                let spread = std.num.clamp(r.left_ms() - wait_ms - 1, 0, 250)
+                if !upstream.pause(mut x, wait_ms + spread * kit.random_bytes(1)[0].to_i64() / 255) { return false }
+            }
+        }
+    }
+}
+
+/// The answer to one call, as far as it was read: a rejection whole, anything else already delivered.
+pub enum Answer { Rejected(Rejection), Delivered, Unreadable, Unreachable { gone: bool } }
+
+/// Sends the request to one account and settles what its answer means.
+priv fn call_account(mut r: Run, mut x: web.Exchange, mut t: Tried, a: protocol.Account, c: protocol.Credential, reason: str) -> After
+    needs { Serving, std.sys.Random } fails { kit.Error }
+{
+    let p = provider.prepare(r.by, r.path, r.headers, r.body, c, r.said)?
+    let trial = r.trace.attempt(a.id, reason)
+    routing.begin(r.by, a.id, r.session, r.settings)
+    let got = send(mut r, mut x, move p, mut trial, .Some(a.id.clone()), t.refused_accounts)
+    routing.Sessions.end(a.id)
+    let j = match got {
+        .Delivered => return .Done
+        .Unreadable => { r.refuse(mut x, 502, "upstream rejection response too large or timed out", .Transient); return .Done }
+        .Unreachable { gone } => {
+            let out_of_time = r.left_ms() == 0
+            let failure: llm.Failure = if gone { .Cancelled } else if out_of_time { .Budget } else { .Transient }
+            trial.failure = .Some(failure)
+            telemetry.save_attempt(trial)
+            if !gone && !out_of_time { strike(r, a.id)? }
+            // It may have run all the same, so no other account gets it.
+            r.refuse(mut x, if gone { 408 } else { 502 }, "upstream unreachable or timed out; outcome uncertain", failure)
+            return .Done
+        }
+        .Rejected(j) => j.clone()
+    }
+    let failure = provider.classify(r.by, j.status, j.headers, std.text.from_utf8_lossy(j.text), kit.now())
+    trial.failure = .Some(failure)
+    telemetry.save_attempt(trial)
+    if j.status == 401 { return .BadToken }
+    let seen = provider.usage(r.by, j.headers, kit.now())
+    if failure == .Quota {
+        let windows: Vec<protocol.QuotaWindow> = if seen is .Some(o) { o.windows.clone() } else { [] }
+        observe(a.id, llm.Observation { windows, status: .Exhausted }, exhausted_until(seen, j.headers))
+        llm.event(r.by.id(), a.id, "quota exhausted; switching")
+        return .Another
+    }
+    if seen is .Some(o) { observe(a.id, o, .None) }
+    if failure == .Model && r.model is .Some(_) {
+        cooldown.start(a.id, .Model, kit.now() + 300_000, r.model)?
+        return .Another
+    }
+    if failure == .Rate {
+        let wait_ms = cooldown.retry_after(j.headers, kit.now())
+        cooldown.start(a.id, .Rate, kit.now() + wait_ms)?
+        return .Again { wait_ms, rejection: j }
+    }
+    // Nothing ran, so another account replays nothing. Only on the paths the pool shares: elsewhere the answer is about
+    // this one account.
+    if (j.status == 402 || j.status == 403) && provider.is_pooled(r.by, r.path) {
+        t.refused_accounts.push(a.id.clone())
+        t.refused = .Some(j)
+        return .Another
+    }
+    r.close(j.status, failure)
+    j.pass_on(mut x)
+    .Done
+}
+priv fn observe(id: str, seen: llm.Observation, until: Option<i64>) needs { store.Writes, telemetry.Meter, std.sys.Stdio } {
+    quota.record(id, seen, until, .Headers) catch { e => telemetry.missed("quota", e) }
+}
+/// Until when a quota rejection holds for the whole account. None when only a model's own window is full.
+priv fn exhausted_until(seen: Option<llm.Observation>, h: http.ClientHeaders) -> Option<i64> needs { std.sys.Clock } {
+    let fallback = kit.now() + std.num.max(1000, cooldown.retry_after(h, kit.now()))
+    let full = if seen is .Some(o) { o.windows.filter({ w => w.used_pct >= 100.0 }) } else { [] }
+    if full.is_empty() { return .Some(fallback) }
+    let out: Option<i64> = .None
+    for w in full { if quota.is_account_wide(w) { out = .Some(std.num.max(out ?? 0, w.resets_at ?? fallback)) } }
+    out
+}
+/// Counts a transient failure, and rests the account after two in a row, unless no other could stand in for it.
+priv fn strike(r: Run, id: str) needs { store.Writes, cooldown.Timers, routing.Sessions } fails { kit.Error } {
+    if cooldown.Timers.strike(id) < cooldown.STRIKES { return }
+    if routing.route(r.by, r.asked, routing.Wanted { exclude: [id.clone()] })?.account is .Some(_) { cooldown.rest(id)? }
+}

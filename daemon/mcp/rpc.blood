@@ -1,0 +1,175 @@
+/// The JSON-RPC messages of MCP, for the daemon and for `agentgate mcp`. What neither has to understand is passed on as
+/// the text it came in, so a result costs no parsing and loses no digit.
+namespace rpc
+
+/// What agentgate calls itself, as a server and as a client.
+pub const VERSION: str = "0.1.0"
+/// The protocol versions we speak, newest first.
+pub const PROTOCOLS: [str; 5] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05", "2024-10-07"]
+
+pub fn speaks(version: str) -> bool { for p in PROTOCOLS { if p == version { return true } }; false }
+
+pub const PARSE_ERROR: i64 = -32700
+pub const INVALID_REQUEST: i64 = -32600
+pub const METHOD_NOT_FOUND: i64 = -32601
+pub const INVALID_PARAMS: i64 = -32602
+pub const INTERNAL_ERROR: i64 = -32603
+
+/// What a message is, as far as it decides where the message goes.
+@derive(Eq)
+pub struct Message {
+    /// The id as it was written; empty when the message has none.
+    pub id: str,
+    /// Empty in a response.
+    pub method: str,
+    pub has_result: bool,
+    pub has_error: bool,
+}
+
+/// None for anything but a JSON object.
+pub fn read(line: [u8]) -> Option<Message> {
+    let m = Message { id: "", method: "", has_result: false, has_error: false }
+    try {
+        let c = std.json.Cursor.new(line)
+        if !(c.kind()? is .Object) { return .None }
+        while c.next_field()? is .Some(f) {
+            if f.key_eq("id") {
+                if !(f.value.kind()? is .Null) { m.id = std.text.from_utf8_slice(f.value.raw()?)? }
+            } else if f.key_eq("method") {
+                m.method = f.value.as_str()?
+            } else if f.key_eq("result") {
+                m.has_result = true
+            } else if f.key_eq("error") {
+                m.has_error = true
+            }
+        }
+        if !c.at_end() { return .None }
+    } catch {
+        std.json.Bad { .. } | std.Malformed { .. } => return .None,
+    }
+    .Some(move m)
+}
+
+/// The value of `key` in the object `line`, as it was written; empty when it is missing or null.
+pub fn member(line: [u8], key: str) -> str {
+    try {
+        let .Some(value) = std.json.Cursor.new(line).opt_field(key)? else { return "" }
+        std.text.from_utf8_slice(value.raw()?)?
+    } catch {
+        std.json.Bad { .. } | std.Malformed { .. } => "",
+    }
+}
+/// The value at `path` in `line`, the same way.
+pub fn raw_at(line: [u8], path: [str]) -> str {
+    let at = member(line, path[0])
+    for i in 1..path.len() { at = member(at, path[i]) }
+    at
+}
+/// JSON text that is a string, as that string; else empty.
+pub fn as_text(raw: [u8]) -> str {
+    try { std.json.Cursor.new(raw).as_str()? } catch { std.json.Bad { .. } => "" }
+}
+/// The string at `path`, or an empty one.
+pub fn text_at(line: [u8], path: [str]) -> str { as_text(raw_at(line, path)) }
+
+/// `text` as a JSON string.
+pub fn quote(text: str) -> str { std.json.encode<str>(text) }
+
+/// The object `line` without the members in `drop`, and with those in `add` after the rest. An empty `line` counts as
+/// `{}`, and an `add` with an empty value is left out.
+pub fn with_members(line: [u8], drop: Vec<str>, add: Vec<(str, str)>) -> str {
+    let out = std.bytes.Bytes.with_capacity(line.len() + 64)
+    out.push_byte('{')
+    try {
+        let c = std.json.Cursor.new(if line.len() == 0 { "{}" } else { line })
+        while c.next_field()? is .Some(f) {
+            let key = f.key_str()?
+            if drop.contains(key) || add.any({ a => a.0 == key }) { continue }
+            push_member(mut out, key, f.value.raw()?)
+        }
+    } catch {
+        std.json.Bad { .. } => (),
+    }
+    for (key, value) in add { if !value.is_empty() { push_member(mut out, key, value) } }
+    out.push_byte('}')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Adds `"key":value` to the object being written.
+pub fn push_member(mut out: std.bytes.Bytes, key: str, value: [u8]) {
+    let n = out.len()
+    if n > 0 && out.byte(n - 1) != '{' { out.push_byte(',') }
+    std.json.push_str(mut out, key)
+    out.push_byte(':')
+    out.push_bytes(value)
+}
+
+/// What a request came to: its result or an error object, as JSON text.
+pub enum Outcome { Result(str), Error(str) }
+pub fn push_response(mut out: std.bytes.Bytes, id: str, o: Outcome) {
+    out.push_byte('{')
+    match o { .Result(value) => push_member(mut out, "result", value), .Error(value) => push_member(mut out, "error", value) }
+    out.push_str(",\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_str(id)
+    out.push_byte('}')
+}
+/// The response to the request `id`.
+pub fn response(id: str, o: Outcome) -> str {
+    let out = std.bytes.Bytes.new()
+    push_response(mut out, id, o)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+/// An error object. `data` is JSON text, or empty for none.
+pub fn error_of(code: i64, message: str, data: str = "") -> str {
+    let extra = if data.is_empty() { "" } else { ",\"data\":$data" }
+    "{\"code\":$code,\"message\":${quote(message)}$extra}"
+}
+pub fn no_such_method() -> Outcome { .Error(error_of(METHOD_NOT_FOUND, "Method not found")) }
+
+/// A tool result that is one text.
+pub fn tool_result(text: str, failed: bool) -> str {
+    let head = if failed { "\"isError\":true," } else { "" }
+    "{$head\"content\":[{\"type\":\"text\",\"text\":${quote(text)}}]}"
+}
+/// What a call to a tool that isn't there answers.
+pub fn unavailable(tool: str) -> str { tool_result("agentgate: unavailable tool $tool", true) }
+
+/// Our answer to `initialize`: the version the client asked for when we speak it, else our newest.
+pub fn initialized(asked: str, instructions: str) -> str {
+    let version = if speaks(asked) { asked.clone() } else { PROTOCOLS[0] }
+    let more = if instructions.is_empty() { "" } else { ",\"instructions\":${quote(instructions)}" }
+    "{\"protocolVersion\":\"$version\",\"capabilities\":{\"tools\":{\"listChanged\":true}},\"serverInfo\":{\"name\":\"agentgate\",\"version\":\"$VERSION\"}$more}"
+}
+
+pub fn request(id: str, method: str, params: str) -> str {
+    let more = if params.is_empty() { "" } else { ",\"params\":$params" }
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":${quote(method)}$more}"
+}
+pub fn notification(method: str, params: str = "") -> str {
+    let more = if params.is_empty() { "" } else { ",\"params\":$params" }
+    "{\"jsonrpc\":\"2.0\",\"method\":${quote(method)}$more}"
+}
+pub const LIST_CHANGED: str = "notifications/tools/list_changed"
+/// Tells the other side to stop the request `id`, which no longer has anyone waiting for it.
+pub fn cancelled(id: str, reason: str) -> str {
+    notification("notifications/cancelled", "{\"requestId\":$id,\"reason\":${quote(reason)}}")
+}
+
+/// The members of an object, as JSON text.
+pub fn members(line: [u8]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    try {
+        let c = std.json.Cursor.new(line)
+        while c.next_field()? is .Some(f) { out.push((f.key_str()?, std.text.from_utf8_slice(f.value.raw()?)?)) }
+    } catch { std.json.Bad { .. } | std.Malformed { .. } => () }
+    out
+}
+/// The elements of a list, as JSON text.
+pub fn elements(line: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    try {
+        let c = std.json.Cursor.new(line)
+        while c.next_elem()? is .Some(e) { out.push(std.text.from_utf8_slice(e.raw()?)?) }
+    } catch { std.json.Bad { .. } | std.Malformed { .. } => () }
+    out
+}

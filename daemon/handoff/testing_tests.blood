@@ -1,0 +1,47 @@
+/// One node's daemon in memory, with a temporary home and Git set up apart from this machine's.
+namespace handoff.testing
+
+/// A fresh folder, which the test removes when it is done.
+pub fn folder() -> str needs { std.sys.Fs, std.sys.Random } fails { kit.Error } {
+    let dir = "${handoff.session.real_path("/tmp")}/ag-handoff-${kit.uuid()}"
+    files.write("$dir/gitconfig", "[user]\n\tname = Test\n\temail = test@example.com\n[init]\n\tdefaultBranch = main\n")?
+    dir
+}
+pub fn config(dir: str) -> home.Config needs { std.sys.Env } {
+    let c = kit.test_home(dir)
+    c.env.insert("GIT_CONFIG_GLOBAL", "$dir/gitconfig")
+    c.env.insert("GIT_CONFIG_NOSYSTEM", "1")
+    c
+}
+pub fn begin(name: str) needs { ag.All } fails { kit.Error } {
+    store.prepare()?
+    store.set_local("node", name)?
+}
+
+/// Git, which must succeed.
+pub fn sh(cwd: str, args: Vec<str>) -> str needs { ag.All } fails { kit.Error } {
+    let argv: Vec<str> = ["git"]
+    argv.append_cloned(args)
+    let r = proc.run(argv, proc.Options { timeout_ms: 20_000, cwd: cwd.clone() })?
+    if !r.ok { fail kit.user("git ${std.text.join(args, " ")}: ${r.err}") }
+    r.out.trim()
+}
+
+/// An origin with one pushed commit in `<root>/origin.git`, and a clone of it for each name.
+pub fn repos(root: str, clones: Vec<str>) needs { ag.All } fails { kit.Error } {
+    let _ = sh(root, ["init", "--bare", "-b", "main", "origin.git"])?
+    let _ = sh(root, ["clone", "origin.git", "seed"])?
+    files.write("$root/seed/README.md", "hello\n")?
+    files.write("$root/seed/old.txt", "to be deleted\n")?
+    files.write("$root/seed/.gitignore", "node_modules\n.plans\n.env\n")?
+    let _ = sh("$root/seed", ["add", "-A"])?
+    let _ = sh("$root/seed", ["commit", "-m", "init"])?
+    let _ = sh("$root/seed", ["push", "origin", "main"])?
+    for c in clones { let _ = sh(root, ["clone", "origin.git", c.clone()])? }
+}
+
+/// Fails the test with the error's own words.
+pub fn check(r: Result<(), kit.Error>) needs { std.sys.Stdio } {
+    if r is .Err(e) { kit.log("failed with: ${e.logged()}") }
+    assert r is .Ok(_)
+}

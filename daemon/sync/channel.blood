@@ -1,0 +1,226 @@
+/// Calls between relay group members (thread handoff and health, docs/internals/relay.md#node-channel). The relay
+/// forwards a call over the WebSocket the target keeps open and stores nothing. Each call and reply is sealed with the
+/// group's key; the authenticated data binds both nodes, the call id and its time, so the relay can neither read, alter,
+/// redirect nor replay one. Group membership is the trust: a member holds every credential already.
+namespace channel
+
+/// Upload chunk size for handoff files, over Tailscale and the relay: one sealed call stays under the relay's limit.
+pub const CHUNK: u64 = 1_048_576
+/// A sealed call or reply as sent.
+const BODY_BYTES: u64 = 2 * CHUNK
+/// Base64 turns three bytes into four, so the body limit fits this much plaintext; 4 KiB is left for the header and the
+/// nonce and tag.
+const MAX_PLAIN: u64 = BODY_BYTES * 3 / 4 - 4096
+/// How far a call's time may be from ours; ids seen within it are refused.
+const SKEW: i64 = 300_000
+
+/// The channel's socket, as this process has it.
+pub shareable service Link {
+    /// Where the socket should be open, if anywhere. True when that changed.
+    fn want(to: Option<socket.Dial>) -> bool
+    fn wanted() -> Option<socket.Dial>
+    fn connected(on: bool)
+    fn is_connected() -> bool
+}
+priv struct Linked { wanted: Option<socket.Dial>, connected: bool }
+priv fn linked() -> Mutex<Linked> { Mutex.new(Linked { wanted: .None, connected: false }) }
+pub layer Link.Live: Link {
+    let m: Mutex<Linked> = linked()
+    fn want(to: Option<socket.Dial>) -> bool { m.with { mut s => std.mem.replace(mut s.wanted, to.clone()) != to } }
+    fn wanted() -> Option<socket.Dial> { m.with { mut s => s.wanted.clone() } }
+    fn connected(on: bool) { m.with { mut s => s.connected = on } }
+    fn is_connected() -> bool { m.with { mut s => s.connected } }
+}
+
+// What travels
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct Envelope { v: u64, from: str, id: str, ts: i64, @std.Json(rename: "box") sealed: str }
+/// The first line of a sealed message: what is asked, or what came of it. The raw body follows.
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct Meta {
+    @std.Json(omit_empty: true) method: Option<str> = .None
+    @std.Json(omit_empty: true) path: Option<str> = .None
+    @std.Json(omit_empty: true) status: Option<u16> = .None
+    @std.Json(rename: "type", omit_empty: true) kind: Option<str> = .None
+}
+priv struct Message { meta: Meta, body: Vec<u8> }
+
+/// One call, whose request and reply name it in what they authenticate.
+pub struct Call { group: str, from: str, to: str, id: str, ts: i64 }
+@derive(Copy, Eq)
+pub enum Way { Request, Reply }
+/// Both ways name the caller first.
+pub fn Call.aad(c: Call, way: Way) -> str {
+    let word = match way { .Request => "req", .Reply => "res" }
+    "[2,${quoted(word)},${quoted(c.group)},${quoted(c.from)},${quoted(c.to)},${quoted(c.id)},${c.ts}]"
+}
+priv fn quoted(s: str) -> str { std.json.encode<str>(s) }
+priv fn too_large() -> kit.Error { kit.Error.Call { reason: "too large for the relay", status: 413 } }
+
+priv fn seal(keys: relay.Keys, place: str, meta: Meta, body: [u8]) -> str needs { std.sys.Random } fails { kit.Error } {
+    let plain = std.bytes.Bytes.with_capacity(body.len() + 256)
+    plain.push_str("${std.json.encode(meta)}\n")
+    plain.push_bytes(body)
+    if plain.len() > MAX_PLAIN { fail too_large() }
+    keys.seal(place, plain)?
+}
+priv fn open(keys: relay.Keys, place: str, sealed: str) -> Message fails { kit.Error } {
+    let plain = keys.open(place, sealed)?
+    let v = plain.view_of()
+    let end = v.find_byte_opt('\n') ?? fail kit.Error.Unreadable
+    let meta = std.json.decode_bytes<Meta>(v[0..end]) catch { std.json.Bad { .. } => fail kit.Error.Unreadable }
+    if (meta.method ?? "").len() > 16 || (meta.path ?? "").len() > 4096 || (meta.kind ?? "").len() > 200 { fail kit.Error.Unreadable }
+    Message { meta, body: v[end + 1..].to_vec() }
+}
+
+priv fn group() -> Option<relay.Group>
+    needs { home.Home, db.Db } fails { kit.Error } { if relay.invite()? is .Some(i) { .Some(relay.group(i)?) } else { .None } }
+priv fn at(g: relay.Group, node: str, what: str) -> str {
+    let out = "${g.url}/g/${g.keys.group}/n/"
+    std.url.encode_component(mut out, node)
+    "$out/$what"
+}
+
+@derive(std.Json)
+priv struct Refusal { @std.Json(omit_empty: true) code: Option<str> }
+/// The relay's own refusal, as a message for the user. Its body is a known code at most, never shown raw.
+priv fn refusal(status: u16, body: [u8], node: str) -> kit.Error {
+    let code = if (try std.json.decode_bytes<Refusal>(body)) is .Ok(r) { r.code ?? "" } else { "" }
+    match status {
+        404 => kit.Error.Call { reason: "the relay does not support handoffs yet; update it", status }
+        _ if code == "offline" => kit.Error.Call { reason: "$node is not reachable through the relay (offline, or T3 Code is not connected there)", status: 503 }
+        _ if code == "timeout" => kit.Error.Call { reason: "$node did not answer through the relay in time", status: 504 }
+        429 => kit.Error.Call { reason: "the relay is rate limiting handoffs; try again in a minute", status }
+        413 => too_large()
+        _ => kit.Error.Call { reason: "the relay answered $status", status }
+    }
+}
+
+/// Calls a peer route on another member of the relay group: `call("mac", "GET", "/health", [], 30_000)`. A body is
+/// gzip when it starts as one does, and JSON otherwise.
+pub fn call(node: str, method: str, path: str, body: Vec<u8>, timeout_ms: u64) -> http.ClientResponse
+    needs { home.Home, db.Db, http.Client, std.sys.Clock, std.sys.Random } fails { kit.Error }
+{
+    let me = store.node_id()?
+    let .Some(g) = group()? else { fail kit.user("$node is not paired with $me over Tailscale or a relay") }
+    let c = Call { group: g.keys.group.clone(), from: me.clone(), to: node.clone(), id: kit.uuid(), ts: kit.now() }
+    let gzip = body.len() > 1 && body[0] == 0x1f && body[1] == 0x8b
+    let kind: Option<str> = if body.is_empty() { .None } else if gzip { .Some("application/gzip") } else { .Some("application/json") }
+    let sealed = seal(g.keys, c.aad(.Request), Meta { method: .Some(method.clone()), path: .Some(path.clone()), kind }, body)?
+    let req = http.ClientRequest.post(at(g, node, "call")).with_text_body(std.json.encode(Envelope { v: 1, from: me, id: c.id.clone(), ts: c.ts, sealed }))
+        .with_timeout(web.within(timeout_ms)).with_max_response_bytes(BODY_BYTES + 65_536)
+    let unreachable = kit.Error.Call { reason: "could not reach the relay", status: 0 }
+    let r = web.fetch(relay.signed(req, g.keys.auth, g.service_key)?) catch { e => fail if e is .Cancelled { e } else { unreachable } }
+    if r.status != 200 { fail refusal(r.status, r.body, node) }
+    let reply = open(g.keys, c.aad(.Reply), std.text.from_utf8_lossy(r.body)) catch {
+        _ => fail kit.Error.Call { reason: "$node refused the call; are both machines in the same relay group?", status: 0 }
+    }
+    let out = http.ClientResponse { status: reply.meta.status ?? 500, body: reply.body }
+    if reply.meta.kind is .Some(k) { out.headers.set("content-type", k) ?? () }
+    out
+}
+
+/// A call with no body asking a member to pull from the relay now rather than on its next turn, so a machine paired only
+/// through the relay hears of a change in about a second. A member from before it answers 404 and pulls on its timer.
+const POKE: str = "/sync/poke"
+/// Members the relay has not seen pull for this long are asleep or gone; poking them only costs relay calls.
+const POKE_SEEN_WITHIN: i64 = 300_000
+
+/// After a push of this node's own writes: pokes each member seen lately, without waiting for any answer.
+pub fn poke_members() needs { db.Db, work.Queue, std.sys.Clock } fails { kit.Error } {
+    let now = kit.now()
+    for n in relay.nodes()? { if now - n.last_seen < POKE_SEEN_WITHIN { work.soon(.ChannelPoke(n.node.clone())) } }
+}
+
+/// Every 30 s, and after the relay group changed: opens, reopens or closes the socket to match it. It is open also
+/// before T3 Code is connected here, so another machine can set that up.
+pub fn reconcile() needs { home.Home, db.Db, work.Queue, Link } fails { kit.Error } {
+    if Link.want(dial() ?? .None) { work.soon(.ChannelSocket) }
+}
+pub fn poke(node: str)
+    needs { home.Home, db.Db, http.Client, std.sys.Clock, std.sys.Random } fails { kit.Error } { let _ = call(node, "POST", POKE, [], 10_000)? }
+priv fn dial() -> Option<socket.Dial> needs { home.Home, db.Db } fails { kit.Error } {
+    let g = group()? ?? return .None
+    .Some(socket.Dial { url: socket.ws_url(at(g, store.node_id()?, "connect")), headers: relay.headers(g.keys.auth, g.service_key) })
+}
+/// Where to dial for a socket wanted at `to`. The group may have changed since the last look, half a minute ago at most:
+/// this machine then has no business at the old address, and the socket for the new one follows at once.
+pub fn redial(to: socket.Dial) -> socket.Dial needs { home.Home, db.Db, work.Queue, Link } fails { kit.Error } {
+    reconcile()?
+    if Link.wanted() == .Some(to.clone()) { to.clone() } else { fail kit.Error.Cancelled }
+}
+/// The socket to the relay, for as long as one is wanted.
+pub fn keep_socket() needs { ag.All } {
+    if Link.wanted() is .Some(to) { socket.keep(.Channel(to)) }
+    Link.connected(false)
+}
+
+@derive(std.Json)
+priv struct Answer { t: str = "res", id: str, body: str }
+
+/// Answers a call from the socket. An unreadable, stale, replayed or self-addressed one gets an answer the caller can't
+/// open: no oracle for the relay.
+pub fn answer(f: socket.Frame) -> str
+    needs { handoff.All, health.Sampler, logins.Machine, std.sys.Stdio } { std.json.encode(Answer { id: f.id.clone(), body: sealed_answer(f.body) ?? "" }) }
+
+priv fn is_uuid(s: str) -> bool {
+    s.len() == 36 && s.split("-").len() == 5 && protocol.all(s, 36, { b => b == '-' || protocol.is_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') })
+}
+priv fn sealed_answer(body: str) -> str needs { handoff.All, health.Sampler, logins.Machine, std.sys.Stdio } fails { kit.Error } {
+    let env = std.json.decode<Envelope>(body) catch { std.json.Bad { .. } => fail kit.Error.Unreadable }
+    let .Some(g) = group()? else { fail kit.Error.Unreadable }
+    let me = store.node_id()?
+    let now = kit.now()
+    let fits = env.v == 1 && !env.from.is_empty() && env.from.len() <= 512 && is_uuid(env.id) && env.from != me && env.ts >= now - SKEW && env.ts <= now + SKEW
+    if !fits { fail kit.Error.Unreadable }
+    let c = Call { group: g.keys.group.clone(), from: env.from.clone(), to: me, id: env.id.clone(), ts: env.ts }
+    let given = open(g.keys, c.aad(.Request), env.sealed)?
+    // Recorded only once authentic, so a hostile relay can't fill the store with ids.
+    if !is_fresh(env.id, now)? { fail kit.Error.Unreadable }
+    let place = c.aad(.Reply)
+    let path = given.meta.path ?? "/"
+    if given.meta.method == .Some("POST") && path == POKE {
+        work.soon(.RelayPull)
+        return seal(g.keys, place, Meta { status: .Some(204) }, [])?
+    }
+    let (status, headers, reply) = run(env.from, given)
+    seal(g.keys, place, Meta { status: .Some(status), kind: headers.get("content-type") }, reply) catch { e => {
+        if e != too_large() { fail e }
+        // The caller can open this one.
+        seal(g.keys, place, Meta { status: .Some(413), kind: .Some("application/json") }, "{\"error\":\"the answer is too large for the relay\"}")?
+    } }
+}
+
+/// Runs an opened call through the peer routes, as the authenticated sender.
+priv fn run(from: str, given: Message) -> (u16, http.ClientHeaders, Vec<u8>)
+    needs { handoff.All, health.Sampler, logins.Machine, std.sys.Stdio }
+{
+    let method = given.meta.method ?? "GET"
+    let x = web.call(method, "/peer${given.meta.path ?? "/"}", "", .Channel)
+    x.req.peer = from.clone()
+    if given.meta.kind is .Some(k) { x.req.headers.set("content-type", k) ?? () }
+    if method != "GET" && method != "DELETE" { x.req.body = given.body.clone() }
+    match (try handled(mut x)) {
+        .Ok(known) => if !known { x.text(404, "404 Not Found") }
+        .Err(e) => sync.answer_error(mut x, e)
+    }
+    if !x.answered() { x.error(500, "request failed") }
+    web.into_reply(move x)
+}
+priv fn handled(mut x: web.Exchange) -> bool
+    needs { handoff.All, health.Sampler, logins.Machine, std.sys.Stdio } fails { kit.Error } { handoff.route(mut x)? || health.route(mut x)? }
+
+/// The ids of calls answered, and until when each is kept.
+const ANSWERED: store.Slots<i64> = store.Slots.at("channelSeen:")
+/// Whether a call id is new within the skew window. Kept in the store so a restart does not reopen the window.
+priv fn is_fresh(id: str, now: i64) -> bool needs { db.Db } fails { kit.Error } {
+    db.tx({ =>
+        for (old, until) in ANSWERED.all()? { if until < now { ANSWERED.of(old).clear()? } }
+        let fresh = ANSWERED.of(id).get()? is .None
+        if fresh { let _ = ANSWERED.of(id).put(now + 2 * SKEW)? }
+        fresh
+    })?
+}

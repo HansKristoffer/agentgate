@@ -1,0 +1,44 @@
+/// How late the daemon's own loop runs: each turn should come one interval after the last. A slow step that holds up
+/// everyone, such as a long transaction, shows up here.
+namespace lag
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Reading { pub worst_ms: u64, pub p99_ms: u64 }
+
+pub shareable service Lag {
+    /// Records how late a turn was, and keeps the last minute of them.
+    fn note(late_ms: u64)
+    /// None before the first turn: in the CLI, no loop runs.
+    fn read() -> Option<Reading>
+}
+
+priv struct Samples { late: Vec<u64>, next: u64, dirty: bool, cached: Option<Reading> }
+priv fn samples_new() -> Mutex<Samples> { Mutex.new(Samples { late: [], next: 0, dirty: false, cached: .None }) }
+
+pub const TURN_MS: u64 = 100
+/// A minute's turns. A stalled loop takes fewer, so they span at least the minute.
+const KEPT: u64 = 60_000 / TURN_MS
+
+pub layer Lag.Live: Lag {
+    let samples: Mutex<Samples> = samples_new()
+
+    fn note(late_ms: u64) {
+        samples.with { mut s =>
+            if s.late.len() < KEPT { s.late.push(late_ms) } else { s.late[s.next] = late_ms }
+            s.next = (s.next + 1) % KEPT
+            s.dirty = true
+        }
+    }
+    fn read() -> Option<Reading> {
+        let quick: Option<Option<Reading>> = samples.with { mut s => if !s.dirty { .Some(s.cached) } else { .None } }
+        if quick is .Some(r) { return r }
+        let sorted = samples.with { mut s => s.late.clone() }
+        if sorted.is_empty() { return .None }
+        sorted.sort_by { a, b => a.cmp(b) }
+        let n = sorted.len()
+        let out = .Some(Reading { worst_ms: sorted[n - 1], p99_ms: sorted[(n * 99 + 99) / 100 - 1] })
+        samples.with { mut s => s.cached = out; s.dirty = false }
+        out
+    }
+}

@@ -11,11 +11,11 @@ unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
 
 fmt_files=()
 has_ts=0
-has_rs=0
+has_blood=0
 
 while IFS= read -r file; do
   case "$file" in
-    *.ts|*.tsx|*.js|*.jsx|*.mjs|*.cjs|*.json|*.css|*.md|*.astro)
+    *.ts|*.tsx|*.js|*.jsx|*.mjs|*.cjs|*.json|*.css|*.md)
       fmt_files+=("$file")
       ;;
   esac
@@ -23,8 +23,8 @@ while IFS= read -r file; do
     *.ts|*.tsx)
       has_ts=1
       ;;
-    apps/desktop/src-tauri/*.rs|apps/desktop/src-tauri/**/*.rs)
-      has_rs=1
+    *.blood)
+      has_blood=1
       ;;
   esac
 done <<< "$staged"
@@ -40,6 +40,6 @@ if [ "$has_ts" -eq 1 ]; then
   bun run typecheck
 fi
 
-if [ "$has_rs" -eq 1 ] && command -v cargo >/dev/null 2>&1; then
-  cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml --check
+if [ "$has_blood" -eq 1 ]; then
+  scripts/env.sh blood check
 fi

@@ -1,0 +1,137 @@
+/// Skills written out as folders: all of them in agentgate's own `skills` folder, which links point into, and managed
+/// copies elsewhere. A marker file in each says whose it is and which revision it holds.
+namespace skill_links
+
+const MARKER: str = protocol.SKILL_MARKER
+/// Agentgate's own folder, with every skill.
+fn root() -> str needs { home.Home } { "${home.dir()}/skills" }
+
+// Whose an entry is
+
+/// The start of a copy's marker, which ties it to this install and skill: a user's folder, a renamed copy and another
+/// install's entry never have it.
+fn copy_owner(id: str) -> str needs { home.Home } { "agentgate:${kit.sha256_hex("${root()}/$id")}:" }
+fn is_our_copy(dir: str, id: str) -> bool needs { home.Home, std.sys.Fs } {
+    if !disk.is_own_dir(dir) || disk.is_link("$dir/$MARKER") { return false }
+    (files.text("$dir/$MARKER") ?? "").starts_with(copy_owner(id))
+}
+fn is_our_link(path: str) -> bool needs { home.Home, std.sys.Fs } { (disk.target(path) ?? "").starts_with("${root()}/") }
+fn is_ours(path: str) -> bool needs { home.Home, std.sys.Fs } { is_our_link(path) || is_our_copy(path, disk.name(path)) }
+
+/// `.claude/skills/x → ../../.agents/skills/x` or the reverse: a mirror, whether we or the skills CLI made it.
+fn is_mirror(path: str) -> bool needs { std.sys.Fs } {
+    let to = disk.target(path) ?? return false
+    for from in ["../../.claude/skills/", "../../.agents/skills/"] {
+        if to.starts_with(from) && to.len() > from.len() && !to[from.len()..].contains("/") { return true }
+    }
+    false
+}
+
+struct Row { id: str, stamp: str }
+fn rows() -> Vec<Row> needs { db.Db } fails { kit.Error } {
+    let r = db.Db.query("select id, rev, node, updated_at from records where kind = 'skill' and deleted = 0 order by id", [])?
+    [Row { id: store.str_at(r, i, 0), stamp: "${store.int_at(r, i, 1)}:${store.str_at(r, i, 2)}:${store.int_at(r, i, 3)}" } for i in 0..r.len()]
+}
+
+/// Store → `<base>/<id>/`, swapped in whole, skipped while the folder's marker matches the record's revision.
+///
+/// With `copies`, publishes only those skills into a folder that also holds the user's or the repository's own, and
+/// perhaps another install's: only this install's marker or old link lets an entry there be replaced or removed.
+/// Returns the managed skills now in it.
+fn write(mut p: Pass, base: str, copies: Option<Vec<str>>) -> Vec<str>
+    needs { home.Home, db.Db, skills.Memory, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { kit.Error }
+{
+    let copy = copies is .Some(_)
+    let only = copies ?? []
+    if copy && only.is_empty() && !disk.leads(base) { return [] }
+    if copy { disk.make(base)? } else { files.make_dirs(base)? }
+    let keep: Set<str> = Set.new()
+    for r in rows()? {
+        if copy && !only.contains(r.id) { continue }
+        let _ = keep.insert(r.id.clone())
+        let dir = "$base/${r.id}"
+        if copy && disk.entry(dir)? is .Some(_) && !may_replace(dir, r.id) { p.clash(dir); continue }
+        let _ = p.went(dir, try publish(dir, r.id, if copy { "${copy_owner(r.id)}${r.stamp}" } else { r.stamp }, copy))?
+    }
+    // A removed skill's folder, and copies an interrupted swap left behind: the store rebuilt what they held.
+    for e in std.sys.Fs.list(base) catch { e => fail kit.io(e) } {
+        if keep.contains(e.name) { continue }
+        let path = "$base/${e.name}"
+        let left = leftover_of(e.name)
+        let id = left ?? e.name.clone()
+        if !protocol.is_skill_id(id) { continue }
+        let mine = if copy { may_replace(path, id) } else { left is .Some(_) || disk.leads("$path/$MARKER") }
+        if mine { let _ = p.went(path, try disk.remove_all(path))? }
+    }
+    skills.memory { mut k => k.manifests.retain { dir, _ => disk.parent(dir) != base || keep.contains(disk.name(dir)) } }
+    only.filter { id => is_ours("$base/$id") }
+}
+/// Whether an entry among managed copies is ours: a copy, or the link an earlier version made.
+fn may_replace(path: str, id: str) -> bool needs { home.Home, std.sys.Fs } {
+    if disk.target(path) is .Some(t) { t == "${root()}/$id" } else { is_our_copy(path, id) }
+}
+/// The skill in the name of a half-swapped folder: `<id>.<uuid>.old` or `.tmp`.
+fn leftover_of(name: str) -> Option<str> {
+    let stem = std.text.strip_suffix(name, ".old") ?? (std.text.strip_suffix(name, ".tmp") ?? return .None)
+    if stem.len() < 38 { return .None }
+    let at = stem.len() - 37
+    if stem.byte(at) != '.' || !protocol.all(stem[at + 1..], 36, { b => protocol.is_digit(b) || (b >= 'a' && b <= 'f') || b == '-' }) { return .None }
+    .Some(stem[..at].clone())
+}
+
+fn publish(dir: str, id: str, rev: str, copy: bool) needs { db.Db, skills.Memory, std.sys.Fs, std.sys.Random } fails { kit.Error } {
+    let known = skills.memory { mut k => k.manifests.lookup(dir) }
+    let m = if known is .Some(have) && have.rev == rev { have } else {
+        let .Some(skill) = store.get<protocol.Skill>(id)? else { return }
+        let printed: Vec<skills.Printed> = []
+        for f in skill.files {
+            let bytes = content(f)?
+            printed.push(skills.Printed { path: f.path.clone(), size: bytes.len(), executable: f.executable ?? false, digest: digest(bytes) })
+        }
+        skills.Manifest { rev: rev.clone(), files: printed }
+    }
+    let current = is_current(dir, mut m)
+    skills.memory { mut k => k.manifests.insert(dir.clone(), m.clone()) }
+    if current { return }
+
+    let .Some(skill) = store.get<protocol.Skill>(id)? else { return }
+    let temp = "$dir.${kit.uuid()}.tmp"
+    let old = "$dir.${kit.uuid()}.old"
+    let moved = false
+    let placed = try {
+        std.sys.Fs.create_dir_mode(temp, if copy { 0x1ff } else { 0x1c0 }) catch { e => fail kit.io(e) }
+        disk.put_new("$temp/$MARKER", rev, 0x1b6)?
+        for f in skill.files {
+            if !protocol.is_safe_path(f.path) { fail kit.user("$id: unsafe path ${f.path}") }
+            disk.make(disk.parent("$temp/${f.path}"))?
+            disk.put_new("$temp/${f.path}", content(f)?, if f.executable ?? false { 0x1ed } else { 0x1a4 })?
+        }
+        if disk.entry(dir)? is .Some(_) { disk.rename(dir, old)?; moved = true }
+        disk.rename(temp, dir)?
+    }
+    if placed is .Err(e) {
+        if moved && (try disk.entry(dir)) is .Ok(.None) { disk.rename(old, dir) ?? () }
+        disk.remove_all(temp) ?? ()
+        fail e
+    }
+    disk.remove_all(old)?
+}
+fn content(f: protocol.SkillFile) -> Vec<u8> fails { kit.Error } {
+    std.enc.base64_decode_vec(f.data, .Standard) catch { _ => fail kit.Error.Unreadable }
+}
+fn digest(bytes: [u8]) -> str { std.enc.hex_32(kit.sha256(bytes)) }
+
+/// Whether the folder holds exactly these files at this revision. A file is only hashed again when it was touched since
+/// the last pass; one that cannot be read is rebuilt.
+fn is_current(dir: str, mut m: skills.Manifest) -> bool needs { std.sys.Fs } {
+    if disk.is_link(dir) || files.text("$dir/$MARKER") != .Some(m.rev.clone()) { return false }
+    for f in mut m.files {
+        let path = "$dir/${f.path}"
+        let st = (try std.sys.Fs.stat(path)).ok() ?? return false
+        if !(st.kind is .File) || st.len != f.size || (st.mode & 0x49 != 0) != f.executable { return false }
+        if f.seen == st.modified.ns { continue }
+        if digest(std.sys.Fs.read(path) ?? return false) != f.digest { return false }
+        f.seen = st.modified.ns
+    }
+    true
+}

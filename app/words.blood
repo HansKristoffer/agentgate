@@ -1,0 +1,192 @@
+/// Times, counts and sizes as the app writes them.
+namespace words
+
+const MINUTE: i64 = 60_000
+const HOUR: i64 = 3_600_000
+pub const DAY: i64 = 86_400_000
+
+/// This machine's clock: how far its local time is from UTC, from each change on. Read once when the app starts, so that
+/// drawing needs no clock.
+pub struct Zone { pub from: Vec<i64>, pub offset: Vec<i64> }
+
+fn offset_at(ms: i64) -> i64 needs { std.sys.Clock } {
+    let at = std.time.Timestamp { ns: ms * 1_000_000 }
+    let local = std.time.local(at) ?? std.time.utc(at)
+    let days = std.time.days_from_civil(local.date)
+    let secs = local.time.hour.to_i64() * 3600 + local.time.minute.to_i64() * 60 + local.time.second.to_i64()
+    (days * 86_400 + secs) * 1000 - ms / 1000 * 1000
+}
+/// The changes from 400 days before `now` to 400 days after it, to the hour.
+pub fn read_zone(now: i64) -> Zone needs { std.sys.Clock } {
+    let at = (now - 400 * DAY) / HOUR * HOUR
+    let offset = offset_at(at)
+    let z = Zone { from: [at], offset: [offset] }
+    for _ in 0..800u64 {
+        if offset_at(at + DAY) != offset {
+            let t = at
+            while offset_at(t) == offset { t += HOUR }
+            offset = offset_at(t)
+            z.from.push(t)
+            z.offset.push(offset)
+        }
+        at += DAY
+    }
+    z
+}
+pub fn utc() -> Zone { Zone { from: [0], offset: [0] } }
+pub fn Zone.offset(z: Zone, ms: i64) -> i64 {
+    let i = z.from.len()
+    while i > 1 && z.from[i - 1] > ms { i -= 1 }
+    z.offset[i - 1]
+}
+pub fn Zone.local(z: Zone, ms: i64) -> std.time.DateTime { std.time.utc(std.time.Timestamp { ns: (ms + z.offset(ms)) * 1_000_000 }) }
+/// The first moment of the local day `ms` is in.
+pub fn Zone.midnight(z: Zone, ms: i64) -> i64 {
+    let local = ms + z.offset(ms)
+    let start = local - local % DAY
+    // The offset at midnight itself, which differs from now's on the day the clocks change.
+    start - z.offset(start - z.offset(ms))
+}
+/// `days` local days after the local midnight `midnight`.
+pub fn Zone.add_days(z: Zone, midnight: i64, days: i64) -> i64 { z.midnight(midnight + days * DAY + 12 * HOUR) }
+/// The local time `YYYY-MM-DD HH:MM` as Unix milliseconds, or none when it is not one.
+pub fn Zone.parse(z: Zone, text: str) -> Option<i64> {
+    let t = text.trim()
+    if t.len() < 10 { return .None }
+    let day = (try std.time.parse_date(t[0..t.floor_char_boundary(10)])).ok()?
+    let clock: i64 = if t.len() == 10 { 0 } else {
+        let tail: str = t[10..].clone()
+        let rest = std.text.trim(if tail.starts_with("T") { tail[1..].clone() } else { tail })
+        let at = rest.find(":") ?? return .None
+        let hour = (try std.num.parse_i64(rest[0..at])).ok()?
+        let minute = (try std.num.parse_i64(rest[at + 1..])).ok()?
+        if hour < 0 || hour > 23 || minute < 0 || minute > 59 { return .None }
+        hour * HOUR + minute * MINUTE
+    }
+    let wall = std.time.days_from_civil(day) * DAY + clock
+    .Some(wall - z.offset(wall - z.offset(wall)))
+}
+
+/// A time as the daemon writes it (`2026-12-24T04:51:04.420Z`), in Unix milliseconds. None when it is none, or too far away
+/// to count in nanoseconds, as T3 Code's "indefinitely" is.
+pub fn instant(text: str) -> Option<i64> {
+    let year = std.num.parse_i64(text[0..text.floor_char_boundary(4)]) ?? return .None
+    if year < 1700 || year > 2200 { return .None }
+    let t = std.time.parse_rfc3339(text) ?? return .None
+    .Some(t.ns / 1_000_000)
+}
+
+/// `Dec 24`.
+pub fn Zone.date(z: Zone, ms: i64) -> str {
+    let d = z.local(ms).date
+    "${std.time.month_short(d.month)} ${d.day.to_u64()}"
+}
+/// `Dec 24, 14:32`, or `Not yet` for a time that never was.
+pub fn Zone.short(z: Zone, ms: i64) -> str { if ms == 0 { "Not yet" } else { "${z.date(ms)}, ${z.clock(ms)}" } }
+/// `14:32:05` today, `Nov 22, 14:32` for earlier days.
+pub fn Zone.compact(z: Zone, ms: i64, today: i64) -> str { if ms >= today { std.time.format_civil(z.local(ms), "%H:%M:%S") } else { z.short(ms) } }
+pub fn Zone.full(z: Zone, ms: i64) -> str { "${z.date(ms)}, ${std.time.format_civil(z.local(ms), "%Y, %T")}" }
+pub fn Zone.clock(z: Zone, ms: i64) -> str { std.time.format_civil(z.local(ms), "%H:%M") }
+/// `Thu, 14:32`, for a reset within the week.
+pub fn Zone.weekday(z: Zone, ms: i64) -> str { std.time.format_civil(z.local(ms), "%a, %H:%M") }
+/// `Thu, Dec 24, 2026`.
+pub fn Zone.day(z: Zone, ms: i64) -> str { "${std.time.format_civil(z.local(ms), "%a")}, ${z.date(ms)}, ${std.time.format_civil(z.local(ms), "%Y")}" }
+
+pub fn round(n: f64) -> i64 { std.f64.floor(n + 0.5).to_i64() }
+
+pub fn ago(at: i64, now: i64) -> str {
+    let m = round((now - at).to_f64() / 60_000.0)
+    if m < 1 { "just now" } else if m < 60 { "$m min ago" } else { "${round(m.to_f64() / 60.0)} h ago" }
+}
+/// T3 Code's compact time: `now`, `21m`, `4h`, `3d`.
+pub fn since(at: i64, now: i64) -> str {
+    let m = (now - at) / MINUTE
+    if m < 1 { "now" } else if m < 60 { "${m}m" } else if m < 1440 { "${m / 60}h" } else { "${m / 1440}d" }
+}
+/// How long a thread has been working: `3m`, `1h 53m`.
+pub fn elapsed(at: i64, now: i64) -> str {
+    let m = std.num.max(0i64, (now - at) / MINUTE)
+    if m < 60 { "${m}m" } else { "${m / 60}h ${m % 60}m" }
+}
+/// `in 3 h 47 min`; empty when the window has no reset yet.
+pub fn reset_in(at: Option<i64>, now: i64) -> str {
+    let .Some(t) = at else { return "" }
+    if t <= now { return "reset passed" }
+    let minutes = (t - now + MINUTE - 1) / MINUTE
+    if minutes < 60 { "in $minutes min" } else if minutes < 1440 { "in ${minutes / 60} h ${minutes % 60} min" } else { "in ${minutes / 1440} d ${minutes / 60 % 24} h" }
+}
+
+pub fn capital(s: str) -> str {
+    if s.is_empty() { return "" }
+    let end: u64 = 1
+    while !s.is_char_boundary(end) { end += 1 }
+    "${std.text.upper(s[0..end])}${s[end..]}"
+}
+/// `5h` as `5-hour`, `7d:opus` as `Weekly Opus`.
+pub fn window(name: str) -> str {
+    let at = name.find(":") ?? name.len()
+    let first = name[0..at].clone()
+    let base = if first == "5h" { "5-hour" } else if first == "7d" { "Weekly" } else { first }
+    if at == name.len() { base } else { "$base ${capital(name[at + 1..])}" }
+}
+/// `claude_max` as `Max`.
+pub fn plan(p: str) -> str { capital(p.strip_prefix("claude_") ?? p.clone()) }
+pub fn strategy(id: str) -> str { match id { "priority" => "Highest priority", "round-robin" => "Round robin", _ => "Automatic · soonest reset, then priority" } }
+
+/// A number with `digits` decimals.
+pub fn fixed(n: f64, digits: u64) -> str { std.text.fmt_f64_fixed(n, digits) }
+/// A number as JavaScript prints it: no decimals when it is whole, else at most `digits`.
+pub fn plain(n: f64, digits: u64 = 2) -> str {
+    let s = fixed(n, digits)
+    while s.contains(".") && (s.ends_with("0") || s.ends_with(".")) { s = s[0..s.len() - 1].clone() }
+    s
+}
+/// `5.3M`, `2.3B`: at most one decimal.
+pub fn compact(n: f64) -> str {
+    let units: [f64; 4] = [1e12, 1e9, 1e6, 1e3]
+    let names = ["T", "B", "M", "K"]
+    // 999,960 reads 1M, not 1000K.
+    for i in 0..4u64 { if n >= units[i] * 0.99995 { return "${plain(n / units[i], 1)}${names[i]}" } }
+    plain(n, 0)
+}
+/// `12,345`.
+pub fn grouped(n: f64) -> str {
+    let s = plain(n, 0)
+    let out: str = ""
+    for i in 0..s.len() {
+        if i > 0 && (s.len() - i) % 3 == 0 { out.push(",") }
+        out.push(s[i..i + 1])
+    }
+    out
+}
+/// A millisecond setting for people: `660000` as `11 min`.
+pub fn duration(ms: f64) -> str {
+    if ms < 1000.0 { return "${std.num.max(0i64, round(ms))} ms" }
+    let s = round(ms / 1000.0)
+    if s < 60 { return "$s s" }
+    let m = s / 60
+    if m < 60 { return if s % 60 == 0 { "$m min" } else { "$m min ${s % 60} s" } }
+    if m % 60 == 0 { "${m / 60} h" } else { "${m / 60} h ${m % 60} min" }
+}
+/// `16777216` as `16 MiB`.
+pub fn bytes(n: f64) -> str {
+    if n < 1024.0 { return "${std.num.max(0i64, round(n))} B" }
+    if n < 1_048_576.0 { "${plain(n / 1024.0, 1)} KiB" } else { "${plain(n / 1_048_576.0, 1)} MiB" }
+}
+/// The non-empty parts with a middle dot between them.
+pub fn dotted(parts: Vec<str>) -> str { std.text.join([p.clone() for p in parts if !p.is_empty()], " · ") }
+pub fn joined(parts: Vec<str>) -> str { std.text.join(parts, ", ") }
+/// `1 machine`, `3 machines`.
+pub fn count(n: u64, one: str, many: str) -> str { if n == 1 { "1 $one" } else { "$n $many" } }
+/// Text as one part of an address.
+pub fn encoded(s: str) -> str {
+    let out: str = ""
+    std.url.encode_component(mut out, s)
+    out
+}
+/// A model identifier, rather than a URL or any other text.
+pub fn is_model(id: str) -> bool {
+    if id.is_empty() || id.len() > 128 || id.contains("://") || !std.text.is_ascii_alnum(id.byte(0)) { return false }
+    for b in std.bytes.of_str(id) { if !std.text.is_ascii_alnum(b) && b != '.' && b != '_' && b != ':' && b != '/' && b != '-' { return false } }
+    true
+}

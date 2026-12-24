@@ -1,0 +1,578 @@
+/// The pieces every view is built from. Each takes the model, the view and a key that is unique among its siblings; what
+/// a piece remembers (a field's text, whether a disclosure is open) is in `Model.form` under the name given to it.
+namespace part
+
+// Text
+
+pub fn style(ink: ui.Color, size: f32, face: u8 = 0) -> ui.Style { ui.Style { color: .Some(ink), font: look.font(size, face) } }
+/// Text that takes the width it is given and breaks into lines.
+pub fn text(mut v: ui.View<app.Msg>, key: str, words: str, s: ui.Style) { v.text_box(key, words, .Fill, .Hug, v.style(s)) }
+/// Text as wide as it is, on one line.
+pub fn word(mut v: ui.View<app.Msg>, key: str, words: str, s: ui.Style) { v.text(key, words, v.style(s)) }
+/// A word on a colour of its own. `ui` paints none behind plain text, so the colour is a box around it.
+pub fn chip(mut v: ui.View<app.Msg>, key: str, words: str, bg: ui.Color, radius: f32, pad: ui.Insets, s: ui.Style) {
+    v.row(key, ui.Box { w: .Hug, align: .Center, style: v.style(ui.Style { bg: .Some(bg), radius, pad }) }) { mut v => word(mut v, "text", words, s) }
+}
+/// A row's name.
+pub fn strong(m: app.Model, mut v: ui.View<app.Msg>, key: str, words: str) { text(mut v, key, words, style(m.look.ink, 13.0, ui.FACE_MEDIUM)) }
+/// What a row says under its name. Nothing when empty.
+pub fn small(m: app.Model, mut v: ui.View<app.Msg>, key: str, words: str) { if !words.is_empty() { text(mut v, key, words, style(m.look.muted, 12.0)) } }
+/// A problem, under a row's name. Nothing when empty.
+pub fn wrong(m: app.Model, mut v: ui.View<app.Msg>, key: str, words: str) { if !words.is_empty() { text(mut v, key, words, style(m.look.danger, 12.0)) } }
+/// A paragraph of a dialog.
+pub fn para(m: app.Model, mut v: ui.View<app.Msg>, key: str, words: str) { text(mut v, key, words, style(m.look.muted, 13.0)) }
+/// A name to copy exactly, such as a command or a path.
+pub fn code(m: app.Model, mut v: ui.View<app.Msg>, key: str, words: str) {
+    chip(mut v, key, words, m.look.fill, 5.0, ui.Insets.xy(5.0, 1.0), style(m.look.ink, 12.0, ui.FACE_MONO))
+}
+/// Text with commands in it, `width` points wide: `Run \`agentgate pair\` there.` `ui` sets one font per text, so this
+/// breaks the lines itself.
+pub fn prose(m: app.Model, mut v: ui.View<app.Msg>, key: str, words: str, size: f32, width: f32) {
+    let s = style(m.look.muted, size)
+    if !words.contains("`") { text(mut v, key, words, s); return }
+    // Each line is a run of pieces, a piece being its text and whether it is a command.
+    let lines: Vec<Vec<(str, bool)>> = [[]]
+    let used: f32 = 0.0
+    let space = v.measure_text("a b", s.font) - v.measure_text("ab", s.font)
+    let command = false
+    for part in words.split("`") {
+        // A command stays whole; the text around it breaks between words.
+        let pieces: Vec<str> = if command { [part.clone()] } else { [w.clone() for w in part.split(" ")] }
+        for i in 0..pieces.len() {
+            let w = pieces[i]
+            if w.is_empty() { continue }
+            let wide = v.measure_text(w, if command { look.font(12.0, ui.FACE_MONO) } else { s.font }) + (if command { 10.0 } else { 0.0 })
+            // What follows a command without a space, such as its full stop, stays with it.
+            let apart = command || i > 0 || part.starts_with(" ")
+            let at = lines.len() - 1
+            if used > 0.0 && used + space + wide > width { lines.push([(w.clone(), command)]); used = wide; continue }
+            let n = lines[at].len()
+            if n > 0 && !command && !lines[at][n - 1].1 { lines[at][n - 1] = ("${lines[at][n - 1].0} $w", false) }
+            else { lines[at].push((if apart || used == 0.0 { w.clone() } else { "\u{2060}$w" }, command)) }
+            used += wide + space
+        }
+        command = !command
+    }
+    v.col(key, ui.Box { gap: 3.0 }) { mut v =>
+        for i in 0..lines.len() {
+            v.row_ix(i, ui.Box { w: .Hug, align: .Center }) { mut v =>
+                for j in 0..lines[i].len() {
+                    let (w, is_command) = lines[i][j]
+                    let joined = w.starts_with("\u{2060}")
+                    if j > 0 && !joined { v.spacer("gap$j", .Fixed(space), .Fixed(1.0)) }
+                    if is_command { code(m, mut v, "$j", w) } else { word(mut v, "$j", w.strip_prefix("\u{2060}") ?? w.clone(), s) }
+                }
+            }
+        }
+    }
+}
+
+// Pictures
+
+pub fn icon(mut v: ui.View<app.Msg>, key: str, which: look.Icon, size: f32, ink: ui.Color) {
+    v.canvas_static(key, ui.Size { w: size, h: size }) { mut c => look.paint_icon(which, size, ink, mut c) }
+    v.decorative()
+}
+/// An icon in a quiet square, at the start of a row.
+pub fn tile(mut v: ui.View<app.Msg>, key: str, which: look.Icon, ink: ui.Color, bg: ui.Color) {
+    let s = v.style(ui.Style { bg: .Some(bg), radius: 8.0 })
+    v.row(key, ui.Box { w: .Fixed(30.0), h: .Fixed(30.0), align: .Center, justify: .Center, style: s }) { mut v => icon(mut v, "icon", which, 16.0, ink) }
+}
+pub fn machine_tile(m: app.Model, mut v: ui.View<app.Msg>, which: look.Icon) { tile(mut v, "tile", which, m.look.muted, m.look.fill) }
+pub fn provider(m: app.Model, mut v: ui.View<app.Msg>, p: data.Provider) {
+    let t = m.look
+    let (ink, bg) = match p {
+        .Claude => (if t.dark { ui.Color.from_rgb(0xd97757, 1.0) } else { ui.Color.from_rgb(0xc96442, 1.0) }, look.soft(t.surface, ui.Color.from_rgb(0xd97757, 1.0), 0.14))
+        .Codex => (t.success, look.soft(t.surface, t.success, 0.13))
+        .Cursor => (t.ink, t.fill)
+    }
+    let s = v.style(ui.Style { bg: .Some(bg), radius: 8.0 })
+    v.row("provider", ui.Box { w: .Fixed(30.0), h: .Fixed(30.0), align: .Center, justify: .Center, style: s }) { mut v =>
+        v.canvas_static("mark", ui.Size { w: 16.0, h: 16.0 }) { mut c =>
+            let st = ui.canvas.StrokeStyle { width: 1.6, ink, caps: ui.CAP_ROUND }
+            match p {
+                .Claude => for i in 0..4u64 {
+                    let a = i.to_f32() * 0.7853982
+                    let (x, y) = (std.f32.cos(a) * 5.75, std.f32.sin(a) * 5.75)
+                    c.line(ui.canvas.Pt { x: 8.0 - x, y: 8.0 - y }, ui.canvas.Pt { x: 8.0 + x, y: 8.0 + y }, st)
+                }
+                .Codex => {
+                    c.arc(ui.canvas.Pt { x: 8.0, y: 8.0 }, 5.4, 0.0, 6.2831855, st)
+                    c.arc(ui.canvas.Pt { x: 8.0, y: 8.0 }, 1.05, 0.0, 6.2831855, ui.canvas.StrokeStyle { width: 2.1, ..st })
+                }
+                .Cursor => {
+                    diamond(mut c, 5.75, st)
+                    diamond(mut c, 1.3, ui.canvas.StrokeStyle { width: 2.0, ..st })
+                }
+            }
+        }
+        v.decorative()
+    }
+}
+fn diamond(mut c: ui.canvas.Ctx, r: f32, st: ui.canvas.StrokeStyle) {
+    let p = [ui.canvas.Pt { x: 8.0, y: 8.0 - r }, ui.canvas.Pt { x: 8.0 + r, y: 8.0 }, ui.canvas.Pt { x: 8.0, y: 8.0 + r }, ui.canvas.Pt { x: 8.0 - r, y: 8.0 }]
+    for i in 0..4u64 { c.line(p[i], p[(i + 1) % 4], st) }
+}
+/// Agentgate's gate, from the app's icon.
+pub fn app_mark(m: app.Model, mut v: ui.View<app.Msg>, size: f32) {
+    let k = size / 1024.0
+    v.canvas_static("gate", ui.Size { w: size, h: size }) { mut c =>
+        let st = ui.canvas.StrokeStyle { width: 64.0 * k, ink: m.look.ink, caps: ui.CAP_ROUND }
+        let line = [340.0f32, 725.0, 340.0, 438.0, 684.0, 438.0, 684.0, 725.0, 242.0, 572.0, 418.0, 572.0, 606.0, 572.0, 782.0, 572.0,
+            369.0, 524.0, 418.0, 572.0, 418.0, 572.0, 369.0, 620.0, 655.0, 524.0, 606.0, 572.0, 606.0, 572.0, 655.0, 620.0]
+        for i in 0..8u64 { c.line(ui.canvas.Pt { x: line[i * 4] * k, y: line[i * 4 + 1] * k }, ui.canvas.Pt { x: line[i * 4 + 2] * k, y: line[i * 4 + 3] * k }, st) }
+        c.arc(ui.canvas.Pt { x: 512.0 * k, y: 438.0 * k }, 172.0 * k, 3.1415927, 6.2831855, st)
+        c.arc(ui.canvas.Pt { x: 512.0 * k, y: 725.0 * k }, 18.0 * k, 0.0, 6.2831855, ui.canvas.StrokeStyle { width: 36.0 * k, ink: m.look.accent })
+    }
+    v.decorative()
+}
+pub fn dot(m: app.Model, mut v: ui.View<app.Msg>, key: str, tone: look.Tone, label: str) {
+    let s = v.style(ui.Style { bg: .Some(if tone is .Plain { m.look.faint } else { m.look.tone(tone) }), radius: 4.0 })
+    v.rect(key, ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style: s })
+    if label.is_empty() { v.decorative() } else { v.describe(0, label) }
+}
+pub fn spinner(mut v: ui.View<app.Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
+        c.arc(ui.canvas.Pt { x: size / 2.0, y: size / 2.0 }, size / 2.0 - 1.5, 0.0, 4.6, ui.canvas.StrokeStyle { width: 1.8, ink, caps: ui.CAP_ROUND, drift: .Spin { rad_per_s: 6.5 } })
+    }
+    v.describe(0, "Working")
+}
+
+/// A short state in a coloured chip.
+pub fn badge(m: app.Model, mut v: ui.View<app.Msg>, key: str, words: str, tone: look.Tone = .Plain) {
+    let t = m.look
+    let (bg, ink) = if tone is .Plain { (t.fill, t.fill_ink) } else { (look.soft(t.surface, t.tone(tone), if t.dark { 0.2 } else { 0.15 }), ui.Color.mix_srgb(t.tone(tone), t.ink, if t.dark { 0.15 } else { 0.5 })) }
+    chip(mut v, key, words, bg, 6.0, ui.Insets.xy(7.0, 3.0), style(ink, 11.5, ui.FACE_MEDIUM))
+}
+/// A row's action that is under way, such as "Installing update".
+pub fn working(m: app.Model, mut v: ui.View<app.Msg>, key: str, words: str) {
+    let t = m.look
+    let ink = ui.Color.mix_srgb(t.accent, t.ink, 0.3)
+    let s = v.style(ui.Style { bg: .Some(look.soft(t.surface, t.accent, 0.13)), radius: 6.0, pad: ui.Insets.xy(7.0, 3.0) })
+    v.row(key, ui.Box { w: .Hug, gap: 6.0, align: .Center, style: s }) { mut v =>
+        spinner(mut v, "spin", 11.0, ink)
+        word(mut v, "text", words, style(ink, 11.5, ui.FACE_MEDIUM))
+    }
+}
+
+// Groups of rows
+
+/// One group: a title, what it is about, and its rows in a card with a hairline between them.
+@inline
+pub fn panel(m: app.Model, mut v: ui.View<app.Msg>, key: str, title: str, detail: str, rows: (mut ui.View<app.Msg>) -> ()) {
+    v.col(key, ui.Box { gap: 8.0 }) { mut v =>
+        if !title.is_empty() || !detail.is_empty() { heading(m, mut v, title, detail) }
+        card(m, mut v, "rows") { mut v => rows(mut v) }
+    }
+}
+/// A group with something at the right of its title, such as a button.
+@inline
+pub fn panel_with(m: app.Model, mut v: ui.View<app.Msg>, key: str, title: str, detail: str, action: (mut ui.View<app.Msg>) -> (), rows: (mut ui.View<app.Msg>) -> ()) {
+    v.col(key, ui.Box { gap: 8.0 }) { mut v =>
+        v.row("head", ui.Box { gap: 12.0, align: .End }) { mut v =>
+            heading(m, mut v, title, detail)
+            action(mut v)
+        }
+        card(m, mut v, "rows") { mut v => rows(mut v) }
+    }
+}
+fn heading(m: app.Model, mut v: ui.View<app.Msg>, title: str, detail: str) {
+    let s = v.style(ui.Style { pad: ui.Insets.xy(4.0, 0.0) })
+    v.col("title", ui.Box { gap: 2.0, style: s }) { mut v =>
+        if !title.is_empty() { text(mut v, "name", title, style(m.look.ink, 13.0, ui.FACE_SEMIBOLD)) }
+        if !detail.is_empty() { text(mut v, "about", detail, style(m.look.muted, 12.0)) }
+    }
+}
+/// What is said under a group.
+pub fn foot(m: app.Model, mut v: ui.View<app.Msg>, key: str, words: str) {
+    let s = v.style(ui.Style { pad: ui.Insets { left: 4.0, top: 0.0, right: 4.0, bottom: 0.0 } })
+    v.col(key, ui.Box { style: s }) { mut v => text(mut v, "text", words, style(m.look.muted, 12.0)) }
+}
+/// The card's own colour is the hairline's: it shows in the one point between rows, which are painted over it.
+@inline
+pub fn card(m: app.Model, mut v: ui.View<app.Msg>, key: str, rows: (mut ui.View<app.Msg>) -> ()) {
+    v.col(key, card_box(mut v, m.look)) { mut v => rows(mut v) }
+}
+fn card_box(mut v: ui.View<app.Msg>, t: look.Look) -> ui.Box {
+    ui.Box { gap: 1.0, style: v.style(ui.Style { bg: .Some(t.border), border: .Some(t.border), border_w: 1.0, radius: 10.0, pad: ui.Insets.all(1.0), clip_children: true }) }
+}
+fn row_style(m: app.Model) -> ui.Style { ui.Style { bg: .Some(m.look.surface), pad: ui.Insets.xy(13.0, 10.0) } }
+/// One row of a card, its children side by side.
+@inline
+pub fn item(m: app.Model, mut v: ui.View<app.Msg>, key: str, body: (mut ui.View<app.Msg>) -> ()) {
+    v.row(key, ui.Box { gap: 12.0, align: .Center, min_h: 50.0, style: v.style(row_style(m)) }) { mut v => body(mut v) }
+}
+/// A row that is one button.
+@inline
+pub fn item_button(m: app.Model, mut v: ui.View<app.Msg>, key: str, move msg: app.Msg, body: (mut ui.View<app.Msg>) -> ()) {
+    let s = ui.Style { hover_bg: .Some(m.look.fill), pressed_bg: .Some(look.stepped(m.look.fill, m.look.ink, 0.05)), ..row_style(m) }
+    v.row(key, ui.Box { gap: 12.0, align: .Center, min_h: 50.0, style: v.style(s) }) { mut v =>
+        v.on_click(move msg)
+        body(mut v)
+    }
+}
+/// A row whose children are under each other.
+@inline
+pub fn item_stack(m: app.Model, mut v: ui.View<app.Msg>, key: str, body: (mut ui.View<app.Msg>) -> ()) {
+    v.col(key, ui.Box { gap: 10.0, style: v.style(row_style(m)) }) { mut v => body(mut v) }
+}
+/// The middle of a row, which takes the room the rest leaves.
+@inline
+pub fn grow(mut v: ui.View<app.Msg>, key: str, body: (mut ui.View<app.Msg>) -> ()) { v.col(key, ui.Box { gap: 2.0 }) { mut v => body(mut v) } }
+/// A few words in a small dark box over the page, `w` points wide.
+pub fn bubble(m: app.Model, mut v: ui.View<app.Msg>, words: str) {
+    v.col("bubble", ui.Box { style: v.style(ui.Style { bg: .Some(m.look.ink), radius: 6.0, pad: ui.Insets.xy(9.0, 5.0), overlay: true, blocks_input: false }) }) { mut v => text(mut v, "text", words, style(m.look.surface, 12.0)) }
+}
+/// Side by side, as wide as the children.
+@inline
+pub fn line(mut v: ui.View<app.Msg>, key: str, body: (mut ui.View<app.Msg>) -> ()) { v.row(key, ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v => body(mut v) } }
+/// A name and what it means, as most rows start.
+pub fn label(m: app.Model, mut v: ui.View<app.Msg>, title: str, about: str) {
+    grow(mut v, "label") { mut v =>
+        strong(m, mut v, "title", title)
+        small(m, mut v, "about", about)
+    }
+}
+/// A row that only says something went wrong.
+pub fn item_wrong(m: app.Model, mut v: ui.View<app.Msg>, key: str, words: str) {
+    item(m, mut v, key) { mut v => text(mut v, "text", words, style(m.look.danger, 13.0)) }
+}
+/// What a group says when it has nothing to show. `which` is an icon, or none.
+pub fn empty(m: app.Model, mut v: ui.View<app.Msg>, key: str, title: str, about: str) {
+    let s = v.style(ui.Style { bg: .Some(m.look.surface), pad: ui.Insets.xy(24.0, 28.0) })
+    v.col(key, ui.Box { gap: 6.0, align: .Center, style: s }) { mut v =>
+        if !title.is_empty() { centered(mut v, "title", title, style(m.look.ink, 14.0, ui.FACE_SEMIBOLD), 480.0) }
+        if !about.is_empty() { centered(mut v, "about", about, style(m.look.muted, 13.0), 380.0) }
+    }
+}
+/// Centred text at most `width` points wide. `ui` centres one line only, so each is a text of its own.
+pub fn centered(mut v: ui.View<app.Msg>, key: str, words: str, s: ui.Style, width: f32) {
+    let lines: Vec<str> = [""]
+    for w in words.split(" ") {
+        let at = lines.len() - 1
+        let longer = if lines[at].is_empty() { w.clone() } else { "${lines[at]} $w" }
+        if !lines[at].is_empty() && v.measure_text(longer, s.font) > width { lines.push(w.clone()) } else { lines[at] = longer }
+    }
+    let middle = v.style(ui.Style { text_align: .Some(.Center), ..s })
+    v.col(key, ui.Box { max_w: width + 8.0, gap: 2.0 }) { mut v => for i in 0..lines.len() { v.text_box("$i", lines[i], .Fill, .Hug, middle) } }
+}
+
+// Buttons
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Primary, Plain, Ghost, Danger }
+pub struct Button {
+    pub kind: Kind = .Plain
+    pub icon: Option<look.Icon> = .None
+    /// After the label instead of before it.
+    pub trailing: bool = false
+    pub off: bool = false
+    /// The action's key: the button shows a spinner while it runs.
+    pub pending: str = ""
+}
+fn fills(m: app.Model, kind: Kind) -> (ui.Color, ui.Color) {
+    match kind {
+        // A dark dialog has the colour a quiet button has on the page.
+        .Primary => (m.look.accent, m.look.on_accent), .Plain => (if m.look.dark && m.dialog is .Some(_) { look.stepped(m.look.fill, m.look.ink, 0.1) } else { m.look.fill }, m.look.ink)
+        .Ghost => (m.look.surface.with_alpha(0.0), m.look.fill_ink), .Danger => (m.look.danger, m.look.on_accent)
+    }
+}
+pub fn button(m: app.Model, mut v: ui.View<app.Msg>, key: str, words: str, b: Button, move msg: app.Msg) {
+    let (bg, ink) = fills(m, b.kind)
+    let runs = !b.pending.is_empty() && m.is_pending(b.pending)
+    let off = b.off || runs
+    let s = ui.Style {
+        bg: .Some(bg), radius: 16.0, pad: ui.Insets.xy(12.0, 0.0), opacity: if off { 0.5 } else { 1.0 }
+        hover_bg: if off { .None } else { .Some(hovered(m, b.kind, bg, 0.05)) }, pressed_bg: if off { .None } else { .Some(hovered(m, b.kind, bg, 0.1)) }
+    }
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(32.0), gap: 6.0, align: .Center, justify: .Center, style: v.style(s) }) { mut v =>
+        if !off {
+            // Enter presses the button that has the keyboard, not a dialog's own.
+            v.on_key(.Enter, ui.Mods {}, msg.clone())
+            v.on_click(move msg)
+        } else { v.describe(ui.DISABLED, "") }
+        if runs { spinner(mut v, "spin", 14.0, ink) } else if b.icon is .Some(i) && !b.trailing { icon(mut v, "icon", i, 15.0, ink) }
+        word(mut v, "text", words, style(ink, 13.5, ui.FACE_MEDIUM))
+        if b.icon is .Some(i) && b.trailing { icon(mut v, "icon", i, 14.0, ink) }
+    }
+}
+fn hovered(m: app.Model, kind: Kind, bg: ui.Color, step: f32) -> ui.Color { if kind is .Ghost { look.stepped(m.look.fill, m.look.ink, step - 0.05) } else { look.stepped(bg, m.look.ink, step) } }
+/// A round button with only an icon, which `name` says for a screen reader and in a tip.
+pub fn icon_button(m: app.Model, mut v: ui.View<app.Msg>, key: str, name: str, which: look.Icon, b: Button, move msg: app.Msg) {
+    let (bg, ink) = fills(m, b.kind)
+    let s = ui.Style {
+        bg: .Some(bg), radius: 16.0, opacity: if b.off { 0.35 } else { 1.0 }
+        hover_bg: if b.off { .None } else { .Some(hovered(m, b.kind, bg, 0.05)) }, pressed_bg: if b.off { .None } else { .Some(hovered(m, b.kind, bg, 0.1)) }
+    }
+    v.row(key, ui.Box { w: .Fixed(32.0), h: .Fixed(32.0), align: .Center, justify: .Center, style: v.style(s) }) { mut v =>
+        if !b.off {
+            v.on_key(.Enter, ui.Mods {}, msg.clone())
+            v.on_click(move msg)
+        }
+        v.describe(if b.off { ui.DISABLED } else { 0 }, name)
+        icon(mut v, "icon", which, 16.0, ink)
+    }
+    tip(m, mut v, name)
+}
+/// Copies `words` and says `done`.
+pub fn copy(m: app.Model, mut v: ui.View<app.Msg>, key: str, name: str, words: str, done: str) { button(m, mut v, key, name, Button { icon: .Some(.Copy) }, .Copy { text: words.clone(), done: done.clone() }) }
+
+/// Says `words` beside the piece before it once the pointer rests there.
+pub fn tip(m: app.Model, mut v: ui.View<app.Msg>, words: str) {
+    if words.is_empty() { return }
+    let shown = m.tip is .Some(t) && t.text == words
+    v.on_input { move e =>
+        match e.kind {
+            .Move => if shown { .Pass } else { .Send(.Tip(.Some(app.Tip { text: words.clone(), at: e.rect }))) }
+            .Leave => if shown { .Send(.Tip(.None)) } else { .Pass }
+            _ => .Pass
+        }
+    }
+}
+
+/// Opens a list beside the piece `key` before it: with the mouse, or with Enter, Space or Down while it has the keyboard.
+@inline
+pub fn opens(mut v: ui.View<app.Msg>, key: str, list: () -> app.Popup) {
+    let from = v.scope_id().child(key)
+    v.on_input { move e =>
+        let press = match e.kind { .Down { button, .. } => button is .Left, .Key { key, .. } => key is .Enter | .Space | .Down, _ => false }
+        if press { .Send(.Popup(app.Popup { at: e.rect, from, ..list() })) } else { .Pass }
+    }
+}
+/// A row's other actions, behind "⋯". Give it only the ones that apply now.
+@inline
+pub fn menu(m: app.Model, mut v: ui.View<app.Msg>, name: str, items: () -> Vec<app.Item>) {
+    let open = m.popup is .Some(p) && p.key == name
+    let s = v.style(ui.Style { bg: .Some(if open { m.look.fill } else { m.look.surface.with_alpha(0.0) }), hover_bg: .Some(m.look.fill), radius: 16.0 })
+    v.row(name, ui.Box { w: .Fixed(32.0), h: .Fixed(32.0), align: .Center, justify: .Center, style: s }) { mut v =>
+        v.describe(if open { ui.EXPANDED } else { 0 }, name)
+        icon(mut v, "icon", .Ellipsis, 16.0, m.look.ink)
+    }
+    opens(mut v, name) { => app.Popup { key: name.clone(), at: ui.Rect.zero(), items: items() } }
+}
+
+// Fields. `name` is the key of the value in `Model.form`.
+
+fn field_look(m: app.Model, name: str) -> ui.Style {
+    let edge = if m.missing == name { m.look.danger } else { m.look.field_border }
+    ui.Style {
+        bg: .Some(if m.look.dark { m.look.surface } else { m.look.surface }), border: .Some(edge), hover_border: .Some(look.stepped(edge, m.look.ink, 0.12)), pressed_border: .Some(m.look.accent)
+        border_w: 1.0, radius: 7.0, pad: ui.Insets.xy(11.0, 9.5), color: .Some(m.look.ink), font: look.font(13.5)
+    }
+}
+/// A field's name above it, and what it is for.
+@inline
+pub fn labelled(m: app.Model, mut v: ui.View<app.Msg>, name: str, title: str, about: str, control: (mut ui.View<app.Msg>) -> ()) {
+    let key = name.clone()
+    v.col(key, ui.Box { gap: 5.0 }) { mut v =>
+        if !title.is_empty() || !about.is_empty() {
+            v.col("label", ui.Box { gap: 2.0 }) { mut v =>
+                if !title.is_empty() { strong(m, mut v, "title", title) }
+                small(m, mut v, "about", about)
+            }
+        }
+        control(mut v)
+        if m.missing == name { wrong(m, mut v, "missing", "Please fill out this field.") }
+    }
+}
+/// The text input alone. `hint` shows while it is empty. One that only `filters` keeps Enter from the dialog's form.
+pub fn input(m: app.Model, mut v: ui.View<app.Msg>, name: str, title: str, hint: str, filters: bool = false) {
+    v.stack("box", ui.Box { h: .Fixed(36.0) }) { mut v =>
+        let value = m.val(name)
+        // An empty field draws its name where the hint goes. The name stays for screen readers, in no colour.
+        let s = field_look(m, name)
+        let shown = if value.is_empty() { ui.Style { color: .Some(ui.Color.clear()), hover_color: .Some(ui.Color.clear()), pressed_color: .Some(ui.Color.clear()), caret_ink: .Some(m.look.accent), ..s } } else { s }
+        v.field("input", title, value, ui.FieldSpec { h: .Fixed(36.0), style: v.style(shown) }) { move t => app.Msg.Input { key: name.clone(), value: move t } }
+        if filters { v.on_key(.Enter, ui.Mods {}, .All([])) }
+        if value.is_empty() && !hint.is_empty() {
+            let s = v.style(ui.Style { pad: ui.Insets.xy(12.0, 0.0) })
+            v.row("hint", ui.Box { h: .Fill, align: .Center, style: s }) { mut v => word(mut v, "text", hint, style(m.look.faint, 13.5)); v.decorative() }
+        }
+    }
+}
+pub fn field(m: app.Model, mut v: ui.View<app.Msg>, name: str, title: str, about: str, hint: str) {
+    labelled(m, mut v, name, title, about) { mut v => input(m, mut v, name, title, hint) }
+}
+/// A choice between fixed options, as `(id, label)`; the first shows while nothing is chosen.
+pub fn select(m: app.Model, mut v: ui.View<app.Msg>, name: str, title: str, options: Vec<(str, str)>, width: ui.Sizing) {
+    let value = m.val(name)
+    let shown = options[options.find_index({ o => o.0 == value }) ?? 0].1.clone()
+    let open = m.popup is .Some(p) && p.key == name
+    let s = field_look(m, name)
+    let box = ui.Style { border: if open { .Some(m.look.accent) } else { s.border }, pad: ui.Insets.xy(11.0, 0.0), ..s }
+    v.row("select", ui.Box { w: width, h: .Fixed(36.0), gap: 8.0, align: .Center, style: v.style(box) }) { mut v =>
+        v.describe(if open { ui.EXPANDED } else { 0 }, "$title: $shown")
+        v.col("value", ui.Box { style: v.style(ui.Style { clip_children: true }) }) { mut v => word(mut v, "text", shown, style(m.look.ink, 13.5)) }
+        icon(mut v, "icon", .ChevronDown, 14.0, m.look.faint)
+    }
+    opens(mut v, "select") { => app.Popup { key: name.clone(), at: ui.Rect.zero(), items: [app.Item { label: o.1.clone(), checked: o.0 == value, send: [.Input { key: name.clone(), value: o.0.clone() }] } for o in options] } }
+}
+pub fn choice(m: app.Model, mut v: ui.View<app.Msg>, name: str, title: str, about: str, options: Vec<(str, str)>) {
+    labelled(m, mut v, name, title, about) { mut v => select(m, mut v, name, title, options, .Fill) }
+}
+/// A number with a step down and a step up. What was typed is kept as text; the form checks it.
+pub fn stepper(m: app.Model, mut v: ui.View<app.Msg>, name: str, title: str, least: f64, most: f64) {
+    let n = std.num.parse_f64(m.val(name)) ?? least
+    let edge = v.style(ui.Style { bg: .Some(m.look.surface), border: .Some(if m.missing == name { m.look.danger } else { m.look.field_border }), border_w: 1.0, radius: 7.0, clip_children: true })
+    // An empty field draws its name; it stays for screen readers, in no colour.
+    let ink = if m.val(name).is_empty() { ui.Color.clear() } else { m.look.ink }
+    v.row("stepper", ui.Box { h: .Fixed(36.0), align: .Center, style: edge }) { mut v =>
+        step(m, mut v, "less", "Less: $title", .Minus, name, n - 1.0, n > least)
+        v.field("input", title, m.val(name), ui.FieldSpec { h: .Fixed(34.0), style: v.style(ui.Style { pad: ui.Insets.xy(12.0, 8.5), color: .Some(ink), hover_color: .Some(ink), pressed_color: .Some(ink), caret_ink: .Some(m.look.accent), font: look.font(13.5) }) }) { move t => app.Msg.Input { key: name.clone(), value: move t } }
+        step(m, mut v, "more", "More: $title", .Plus, name, n + 1.0, n < most)
+    }
+}
+fn step(m: app.Model, mut v: ui.View<app.Msg>, key: str, title: str, which: look.Icon, name: str, to: f64, on: bool) {
+    let s = v.style(ui.Style { hover_bg: .Some(m.look.fill), opacity: if on { 1.0 } else { 0.35 } })
+    v.row(key, ui.Box { w: .Fixed(38.0), h: .Fill, align: .Center, justify: .Center, style: s }) { mut v =>
+        if on { v.on_click(.Input { key: name.clone(), value: words.plain(to) }) }
+        v.describe(if on { 0 } else { ui.DISABLED }, title)
+        icon(mut v, "icon", which, 14.0, m.look.ink)
+    }
+}
+pub fn number(m: app.Model, mut v: ui.View<app.Msg>, name: str, title: str, about: str, least: f64, most: f64) {
+    labelled(m, mut v, name, title, about) { mut v => stepper(m, mut v, name, title, least, most) }
+}
+
+/// The track and thumb of a switch.
+pub fn track(m: app.Model, mut v: ui.View<app.Msg>, on: bool, off: bool) {
+    let s = v.style(ui.Style { bg: .Some(if on { m.look.accent } else { look.stepped(m.look.fill, m.look.ink, 0.06) }), radius: 10.0, pad: ui.Insets.all(2.0), opacity: if off { 0.5 } else { 1.0 } })
+    v.row("track", ui.Box { w: .Fixed(38.0), h: .Fixed(22.0), justify: if on { .End } else { .Start }, style: s }) { mut v =>
+        v.rect("thumb", ui.Box { w: .Fixed(22.0), h: .Fixed(18.0), style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0xffffff, 1.0)), radius: 9.0, animate: true, shadow_blur: 3.0, shadow_dy: 1.0, shadow_alpha: 0.18 }) })
+    }
+}
+/// A row with a switch, its name first as in System Settings. `pending` is the key of the action that saves it: until
+/// that is done the switch shows where it is going.
+pub fn toggle(m: app.Model, mut v: ui.View<app.Msg>, key: str, title: str, about: str, on: bool, pending: str, move msg: app.Msg) {
+    let saving = !pending.is_empty() && m.is_pending(pending)
+    let shown = if saving { !on } else { on }
+    v.row(key, ui.Box { gap: 12.0, align: .Center, min_h: 50.0, style: v.style(row_style(m)) }) { mut v =>
+        if !saving { v.on_click(move msg) }
+        v.describe_switch(shown)
+        label(m, mut v, title, about)
+        track(m, mut v, shown, saving)
+    }
+}
+/// A checkbox with its label; the value under `name` is "1" when it is ticked.
+pub fn check(m: app.Model, mut v: ui.View<app.Msg>, name: str, title: str) {
+    let on = m.is_on(name)
+    v.row(name, ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        v.on_click(.Flip(name.clone()))
+        v.describe(if on { ui.CHECKED } else { 0 }, title)
+        tick(m, mut v, on)
+        if !title.is_empty() { word(mut v, "text", title, style(m.look.ink, 13.0)) }
+    }
+}
+pub fn tick(m: app.Model, mut v: ui.View<app.Msg>, on: bool) {
+    let s = v.style(ui.Style { bg: .Some(if on { m.look.accent } else { m.look.surface }), border: .Some(if on { m.look.accent } else { look.stepped(m.look.field_border, m.look.ink, 0.1) }), border_w: 1.0, radius: 5.0 })
+    v.row("box", ui.Box { w: .Fixed(16.0), h: .Fixed(16.0), align: .Center, justify: .Center, style: s }) { mut v => if on { icon(mut v, "tick", .Check, 12.0, m.look.on_accent) } }
+}
+/// One of a few views of one thing.
+pub fn segmented(m: app.Model, mut v: ui.View<app.Msg>, name: str, title: str, options: Vec<(str, str)>) {
+    let t = m.look
+    let value = m.val(name)
+    let at = options.find_index({ o => o.0 == value }) ?? 0
+    v.row(name, ui.Box { w: .Hug, h: .Fixed(36.0), style: v.style(ui.Style { bg: .Some(t.fill), radius: 18.0, pad: ui.Insets.all(3.0) }) }) { mut v =>
+        v.describe(0, title)
+        for i in 0..options.len() {
+            let on = i == at
+            let s = ui.Style { bg: .Some(if on { t.segment } else { t.fill }), radius: 15.0, pad: ui.Insets.xy(14.0, 0.0), shadow_blur: if on { 4.0 } else { 0.0 }, shadow_dy: 1.0, shadow_alpha: if on { 0.1 } else { 0.0 } }
+            v.row_ix(i, ui.Box { w: .Hug, h: .Fill, align: .Center, style: v.style(s) }) { mut v =>
+                v.on_click(.Input { key: name.clone(), value: options[i].0.clone() })
+                v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, options[i].1)
+                word(mut v, "text", options[i].1, style(if on { t.ink } else { t.muted }, 13.0, ui.FACE_MEDIUM))
+            }
+        }
+    }
+}
+fn opener(m: app.Model, mut v: ui.View<app.Msg>, name: str, title: str, about: str) {
+    let open = m.is_on(name)
+    let s = ui.Style { hover_bg: .Some(m.look.fill), ..row_style(m) }
+    v.row(name, ui.Box { gap: 8.0, align: .Center, min_h: 44.0, style: v.style(s) }) { mut v =>
+        v.on_key(.Enter, ui.Mods {}, .Flip(name.clone()))
+        v.on_click(.Flip(name.clone()))
+        v.describe(if open { ui.EXPANDED } else { 0 }, title)
+        icon(mut v, "icon", if open { .ChevronDown } else { .ChevronRight }, 14.0, m.look.muted)
+        label(m, mut v, title, about)
+    }
+}
+/// A row that opens to show the less used settings under it. `name` keeps whether it is open.
+@inline
+pub fn disclosure(m: app.Model, mut v: ui.View<app.Msg>, name: str, title: str, about: str, body: (mut ui.View<app.Msg>) -> ()) {
+    opener(m, mut v, name, title, about)
+    if m.is_on(name) { body(mut v) }
+}
+@inline
+fn padded(m: app.Model, mut v: ui.View<app.Msg>, body: (mut ui.View<app.Msg>) -> ()) {
+    let s = v.style(ui.Style { bg: .Some(m.look.raised), pad: ui.Insets.xy(13.0, 12.0) })
+    v.col("body", ui.Box { gap: 14.0, style: s }) { mut v => body(mut v) }
+}
+/// A disclosure of a dialog: its own box, with fields under each other.
+@inline
+pub fn more(m: app.Model, mut v: ui.View<app.Msg>, name: str, title: str, about: str, body: (mut ui.View<app.Msg>) -> ()) {
+    let g = v.open_col("more", card_box(mut v, m.look))
+    opener(m, mut v, name, title, about)
+    if m.is_on(name) { padded(m, mut v) { mut v => body(mut v) } }
+    v.end(move g)
+}
+/// How much of a limit is used, from 0 to 100.
+pub fn quota(m: app.Model, mut v: ui.View<app.Msg>, key: str, used: f64, width: f32) {
+    let ink = if used >= 100.0 { m.look.danger } else if used >= 85.0 { m.look.warning } else { m.look.accent }
+    let share = std.num.min(100.0, std.num.max(0.0, used)) / 100.0
+    v.stack(key, ui.Box { w: .Fixed(width), h: .Fixed(4.0), style: v.style(ui.Style { bg: .Some(look.stepped(m.look.fill, m.look.ink, 0.02)), radius: 2.0, clip_children: true }) }) { mut v =>
+        v.describe(0, "${words.round(used)}% used")
+        if share > 0.0 { v.rect("used", ui.Box { w: .Fixed(width * share.to_f32()), h: .Fixed(4.0), style: v.style(ui.Style { bg: .Some(ink), radius: 2.0 }) }) }
+    }
+}
+/// A placeholder for something still loading.
+pub fn skeleton(m: app.Model, mut v: ui.View<app.Msg>, key: str, w: ui.Sizing, h: f32) {
+    v.rect(key, ui.Box { w, h: .Fixed(h), style: v.style(ui.Style { bg: .Some(m.look.fill), radius: 6.0 }) })
+    v.decorative()
+}
+
+/// A message above a page's groups, with room for buttons at its right.
+@inline
+pub fn callout(m: app.Model, mut v: ui.View<app.Msg>, key: str, tone: look.Tone, title: str, about: str, actions: (mut ui.View<app.Msg>) -> ()) {
+    let t = m.look
+    let ink = t.tone(tone)
+    let s = v.style(ui.Style { bg: .Some(look.soft(t.surface, ink, if t.dark { 0.13 } else { 0.08 })), border: .Some(look.soft(t.border, ink, if t.dark { 0.3 } else { 0.24 })), border_w: 1.0, radius: 10.0, pad: ui.Insets.xy(16.0, 12.0) })
+    v.row(key, ui.Box { gap: 12.0, align: .Center, style: s }) { mut v =>
+        grow(mut v, "text") { mut v =>
+            if !title.is_empty() { text(mut v, "title", title, style(t.ink, 13.0, ui.FACE_SEMIBOLD)) }
+            if !about.is_empty() { text(mut v, "about", about, style(if tone is .Bad { t.danger } else { t.muted }, 13.0)) }
+        }
+        actions(mut v)
+    }
+}
+/// Text to read or copy as it is, such as a command's output.
+pub fn output(m: app.Model, mut v: ui.View<app.Msg>, key: str, words: str) {
+    let s = v.style(ui.Style { bg: .Some(m.look.fill), radius: 7.0, pad: ui.Insets.all(12.0) })
+    v.col(key, ui.Box { style: s, gap: 3.0 }) { mut v =>
+        let all = edit.lines(words, 62)
+        for i in 0..std.num.min(all.len(), 400u64) { v.text_box("$i", words[all[i].0..all[i].1], .Fill, .Fixed(16.0), v.style(style(m.look.ink, 12.0, ui.FACE_MONO))) }
+    }
+}
+/// The header's choice between paired machines, this one marked.
+pub fn machine_select(m: app.Model, mut v: ui.View<app.Msg>, name: str, machines: Vec<str>, own: str) {
+    let options: Vec<(str, str)> = [(n.clone(), if n == own { "$n (this machine)" } else { n.clone() }) for n in machines]
+    v.col("machine", ui.Box { w: .Hug }) { mut v => select(m, mut v, name, "Machine", options, .Fixed(230.0)) }
+}
+/// A search box over a list; `matches` is what filters it.
+pub fn search(m: app.Model, mut v: ui.View<app.Msg>, name: str, title: str, hint: str) { v.col(name, ui.Box {}) { mut v => input(m, mut v, name, title, hint, true) } }
+pub fn matches(m: app.Model, name: str, words: str) -> bool {
+    let needle = std.text.lower(m.val(name).trim())
+    needle.is_empty() || std.text.lower(words).contains(needle)
+}
+/// `words` cut to `width` points, with an ellipsis where something is missing.
+pub fn cut(mut v: ui.View<app.Msg>, words: str, font: ui.Font, width: f32) -> str {
+    if v.measure_text(words, font) <= width { return words.clone() }
+    let room = width - v.measure_text("…", font)
+    let (low, high) = (0u64, words.len())
+    // The longest start that fits.
+    while low < high {
+        let mid = words.floor_char_boundary((low + high + 1) / 2)
+        if mid <= low { break }
+        if v.measure_text(words[0..mid], font) <= room { low = mid } else { high = words.floor_char_boundary(mid - 1) }
+    }
+    "${words[0..low].trim()}…"
+}

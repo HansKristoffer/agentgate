@@ -1,0 +1,70 @@
+/// Editing the JSON configs of coding tools. They are the user's own: agentgate changes its own keys, and what it does not
+/// know goes back as it was.
+namespace setup
+
+/// Whether JavaScript would take what is there as true.
+fn is_set(v: std.json.Value, key: str) -> bool {
+    match v.get_view(key) {
+        .None | .Some(.Null) | .Some(.Bool(false)) | .Some(.Str("")) => false
+        .Some(.Number(n)) => n.text != "0"
+        _ => true
+    }
+}
+/// `v` with `key` as `value`, where it stood or at the end.
+fn with(v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    let found = false
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys.get(i) == key { found = true; out.push(key, value) } else { out.push(keys.get(i), values.get(i)) }
+        }
+    }
+    if !found { out.push(key, value) }
+    out.finish()
+}
+/// The object at `key`; an empty one when there is nothing.
+fn part(v: std.json.Value, key: str) -> std.json.Value { if v.get_view(key) is .Some(x) { x.to_owned() } else { std.json.object().finish() } }
+
+/// A config about to be edited. The parts agentgate edits come first, as they always have in the files it wrote; every
+/// other keeps its order.
+fn config(path: str) -> std.json.Value needs { std.sys.Fs } fails { kit.Error } {
+    let v = files.editable(path)?
+    let .Object { keys, values } = v else { fail kit.user("$path: expected a configuration object") }
+    let edited: Vec<str> = ["mcpServers", "env"]
+    let out = std.json.object()
+    for i in 0..keys.len() { if js.is_index(keys.get(i)) { out.push(keys.get(i), values.get(i)) } }
+    for key in edited {
+        let .Some(x) = v.get_view(key) else { continue }
+        if !x.is_object() { fail kit.user("$path: $key must be an object") }
+        out.push(key, store.without(x, ["__proto__"]))
+    }
+    for i in 0..keys.len() {
+        let key = keys.get(i)
+        if !js.is_index(key) && key != "__proto__" && !edited.contains(key) { out.push(key, values.get(i)) }
+    }
+    out.finish()
+}
+/// A config to show, not to edit: one that does not read is empty.
+fn read_config(path: str) -> std.json.Value needs { std.sys.Fs } { config(path) ?? std.json.object().finish() }
+
+// What `setup --primary` replaced, so `off` can put it back
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Undo { had_value: bool, @std.Json(omit_empty: true) value: Option<std.json.Value> }
+fn undo_file(file: str) -> str { "$file.agentgate-undo" }
+/// The first value stays: a second run would keep ours.
+fn keep_undo(file: str, u: Undo) needs { std.sys.Fs, std.sys.Random } fails { kit.Error } {
+    if !files.exists(undo_file(file)) { files.write(undo_file(file), js.compact(js.of(u)))? }
+}
+/// The value to put back, or none.
+fn undo_value(file: str) -> Option<str> needs { std.sys.Fs } fails { kit.Error } {
+    let path = undo_file(file)
+    if !files.exists(path) { return .None }
+    match files.json<Undo>(path) {
+        .Some(Undo { value: .None, .. }) => .None
+        .Some(Undo { had_value, value: .Some(.Str(s)) }) => if had_value { .Some(s.clone()) } else { .None }
+        _ => fail kit.user("$path: not an undo file agentgate wrote")
+    }
+}
+fn drop_undo(file: str) needs { std.sys.Fs } { std.sys.Fs.remove(undo_file(file)) ?? () }

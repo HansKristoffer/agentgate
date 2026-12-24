@@ -1,0 +1,97 @@
+/// An env file as the editor's rows. Comments, blank lines and unedited variables keep their exact text, so a save changes
+/// only what was edited. A value is what follows `=`, quotes included: what you type is what is written.
+namespace env_file
+
+@derive(Eq)
+pub struct Row {
+    pub key: str = ""
+    pub value: str = ""
+    pub exported: bool = false
+    /// The line as it was; empty for a row the editor made.
+    pub text: str = ""
+    /// A comment or a blank line, which has no row.
+    pub raw: bool = false
+}
+
+fn is_blank(b: u8) -> bool { b == ' ' || (b >= '\t' && b <= '\r') }
+fn starts_name(b: u8) -> bool { std.text.is_ascii_alnum(b) && !(b >= '0' && b <= '9') || b == '_' }
+/// `[export ]NAME = value` as a row; none for any other line.
+fn variable(line: str) -> Option<Row> {
+    let i = std.text.skip_bytes(line, 0, { b => is_blank(b) })
+    let exported = false
+    if line[i..].starts_with("export") && i + 6 < line.len() && is_blank(line.byte(i + 6)) { exported = true; i = std.text.skip_bytes(line, i + 6, { b => is_blank(b) }) }
+    if i >= line.len() || !starts_name(line.byte(i)) { return .None }
+    let end = std.text.skip_bytes(line, i, { b => std.text.is_ascii_alnum(b) || b == '_' || b == '.' })
+    let eq = std.text.skip_bytes(line, end, { b => is_blank(b) })
+    if eq >= line.len() || line.byte(eq) != '=' { return .None }
+    .Some(Row { key: line[i..end].clone(), value: line[std.text.skip_bytes(line, eq + 1, { b => is_blank(b) })..].clone(), exported, text: line.clone() })
+}
+
+/// The file's lines as rows, or none when a line has no row form (a value spanning lines, CRLF endings, or a line that is
+/// neither a variable nor a comment): such a file is edited as text.
+pub fn parse(text: str) -> Option<Vec<Row>> {
+    if text.contains("\r") { return .None }
+    let rows: Vec<Row> = []
+    for line in text.split("\n") {
+        let words = line.trim()
+        if words.is_empty() || words.starts_with("#") { rows.push(Row { text: line.clone(), raw: true }); continue }
+        let row = variable(line) ?? return .None
+        let v = row.value.clone()
+        let quoted = v.starts_with("\"") || v.starts_with("'") || v.starts_with("`")
+        if quoted && !(v.len() > 1 && v.byte(v.len() - 1) == v.byte(0)) { return .None }
+        rows.push(row)
+    }
+    .Some(rows)
+}
+/// The rows as file text. A variable whose name and value are unchanged keeps its line as it was.
+pub fn serialize(rows: Vec<Row>) -> str {
+    let out: Vec<str> = []
+    for r in rows {
+        if r.raw { out.push(r.text.clone()); continue }
+        if r.key.is_empty() && r.value.is_empty() { continue }
+        let same = variable(r.text) is .Some(was) && was.key == r.key && was.value == r.value
+        out.push(if same { r.text.clone() } else { "${if r.exported { "export " } else { "" }}${r.key}=${r.value}" })
+    }
+    std.text.join(out, "\n")
+}
+/// Where rows the editor makes go: after the last variable, so the file keeps its trailing newline.
+pub fn end_of(rows: Vec<Row>) -> u64 {
+    let at = rows.len()
+    while at > 0 && rows[at - 1].raw && rows[at - 1].text.is_empty() { at -= 1 }
+    at
+}
+
+/// What the rows change against the values the editor opened with: a value to set, or null to remove. Everything else is
+/// left out, so a save cannot undo what another machine changed meanwhile.
+pub fn changes(opened: Vec<(str, str)>, rows: Vec<Row>) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    for r in rows { if !r.key.is_empty() && !opened.any({ o => o.0 == r.key && o.1 == r.value }) { out.push(work.s(r.key, r.value)) } }
+    for (key, _) in opened { if !rows.any({ r => r.key == key }) { out.push(work.v(key, .Null)) } }
+    out
+}
+/// Why the rows cannot be saved; empty when they can. A shell's names (`shell`) have no dots, and a file's may.
+pub fn problem(rows: Vec<Row>, shell: bool) -> str {
+    let seen: Vec<str> = []
+    for r in rows {
+        if r.raw || (r.key.is_empty() && r.value.is_empty()) { continue }
+        if r.key.is_empty() { return "Give every value a name" }
+        let is_name = starts_name(r.key.byte(0)) && std.text.skip_bytes(r.key, 0, { b => std.text.is_ascii_alnum(b) || b == '_' || (b == '.' && !shell) }) == r.key.len()
+        if !is_name || (shell && r.key.len() > 128) { return "${r.key} is not a variable name: use letters, digits and underscores" }
+        if seen.contains(r.key) { return "${r.key} is set twice" }
+        seen.push(r.key.clone())
+    }
+    ""
+}
+
+/// A value as a shell reads it: without one pair of surrounding quotes.
+fn unquoted(v: str) -> str {
+    let n = v.len()
+    if n >= 2 && (v.byte(0) == '"' || v.byte(0) == '\'') && v.byte(n - 1) == v.byte(0) { v[1..n - 1].clone() } else { v.clone() }
+}
+/// Variables pasted as `NAME=value` lines, or nothing when the text is a single plain value. `literal` takes the quotes
+/// around each value off.
+pub fn pasted(text: str, literal: bool) -> Vec<Row> {
+    if !text.contains("=") { return [] }
+    let rows = parse(std.text.replace(text, "\r\n", "\n").trim()) ?? []
+    [Row { key: r.key.clone(), value: if literal { unquoted(r.value) } else { r.value.clone() } } for r in rows if !r.raw]
+}

@@ -1,0 +1,151 @@
+/// What the app has read from the daemon, and when to read it again. Nothing here talks to anything: `Feed.due` names
+/// the reads to start now, and `Feed.landed` takes their answers.
+///
+/// A view says which reads it wants while it shows. Each is asked again when a topic it names changes, when the window
+/// comes back into use, and on a slow interval. One request per read is in flight; a reload asked for meanwhile runs once
+/// after it. An answer that failed keeps the data shown and counts the failure.
+namespace feed
+
+/// How often a read asks again when nothing told it to.
+pub const SAFETY: i64 = 30_000
+/// The window coming back asks again only for answers older than this, such as after a native dialog.
+const FOCUS_COOLDOWN: i64 = 5_000
+
+pub struct Read {
+    pub key: str
+    pub job: work.Job
+    pub topics: Vec<data.Topic> = []
+    pub every: i64 = 30_000
+    /// The interval while the window cannot be seen. 0 stops the read then.
+    pub hidden: i64 = 0
+    /// The least time between two reloads a topic asked for; changes within it become one reload after it.
+    pub gap: i64 = 0
+    /// Showing the view again within this keeps the answer it had.
+    pub fresh: i64 = 0
+}
+
+pub struct Slot {
+    pub key: str
+    /// The last answer, as it arrived. Empty until there is one.
+    pub text: str = ""
+    pub at: i64 = 0
+    pub error: str = ""
+    /// Failures since the last answer.
+    pub failures: u64 = 0
+    /// How many requests have come back, either way.
+    pub rounds: u64 = 0
+    busy: bool = false
+    /// A reload is wanted, and not before this.
+    wanted: Option<i64> = .None
+    shown: bool = false
+    visible: bool = true
+    seen: [u64; 4] = [0; 4]
+    asked: i64 = 0
+}
+pub fn Slot.is_stale(s: Slot, now: i64, every: i64 = 30_000) -> bool { s.at > 0 && now - s.at > 2 * every }
+
+pub struct Feed {
+    slots: Vec<Slot> = []
+    /// Goes up when the daemon says that topic changed.
+    versions: [u64; 4] = [0; 4]
+    /// Goes up with each connection, so that an answer from the one before is dropped.
+    pub generation: u64 = 0
+}
+
+fn slot_of(f: Feed, key: str) -> Option<u64> {
+    for i in 0..f.slots.len() { if f.slots[i].key == key { return .Some(i) } }
+    .None
+}
+pub fn Feed.slot(f: Feed, key: str) -> Option<view Slot> { if slot_of(f, key) is .Some(i) { .Some(f.slots[i]) } else { .None } }
+pub fn Feed.error(f: Feed, key: str) -> str { if slot_of(f, key) is .Some(i) { f.slots[i].error.clone() } else { "" } }
+pub fn Feed.rounds(f: Feed, key: str) -> u64 { if slot_of(f, key) is .Some(i) { f.slots[i].rounds } else { 0 } }
+pub fn Feed.is_busy(f: Feed, key: str) -> bool { if slot_of(f, key) is .Some(i) { f.slots[i].busy || f.slots[i].wanted is .Some(_) } else { false } }
+
+/// Another daemon's answers are never shown.
+pub fn Feed.restart(mut f: Feed) {
+    f.slots = []
+    f.generation += 1
+}
+/// Forgets the answers of the reads whose key starts so, such as those with a secret.
+pub fn Feed.drop(mut f: Feed, prefix: str) { f.slots.retain({ s => !s.key.starts_with(prefix) }) }
+pub fn Feed.changed(mut f: Feed, topics: Vec<data.Topic>) {
+    for i in 0..4u64 { if topics.contains(data.TOPICS[i]) { f.versions[i] += 1 } }
+}
+/// Asks again as soon as the request under way is done.
+pub fn Feed.reload(mut f: Feed, key: str) { if slot_of(f, key) is .Some(i) { f.slots[i].wanted = .Some(0) } }
+/// The window came back into use.
+pub fn Feed.focused(mut f: Feed, reads: Vec<Read>, now: i64) {
+    for r in reads {
+        if slot_of(f, r.key) is .Some(i) && (f.slots[i].at == 0 || now - f.slots[i].at >= std.num.max(FOCUS_COOLDOWN, r.gap)) { f.slots[i].wanted = .Some(0) }
+    }
+}
+
+/// The reads to start now, each of which must come back through `landed`.
+pub fn Feed.due(mut f: Feed, reads: Vec<Read>, now: i64, visible: bool) -> Vec<(str, work.Job)> {
+    for i in 0..f.slots.len() { if !reads.any({ r => r.key == f.slots[i].key }) { f.slots[i].shown = false } }
+    let out: Vec<(str, work.Job)> = []
+    for r in reads {
+        let i = slot_of(f, r.key) ?? { f.slots.push(Slot { key: r.key.clone() }); f.slots.len() - 1 }
+        let s = std.mem.replace(mut f.slots[i], Slot { key: "" })
+        let moved = false
+        for t in 0..4u64 { if r.topics.contains(data.TOPICS[t]) && s.seen[t] != f.versions[t] { moved = true } }
+        let every = if visible { r.every } else { r.hidden }
+        if every > 0 {
+            if !s.shown || (visible && !s.visible) { if s.at == 0 || now - s.at >= r.fresh { s.wanted = .Some(0) } }
+            else if moved { s.wanted = .Some(if s.wanted is .Some(w) { std.num.min(w, s.at + r.gap) } else { s.at + r.gap }) }
+            else if now - s.asked >= every { s.wanted = .Some(0) }
+            s.seen = f.versions
+            s.shown = true
+        }
+        s.visible = visible
+        if !s.busy && s.wanted is .Some(when) && when <= now {
+            s.busy = true
+            s.wanted = .None
+            s.asked = now
+            out.push((r.key.clone(), r.job.clone()))
+        }
+        f.slots[i] = move s
+    }
+    out
+}
+
+/// Takes what a request came back with. True when the data changed.
+pub fn Feed.landed(mut f: Feed, generation: u64, key: str, result: Result<str, str>, now: i64) -> bool {
+    if generation != f.generation { return false }
+    let i = slot_of(f, key) ?? return false
+    f.slots[i].busy = false
+    f.slots[i].rounds += 1
+    match result {
+        .Ok(text) => {
+            let same = f.slots[i].at > 0 && f.slots[i].text == text
+            f.slots[i].at = now
+            f.slots[i].error = ""
+            f.slots[i].failures = 0
+            if !same { f.slots[i].text = text.clone() }
+            !same
+        }
+        .Err(why) => {
+            f.slots[i].error = why.clone()
+            f.slots[i].failures += 1
+            false
+        }
+    }
+}
+/// The answer did not read as what it should be.
+pub fn Feed.refuse(mut f: Feed, key: str, why: str) {
+    if slot_of(f, key) is .Some(i) { f.slots[i].error = why.clone(); f.slots[i].failures += 1; f.slots[i].text = ""; f.slots[i].at = 0 }
+}
+
+fn boot(token: str) -> str { token[0..token.find(".") ?? token.len()].clone() }
+/// The topics that moved between two answers of `/api/changes`. Counters only mean something within one daemon run, whose
+/// token starts with its own boot id; a topic either answer leaves out counts as moved.
+pub fn moved(before: data.Changes, after: data.Changes) -> Vec<data.Topic> {
+    if before.token == after.token { return [] }
+    let restarted = boot(before.token) != boot(after.token)
+    let out: Vec<data.Topic> = []
+    for t in data.TOPICS {
+        let same = before.versions.get_view_str(t.id()) is .Some(a) && after.versions.get_view_str(t.id()) is .Some(b) && a == b
+        if restarted || !same { out.push(t) }
+    }
+    out
+}

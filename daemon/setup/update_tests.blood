@@ -1,0 +1,170 @@
+namespace update
+
+/// What the release holds, and one whose program does not start here.
+priv const NEW: str = "#!/bin/sh\necho 9.9.9\n"
+priv const ALIEN: str = "\u{7f}ELF for another machine"
+/// A stand-in for GitHub's release redirect and download URLs. `/bad/` has a wrong checksum, `/none/` no line for us, and
+/// `/alien/` a program for another machine.
+priv layer Github: web.App needs { kit.Sys } {
+    fn limit(_path: str) -> u64 { 0 }
+    fn handle(mut x: web.Exchange) {
+        let path = x.req.path.clone()
+        if path.ends_with("/releases/latest") {
+            x.reply(302, web.headers([("Location", "https://github.com/x/agentgate/releases/tag/v9.9.9")]), "")
+        } else if path.ends_with("/v9.9.9/${asset()}") {
+            x.reply(302, web.headers([("Location", if path.starts_with("/alien/") { "/moved-alien" } else { "/moved" })]), "")
+        } else if path == "/moved" { x.text(200, NEW) } else if path == "/moved-alien" { x.text(200, ALIEN) } else if path.ends_with("/v9.9.9/SHA256SUMS") {
+            let sum = if path.starts_with("/bad/") { kit.sha256_hex("other") } else if path.starts_with("/alien/") { kit.sha256_hex(ALIEN) } else { kit.sha256_hex(NEW) }
+            x.text(200, "${kit.sha256_hex("other")}  agentgate-other\n$sum  ${if path.starts_with("/none/") { "agentgate-else" } else { asset() }}\n")
+        } else { x.text(404, "not found") }
+    }
+}
+
+priv fn installs(target: str, github: str) needs { ag.All } fails { kit.Error } {
+    files.write(target, "old-binary")?
+    assert install_latest(target, "9.9.9", github)? is .None
+    assert (try install_latest(target, "1.0.0", "$github/bad")) == .Err(kit.user("checksum verification failed; nothing was changed"))
+    assert (try install_latest(target, "1.0.0", "$github/none")) == .Err(kit.user("v9.9.9 has no checksum for ${asset()}"))
+    assert (try install_latest(target, "1.0.0", "$github/alien")) == .Err(kit.user("agentgate 9.9.9 does not run on this machine; nothing was changed"))
+    assert files.text(target) == .Some("old-binary")
+    assert install_latest(target, "1.0.0", github)? == .Some("9.9.9")
+    assert files.text(target) == .Some(NEW) && proc.which(target).is_some()
+    assert (std.sys.Fs.list(std.path.parent(target) ?? "") ?? []).len() == 1
+}
+priv fn over_socket(dir: str) needs { ag.All, web.App } fails { kit.Error } {
+    let fd = web.listen(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), 0) catch { e => fail kit.io(e) }
+    defer std.sys.Net.close_quiet(move fd)
+    let stop: Atomic<bool> = Atomic.new(false)
+    let github = "http://127.0.0.1:${web.port_of(fd)}"
+    let out: Result<(), kit.Error> = scope {
+        let server = fork { web.serve(fd, .Loopback, stop) ?? () }
+        let r = try installs("$dir/bin/agentgate", github)
+        stop.store(true, .Release)
+        std.tasks.Task.join_ok(move server)
+        r
+    }
+    if out is .Err(e) { fail e }
+}
+test "an update replaces the binary only when its checksum matches" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(web.client_config()), Github } {
+        let d = db.open(":memory:")?
+        provide { db.Db.Live(move d) } {
+            let t = std.r#test.TempDir.with_prefix("ag")?
+            let c = kit.test_home(t.path())
+            let r = provide { home.Home.Of(move c), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh } { try over_socket(t.path()) }
+            std.r#test.TempDir.close(move t)?
+            if r is .Err(e) { fail e }
+        }
+    }
+}
+
+test "versions compare by number, and a stale CLI hears how to fix its copy" {
+    assert compare_versions("0.9.0", "0.10.0") == -1 && compare_versions("1.0.1", "1.0.0") == 1 && compare_versions("1.0.0", "1.0.0") == 0
+    let bun = "/Users/me/.bun/install/global/node_modules/x/bin/agentgate"
+    assert version_notice("0.21.0", "0.20.0", bun).ends_with("update this copy with bun add -g @hanskristoffer/agentpool@0.21.0")
+    assert version_notice("0.21.0", "0.20.0", "/usr/lib/node_modules/x/bin/agentgate").ends_with("npm install -g @hanskristoffer/agentpool@0.21.0")
+    assert version_notice("0.10.0", "0.9.0", "/home/me/.local/bin/agentgate").ends_with("agentgate update")
+    assert version_notice("0.21.0", "0.22.0", bun).contains("agentgate service restart")
+}
+
+/// The app's daemon brings a stale global install on PATH to its own release, once, and tries again when npm lags.
+priv fn copies(root: str) needs { ag.All, std.sys.Clock.TestControl } fails { kit.Error } {
+    let package = "$root/.bun/install/global/node_modules/@hanskristoffer/agentpool"
+    files.write("$package/package.json", "{\"version\":\"0.20.0\"}")?
+    files.write("$package/bin/agentpool.js", "")?
+    files.make_dirs("$root/.bun/bin")?
+    let bin = "$root/.bun/bin"
+    std.sys.Fs.symlink("$package/bin/agentpool.js", "$bin/agentgate") catch { e => fail kit.io(e) }
+    let copy = copy_at("$bin/agentgate") ?? fail kit.Error.Internal("no copy")
+    assert copy.version == .Some("0.20.0") && copy.install("0.21.0") == ["bun", "add", "-g", "$NPM@0.21.0"]
+    assert copy_at("$root/not-there") is .None
+
+    let log = "$root/installs"
+    files.write("$root/tools/bun", "#!/bin/sh\necho \"$$*\" >> '$log'\nexit 1\n", 0o755)?
+    // The app's own copy is found first, and each folder may be there twice.
+    files.write("${home.dir()}/bin/agentgate", "")?
+    assert !refresh_copies("${home.dir()}/bin:$bin:$bin")
+    assert files.text(log) == .Some("add -g $NPM@$VERSION\n")
+    refresh_all_copies(0)
+    assert work.Queue.next() is .None
+    std.sys.Clock.Test.advance(std.time.millis(2 * 60_000))
+    assert work.Queue.next() == .Some(.RefreshCopies(1))
+    files.write("$package/package.json", "{\"version\":\"$VERSION\"}")?
+    assert refresh_copies(bin)
+}
+
+priv fn node(id: str, version: str) needs { ag.All } fails { kit.Error } {
+    let n = std.json.decode<protocol.Node>("{\"id\":\"$id\",\"version\":\"$version\"}") catch { _ => fail kit.Error.Internal("node") }
+    let _ = store.put(n)?
+}
+priv fn shown() -> str needs { ag.All } fails { kit.Error } {
+    let .Some(s) = node_update("server")? else { return "" }
+    match s { .Installing(_) => "installing", .Restarting { version, .. } => "restarting $version", .Installed { version, .. } => "installed $version", .Failed { error, .. } => "failed $error" }
+}
+
+/// Shown while it installs and restarts, cleared once the node runs the release, and a failure stays for an hour.
+priv fn follows() needs { ag.All, std.sys.Clock.TestControl } fails { kit.Error } {
+    store.set_local("node", "laptop")?
+    node("server", "9.9.8")?
+    follow("server", .Some(.Installing(kit.now())))?
+    assert shown()? == "installing"
+    assert (try update_tracked("server")) == .Err(kit.user("server is already updating"))
+    std.sys.Clock.Test.advance(std.time.millis(16 * 60_000))
+    assert shown()? == "failed server did not answer"
+    follow("server", .Some(.Restarting { version: "9.9.9", since: kit.now() }))?
+    assert shown()? == "restarting 9.9.9"
+    assert !wait_for_version("server", "9.9.9", 10_000)?
+    std.sys.Clock.Test.advance(std.time.millis(4 * 60_000))
+    assert shown()? == "failed server installed 9.9.9 but did not come back on it"
+    node("server", "9.9.9")?
+    assert shown()? == "" && wait_for_version("server", "9.9.9")?
+    // Waiting for a restart by hand ends once the node runs any other release.
+    follow("server", .Some(.Installed { version: "9.9.10", since: kit.now(), from: .Some("9.9.9") }))?
+    assert shown()? == "installed 9.9.10"
+    node("server", "9.9.11")?
+    assert shown()? == ""
+    // The peer call fails here, in words of ours.
+    assert (try update_tracked("server")) is .Err(_) && shown()? == "failed server is not paired with laptop over Tailscale or a relay"
+    std.sys.Clock.Test.advance(std.time.millis(61 * 60_000))
+    assert shown()? == ""
+    assert failure(kit.Error.Status { status: 409, message: "npm" }, "server") == "npm" && failure(kit.Error.Status { status: 502, message: "https://user:secret@x" }, "server") == "server answered 502"
+}
+priv fn all(root: str) needs { ag.All, std.sys.Clock.TestControl } fails { kit.Error } {
+    store.prepare()?
+    copies(root)?
+    follows()?
+}
+/// A caller over the relay that stops waiting cancels its call. The update goes on by itself, as it does over Tailscale.
+priv fn goes_on() needs { ag.All, http.ClientStubCtrl } fails { kit.Error } {
+    store.prepare()?
+    http.ClientStubCtrl.on_error(.Get, .Any, .Cancelled)
+    assert (try update_here()) is .Err(_)
+    assert work.Queue.next() == .Some(.Update)
+    // Not once the daemon stops.
+    work.Queue.done(.Update)
+    work.Queue.stop()
+    assert (try update_here()) is .Err(_) && work.Queue.next() is .None
+}
+test "an update goes on when whoever asked for it is gone" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
+        let d = db.open(":memory:")?
+        let c = kit.test_home("/tmp/none")
+        c.dev = false
+        c.exe = "/tmp/none/bin/agentgate"
+        provide { db.Db.Live(move d), home.Home.Of(move c), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh } { goes_on()? }
+    }
+}
+
+test "global copies follow the app's release, and an update is followed until the node runs it" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
+        let d = db.open(":memory:")?
+        provide { db.Db.Live(move d), std.sys.Clock.Test } {
+            let t = std.r#test.TempDir.with_prefix("ag")?
+            let c = kit.test_home(t.path())
+            c.env.insert("PATH", "${t.path()}/tools:/usr/bin:/bin")
+            let r = provide { home.Home.Of(move c), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh } { try all(t.path()) }
+            std.r#test.TempDir.close(move t)?
+            if r is .Err(e) { fail e }
+        }
+    }
+}

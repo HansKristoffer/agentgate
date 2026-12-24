@@ -1,0 +1,216 @@
+/// Projects as records: what they map and hold, their groups, and how the app sees them.
+namespace projects
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Groups { pub add: Vec<str>, pub remove: Vec<str> }
+/// What a form or `project set` changes of a project; what it leaves out stays.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct Edit {
+    pub id: str
+    @std.Json(omit_empty: true) pub members: Option<Vec<str>> = .None
+    @std.Json(omit_empty: true) pub groups: Option<Groups> = .None
+    /// The tool prefixes to change; null removes one.
+    @std.Json(omit_empty: true) pub mcp: Option<Map<str, Option<str>>> = .None
+    @std.Json(omit_empty: true) pub skills: Option<Vec<str>> = .None
+    @std.Json(omit_empty: true) pub inherit_defaults: Option<bool> = .None
+    /// The one the form started from; the CLI leaves it out unless asked.
+    @std.Json(omit_empty: true) pub revision: Option<str> = .None
+}
+fn is_group_id(id: str) -> bool { protocol.is_group(id) && protocol.is_assignment_id(id) }
+fn Edit.check(e: Edit) fails { kit.Error } {
+    protocol.need(protocol.is_assignment_id(e.id), "id", "is not a project")?
+    if e.members is .Some(members) {
+        protocol.need(members.len() <= 5000, "members", "at most 5000 members")?
+        for m in members { protocol.need(protocol.is_project_id(m) && protocol.is_repository(m), "members", "Choose a repository")? }
+    }
+    if e.groups is .Some(g) {
+        protocol.need(g.add.len() <= 5000 && g.remove.len() <= 5000, "groups", "at most 5000 groups")?
+        for list in [g.add.clone(), g.remove.clone()] { for id in list { protocol.need(is_group_id(id), "groups", "$id is not a project group")? } }
+    }
+    for (alias, server) in (e.mcp ?? Map.new()).entries() { protocol.need(protocol.units(alias) <= 200 && protocol.units(server ?? "") <= 200, "mcp", "has a name over 200 characters")? }
+    if e.skills is .Some(ids) {
+        protocol.need(ids.len() <= 5000, "skills", "at most 5000 skills")?
+        for id in ids { protocol.need(protocol.is_skill_id(id), "skills", "$id is not a skill id")? }
+    }
+    if e.revision is .Some(r) { protocol.need(r.len() == 64, "revision", "is not a revision")? }
+}
+
+/// Letters, digits, - and _: what a tool prefix may have.
+fn is_prefix(s: str) -> bool {
+    protocol.all(s, 200, { b => protocol.is_alnum(b) || b == '_' || b == '-' }) && protocol.is_alnum(s.byte(0))
+}
+
+/// The project as an edit leaves it, with whole values in place of changes.
+struct Patch { members: Option<Vec<str>> = .None, mcp: Option<Map<str, str>> = .None, skills: Option<Vec<str>> = .None, inherit_defaults: Option<bool> = .None }
+
+/// `expected` is the revision the caller's form started from, if it named one.
+fn save(given: str, patch: Patch, expected: Option<str>) -> protocol.Project needs { store.Writes } fails { kit.Error } {
+    let id = store.canonical_project(given)?
+    if expected is .Some(r) { store.check_revision(.Project, id, r)? }
+    let virtual = protocol.is_virtual(id)
+    let group = protocol.is_group(id)
+    let was = store.get<protocol.Project>(id)?
+    if group && patch.members is .None && was is .None { fail kit.user("No project group $id") }
+    let next = was.clone() ?? protocol.Project.new(id)
+    for (alias, target) in (patch.mcp ?? Map.new()).entries() {
+        // A project may sync before the tools it references. Validate only new assignments.
+        if next.mcp.lookup(alias) == .Some(target.clone()) { continue }
+        if !is_prefix(alias) { fail kit.user("invalid tool prefix $alias") }
+        if virtual && alias == "skills" { fail kit.user("the prefix skills is reserved for the built-in skill tools") }
+        if !virtual && alias == mcp.BUILTIN_ALIAS { fail kit.user("the prefix ${mcp.BUILTIN_ALIAS} is reserved for agentgate's own tools") }
+        let .Some(server) = store.get<protocol.Mcp>(target)? else { fail kit.user("no MCP instance $target") }
+        if virtual && server.mode is .PerSession { fail kit.user("$target starts in each session's worktree, which $id does not have") }
+    }
+    for k in patch.skills ?? [] { if !next.skills.contains(k) && !store.has(.Skill, k)? { fail kit.user("no skill $k") } }
+
+    if patch.members is .Some(m) { next.members = .Some(m.clone()) }
+    if patch.mcp is .Some(m) { next.mcp = m.clone() }
+    if patch.skills is .Some(k) { next.skills = protocol.unique(k) }
+    if patch.inherit_defaults is .Some(b) { next.inherit_defaults = b }
+    // Virtual projects list their servers explicitly; `*` defaults never leak into a public endpoint.
+    if virtual || group { next.inherit_defaults = false }
+    // An unchanged form or a membership-only edit must not supersede an offline deletion.
+    if was is .Some(w) && w == next { return w.clone() }
+    store.put(next)?
+}
+
+/// What `project group` does with the repositories it names.
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Action { Create, Add, Remove }
+
+/// A group's members after `action`, or, without one, exactly `members` as a form lists them. Only explicit additions can
+/// create repositories. A group can reach us before its members over sync.
+fn group_members(before: Vec<str>, members: Vec<str>, action: Option<Action>) -> Vec<str> needs { store.Writes } fails { kit.Error } {
+    let known = { let m: Map<str, str> = Map.new(); for id in before { m.insert(std.text.lower(id), id.clone()) }; m }
+    let out: Map<str, str> = if action is .Some(.Add | .Remove) { known.clone() } else { Map.new() }
+    for repo in members {
+        let key = std.text.lower(repo)
+        if action == .Some(.Remove) { out.retain({ k, _ => k != key }); continue }
+        let stored = if store.has(.Project, repo)? { repo.clone() } else { store.canonical_project(repo)? }
+        let exists = store.has(.Project, stored)?
+        let id = if exists { stored } else { known.lookup(key) ?? repo.clone() }
+        if !exists && (action is .Some(_) || !known.contains(key)) {
+            if action is .None && store.is_project_deleted(repo)? { fail kit.user("$repo is no longer available. Refresh the project list and try again.") }
+            let _ = store.put(protocol.Project.new(id))?
+        }
+        out.insert(key, id)
+    }
+    out.values()
+}
+
+@derive(std.Json)
+pub struct Saved { pub id: str, pub revision: str, @std.Json(omit_empty: true) pub on: Option<bool> = .None }
+
+/// Changes a project, creating it when new.
+pub fn set(e: Edit, action: Option<Action> = .None) -> Saved needs { store.Writes } fails { kit.Error } {
+    e.check()?
+    db.tx({ =>
+        if e.groups is .Some(_) && !protocol.is_repository(e.id) { fail kit.user("Only repositories can join a project group") }
+        let current = store.get<protocol.Project>(store.canonical_project(e.id)?)?
+        let leaving: Vec<str> = if e.groups is .Some(g) { g.remove.clone() } else { [] }
+        if current is .None && !leaving.is_empty() { fail kit.user("No repository ${e.id}") }
+        let patch = Patch { skills: e.skills.clone(), inherit_defaults: e.inherit_defaults }
+        if e.members is .Some(members) {
+            if !protocol.is_group(e.id) { fail kit.user("Only project groups can have members") }
+            if action is .Some(.Add | .Remove) {
+                if current is .None { fail kit.user("No project group ${e.id}") }
+            } else if current is .Some(_) && e.revision is .None { fail kit.user("${e.id} already exists") }
+            let before: Vec<str> = if current is .Some(p) { p.members ?? [] } else { [] }
+            patch.members = .Some(group_members(before, members, action)?)
+        }
+        if e.mcp is .Some(changes) {
+            let all: Map<str, str> = if current is .Some(p) { p.mcp.clone() } else { Map.new() }
+            for (alias, server) in changes.entries() { if server is .Some(x) { all.insert(alias.clone(), x.clone()) } else { all.retain({ k, _ => k != alias }) } }
+            patch.mcp = .Some(all)
+        }
+        let saved = save(e.id, patch, e.revision)?
+        if e.groups is .Some(g) {
+            // Membership lives on the group. Apply only the changes the repository editor made to its latest members.
+            let named = g.add.clone()
+            named.append_cloned(leaving)
+            for id in protocol.unique(named) {
+                let out = leaving.contains(id)
+                if out && g.add.contains(id) { fail kit.user("Cannot both join and leave $id") }
+                let .Some(group) = store.get<protocol.Project>(id)? else { if out { continue } else { fail kit.user("No project group $id") } }
+                let members = group_members(group.members ?? [], [saved.id.clone()], .Some(if out { .Remove } else { .Add }))?
+                let _ = save(id, Patch { members: .Some(members) }, .None)?
+            }
+        }
+        Saved { id: saved.id.clone(), revision: store.revision(.Project, saved.id)? }
+    })?
+}
+
+/// Takes a repository out of its groups, then deletes it.
+pub fn remove(id: str) needs { store.Writes } fails { kit.Error } {
+    if !store.has(.Project, id)? { fail kit.user("No project $id") }
+    db.tx({ =>
+        for g in store.groups_of(id)? {
+            let stay = (g.members ?? []).filter { m => std.text.lower(m) != std.text.lower(id) }
+            let _ = store.put(protocol.Project { members: .Some(stay), ..g.clone() })?
+        }
+        remote.delete_project(id)?
+    })?
+}
+
+// What the app sees
+
+/// A file by name only.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct FileName { pub path: str, pub updated_at: str }
+/// A project without its secrets: endpoint state without key material, env files by name, and the revision a save must
+/// name.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Shown {
+    pub id: str
+    pub mcp: Map<str, str>
+    @std.Json(omit_empty: true) pub members: Option<Vec<str>>
+    pub skills: Vec<str>
+    pub skill_repos: Vec<str>
+    pub inherit_defaults: bool
+    @std.Json(omit_empty: true) pub seen_at: Option<i64>
+    @std.Json(omit_empty: true) pub seen_on: Option<str>
+    @std.Json(omit_empty: true) pub t3_title: Option<str>
+    @std.Json(omit_empty: true) pub file_list: Option<Vec<str>>
+    @std.Json(omit_empty: true) pub agents_md: Option<str>
+    @std.Json(omit_empty: true) pub setup_script: Option<str>
+    @std.Json(omit_empty: true) pub files: Option<Vec<FileName>>
+    @std.Json(omit_empty: true) pub remote: Option<remote.Summary>
+    pub revision: str
+}
+pub fn shown(p: protocol.Project) -> Shown needs { db.Db, remote.Endpoints } fails { kit.Error } {
+    let files: Option<Vec<FileName>> = .None
+    if p.files is .Some(all) { files = .Some([FileName { path: f.path.clone(), updated_at: f.updated_at.clone() } for f in all if f.deleted != .Some(true)]) }
+    Shown {
+        id: p.id.clone(), mcp: p.mcp.clone(), members: p.members.clone(), skills: p.skills.clone(), skill_repos: p.skill_repos.clone(),
+        inherit_defaults: p.inherit_defaults, seen_at: p.seen_at, seen_on: p.seen_on.clone(), t3_title: p.t3_title.clone(),
+        file_list: p.file_list.clone(), agents_md: p.agents_md.clone(), setup_script: p.setup_script.clone(), files,
+        remote: remote.summary(p)?, revision: store.revision(.Project, p.id)?,
+    }
+}
+
+/// Both reads show secrets, so they are for this machine only.
+pub fn route(mut x: web.Exchange) -> bool needs { web.Sockets, home.Home, db.Db, std.sys.Fs } fails { kit.Error } {
+    if x.req.method != "GET" { return false }
+    let id = x.req.param("id") ?? ""
+    match x.req.path {
+        "/api/projects/files/content" => {
+            api.local_only(x)?
+            let path = x.req.param("path") ?? ""
+            protocol.need(protocol.is_project_id(id), "id", "is not a project")?
+            protocol.need(!path.is_empty() && protocol.units(path) <= 512, "path", "must have 1 to 512 characters")?
+            x.json(200, std.json.encode(checkout.content(id, path)?))
+        }
+        "/api/projects/remote" => {
+            api.local_only(x)?
+            protocol.need(!id.is_empty() && protocol.units(id) <= 80, "id", "must have 1 to 80 characters")?
+            x.json(200, std.json.encode(remote.show(id)?))
+        }
+        _ => return false
+    }
+    true
+}

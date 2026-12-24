@@ -1,0 +1,199 @@
+/// What this node keeps about the relay group it is in, and about groups it left. The TypeScript version reads and
+/// writes the same rows.
+namespace relay
+
+/// The group in use, or the one that a rotation fills before it takes over.
+@derive(Copy, Eq)
+pub enum Target { Active, Replacement }
+
+/// How far this node is with a group: it reads everything there (its own entries included), then uploads what the relay
+/// lacks, and after that only moves cursors.
+@derive(Copy, Eq)
+pub enum Phase { Read, Upload, Done }
+priv fn Phase.word(p: Phase) -> str { match p { .Read => "read", .Upload => "upload", .Done => "done" } }
+priv fn Phase.of(word: Option<str>) -> Phase { match word { .Some("upload") => .Upload, .Some("done") => .Done, _ => .Read } }
+
+/// Entries that could not be opened.
+@derive(Copy, Eq, std.Json)
+pub struct Skipped { pub count: u64, pub at: i64 }
+
+pub struct Membership {
+    pub invite: str
+    /// Which life of the group this is. None before the first answer.
+    pub generation: Option<str> = .None
+    pub phase: Phase = .Read
+    /// The sequence of this node's change feed that is uploaded, and the group's that is read.
+    pub pushed: i64 = 0
+    pub cursor: i64 = 0
+    /// The cursor of a full read, which starts over.
+    pub read_cursor: i64 = 0
+    pub push_error: Option<str> = .None
+    pub pull_error: Option<str> = .None
+    pub skipped: Option<Skipped> = .None
+    /// Records too large for the relay, as `kind id`.
+    pub oversize: Vec<str> = []
+    /// The largest blob its relay stores. Older relays say nothing about it.
+    pub blob_bytes: Option<u64> = .None
+}
+/// Why the group is not in sync, if something failed.
+pub fn Membership.problem(m: Membership) -> Option<str> { if m.push_error.is_some() { m.push_error.clone() } else { m.pull_error.clone() } }
+
+pub fn Membership.blob_limit(m: Membership) -> u64 { if (m.blob_bytes ?? 0) == 0 { OLD_BLOB_BYTES } else { std.num.min(m.blob_bytes ?? 0, BLOB_BYTES) } }
+
+priv struct Rows {
+    invite: store.Note
+    generation: store.Note
+    phase: store.Note
+    pushed: store.Slot<i64>
+    cursor: store.Slot<i64>
+    read_cursor: store.Slot<i64>
+    push_error: store.Note
+    pull_error: store.Note
+    skipped: store.Slot<Skipped>
+    oversize: store.Slot<Vec<str>>
+    blob_bytes: store.Slot<u64>
+}
+priv fn Target.rows(t: Target) -> Rows {
+    let at = match t { .Active => "relay:", .Replacement => "relay:rot:" }
+    Rows {
+        invite: store.Note.at("${at}invite"), generation: store.Note.at("${at}generation"), phase: store.Note.at("${at}phase"),
+        pushed: store.Slot.at("${at}pushed"), cursor: store.Slot.at("${at}cursor"), read_cursor: store.Slot.at("${at}readCursor"),
+        push_error: store.Note.at("${at}pushError"), pull_error: store.Note.at("${at}pullError"), skipped: store.Slot.at("${at}skipped"),
+        oversize: store.Slot.at("${at}oversize"), blob_bytes: store.Slot.at("${at}blobBytes"),
+    }
+}
+
+/// The active group's invite by itself, which is asked for all the time.
+const INVITE: store.Note = Target.Active.rows().invite
+
+/// None when this node is in no such group.
+pub fn Target.get(t: Target) -> Option<Membership> needs { db.Db } fails { kit.Error } {
+    let r = t.rows()
+    let invite = r.invite.get()? ?? return .None
+    .Some(Membership {
+        invite, generation: r.generation.get()?, phase: Phase.of(r.phase.get()?),
+        pushed: r.pushed.get()? ?? 0, cursor: r.cursor.get()? ?? 0, read_cursor: r.read_cursor.get()? ?? 0,
+        push_error: r.push_error.get()?, pull_error: r.pull_error.get()?, skipped: r.skipped.get()?, oversize: r.oversize.get()? ?? [],
+        blob_bytes: r.blob_bytes.get()?,
+    })
+}
+/// Writes only what changed. Cursors move every turn, so status is told of the rest only.
+pub fn Target.put(t: Target, m: Membership) needs { db.Db, store.Watcher } fails { kit.Error } {
+    let r = t.rows()
+    db.tx({ =>
+        let _ = (r.generation.set(m.generation)?, r.pushed.put(m.pushed)?, r.cursor.put(m.cursor)?, r.read_cursor.put(m.read_cursor)?, r.blob_bytes.set(m.blob_bytes)?)
+        let shown: Vec<bool> = [
+            r.invite.set(.Some(m.invite.clone()))?, r.phase.set(.Some(m.phase.word()))?, r.push_error.set(m.push_error)?,
+            r.pull_error.set(m.pull_error)?, r.skipped.set(m.skipped)?, r.oversize.set(if m.oversize.is_empty() { .None } else { .Some(m.oversize.clone()) })?,
+        ]
+        tell_if(t == .Active && shown.contains(true))
+    })?
+}
+/// Changes what is kept, while this node is in the group.
+@inline
+pub fn Target.edit(t: Target, change: (mut Membership) -> () from { change }) needs { db.Db, store.Watcher } fails { kit.Error } {
+    db.tx({ =>
+        if t.get()? is .Some(was) {
+            let m = was.clone()
+            change(mut m)
+            t.put(m)?
+        }
+    })?
+}
+pub fn Target.clear(t: Target) needs { db.Db, store.Watcher } fails { kit.Error } {
+    let r = t.rows()
+    db.tx({ =>
+        for n in [r.invite, r.generation, r.phase, r.push_error, r.pull_error] { n.clear()? }
+        r.pushed.clear()?
+        r.cursor.clear()?
+        r.read_cursor.clear()?
+        r.skipped.clear()?
+        r.oversize.clear()?
+        r.blob_bytes.clear()?
+        tell_if(t == .Active)
+    })?
+}
+/// The membership as it is now. Fails when it is not the one `was` any more, as it may have changed during a call.
+priv fn unchanged(t: Target, was: Membership) -> Membership needs { db.Db } fails { kit.Error } {
+    if t.get()? is .Some(now) && now.invite == was.invite && now.generation == was.generation { now } else { fail moved() }
+}
+priv fn moved() -> kit.Error { kit.user("relay configuration changed") }
+
+priv fn tell_if(changed: bool) needs { store.Watcher } { if changed { store.Watcher.changed(.Status) } }
+
+/// A pending rotation: the replacement group's invite, kept until the switch or the abandon.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Rotation { invite: str, started_at: i64 }
+const ROTATION: store.Slot<Rotation> = store.Slot.at("relay:rotation")
+/// When the daemon finished a rotation nobody saw the join command for, until `pair --relay` shows it.
+const ROTATED_AT: store.Slot<i64> = store.Slot.at("relay:rotatedAt")
+
+/// A group this node left, which is still to be deleted on the relay.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Cleanup { invite: str, @std.Json(omit_empty: true) service_key: Option<str>, attempts: u64, next_at: i64 }
+const CLEANUPS: store.Slot<Vec<Cleanup>> = store.Slot.at("relay:cleanup")
+priv fn cleanups() -> Vec<Cleanup> needs { db.Db } fails { kit.Error } { CLEANUPS.get()? ?? [] }
+priv fn set_cleanups(list: Vec<Cleanup>) needs { db.Db, store.Watcher } fails { kit.Error } {
+    let from = if list.len() > 20 { list.len() - 20 } else { 0 }
+    tell_if(CLEANUPS.set(if list.is_empty() { .None } else { .Some(list.slice(from, list.len())) })?)
+}
+priv fn queue_cleanup(invite: str) needs { home.Home, db.Db, store.Watcher } fails { kit.Error } {
+    let list = cleanups()?
+    list.retain({ j => j.invite != invite })
+    list.push(Cleanup { invite: invite.clone(), service_key: service_key()?, attempts: 0, next_at: 0 })
+    set_cleanups(list)?
+}
+
+const SERVICE_KEY: store.Note = store.Note.at("relay:serviceKey")
+/// What a self-hosted relay asks for. The environment's goes first.
+pub fn service_key() -> Option<str> needs { home.Home, db.Db } fails { kit.Error } {
+    let given = home.env("AGENTGATE_RELAY_KEY") ?? ""
+    let kept = if given.is_empty() { SERVICE_KEY.get()? ?? "" } else { given }
+    if kept.is_empty() { .None } else { .Some(kept) }
+}
+pub fn set_service_key(key: Option<str>)
+    needs { db.Db } fails { kit.Error } { let _ = SERVICE_KEY.set(if key == .Some("") { .None } else { key.clone() })? }
+
+/// When the relay last heard of each other machine. A hint, never proof of anything.
+const HEARD: store.Slots<i64> = store.Slots.at("relaySeen:")
+priv fn forget_members() needs { db.Db } fails { kit.Error } { for (node, _) in HEARD.all()? { HEARD.of(node).clear()? } }
+
+// What only grows while a group lives
+
+/// The highest counter seen of an entry: replay protection.
+priv fn counter(at: Place) -> i64 needs { db.Db } fails { kit.Error } {
+    let r = db.Db.query("select counter from relay_counters where grp = ? and generation = ? and node = ? and key = ?",
+        [store.text(at.group), store.text(at.generation), store.text(at.node), store.text(at.key)])?
+    if r.is_empty() { 0 } else { store.int_at(r, 0, 0) }
+}
+/// Notes the counter that `at` names.
+priv fn count(at: Place) needs { db.Db } fails { kit.Error } {
+    let _ = db.Db.run("insert into relay_counters values (?, ?, ?, ?, ?) on conflict (grp, generation, node, key) do update set counter = max(counter, excluded.counter)",
+        [store.text(at.group), store.text(at.generation), store.text(at.node), store.text(at.key), store.int(at.pusher_seq)])?
+}
+
+/// A piece of the change feed, saved before it was sent, to be sent again byte for byte until the relay confirms it.
+priv struct Chunk {
+    generation: str
+    /// The feed's sequence it reaches.
+    checkpoint: i64
+    body: str
+    /// It holds this node's own writes. One left over from before a restart counts as such.
+    own: bool = true
+}
+priv fn pending(group: str) -> Option<Chunk> needs { db.Db } fails { kit.Error } {
+    let r = db.Db.query("select generation, checkpoint, body from relay_pending where grp = ?", [store.text(group)])?
+    if r.is_empty() { .None } else { .Some(Chunk { generation: store.str_at(r, 0, 0), checkpoint: store.int_at(r, 0, 1), body: store.str_at(r, 0, 2) }) }
+}
+priv fn keep_pending(group: str, c: Chunk) needs { db.Db } fails { kit.Error } {
+    let _ = db.Db.run("insert or replace into relay_pending values (?, ?, ?, ?)", [store.text(group), store.text(c.generation), store.int(c.checkpoint), store.text(c.body)])?
+}
+priv fn drop_pending(group: str)
+    needs { db.Db } fails { kit.Error } { let _ = db.Db.run("delete from relay_pending where grp = ?", [store.text(group)])? }
+/// Forgets what is kept beside a membership.
+priv fn drop_group(group: str) needs { db.Db } fails { kit.Error } {
+    drop_pending(group)?
+    let _ = db.Db.run("delete from relay_counters where grp = ?", [store.text(group)])?
+}

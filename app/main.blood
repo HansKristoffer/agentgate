@@ -1,0 +1,191 @@
+/// The `Agentgate` app: a window onto the daemon's control API. It holds nothing the daemon does not, so quitting it
+/// changes nothing.
+///
+/// The main thread owns the window and the `Model`. Each turn it hands what the update asked for to the workers, which
+/// answer through a channel and wake it.
+namespace app
+
+/// How many requests may be under way at once. The daemon answers most in milliseconds; a sign-in or an update holds one.
+const WORKERS: u64 = 12
+
+fn wall() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+/// What this process knows before it opens a window.
+pub fn prepare() -> Model needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, native.Sys } {
+    let facts = local.read_facts()
+    let now = wall()
+    let m = Model.new(facts.clone(), local.load_memory(facts), words.read_zone(now), now)
+    m.mac = std.os.target() is .MacOs
+    m.still = native.reduces_motion()
+    match try local.load_connection(facts) { .Ok(c) => m.connection = c.clone(), .Err(e) => m.load_error = e.why.clone() }
+    let dark = native.is_dark() ?? provide { local.Machine.Of(facts.clone()) } { local.prefers_dark() }
+    m.look = if dark { look.dark() } else { look.light() }
+    m
+}
+
+fn window(m: Model, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    let size = ui.app.Size { w: m.memory.width.to_f32(), h: m.memory.height.to_f32() }
+    sh.window_with(ui.app.MAIN, "Agentgate", ui.app.WindowSpec {
+        kind: .Standard { initial_size: size, min: .Some(ui.app.Size { w: 760.0, h: 560.0 }), toolbar: .Unified { sidebar_w: 240.0 } }
+        theme: if m.look.dark { .Dark } else { .Light }
+        motion: if m.still { .Reduced } else { .Full }
+        capacity: 1024
+    })
+    sh.on_change { info => .Window(info) }
+    // Times, countdowns and the reads' own intervals. Slower while nobody can see them.
+    sh.every("tick", std.time.seconds(if m.visible { 1 } else { 10 }), .Tick)
+}
+
+/// What a turn asks of the outside, with the window's host for the clipboard.
+fn carry_out(mut m: Model, host: u64, tasks: std.sync.Channel<work.Task>) -> Vec<Msg> needs { work.Sys, ui.WindowHost, ui.desktop.Host, native.Sys } {
+    let back: Vec<Msg> = []
+    app.read_due(mut m)
+    let out = std.mem.replace(mut m.tasks, [])
+    for t in move out { let _ = tasks.send(move t) }
+    let asks = std.mem.replace(mut m.asks, [])
+    for a in move asks {
+        match move a {
+            .Copy(text) => if !ui.engine.host_clipboard_write(host, text) { back.push(.Wrong("Couldn't copy to the clipboard")) }
+            .Paste(key) => if ui.engine.host_clipboard_read(host) is .Some(text) { back.push(.Edit { key, change: .Pasted(std.text.replace(text, "\r\n", "\n")) }) }
+            .Notify { title, body } => if m.mac { ui.desktop.notify(ui.desktop.Notification { title, body }) ?? () } else { local.notify_send(title, body) }
+            .Pick { kind, name, then } => if m.mac { back.push(.Picked { path: pick(kind, name) catch { e => { back.push(.Wrong(e.why.clone())); "" } }, then }) }
+                else { m.act(Act { job: .Dialog { kind, name }, key: "dialog", then: [.Chosen(then)] }) }
+            .Show => native.show()
+            .Remember => local.save_memory(m.facts, m.memory)
+            .Follow => m.later.push(.Follow)
+            .CheckUpdate => m.later.push(.CheckUpdate)
+            .Quit => m.later.push(.Quit)
+        }
+    }
+    back
+}
+fn pick(kind: native.Pick, name: str) -> str needs { ui.desktop.Host } fails { work.Failed } {
+    try {
+        match kind {
+            .Folder => first(ui.desktop.open_files(ui.desktop.OpenFileOptions { can_choose_files: false, can_choose_directories: true })?)
+            .File => first(ui.desktop.open_files(ui.desktop.OpenFileOptions { directory: if name.is_empty() { .None } else { .Some(name.clone()) } })?)
+            .Open => first(ui.desktop.open_files(ui.desktop.OpenFileOptions { allowed_extensions: ["json"] })?)
+            .Save => ui.desktop.save_file(ui.desktop.SaveFileOptions { default_name: .Some(name.clone()), allowed_extensions: ["json"] })? ?? ""
+        }
+    } catch { _ => fail work.failed("The file dialog could not be opened") }
+}
+fn first(paths: Option<Vec<str>>) -> str { if paths is .Some(p) && !p.is_empty() { p[0].clone() } else { "" } }
+
+/// Looks for a newer release. Being offline is not an error.
+fn look_for_update(out: std.sync.Channel<work.Event>) needs { work.Sys, work.Wake } {
+    if (try updater.check()) is .Ok(.Some(offer)) { work.post(out, .Offer(offer.clone())) }
+}
+
+/// Keeps the menu bar item as `claude_desktop.tray` has it; `shown` is what it shows now.
+fn tray(m: Model, mut shown: str) needs { native.Sys } {
+    if !m.mac { return }
+    match claude_desktop.tray(m) {
+        .Some(t) => {
+            let now = "${t.title}\n${std.text.join(["${i.text}${i.checked}" for i in t.items], "\n")}"
+            if now != shown { native.show_tray(t.title, t.items); shown = now }
+        }
+        .None => if !shown.is_empty() { native.close_tray(); shown = "" }
+    }
+}
+
+fn has_keyboard(mut r: ui.app.Runner<ui.app.Main, Msg>, id: ui.Id) -> bool {
+    let it = false
+    if r.find_slot(ui.app.MAIN) is .Some(slot) && move r.take_slot(slot) is .Some(w) {
+        it = w.session.scene.eph.focus == id
+        r.restore_slot(slot, move w)
+    }
+    it
+}
+/// One message, and where it leaves the keyboard.
+pub fn turn(mut m: Model, move msg: Msg, mut c: ui.Cmds<Msg>) {
+    app.update(mut m, move msg)
+    if m.focus is .Some(id) { c.focus(id) }
+}
+
+/// Runs the window until it closes. `each` gets every turn, and ends the app with false; the app itself always goes on.
+@inline
+pub fn run(mut m: Model, move r: ui.app.Runner<ui.app.Main, Msg>, each: (mut Model, mut ui.app.Runner<ui.app.Main, Msg>) -> bool) -> u8
+    needs { work.Sys, work.Wake, ui.WindowHost, ui.desktop.Host, native.Sys } {
+    let tasks: std.sync.Channel<work.Task> = std.sync.Channel.unbounded()
+    let events: std.sync.Channel<work.Event> = std.sync.Channel.unbounded()
+    let targets: std.sync.Channel<(data.Connection, u64)> = std.sync.Channel.unbounded()
+    let latest: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let opened = false
+    scope {
+        let running = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..WORKERS { running.push_linear(fork { work.serve(tasks, events) }) }
+        running.push_linear(fork { local.refresh_daemon() ?? () })
+        running.push_linear(fork { look_for_update(events) })
+        m.asks.push(.Follow)
+        let going = true
+        let shown = ""
+        let tries: u64 = 0
+        while going {
+            going = r.next(mut m, window, { _, m, mut v => shell.draw(m, mut v) }, { mut m, move msg, mut c => { m.now = wall(); turn(mut m, move msg, mut c) } })
+            m.now = wall()
+            // A field can only have the keyboard once it is on screen, which takes a frame or two after it was asked for.
+            if m.focus is .Some(id) {
+                tries += 1
+                if tries > 20 || has_keyboard(mut r, id) { m.focus = .None; tries = 0 } else {
+                    let _ = r.send(mut m, ui.app.MAIN, .All([]), { mut m, move msg, mut c => turn(mut m, move msg, mut c) })
+                    r.wake_now()
+                }
+            }
+            if !opened {
+                if !r.is_open(ui.app.MAIN) { std.sys.Stdio.eprintln("The window could not be opened"); going = false } else {
+                    opened = true
+                    native.opened()
+                    work.Wake.aim(r.window_handle(ui.app.MAIN))
+                }
+            }
+            m.visible = native.is_visible()
+            if native.is_dark() is .Some(dark) && dark != m.look.dark { m.look = if dark { look.dark() } else { look.light() }; r.invalidate_all() }
+            let back: Vec<Msg> = []
+            while events.try_recv() is .Ok(e) { back.push(.Heard(move e)) }
+            tray(m, mut shown)
+            if native.take_tray() is .Some(i) { back.push(.Tray(i)) }
+            back.append_move(carry_out(mut m, r.window_handle(ui.app.MAIN), tasks))
+            for msg in move back { let _ = r.send(mut m, ui.app.MAIN, move msg, { mut m, move msg, mut _c => app.update(mut m, move msg) }) }
+            if m.focus is .Some(_) { r.wake_now() }
+            let later = std.mem.replace(mut m.later, [])
+            for a in later {
+                match a {
+                    .Follow => {
+                        latest.store(m.feed.generation, .Release)
+                        if m.load_error.is_empty() {
+                            let _ = targets.send((m.connection.clone(), m.feed.generation))
+                            running.push_linear(fork { work.follow(targets, latest, events) })
+                        }
+                    }
+                    .CheckUpdate => running.push_linear(fork { look_for_update(events) })
+                    .Quit => r.request_quit()
+                    _ => ()
+                }
+            }
+            going = each(mut m, mut r) && going
+        }
+        work.Wake.aim(0)
+        tasks.close()
+        std.tasks.scope_token().cancel()
+        Vec.drain_with(move running) { move t => { let _ = std.tasks.Task.join(move t) } }
+    }
+    r.close()
+    std.sync.Channel.release(move tasks)
+    std.sync.Channel.release(move events)
+    std.sync.Channel.release(move targets)
+    if opened { 0 } else { 2 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, std.sys.ProcSys, ui.WindowHost, ui.desktop.Host.Live, native.Sys, work.Post } {
+        let m = prepare()
+        let facts = m.facts.clone()
+        let .Some(lock) = local.only_one(facts) else { native.activate_other(); std.sys.Stdio.eprintln("Agentgate is already open"); return 0 }
+        defer std.sys.Fs.close_quiet(move lock)
+        provide { std.tasks.PoolTasks, http.DnsLookup, local.Machine.Of(move facts), work.Wake.Window } {
+            provide { http.Client.Reactor(client()) } { run(mut m, ui.app.Runner.open<ui.app.Main, Msg>(), { _, _ => true }) }
+        }
+    }
+}
+/// A daemon may be on this machine or on the tailnet, over plain HTTP.
+pub fn client() -> http.ClientReactorConfig { http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true).with_idle_pool_timeout_ms(1000) }

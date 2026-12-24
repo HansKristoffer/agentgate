@@ -1,0 +1,87 @@
+/// The rules of groups and tool prefixes (project-assignment.test.ts).
+namespace assign
+
+fn project(id: str, mcp: Vec<(str, str)>, skills: Vec<str>, members: Vec<str>) -> data.Project {
+    let map: Map<str, str> = Map.new()
+    for (k, v) in mcp { map.insert(k.clone(), v.clone()) }
+    let none: Option<Vec<str>> = .None
+    data.Project {
+        id: id.clone(), mcp: map, members: if members.is_empty() { none } else { .Some(members.clone()) }, skills: skills.clone(), skill_repos: []
+        remote: .None, seen_at: .None, seen_on: .None, t3_title: .None, files: .None, file_list: .None, agents_md: .None, setup_script: .None, revision: .None
+    }
+}
+fn app_repo() -> data.Project { project("Org/App", [("local", "local")], [], []) }
+fn docs() -> data.Project { project("org/docs", [], [], []) }
+fn beta() -> data.Project { project("group:beta", [("db", "staging")], ["lint"], ["org/app", "org/docs"]) }
+fn alpha() -> data.Project { project("group:alpha", [("db", "prod")], [], ["org/app"]) }
+fn defaults() -> data.Project { project("*", [("db", "sandbox")], [], []) }
+fn all_projects() -> Vec<data.Project> { [app_repo(), beta(), docs(), alpha(), defaults(), project("@public", [], [], [])] }
+fn map_of(of: Vec<(str, str)>) -> Map<str, str> { project("x", of, [], []).mcp }
+fn names_of(of: Vec<data.Project>) -> Vec<str> { [p.id.clone() for p in of] }
+
+test "a group is searchable by its members without selecting the members, and respects prefix overrides" {
+    let servers = usage(all_projects(), true)
+    let staging = servers.lookup("staging") ?? Used {}
+    assert staging.direct == ["group:beta"] && staging.words.len() == 2 && staging.words.contains("group:beta") && staging.words.contains("org/docs")
+    assert servers.lookup("prod") is .Some(p) && p.words.contains("Org/App")
+    assert servers.lookup("sandbox") is .Some(s) && s.words == ["Global defaults"]
+    let lint = usage(all_projects(), false).lookup("lint") ?? Used {}
+    assert lint.direct == ["group:beta"] && lint.words.contains("Org/App") && lint.words.contains("org/docs") && !lint.words.contains("@public")
+}
+test "assignment choices put groups first, and those chosen when the picker opened first in their kind" {
+    let opened: Vec<str> = ["group:beta", "org/docs", "@public"]
+    assert names_of(targets(all_projects(), opened, false)) == ["group:beta", "group:alpha", "org/docs", "Org/App", "@public"]
+    assert names_of(targets(all_projects(), opened, true)) == ["group:beta", "group:alpha", "org/docs", "Org/App"]
+}
+test "the inherited server preview follows edits, competing groups, global fallback and custom prefixes" {
+    let own = app_repo().mcp
+    let last: Option<Mapping> = .Some(mapping(defaults()))
+    let none: Option<Mapping> = .None
+    assert server_sources(own, [mapping(beta()), server_choice(mapping(alpha()), "prod", ["group:alpha"])], last) == [("prod", "group alpha")]
+    assert server_sources(own, [mapping(beta()), server_choice(mapping(alpha()), "prod", [])], last) == [("staging", "group beta")]
+    assert server_sources(own, [], last) == [("sandbox", "Global defaults")]
+    // Removing the direct choice would expose alpha, even if it happens to match beta or the defaults now.
+    for id in ["mine", "staging", "sandbox"] { assert server_sources(map_of([("db", id.clone())]), [mapping(beta()), mapping(alpha())], last).is_empty() }
+    assert server_sources(own, [server_choice(mapping(alpha()), "new", ["group:alpha"])], none).contains(("new", "group alpha"))
+}
+test "editing a project keeps all custom prefixes, detects a conflict and allows an explicit replacement" {
+    let base = map_of([("docs", "custom"), ("notes", "custom"), ("other", "pending")])
+    assert server_edits(base, ["custom", "pending"]).changes.is_empty()
+    assert server_edits(base, ["custom", "docs"]).conflict == .Some(Taken { prefix: "docs", owner: "custom" })
+    let e = server_edits(base, ["docs", "pending"])
+    assert work.object(e.changes.clone()).encode() == "{\"notes\":null,\"docs\":\"docs\"}" && e.conflict is .None
+    assert e.mcp.lookup("docs") == .Some("docs") && e.mcp.lookup("other") == .Some("pending") && e.mcp.len() == 2
+}
+test "replacing direct selections with groups keeps custom aliases, unrelated repositories and overridden prefixes" {
+    let many: Vec<data.Project> = [app_repo(), docs(), beta(), project("group:alpha", [("files", "different")], [], ["org/app"]), project("@public", [], [], [])]
+    let selected: Vec<str> = ["Org/App", "org/docs", "group:beta", "@public", "*"]
+    assert covered(many, selected, "") == ["Org/App", "org/docs"]
+    assert covered(many, selected, "files") == ["org/docs"]
+    let third = many.clone()
+    third.push(project("org/third", [], [], []))
+    assert covered(third, ["group:beta", "org/third"], "").is_empty()
+    assert covered([beta(), project("org/docs", [("files", "files"), ("alt", "files")], [], [])], selected, "files").is_empty()
+    assert covered(many, selected, "staging").is_empty()
+    assert covered(many, ["Org/App", "org/docs", "*"], "files").is_empty()
+}
+test "the picker flags occupied prefixes on global defaults and groups, and only considers own mappings" {
+    assert prefix_conflict(mapping(defaults()), "db").contains("sandbox") && prefix_conflict(mapping(alpha()), "db").contains("prod")
+    assert prefix_conflict(mapping(alpha()), "prod").is_empty() && prefix_conflict(mapping(alpha()), "constructor").is_empty()
+}
+test "a typed name becomes the id the daemon will give it" {
+    assert slug("PostHog Work") == "posthog-work" && slug("  Café -- Ærø 2 ") == "cafe-r-2" && slug("Łódź Šport") == "odz-sport" && slug("e\u{301}t") == "et"
+    assert slug("--").is_empty() && slug("").is_empty() && slug(std.text.repeat("abc-", 40)).len() == 63
+}
+test "a project's skills say where else they come from, and one in every session is folded away" {
+    let d = work.check_status(app_tests.status("", ""))?
+    d.skills = [data.Skill { id: id.clone(), source: .None, hash: .None, content_hash: .None, updated_at: 0 } for id in ["lint", "plan", "review"]]
+    let every = defaults()
+    every.skills = ["lint", "plan"]
+    d.projects = [every, beta(), app_repo()]
+    d.checkouts = [data.Checkout { path: "/x", project: "org/app", skills: ["review"], mirror: false }]
+    let got = skill_choices(d, "Org/App", ["gone"], [beta()], ["gone", "plan"])
+    assert ["${c.id} ${c.selected} ${c.redundant} ${c.detail}" for c in got] == [
+        "gone true false Unavailable in the synced catalog. Uncheck to remove the assignment.", "review false false Also present in a local repository checkout"
+        "lint false true From group beta · Also available in every session", "plan true false Also available in every session"
+    ]
+}

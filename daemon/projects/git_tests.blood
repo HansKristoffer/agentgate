@@ -1,0 +1,47 @@
+namespace git
+
+priv fn finds(dir: str) needs { ag.All } fails { kit.Error } {
+    fixtures.prepare(dir)?
+    let at = "$dir/code"
+    fixtures.repo("$at/b", ["$at/b-tree"])?
+    fixtures.repo("$at/a", [])?
+    fixtures.repo("$at/none", [])?
+    disk.make("$at/folder")?
+    let _ = fixtures.sh("$at/a", ["remote", "add", "origin", "git@github.com:Owner/A.git"])?
+    let _ = fixtures.sh("$at/b", ["remote", "add", "origin", "https://github.com/owner/b"])?
+    let found: Vec<str> = [("${f.repo} ${f.path} ${f.worktree}") for f in scan_repos(at)?]
+    assert found == ["Owner/A $at/a false", "owner/b $at/b false", "owner/b $at/b-tree true"]
+    // A name in Latin-1 in the config hides nothing else in it.
+    disk.make("$dir/latin/.git")?
+    files.write("$dir/latin/.git/config", b"[user]\n\tname = Jos\xe9\n[remote \"origin\"]\n\turl = git@github.com:o/latin.git\n")?
+    assert origin_of("$dir/latin")? == "git@github.com:o/latin.git"
+    assert (try scan_repos("$dir/missing")) is .Err(_)
+    assert origin_of("$at/none")? == "" && origin_of("$at/b-tree")? == "https://github.com/owner/b" && origin_of("$at/folder")? == ""
+    assert worktrees("$at/b/.git") == ["$at/b-tree"] && worktrees("$at/a/.git").is_empty()
+    assert checkouts("$at/b-tree") == ["$at/b", "$at/b-tree"]
+
+    let env: Map<str, str> = Map.new()
+    env.insert("PATH", home.env("PATH") ?? "")
+    assert detect_project("$at/b-tree", env)? == "owner/b" && detect_project("$at/folder", env)? == "*" && detect_project("$dir/missing", env)? == "*"
+    env.insert("AGENTGATE_PROJECT", "me/mine")
+    assert detect_project("$at/a", env)? == "me/mine"
+    disk.remove_all("$at/b-tree")?
+    assert worktrees("$at/b/.git").is_empty() && checkouts("$at/b") == ["$at/b"]
+}
+
+test "repositories, worktrees and a session's project are found" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
+        let dir = fixtures.temp()?
+        let d = db.open(":memory:")?
+        provide { home.Home.Of(fixtures.home_in(dir)), db.Db.Live(move d), store.Changes.Live("b"), work.Queue.Live(true), ag.Fresh } { fixtures.done(dir, try finds(dir))? }
+    }
+}
+
+test "a remote URL names its repository" {
+    for url in [
+        "https://github.com/Owner/Repo.git", "https://github.com/Owner/Repo", "https://github.com/Owner/Repo/", "git@github.com:Owner/Repo.git\n",
+        "ssh://git@github.com:22/Owner/Repo.git", "https://me:token@github.com/Owner/Repo", "github.com:Owner/Repo", "https://gitlab.com/group/Owner/Repo",
+        "HTTPS://github.com/Owner/Repo.GIT",
+    ] { assert parse_remote(url) == .Some("Owner/Repo") }
+    for url in ["", "origin", "https://github.com/repo", "git@github.com:repo.git"] { assert parse_remote(url) is .None }
+}

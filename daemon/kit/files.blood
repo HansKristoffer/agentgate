@@ -1,0 +1,80 @@
+/// Reading and replacing files.
+namespace files
+
+/// A file's text, to look at: bytes that are not UTF-8 read as replacement characters, as JavaScript has it. A missing or
+/// unreadable file reads as none, so an edit takes `to_edit` instead.
+pub fn text(path: str) -> Option<str> needs { std.sys.Fs } {
+    if (try std.sys.Fs.read(path)) is .Ok(b) { .Some(std.text.from_utf8_lossy(b)) } else { .None }
+}
+/// The text of a file about to be edited, empty when there is none yet. One that cannot be read, or that writing back
+/// would change, fails, so it is never taken for an empty one and replaced.
+pub fn to_edit(path: str) -> str needs { std.sys.Fs } fails { kit.Error } {
+    if !exists(path) { return "" }
+    std.sys.Fs.read_text(path) catch {
+        std.Malformed { .. } => fail kit.user("$path is not UTF-8 text"),
+        std.sys.IoError { .. } => fail kit.user("Couldn't read $path"),
+    }
+}
+
+/// A link counts as what it points at.
+pub fn exists(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) is .Ok(_) }
+/// A folder, or a link to one.
+pub fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st = (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).ok()
+    if st is .Some(s) { s.kind is .Dir } else { false }
+}
+
+/// Makes `path` and what is missing above it, with `mode`.
+pub fn make_dirs(path: str, mode: u32 = 0x1c0) needs { std.sys.Fs } fails { kit.Error } {
+    if path.is_empty() || is_dir(path) { return }
+    let up = std.path.parent(path) ?? ""
+    if up != path { make_dirs(up, mode)? }
+    std.sys.Fs.create_dir_mode(path, mode) catch { e => if !(e.kind is .Exists) { fail kit.io(e) } }
+}
+
+/// Replaces a file only after its complete contents have reached disk, through a temporary file in the same folder
+/// (which buncargo's store relies on). Private unless `mode` says otherwise, such as 0755 for an executable.
+pub fn write(path: str, content: [u8], mode: u32 = 0x180) needs { std.sys.Fs, std.sys.Random } fails { kit.Error } {
+    make_dirs(std.path.parent(path) ?? "")?
+    let temp = "$path.${kit.uuid()}.tmp"
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .CreateNew, mode)?
+        let wrote = try { std.sys.Fs.write_all(fd, content)?; std.sys.Fs.sync(fd, .Stable)? }
+        std.sys.Fs.close(move fd)?
+        if wrote is .Err(e) { fail e }
+        std.sys.Fs.rename(temp, path)?
+    } catch { e => { std.sys.Fs.remove(temp) ?? (); fail kit.io(e) } }
+}
+
+/// A JSON file that fits `T`, or none when it is missing, unreadable or does not fit: for files another tool owns.
+pub fn json<T: std.Json>(path: str) -> Option<T> needs { std.sys.Fs } {
+    let t = text(path)?
+    (try std.json.decode<T>(t)).ok()
+}
+
+/// A tool's JSON config about to be edited; `{}` when it does not exist yet. One that does not parse fails, so an edit
+/// never replaces what it could not read.
+pub fn editable(path: str) -> std.json.Value needs { std.sys.Fs } fails { kit.Error } {
+    if !exists(path) { return std.json.object().finish() }
+    let text = to_edit(path)?
+    js.parse(text) catch { std.json.Bad { .. } => fail kit.user("$path is not valid JSON") }
+}
+
+/// Writes JSON text indented by two spaces, with a final newline.
+pub fn write_json(path: str, value: std.json.Value) needs { std.sys.Fs, std.sys.Random } fails { kit.Error } {
+    write(path, "${js.pretty(value)}\n")?
+}
+
+/// Keeps a file as it was before agentgate's first change to it, beside it as `.before-agentgate`.
+pub fn backup_original(path: str) needs { std.sys.Fs } fails { kit.Error } {
+    let kept = "$path.before-agentgate"
+    try {
+        // The path may be a link into someone's dotfiles, which a copy does not follow by itself.
+        if exists(path) && !exists(kept) { let _ = std.sys.Fs.copy_file(std.sys.Fs.resolve(path)?, kept)? }
+    } catch { e => fail kit.io(e) }
+}
+
+/// Removes a file; one that is not there is fine.
+pub fn remove(path: str) needs { std.sys.Fs } fails { kit.Error } {
+    std.sys.Fs.remove(path) catch { e => if !kit.is_missing(e) { fail kit.io(e) } }
+}

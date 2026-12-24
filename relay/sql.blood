@@ -1,0 +1,61 @@
+/// The object's database, in the shell. A statement that fails ends the step there, and its transaction with it.
+namespace core
+
+pub service Sql {
+    /// Runs `query` with `args`, and answers its rows.
+    fn exec(query: str, args: [u8]) -> Vec<u8>
+}
+
+const NULL: u8 = 0
+const NUMBER: u8 = 1
+const TEXT: u8 = 2
+
+/// The values of a statement: `args().text(node).num(5)`. Each is a tag and either an f64, since JavaScript has no
+/// other number, or a length and UTF-8.
+pub struct Args { b: std.bytes.Bytes }
+pub fn args() -> Args { Args { b: std.bytes.Bytes.new() } }
+pub fn Args.text(move a: Args, s: [u8]) -> Args {
+    a.b.push_byte(TEXT)
+    a.b.push_u32_le(s.len().to_u32())
+    a.b.push_bytes(s)
+    move a
+}
+pub fn Args.num(move a: Args, n: i64) -> Args {
+    a.b.push_byte(NUMBER)
+    a.b.push_u64_le(n.to_f64().to_bits())
+    move a
+}
+
+/// Rows, read value by value in the order of the query's columns.
+pub struct Rows { bytes: Vec<u8>, at: u64 = 4 }
+pub fn query(q: str, a: Args) -> Rows needs { Sql } { Rows { bytes: Sql.exec(q, a.b) } }
+pub fn run(q: str, a: Args) needs { Sql } { let _ = Sql.exec(q, a.b) }
+
+pub fn Rows.len(r: Rows) -> u64 { std.bytes.load_u32_le(r.bytes, 0).to_u64() }
+pub fn Rows.is_empty(r: Rows) -> bool { r.len() == 0 }
+/// The next value as text: empty for null, digits for a number.
+pub fn Rows.text(mut r: Rows) -> str {
+    let out = std.bytes.Bytes.new()
+    r.text_into(mut out)
+    out.into_str_lossy()
+}
+pub fn Rows.text_into(mut r: Rows, mut out: std.bytes.Bytes) {
+    let tag = r.bytes[r.at]
+    if tag == TEXT {
+        let from = r.at + 5
+        let to = from + std.bytes.load_u32_le(r.bytes, r.at + 1).to_u64()
+        out.push_bytes(r.bytes.view_of()[from..to])
+        r.at = to
+    } else if tag == NUMBER { out.push_i64(r.num()) } else { r.at += 1 }
+}
+/// The next value as a number: 0 for null or text.
+pub fn Rows.num(mut r: Rows) -> i64 {
+    let tag = r.bytes[r.at]
+    if tag == NUMBER {
+        let n = std.f64.from_bits(std.bytes.load_u64_le(r.bytes, r.at + 1))
+        r.at += 9
+        return n.to_i64()
+    }
+    if tag == TEXT { r.at += 5 + std.bytes.load_u32_le(r.bytes, r.at + 1).to_u64() } else { r.at += 1 }
+    0
+}

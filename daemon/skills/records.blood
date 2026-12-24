@@ -1,0 +1,243 @@
+/// Skills as records: written by hand, installed once from a source, or kept in step with a connected repository
+/// (`repos.blood`).
+namespace skills
+
+/// Refused because the skill changed since it was read.
+fn moved_on() -> kit.Error { kit.Error.Conflict("This skill changed while you were working. Refresh and try again.") }
+
+/// A skill's version as an editor names it, or none when there is no such skill.
+pub fn revision(id: str) -> Option<str> needs { db.Db } fails { kit.Error } {
+    let .Some(r) = store.rec(.Skill, id)? else { return .None }
+    if r.deleted != 0 { .None } else { .Some("[${r.rev},${std.json.encode<str>(r.node)},${r.updated_at}]") }
+}
+
+@derive(Eq, std.Json)
+pub struct FileSize { pub path: str, pub size: u64 }
+/// A skill's SKILL.md and its files, for the editor and `skills show`.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Detail {
+    pub id: str
+    @std.Json(omit_empty: true) pub source: Option<str>
+    pub revision: str
+    pub skill_md: str
+    pub files: Vec<FileSize>
+}
+pub fn detail(id: str) -> Option<Detail> needs { db.Db } fails { kit.Error } {
+    let .Some(k) = store.get<protocol.Skill>(id)? else { return .None }
+    .Some(Detail {
+        id: k.id.clone(), source: k.source.clone(), revision: revision(id)? ?? "", skill_md: skill_import.skill_md(k.files),
+        files: [FileSize { path: f.path.clone(), size: protocol.decoded_size(f.data) } for f in k.files],
+    })
+}
+
+/// A skill without its files, which can be megabytes.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Summary {
+    pub id: str
+    pub description: str = ""
+    @std.Json(omit_empty: true) pub source: Option<str>
+    @std.Json(omit_empty: true) pub hash: Option<str>
+    @std.Json(omit_empty: true) pub content_hash: Option<str>
+    pub updated_at: i64 = 0
+    pub size: u64 = 0
+}
+/// Every skill, read again only when one changed: each `/api/status` asks.
+pub fn summaries() -> Vec<Summary> needs { db.Db, Memory } fails { kit.Error } {
+    let gen = db.Db.cache_gen()
+    if gen > 0 {
+        if memory({ mut k => k.listed.clone() }) is .Some(l) && l.gen == gen { return l.skills.clone() }
+    }
+    let r = db.Db.query("select count(*), coalesce(max(seq), 0) from records where kind = 'skill'", [])?
+    let stamp = "${store.int_at(r, 0, 0)}:${store.int_at(r, 0, 1)}"
+    if memory({ mut k => k.listed.clone() }) is .Some(l) && l.stamp == stamp {
+        if gen > 0 { memory { mut k => k.listed = .Some(Listed { stamp: l.stamp.clone(), skills: l.skills.clone(), gen }) } }
+        return l.skills.clone()
+    }
+    let all = read_summaries()?
+    memory { mut k => k.listed = .Some(Listed { stamp: stamp.clone(), skills: all.clone(), gen }) }
+    all
+}
+/// The same, read now. Inside a transaction: one that rolls back would leave a wrong list remembered.
+fn read_summaries() -> Vec<Summary> needs { db.Db } fails { kit.Error } {
+    let r = db.Db.query("select data from records where kind = 'skill' and deleted = 0 order by id", [])?
+    let out: Vec<Summary> = []
+    for i in 0..r.len() { out.push(std.json.decode<Summary>(store.str_at(r, i, 0)) catch { _ => continue }) }
+    out
+}
+
+fn content_hash(files: Vec<protocol.SkillFile>) -> str { kit.sha256_hex(std.json.encode(files)) }
+
+/// A skill of these files, with nothing else known of it yet.
+pub fn of_files(id: str, files: Vec<protocol.SkillFile>) -> protocol.Skill {
+    protocol.Skill {
+        id: id.clone(), source: .None, selector: .None, hash: .None, content_hash: .None, size: .None, updated_at: 0, files: files.clone(),
+    }
+}
+/// Writes a skill. An identical one changes nothing, so it does not move the record's revision or the sync feed.
+fn put_skill(input: protocol.Skill) needs { store.Writes } fails { kit.Error } {
+    let next = protocol.Skill { updated_at: kit.now(), content_hash: .None, size: .None, ..input.clone() }.check()?
+    next.content_hash = .Some(content_hash(next.files))
+    if store.get<protocol.Skill>(next.id)? is .Some(was) {
+        let same = content_hash(was.files) == content_hash(next.files) && was.description == next.description
+            && was.source == next.source && was.selector == next.selector && was.hash == next.hash
+        if same { return }
+    }
+    let _ = store.put(next)?
+}
+
+// Where skills are used
+
+/// Project ids as the store has them, each once.
+fn targets_of(projects: Vec<str>) -> Vec<str> needs { db.Db } fails { kit.Error } {
+    let out: Vec<str> = []
+    for p in projects {
+        protocol.need(protocol.is_assignment_id(p), "projects", "$p is not a project")?
+        let id = store.canonical_project(p)?
+        if protocol.is_group(id) && !store.has(.Project, id)? { fail kit.user("No project group $id") }
+        out.push(id)
+    }
+    protocol.unique(out)
+}
+/// A project's record, made when missing.
+fn project_of(id: str) -> protocol.Project needs { store.Writes } fails { kit.Error } {
+    if store.get<protocol.Project>(id)? is .Some(p) { p } else { store.put(protocol.Project.new(id))? }
+}
+fn link(id: str, project: str) needs { store.Writes } fails { kit.Error } {
+    let p = project_of(project)?
+    if p.skills.contains(id) { return }
+    p.skills.push(id.clone())
+    let _ = store.put(p)?
+}
+fn unlink(id: str, project: str) needs { store.Writes } fails { kit.Error } {
+    let p = project_of(project)?
+    if !p.skills.contains(id) { return }
+    p.skills.retain { x => x != id }
+    let _ = store.put(p)?
+}
+/// The projects that list a skill themselves.
+pub fn used_in(id: str) -> Vec<str>
+    needs { db.Db } fails { kit.Error } { [p.id.clone() for p in store.list<protocol.Project>()? if p.skills.contains(id)] }
+
+/// The projects `change` leaves: its whole set, or `current` with only its additions and removals applied, so a form
+/// opened before another machine's change does not undo it.
+fn changed(current: Vec<str>, change: ops.ProjectChange) -> Vec<str> needs { db.Db } fails { kit.Error } {
+    change.check()?
+    if change.projects is .Some(all) { return all.clone() }
+    let leaving = [store.canonical_project(p)? for p in change.remove ?? []]
+    let out = current.filter { p => !leaving.contains(p) }
+    out.append_cloned(change.add ?? [])
+    out
+}
+pub fn change_projects(id: str, change: ops.ProjectChange) needs { store.Writes } fails { kit.Error } {
+    db.tx({ =>
+        if !store.has(.Skill, id)? { fail kit.user("no skill $id") }
+        let was = used_in(id)?
+        let targets = targets_of(changed(was, change)?)?
+        for p in was { if !targets.contains(p) { unlink(id, p)? } }
+        for p in targets { link(id, p)? }
+    })?
+}
+
+// Installing and writing
+
+/// Installs what a source holds: all of it, or only `ids`.
+pub fn install(source: str, fetched: Vec<skill_import.Fetched>, ids: Option<Vec<str>>, used: Vec<str>) -> Vec<str>
+    needs { store.Writes } fails { kit.Error }
+{
+    let found = skill_import.validated(fetched)?
+    if ids is .Some(chosen) {
+        if chosen.is_empty() { fail kit.user("Choose at least one skill") }
+        let missing = protocol.unique(chosen).filter { id => !found.any({ f => f.id == id }) }
+        if !missing.is_empty() { fail kit.user("not in $source: ${std.text.join(missing, ", ")}") }
+        found.retain { f => chosen.contains(f.id) }
+    }
+    db.tx({ =>
+        let targets = targets_of(used)?
+        for f in found {
+            if store.get<protocol.Skill>(f.id)? is .Some(was) && was.source != .Some(source.clone()) {
+                fail kit.Error.Conflict("a skill named ${f.id} already exists${from_source(was.source)}; remove it first")
+            }
+            put_skill(f.from(source))?
+            for p in targets { link(f.id, p)? }
+        }
+    })?
+    [f.id.clone() for f in found]
+}
+fn from_source(source: Option<str>) -> str { if source is .Some(s) { " from $s" } else { "" } }
+
+/// Which version of the skill a write is based on.
+pub enum Based { New, On(str), Any }
+
+/// Writes a skill's SKILL.md by hand; its other files stay.
+pub fn write_md(id: str, text: str, based: Based) needs { store.Writes } fails { kit.Error } {
+    db.tx({ =>
+        let now = revision(id)?
+        let fits = match based { .New => now is .None, .On(r) => now == .Some(r.clone()), .Any => true }
+        if !fits { fail moved_on() }
+        let next = store.get<protocol.Skill>(id)? ?? of_files(id, [])
+        // It follows its source, which would overwrite any edit on the next update.
+        if next.source is .Some(s) { fail kit.Error.Conflict("$id comes from $s and updates from it, so it can't be edited") }
+        if text.trim().is_empty() { fail kit.user("SKILL.md is empty") }
+        next.description = skill_import.description(text, .Some(id.clone()))?
+        next.hash = .None
+        next.files.retain { f => f.path != "SKILL.md" }
+        next.files.push(protocol.SkillFile { path: "SKILL.md", data: std.enc.base64_str(text, .Standard), executable: .None })
+        put_skill(next)?
+    })?
+}
+
+fn remove(id: str) needs { store.Writes } fails { kit.Error } {
+    store.del(.Skill, id)?
+    for p in used_in(id)? { unlink(id, p)? }
+}
+/// Deletes a skill on every machine.
+pub fn delete(id: str) needs { store.Writes } fails { kit.Error } {
+    db.tx({ =>
+        if store.get<protocol.Skill>(id)? is .Some(k) && k.source is .Some(s) && !repo_projects(s)?.is_empty() {
+            // The next sync would bring it back.
+            fail kit.Error.Conflict("$id comes from $s. Unlink it from its projects, or disconnect the repository.")
+        }
+        remove(id)?
+    })?
+}
+
+// Updating from a source
+
+/// What an update started from: a write since makes its result void.
+struct Update { skill: protocol.Skill, source: str, revision: str }
+fn begin_update(id: str) -> Update needs { db.Db } fails { kit.Error } {
+    db.tx({ =>
+        let skill = store.get<protocol.Skill>(id)? ?? fail kit.user("no skill $id")
+        let source = skill.source.clone() ?? fail kit.user("$id was written by hand; edit it instead")
+        Update { skill, source, revision: revision(id)? ?? "" }
+    })?
+}
+/// Takes what the source holds now. Says whether anything changed.
+fn finish_update(u: Update, fetched: Vec<skill_import.Fetched>) -> bool needs { store.Writes } fails { kit.Error } {
+    let id = u.skill.id.clone()
+    let next = skill_import.validated(fetched)?.find({ f => f.id == id }) ?? fail kit.user("${u.source} no longer has $id")
+    let skill = next.from(u.source)
+    if skill.selector is .None { skill.selector = u.skill.selector.clone() }
+    db.tx({ =>
+        if revision(id)? != .Some(u.revision.clone()) { fail moved_on() }
+        let before = store.seq()?
+        put_skill(skill)?
+        store.seq()? != before
+    })?
+}
+/// Fetches a skill's source again. Says whether anything changed.
+pub fn update(id: str) -> bool needs { kit.Machine, store.Writes, flights.Flights, std.sys.Random, std.tasks.Tasks } fails { kit.Error } {
+    flights.once(.UpdateSkill(id.clone()), { => try { flights.Landing.Did(update_alone(id)?) } })?.did()
+}
+/// The same, while no other caller does.
+fn update_alone(id: str) -> bool needs { kit.Machine, store.Writes, flights.Flights, std.sys.Random, std.tasks.Tasks } fails { kit.Error } {
+    let u = begin_update(id)?
+    if !repo_projects(u.source)?.is_empty() { return sync_repo(u.source)? }
+    finish_update(u, skill_import.fetch_skills(u.source, u.skill.selector.clone() ?? "*")?)?
+}
+
+@derive(Eq, std.Json)
+pub struct Outcome { pub name: str, pub outcome: str }
+fn outcome(changed: bool) -> str { if changed { "updated" } else { "up to date" } }

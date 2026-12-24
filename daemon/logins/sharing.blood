@@ -1,0 +1,116 @@
+/// Sharing this machine's logins with every other, what became of them there, and stopping.
+namespace logins
+
+/// A message we worded for the user, or none for an error whose text could hold more.
+fn worded(e: kit.Error) -> Option<str> { if e is .User(m) { .Some(protocol.first_units(m, 1000)) } else { .None } }
+fn say(id: protocol.LoginId, account: str, what: str)
+    needs { std.sys.Stdio } { kit.log(if account.is_empty() { "${id.id()}: $what" } else { "${id.id()} $account: $what" }) }
+
+/// This machine's login, or why it has none to share.
+fn read_here(id: protocol.LoginId) -> Result<protocol.Login, str>
+    needs { kit.Machine, db.Db, http.Client, flights.Flights, Machine, std.tasks.Tasks } fails { kit.Error }
+{
+    let old = store.nodes_below(id.since())?
+    if !old.is_empty() { return .Err("update agentgate on ${std.text.join(old, ", ")} first") }
+    // Compared as the store will keep it.
+    match (try { read(id)?.check()? }) {
+        .Ok(l) => .Ok(l.clone())
+        .Err(.Cancelled) => fail kit.Error.Cancelled
+        .Err(e) => .Err(worded(e) ?? "could not read this machine's ${id.name()} login")
+    }
+}
+
+/// One login `share` tried: the account it signs in as, or why it was skipped.
+@derive(Eq, std.Json)
+pub struct Shared {
+    pub id: protocol.LoginId
+    @std.Json(omit_empty: true) pub account: Option<str> = .None
+    @std.Json(omit_empty: true) pub skipped: Option<str> = .None
+}
+/// Shares this machine's logins with every node. Logins this machine does not use are skipped, never shared.
+pub fn share(only: Option<protocol.LoginId>) -> Vec<Shared> needs { All } fails { kit.Error } {
+    home.live_only("Sharing this machine's logins")?
+    if only is .Some(id) && !id.is_shared() { fail kit.user("set the Infisical machine identity with agentgate logins identity") }
+    [match share_here(id)? {
+        .Ok(account) => Shared { id, account: .Some(account.clone()) }
+        .Err(why) => Shared { id, skipped: .Some(why.clone()) }
+    } for id in protocol.LOGIN_IDS if id.is_shared() && (only ?? id) == id]
+}
+fn share_one(id: protocol.LoginId) -> str needs { All } fails { kit.Error } {
+    home.live_only("Sharing this machine's logins")?
+    match share_here(id)? { .Ok(account) => account.clone(), .Err(why) => fail kit.user(why) }
+}
+/// The account it was shared as, or why it was not.
+fn share_here(id: protocol.LoginId) -> Result<str, str> needs { All } fails { kit.Error } {
+    let before = revision(id)?
+    let l = match read_here(id)? { .Ok(l) => l.clone(), .Err(why) => return .Err(why.clone()) }
+    let kept: Option<protocol.Login> = db.tx({ =>
+        if revision(id)? != before { .None } else {
+            let kept = store.put<protocol.Login>(l)?
+            set_state(id, .Some(State { hash: .Some(hash(kept)) }))?
+            .Some(kept)
+        }
+    })?
+    let .Some(kept) = kept else { return .Err("The shared login changed while reading it. Try again.") }
+    // The CLI can share while the daemon is stopped. Leave only the access token with the tool before returning.
+    if holder_of(kept) is .Some(_) { sync_all([id])? }
+    .Ok(shown_account(kept))
+}
+
+/// Stops sharing a login. Machines already signed in stay signed in; the machine identity leaves every machine.
+pub fn forget(id: protocol.LoginId) needs { store.Writes, home.Home, std.sys.Fs, std.sys.Random } fails { kit.Error } {
+    // Whole, so a round that is writing the login right now either is tidied here or tidies up itself.
+    db.tx({ =>
+        if !store.has(.Login, id.id())? { fail kit.user("${id.id()} is not shared") }
+        store.del(.Login, id.id())?
+        if store.has(.RefreshRequest, "login:${id.id()}")? { store.del(.RefreshRequest, "login:${id.id()}")? }
+        tidy(id, false)?
+        set_state(id, .None)?
+    })?
+    publish()?
+}
+
+@derive(Eq, std.Json)
+pub struct Problem { pub node: str, pub problem: str }
+/// A shared login as the app shows it. Never includes the secrets.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Listed {
+    pub id: protocol.LoginId
+    pub account: str
+    @std.Json(omit_empty: true) pub profiles: Option<Vec<logins.infisical.Profile>> = .None
+    @std.Json(omit_empty: true) pub repos: Option<Map<str, str>> = .None
+    @std.Json(omit_empty: true) pub holder: Option<str>
+    pub from: str
+    pub signed_in: bool
+    @std.Json(omit_empty: true) pub error: Option<str>
+    pub problems: Vec<Problem> = []
+    /// Machines whose last problem was with an older version of this login, which they have not checked since, such as an
+    /// offline laptop after a sign-in elsewhere.
+    pub waiting: Vec<str> = []
+}
+/// Shared logins, whether this machine uses them, and the machines where they do not work.
+pub fn list() -> Vec<Listed> needs { db.Db } fails { kit.Error } {
+    let nodes = store.list<protocol.Node>()?
+    [listed(l, nodes)? for l in store.list<protocol.Login>()?]
+}
+fn listed(l: protocol.Login, nodes: Vec<protocol.Node>) -> Listed needs { db.Db } fails { kit.Error } {
+    let s = state_of(l)?
+    let id = l.id()
+    let row = Listed {
+        id, account: shown_account(l), holder: holder_of(l), from: l.from(), signed_in: s.error is .None && s.hash == .Some(hash(l)), error: s.error.clone(),
+    }
+    let rev = if store.rec(.Login, id.id())? is .Some(r) { r.rev } else { 0 }
+    // A problem a machine found with an older version of the login says nothing about this one; that machine has not
+    // checked this one yet, usually because it is offline. Older daemons do not say which version they checked.
+    for n in nodes {
+        let .Some(problem) = (n.login_problems ?? Map.new()).lookup(id.id()) else { continue }
+        let checked = (n.login_checked ?? Map.new()).lookup(id.id()) ?? rev
+        if checked >= rev { row.problems.push(Problem { node: n.id.clone(), problem }) } else { row.waiting.push(n.id.clone()) }
+    }
+    if l is .Infisical { config, sessions, repos, .. } {
+        if sessions is .Some(all) { row.profiles = .Some(logins.infisical.profile_list(config, all, s.expired)) }
+        row.repos = repos.clone()
+    }
+    row
+}

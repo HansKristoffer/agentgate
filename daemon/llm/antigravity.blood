@@ -1,0 +1,199 @@
+/// Antigravity's token usage, from its conversations: one file each in `<data folder>/conversations`. `<id>.db` is a SQLite
+/// database whose `gen_metadata` table has a protobuf row per model call. The older `<id>.pb` is encrypted, and only
+/// Antigravity's own server, which its app runs on 127.0.0.1, can read it. Prompts sit in the same rows and are skipped.
+namespace antigravity
+
+/// The conversations in a data folder, each once: a `.pb` that also has a `.db` is the same one before it moved.
+pub fn conversations(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let base = std.path.join(dir, "conversations")
+    let names: Vec<str> = []
+    for e in std.sys.Fs.list(base) ?? [] {
+        let id = std.text.strip_suffix(e.name, ".db") ?? std.text.strip_suffix(e.name, ".pb") ?? continue
+        if protocol.all(id, 512, { b => protocol.is_alnum(b) || b == '_' || b == '-' }) { names.push(e.name.clone()) }
+    }
+    names.sort_by { a, b => a.cmp(b) }
+    names.filter({ n => n.ends_with(".db") || !names.contains("${n[..n.len() - 3]}.db") }).map({ n => std.path.join(base, n) })
+}
+
+/// When a conversation last changed, in milliseconds. A database is written through its log, so the log's time counts too.
+pub fn changed_at(path: str) -> Option<f64> needs { std.sys.Fs } {
+    let own = modified(path)?
+    if !path.ends_with(".db") { return .Some(own) }
+    .Some(std.f64.max(own, modified("$path-wal") ?? 0.0))
+}
+priv fn modified(path: str) -> Option<f64> needs { std.sys.Fs } {
+    let ns = std.sys.Fs.stat(path) ?? return .None
+    let at = ns.modified.ns
+    .Some((at / 1_000_000_000).to_f64() * 1000.0 + (at % 1_000_000_000).to_f64() / 1_000_000.0)
+}
+
+/// Every call of a conversation. None when it cannot be read now: an encrypted one waits for the app to run.
+pub fn read(path: str, changed: f64) -> Option<Vec<session_logs.Turn>> needs { http.Client, std.sys.Fs, std.sys.Process } {
+    if path.ends_with(".db") { (try read_database(path, changed.to_i64())).ok() } else { read_from_app(path, changed.to_i64()) ?? .None }
+}
+
+// The database
+
+/// One field of a protobuf message.
+priv enum Field { Number(u64), Bytes { from: u64, to: u64 } }
+priv fn varint(b: [u8], mut at: u64) -> u64 fails { kit.Error } {
+    let value: u64 = 0
+    let shift: u64 = 0
+    while at < b.len && shift < 64 {
+        let byte = b[at].to_u64()
+        at += 1
+        value = value | ((byte & 0x7f) << shift)
+        if byte < 0x80 { return value }
+        shift += 7
+    }
+    fail kit.Error.Unreadable
+}
+/// The first field `no` of a message, whose every field is walked so a cut-off one is never half read.
+priv fn field(b: [u8], no: u64) -> Option<Field> fails { kit.Error } {
+    let out: Option<Field> = .None
+    let at: u64 = 0
+    while at < b.len {
+        let key = varint(b, mut at)?
+        let value: Option<Field> = match key & 7 {
+            0 => .Some(.Number(varint(b, mut at)?)),
+            2 => {
+                let len = varint(b, mut at)?
+                if len > b.len - at { fail kit.Error.Unreadable }
+                at += len
+                .Some(.Bytes { from: at - len, to: at })
+            },
+            1 => { at += 8; .None },
+            5 => { at += 4; .None },
+            _ => fail kit.Error.Unreadable,
+        }
+        if key >> 3 == no && out is .None && value is .Some(_) { out = value }
+    }
+    out
+}
+priv fn number(b: [u8], no: u64) -> i64 fails { kit.Error } {
+    if field(b, no)? is .Some(.Number(n)) { std.num.min(n, MOST).to_i64() } else { 0 }
+}
+/// Above any time or count there is, and low enough to add up.
+const MOST: u64 = 1_000_000_000_000
+/// A message inside this one; empty when there is none.
+priv fn inner(b: [u8], no: u64) -> [u8] from {
+    b } fails { kit.Error } { if field(b, no)? is .Some(.Bytes { from, to }) { b[from..to] } else { b[0..0] }
+}
+priv fn words(b: [u8], no: u64) -> str fails { kit.Error } { std.text.from_utf8_lossy(inner(b, no)?) }
+/// A `google.protobuf.Timestamp` in milliseconds, or 0.
+priv fn time(b: [u8]) -> i64 fails { kit.Error } { number(b, 1)? * 1000 + number(b, 2)? / 1_000_000 }
+
+/// The fields read, from the descriptors in Antigravity's server: a call has its chat model (1: usage 4, start 9 with
+/// its time 4, model 19 or display name 21) and its step indices (2); usage has input 2, output 3, cache write 4, cache
+/// read 5, thinking 9 and response 10.
+priv fn read_database(path: str, changed: i64) -> Vec<session_logs.Turn> needs { std.sys.Fs } fails { kit.Error } {
+    let d = bsqlite.Database.open(path) catch { _ => fail kit.Error.Unreadable }
+    // Antigravity may be writing: wait for it rather than fail the read.
+    d.set_busy_timeout(std.time.millis(2000))
+    let got = try calls(mut d, changed)
+    bsqlite.Database.close(move d)
+    match move got { .Ok(v) => v, .Err(e) => fail e }
+}
+priv fn calls(mut d: bsqlite.Database, changed: i64) -> Vec<session_logs.Turn> needs { std.sys.Fs } fails { kit.Error } {
+    let out: Vec<session_logs.Turn> = []
+    let rows = d.query("select idx, data from gen_metadata order by idx") catch { _ => fail kit.Error.Unreadable }
+    for i in 0..rows.len() {
+        let .Some(data) = blob(rows, i, 1) else { continue }
+        let chat = inner(data, 1)?
+        let usage = inner(chat, 4)?
+        if usage.len == 0 { continue }
+        let started = time(inner(inner(chat, 9)?, 4)?)?
+        let at = if started > 0 { started } else { step_time(mut d, first_step(data)?)? }
+        let named = words(chat, 19)?
+        push_call(mut out, if at > 0 { at } else { changed }, if named.is_empty() { words(chat, 21)? } else { named },
+            llm.Counts { input: number(usage, 2)?, output: number(usage, 3)?, cache_read: number(usage, 5)?, cache_write: number(usage, 4)? },
+            number(usage, 9)? + number(usage, 10)?)
+    }
+    out
+}
+priv fn blob(r: bsqlite.RowSet, row: u64, col: u64) -> Option<Vec<u8>> {
+    match r.cell(row, col)? { .Blob(b) | .Text(b) => .Some(b.clone()), _ => .None }
+}
+/// The first step a call belongs to, from a list that may be packed.
+priv fn first_step(b: [u8]) -> Option<i64> fails { kit.Error } {
+    match field(b, 2)? {
+        .Some(.Number(n)) => .Some((n & 0x7fff_ffff).to_i64()),
+        .Some(.Bytes { from, to }) => if to > from { let at = from; .Some((varint(b, mut at)? & 0x7fff_ffff).to_i64()) } else { .None },
+        .None => .None,
+    }
+}
+priv fn step_time(mut d: bsqlite.Database, step: Option<i64>) -> i64 needs { std.sys.Fs } fails { kit.Error } {
+    let .Some(idx) = step else { return 0 }
+    let r = d.query_params("select metadata from steps where idx = ?", [store.int(idx)]) catch { _ => fail kit.Error.Unreadable }
+    if r.is_empty() { return 0 }
+    let .Some(meta) = blob(r, 0, 0) else { return 0 }
+    time(inner(meta, 1)?)?
+}
+/// `output` is thinking plus the reply. Older calls may leave it out, so it is never less than its parts. A call without
+/// tokens failed before the model answered.
+priv fn push_call(mut out: Vec<session_logs.Turn>, at: i64, model: str, c: llm.Counts, parts: i64) {
+    let counts = llm.Counts { output: std.num.max(c.output, parts), ..c }
+    if counts.total() > 0 { out.push(session_logs.Turn { at, model: if model.is_empty() { "unknown" } else { model.clone() }, counts }) }
+}
+
+// The app's server
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Hub { http_port: i64, csrf_token: str, pid: i64 }
+/// The running server, from the `daemon/hub_<port>.json` it writes beside `conversations`. One left by a server that has
+/// exited is skipped.
+priv fn find_server(dir: str) -> Option<Hub> needs { std.sys.Fs, std.sys.Process } {
+    let folder = std.path.join(dir, "daemon")
+    let best: Option<Hub> = .None
+    let newest: i64 = 0
+    for e in std.sys.Fs.list(folder) ?? [] {
+        let digits = std.text.strip_suffix(std.text.strip_prefix(e.name, "hub_") ?? continue, ".json") ?? continue
+        if !protocol.all(digits, 20, { b => protocol.is_digit(b) }) { continue }
+        let at = std.path.join(folder, e.name)
+        let .Some(h) = files.json<Hub>(at) else { continue }
+        if h.http_port < 1 || h.http_port > 65_535 || h.csrf_token.is_empty() || !is_running(h.pid) { continue }
+        let st = std.sys.Fs.stat(at) ?? continue
+        if st.modified.ns >= newest { newest = st.modified.ns; best = .Some(h) }
+    }
+    best
+}
+priv fn is_running(pid: i64) -> bool needs { std.sys.Process } {
+    if pid <= 0 { return false }
+    // Not permitted: it exists, but belongs to someone else.
+    match (try std.sys.Process.kill(pid.to_u64(), 0)) { .Ok(_) => true, .Err(e) => e.code == std.os.EPERM }
+}
+priv fn read_from_app(path: str, changed: i64) -> Option<Vec<session_logs.Turn>>
+    needs { http.Client, std.sys.Fs, std.sys.Process } fails { kit.Error }
+{
+    let folder = std.path.parent(path) ?? return .None
+    let .Some(hub) = find_server(std.path.parent(folder) ?? return .None) else { return .None }
+    let id = std.text.strip_suffix(path[folder.len() + 1..], ".pb") ?? return .None
+    let headers = web.headers([("Content-Type", "application/json"), ("Connect-Protocol-Version", "1")])
+    provider.set(mut headers, "X-Codeium-Csrf-Token", hub.csrf_token)?
+    let r = web.fetch(http.ClientRequest {
+        method: .Post, headers, timeout: web.within(30_000), max_response_bytes: 134_217_728,
+        url: "http://127.0.0.1:${hub.http_port}/exa.language_server_pb.LanguageServerService/GetCascadeTrajectoryGeneratorMetadata",
+        body: .Text("{\"cascadeId\":${std.json.encode<str>(id)},\"generatorMetadataOffset\":0}"),
+    })?
+    // A conversation the server doesn't know, such as one from another install: read once it changes.
+    if r.status == 404 { return .Some([]) }
+    if !r.is_ok() { return .None }
+    let out: Vec<session_logs.Turn> = []
+    for each in llm.list_in(std.json.Value.parse_bytes(r.body) ?? return .None, "generatorMetadata") ?? [] {
+        let .Some(chat) = llm.object_in(each, "chatModel") else { continue }
+        let .Some(usage) = llm.object_in(chat, "usage") else { continue }
+        let started = llm.time_in(llm.object_in(chat, "chatStartMetadata") ?? .Null, "createdAt") ?? 0
+        // Older calls name the model only by an internal id such as MODEL_PLACEHOLDER_M8.
+        let model = llm.text_in(chat, "responseModel") ?? llm.text_in(chat, "modelDisplayName") ?? llm.text_in(usage, "model") ?? ""
+        push_call(mut out, if started > 0 { started } else { changed }, model, llm.Counts {
+            input: tokens(usage, "inputTokens"), output: tokens(usage, "outputTokens"), cache_read: tokens(usage, "cacheReadTokens"),
+            cache_write: tokens(usage, "cacheWriteTokens"),
+        }, tokens(usage, "thinkingOutputTokens") + tokens(usage, "responseOutputTokens"))
+    }
+    .Some(out)
+}
+/// 64-bit numbers come as text.
+priv fn tokens(v: std.json.Value, key: str) -> i64 {
+    llm.count((llm.number_in(v, key) ?? llm.number(store.str_in(v, key)) ?? 0.0) + 0.5)
+}

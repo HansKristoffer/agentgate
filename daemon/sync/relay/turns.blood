@@ -1,0 +1,127 @@
+/// What this process remembers of its relay work: who is at it, what is wanted next, and what to leave alone for a while.
+namespace relay
+
+/// What a turn does. `force` ignores backoff.
+@derive(Copy, Eq)
+pub struct Want { pub push: bool = true, pub pull: bool = true, pub force: bool = false }
+
+/// The parts of a turn, each of which backs off by itself.
+@derive(Copy, Eq)
+pub enum Step { Reconcile, Push, Pull }
+/// A step of a group that failed, and is left alone until then.
+priv struct Wait { group: str, step: Step, until: i64, failures: u64 }
+
+priv struct Turning {
+    wanted: Option<Want>
+    /// How many turns began. The last of them runs while `busy`.
+    serial: u64
+    busy: bool
+    last_turn: i64
+    pulls: u64
+    /// The invites of groups this process has read in full, or is about to.
+    started: Set<str>
+    waits: Vec<Wait>
+    /// Seconds the relay asked to be left alone for in its last refusal, or 0.
+    retry_after: u64
+    /// The version of each of this node's entries that a full read found on the relay, by its key there, so the upload
+    /// after it skips what is already there.
+    uploaded: Map<str, store.Version>
+}
+
+pub shareable service Turns {
+    /// The name this process holds the relay lease under.
+    fn owner() -> str
+    /// Relay work is serial within the process: `enter` waits for whoever is inside. False when the caller gave up
+    /// first, as a model request does that waits only a moment for a newer login.
+    fn enter() -> bool
+    fn leave()
+    /// Adds to what is wanted. None: the caller runs the turn. Otherwise the serial of the turn that will do it.
+    fn ask(want: Want) -> Option<u64>
+    /// What to do next, or none, which ends the turn.
+    fn take() -> Option<Want>
+    fn is_over(serial: u64) -> bool
+    /// Notes the time of a turn. Turns come every 15 s; a longer gap means the machine slept. Failures from before, or
+    /// from the brief dark wakes while it slept, say nothing about the network now, and are forgotten.
+    fn woke(now: i64)
+    /// True the first time this process works with a group.
+    fn start(invite: str) -> bool
+    fn is_ready(group: str, step: Step, now: i64) -> bool
+    fn succeeded(group: str, step: Step)
+    /// Backs off after a failure. `spread` is random, 0 to 499 thousandths.
+    fn failed(group: str, step: Step, now: i64, spread: i64)
+    fn asked_to_wait(seconds: u64)
+    fn pulled()
+    fn pulls() -> u64
+    /// A full read found one of this node's own entries.
+    fn found(entry: str, version: store.Version)
+    fn uploaded(entry: str) -> Option<store.Version>
+    fn forget_uploaded()
+}
+
+priv fn turning() -> Mutex<Turning> {
+    Mutex.new(Turning {
+        wanted: .None, serial: 0, busy: false, last_turn: 0, pulls: 0, started: Set.new(), waits: [], retry_after: 0, uploaded: Map.new(),
+    })
+}
+priv fn one_at_a_time() -> std.sync.Semaphore { std.sync.Semaphore.new(1) }
+
+/// `base` doubled for every failure after the first, up to `most`.
+pub fn backoff(failures: u64, base: i64, most: i64) -> i64 {
+    let wait = base
+    for _ in 1..std.num.max(failures, 1) { if wait < most { wait *= 2 } }
+    std.num.min(wait, most)
+}
+
+pub layer Turns.Live: Turns needs { std.sys.Clock, std.sys.Random } {
+    let name: str = kit.uuid()
+    let gate: std.sync.Semaphore = one_at_a_time()
+    let m: Mutex<Turning> = turning()
+
+    fn owner() -> str { name.clone() }
+    fn enter() -> bool {
+        while !gate.acquire_timeout(1, std.time.millis(20)) { if std.tasks.scope_cancelled() { return false } }
+        true
+    }
+    fn leave() { gate.release(1) }
+    fn ask(want: Want) -> Option<u64> {
+        m.with { mut s =>
+            let w = s.wanted ?? Want { push: false, pull: false }
+            s.wanted = .Some(Want { push: w.push || want.push, pull: w.pull || want.pull, force: w.force || want.force })
+            if s.busy { .Some(s.serial) } else { s.busy = true; s.serial += 1; .None }
+        }
+    }
+    fn take() -> Option<Want> {
+        m.with { mut s =>
+            let next = s.wanted
+            s.wanted = .None
+            if next is .None { s.busy = false }
+            next
+        }
+    }
+    fn is_over(serial: u64) -> bool { m.with { mut s => !s.busy || s.serial != serial } }
+    fn woke(now: i64) {
+        m.with { mut s =>
+            if now - s.last_turn > 60_000 { s.waits.clear() }
+            s.last_turn = now
+        }
+    }
+    fn start(invite: str) -> bool { m.with { mut s => s.started.insert(invite.clone()) } }
+    fn is_ready(group: str, step: Step, now: i64) -> bool { m.with { mut s => !s.waits.any({ w => w.group == group && w.step == step && w.until > now }) } }
+    fn succeeded(group: str, step: Step) { m.with { mut s => s.waits.retain({ w => w.group != group || w.step != step }) } }
+    fn failed(group: str, step: Step, now: i64, spread: i64) {
+        m.with { mut s =>
+            let before = s.waits.find({ w => w.group == group && w.step == step })
+            let failures = if before is .Some(w) { w.failures + 1 } else { 1 }
+            s.waits.retain({ w => w.group != group || w.step != step })
+            let base = if s.retry_after > 0 { s.retry_after.to_i64() * 1000 } else { backoff(failures, 15_000, 600_000) }
+            s.retry_after = 0
+            s.waits.push(Wait { group: group.clone(), step, until: now + base * (750 + spread) / 1000, failures })
+        }
+    }
+    fn asked_to_wait(seconds: u64) { m.with { mut s => s.retry_after = std.num.min(seconds, 86_400) } }
+    fn pulled() { m.with { mut s => s.pulls += 1 } }
+    fn pulls() -> u64 { m.with { mut s => s.pulls } }
+    fn found(entry: str, version: store.Version) { m.with { mut s => s.uploaded.insert(entry.clone(), version.clone()) } }
+    fn uploaded(entry: str) -> Option<store.Version> { m.with { mut s => s.uploaded.lookup(entry) } }
+    fn forget_uploaded() { m.with { mut s => s.uploaded.clear() } }
+}

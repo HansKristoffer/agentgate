@@ -1,0 +1,642 @@
+/// The receiving machine (B). It gets the repository ready while A stops and packs, and once it has A's manifest, brings
+/// the code, the session and the thread here and lets the agent go on; `Step` says how. Until the import, A may take the
+/// thread back (`abort`). From then on it lives here: a failure is only a warning.
+namespace handoff.destination
+
+/// What B does, in this order. A step that a stop or a crash cut short runs again from its start, so each is safe to run
+/// twice. Rows and other machines know the steps by these names.
+@derive(Copy, Eq, Ord, Show, std.Name, std.FromName)
+pub enum Step {
+    /// Finds this machine's T3 project of the repository, or clones it, and makes the checkout the thread will run in if
+    /// it can already. Leaves `Repo`.
+    Prepare
+    /// Takes A's files (routes.blood), until A sends the manifest. Leaves the manifest.
+    Prepared
+    /// Moves the checkout onto A's code, unless that would lose something, and starts its setup. Leaves `Known.cwd`.
+    Apply
+    /// Puts the session where the agent finds it in that checkout. Leaves `Placed`.
+    Place
+    /// Has T3 Code import the session as a thread, or brings back the one that left. Leaves `Known.thread_id`.
+    Import
+    /// The thread is here, and A hears so. Waits for setup, then lets the agent go on and queues what was queued.
+    Continue
+    Done
+    Failed
+}
+/// Runs the job's step and says which one is next. None when it cannot go on now: the daemon stops, or the manifest is
+/// still to come.
+fn take(mut j: Job) -> Option<Step> needs { handoff.All, skills.All } fails { kit.Error } {
+    match j.step {
+        .Prepare => { make_ready(mut j)?; .Some(.Prepared) }
+        .Prepared => if take_manifest(mut j)? { .Some(.Apply) } else { .None }
+        .Apply => { apply(mut j)?; .Some(.Place) }
+        .Place => { place(mut j)?; .Some(.Import) }
+        .Import => { import_thread(mut j)?; .Some(.Continue) }
+        .Continue => if carry_on(mut j)? { .Some(.Done) } else { .None }
+        .Done | .Failed => .None
+    }
+}
+
+// What the steps leave
+
+/// What A asked for, there from the start.
+@derive(std.Json)
+pub struct Asked { pub source: str, pub prepare: handoff.Prepare }
+/// Left by `prepare`: the repository here.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Repo {
+    /// Its T3 project, and that project's main checkout.
+    @std.Json(omit_empty: true) pub project_id: Option<str>
+    pub main: str
+    @std.Json(omit_empty: true) pub setup_command: Option<str>
+}
+/// Left by `prepared`.
+@derive(std.Json)
+struct Handed { manifest: handoff.Manifest }
+/// Left by `place`: where the session is.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Placed {
+    /// The provider instance the thread runs with here, and the home of its sessions.
+    pub instance_id: str
+    @std.Json(rename: "claudeHome") pub home: str
+    /// The instance T3 names the threads it imports from that home after; absent in rows of older daemons.
+    @std.Json(omit_empty: true) pub import_id: Option<str>
+    /// No thread here held the session, so T3 imports it from a copy under the main checkout.
+    pub imported: bool
+}
+fn Placed.imports_as(p: Placed) -> str { p.import_id.clone() ?? p.instance_id.clone() }
+
+/// What is noted along the way.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Known {
+    // The checkout
+    /// Where the thread runs: the main checkout or a worktree.
+    @std.Json(omit_empty: true) pub cwd: Option<str> = .None
+    /// It was cloned or created here, so later file store updates reach it too.
+    pub created: bool = false
+    /// What an earlier, failed attempt wrote into it (`handoff.Leftover`).
+    @std.Json(omit_empty: true) pub earlier: Option<handoff.LeftCode> = .None
+    /// Apply began writing the source's files into it: after a restart, the changes there came from the source.
+    pub restoring: bool = false
+    /// Whether it moved onto the source's code; the source parks its sent changes only then. None before `apply`.
+    @std.Json(omit_empty: true) pub code_taken: Option<bool> = .None
+    /// It got the repository's file store.
+    pub filled: bool = false
+    /// Setup needs to run (fresh checkout, or dependency manifests changed on apply); a restart runs it again until
+    /// `setup_done`.
+    pub needs_setup: bool = false
+    /// The setup script finished, or there was none to wait for.
+    pub setup_done: bool = false
+
+    // The thread
+    @std.Json(omit_empty: true) pub thread_id: Option<str> = .None
+    /// T3 Code here has it (imported or brought back): from then on it lives here, a failure is only a warning, and the
+    /// source must not take it back.
+    pub live: bool = false
+    /// The agent was told to go on. Recorded before sending, so a restart never sends a message twice.
+    pub continued: bool = false
+    /// How many queued messages were sent, counted before each.
+    pub requeued: u64 = 0
+
+    pub warnings: Vec<str> = []
+    pub timings: Vec<handoff.Timing> = []
+}
+
+pub struct Job {
+    pub row: handoff.Row, pub step: Step, pub known: Known, pub asked: Asked, pub repo: Option<Repo>, pub manifest: Option<handoff.Manifest>, pub placed: Option<Placed>,
+}
+
+/// What a row means. One that lacks what the steps before its own leave fails here, with the reason.
+pub fn Job.of(row: handoff.Row) -> Job needs { store.Writes, home.Home, std.sys.Fs } fails { kit.Error } {
+    match try read(row) {
+        .Ok(j) => j
+        .Err(e) => {
+            let refused = row.clone()
+            refused.refuse(e)?
+            read(refused)?
+        }
+    }
+}
+fn read(row: handoff.Row) -> Job fails { kit.Error } {
+    let step = Step.from_name(row.step) ?? fail kit.user("unknown step")
+    // Nothing runs a finished job; one whose state does not parse is still listed, with no warnings or timings.
+    let runs = step < .Done
+    let known = handoff.read_part<Known>(row.state, runs)? ?? Known {}
+    if runs && step >= .Place { protocol.need(known.cwd.is_some(), "cwd", "missing")? }
+    if runs && step >= .Continue { protocol.need(known.thread_id.is_some(), "threadId", "missing")? }
+    let handed = handoff.read_part<Handed>(row.state, runs && step >= .Apply)?
+    Job {
+        row: row.clone(), step, known, asked: handoff.read_part<Asked>(row.state, runs)? ?? nobody(),
+        repo: handoff.read_part<Repo>(row.state, runs && step >= .Prepared)?, manifest: if handed is .Some(h) { .Some(h.manifest.clone()) } else { .None },
+        placed: handoff.read_part<Placed>(row.state, runs && step >= .Import)?,
+    }
+}
+fn nobody() -> Asked { Asked { source: "", prepare: handoff.Prepare { remote_url: "", project_title: "", branch: .None, base_sha: .None, worktree: false } } }
+pub fn Job.load(id: str) -> Option<Job>
+    needs { store.Writes, home.Home, std.sys.Fs } fails { kit.Error } { if handoff.row(.Destination, id)? is .Some(r) { .Some(Job.of(r)?) } else { .None } }
+/// False when the job had failed already, which nothing undoes.
+pub fn Job.save(mut j: Job) -> bool needs { store.Writes } fails { kit.Error } {
+    let parts: Vec<str> = [std.json.encode(j.known), std.json.encode(j.asked)]
+    if j.repo is .Some(r) { parts.push(std.json.encode(r)) }
+    if j.manifest is .Some(m) { parts.push(std.json.encode(Handed { manifest: m.clone() })) }
+    if j.placed is .Some(p) { parts.push(std.json.encode(p)) }
+    j.row.step = j.step.name()
+    j.row.state = handoff.joined(parts)
+    j.row.save()?
+}
+/// False when the job had failed already, so only one caller acts on its failure.
+fn Job.fail_with(mut j: Job, error: str) -> bool needs { store.Writes, home.Home, std.sys.Fs } fails { kit.Error } {
+    j.step = .Failed
+    j.row.error = .Some(error.clone())
+    let is_first = j.save()?
+    handoff.drop_files(j.row.id)
+    is_first
+}
+
+pub fn Job.view(j: Job) -> handoff.View needs { db.Db } fails { kit.Error } {
+    let node = store.node_id()?
+    handoff.View {
+        id: j.row.id.clone(), role: .Destination, node: node.clone(), from: if j.asked.source.is_empty() { "unknown" } else { j.asked.source.clone() }, to: node,
+        thread: if j.manifest is .Some(m) { m.source_thread_id.clone() } else { j.row.thread.clone() }, title: if j.manifest is .Some(m) { .Some(m.title.clone()) } else { .None },
+        step: j.step.name(), status: match j.step { .Failed => .Failed, .Done => .Done, .Continue => .Imported, .Prepare | .Prepared | .Apply | .Place | .Import => .Running },
+        dest_thread_id: j.known.thread_id.clone(), warnings: j.known.warnings.clone(), error: j.row.error.clone(), timings: j.known.timings.clone(),
+        created_at: j.row.created_at, updated_at: j.row.updated_at,
+    }
+}
+/// What A hears when it asks.
+pub fn Job.report(j: Job) -> handoff.Report {
+    handoff.Report {
+        step: j.step.name(), status: match j.step { .Prepare | .Prepared => "preparing", .Apply | .Place | .Import => "running", .Continue | .Done => "imported", .Failed => "failed" },
+        thread_id: j.known.thread_id.clone(), code_taken: j.known.code_taken, warnings: .Some(j.known.warnings.clone()), timings: .Some(j.known.timings.clone()), error: j.row.error.clone(),
+    }
+}
+
+// Asked for by the source
+
+/// `start` hands the manifest to the step loop as a file, so the loop stays the only writer of the job's state.
+fn manifest_file(id: str) -> str needs { home.Home } { "${handoff.dir_of(id)}/manifest.json" }
+
+/// The job, created by whichever of prepare and start arrives first, and only ever driven for its own source.
+fn job_for(id: str, source: str, p: handoff.Prepare, thread: str) -> Job needs { store.Writes, home.Home, std.sys.Fs } fails { kit.Error } {
+    let state = handoff.joined([std.json.encode(Known {}), std.json.encode(Asked { source: source.clone(), prepare: p.clone() })])
+    handoff.Row { side: .Destination, id: id.clone(), thread: thread.clone(), target: store.node_id()?, step: Step.Prepare.name(), state }.add()?
+    let j = Job.load(id)? ?? fail kit.Error.Internal("a handoff was not kept")
+    if j.asked.source != source { fail kit.user("that handoff belongs to another node") }
+    j
+}
+pub fn prepare(id: str, source: str, p: handoff.Prepare) needs { store.Writes, home.Home, work.Queue, std.sys.Fs } fails { kit.Error } {
+    let _ = job_for(id, source, p, "")?
+    handoff.drive(.Destination, id)
+}
+pub fn start(id: str, source: str, m: handoff.Manifest)
+    needs { store.Writes, home.Home, work.Queue, std.sys.Fs, std.sys.Random } fails { kit.Error }
+{
+    // Together, so the tick cannot give the job up between the look at its step and the manifest.
+    db.tx({ =>
+        let j = job_for(id, source, m.prepare(), m.source_thread_id)?
+        if j.step == .Failed { fail kit.user(j.row.error.clone() ?? "the handoff failed") }
+        if j.step <= .Prepared {
+            for f in m.files {
+                match handoff.part_of(f.path) {
+                    .None => fail kit.user("unexpected file ${f.path}")
+                    .Some(.Session(p)) => if !handoff.session.accepts(m.driver, m.session_id, p) { fail kit.user("unexpected session file ${f.path}") }
+                    .Some(.Bundle | .Checkout(_)) => ()
+                }
+                let there = (try std.sys.Fs.stat("${handoff.dir_of(id)}/files/${f.path}")).ok()
+                if !(there is .Some(s) && s.len == f.size) { fail kit.user("${f.path} has not fully arrived") }
+            }
+            files.write(manifest_file(id), std.json.encode(m))?
+        }
+    })?
+    handoff.drive(.Destination, id)
+}
+
+/// Aborts before import. Once the import step starts, T3 Code here may already have the thread: it lives here then, and
+/// only the user can move it again.
+pub fn abort(id: str) needs { store.Writes, home.Home, handoff.Memory, std.sys.Fs } fails { kit.Error } {
+    let _ = still_away(id)?
+    stop_setup(id)
+    // Looked at again with the write: the loop may have moved on. It then runs the setup again.
+    db.tx({ => if still_away(id)? is .Some(j) && j.step != .Failed { let ours = j.clone(); fail_here(mut ours, "aborted by the source")? } })?
+}
+/// The job, as long as the thread does not live here.
+fn still_away(id: str) -> Option<Job> needs { store.Writes, home.Home, std.sys.Fs } fails { kit.Error } {
+    let j = Job.load(id)? ?? return .None
+    if j.step is .Import | .Continue | .Done || j.known.live { fail kit.user("the thread was already imported here") }
+    .Some(j)
+}
+/// Gives up on a prepare whose manifest did not arrive for `after` ms. False for any other job.
+pub fn gave_up(id: str, after: i64) -> bool needs { store.Writes, home.Home, std.sys.Fs } fails { kit.Error } {
+    db.tx({ =>
+        let .Some(j) = Job.load(id)? else { return false }
+        if j.step > .Prepared || files.exists(manifest_file(id)) || kit.now() - j.row.updated_at <= after { return false }
+        let _ = j.fail_with("abandoned: the source never sent the thread")?
+        true
+    })?
+}
+
+/// Ends a job before the thread lives here, noting what it left in the checkout. Without the note, the next attempt takes
+/// the thread's own older code for this machine's work and leaves newer code on the source, and takes a worktree that
+/// was never set up for one that is ready. Its setup is stopped by then (`stop_setup`).
+fn fail_here(mut j: Job, why: str) needs { store.Writes, home.Home, std.sys.Fs } fails { kit.Error } {
+    if !j.fail_with(why)? { return }
+    let k = j.known
+    let cwd = k.cwd.clone() ?? return
+    let code: Option<handoff.LeftCode> = if k.code_taken == .Some(true) && j.manifest is .Some(m) {
+        .Some(handoff.LeftCode { session_id: m.session_id.clone(), head_sha: m.head_sha.clone(), snapshot: m.snapshot.clone() })
+    } else { k.earlier.clone() }
+    let needs_setup = k.created || k.needs_setup
+    if needs_setup || code.is_some() { let _ = handoff.left_in(cwd).put(handoff.Leftover { created: k.created, needs_setup, code })? }
+}
+
+// The step loop
+
+pub fn run(id: str) needs { handoff.All, skills.All } fails { kit.Error } {
+    loop {
+        let .Some(j) = Job.load(id)? else { return }
+        if handoff.is_stopping() { return }
+        match try take(mut j) {
+            .Ok(.Some(next)) => { j.step = next; let _ = j.save()? }
+            .Ok(.None) => return
+            // A stop cuts the step short (its git is killed); it runs again on the next start.
+            .Err(e) => return if !handoff.is_stopped(e) { give_up(mut j, "${j.step.name()} on ${store.node_id()?}: ${e.logged()}")? }
+        }
+    }
+}
+fn give_up(mut j: Job, why: str) needs { store.Writes, home.Home, handoff.Memory, std.sys.Fs } fails { kit.Error } {
+    if j.step != .Continue && !j.known.live { stop_setup(j.row.id); fail_here(mut j, why)?; return }
+    // Imported: the thread lives here now, and a failure must not make the source take it back.
+    let queued = if j.manifest is .Some(m) { m.queued.len() } else { 0 }
+    let unsent = std.u64.saturating_sub(queued, j.known.requeued)
+    let more = if unsent == 0 { "" } else { " ($unsent queued message${if unsent == 1 { " was" } else { "s were" }} not sent again)" }
+    j.known.warnings.push("$why; the thread is here, continue it in T3 Code$more")
+    handoff.drop_files(j.row.id)
+    j.step = .Done
+    let _ = j.save()?
+}
+
+// Prepare
+
+fn make_ready(mut j: Job) needs { skills.All, t3.Reach, work.Queue, std.tasks.Tasks } fails { kit.Error } {
+    let t = std.time.Timer.start()
+    let p = j.asked.prepare.clone()
+    if j.repo is .None {
+        if handoff.projects.find(p.remote_url)? is .Some(project) {
+            j.repo = .Some(Repo { project_id: .Some(project.id.clone()), main: project.workspace_root.clone(), setup_command: t3.setup_command(project.scripts) })
+        } else {
+            let made = handoff.projects.clone(p.remote_url)?
+            j.known.created = true
+            if !p.worktree { j.known.cwd = .Some(made.main.clone()) }
+            j.repo = .Some(made)
+        }
+        let _ = j.save()?
+    }
+    if j.known.cwd is .None { find_checkout(mut j, p.base_sha)? }
+    // A clone made here, or a project with no session here yet: link its skills before the thread continues.
+    if j.known.cwd is .Some(cwd) { handoff.projects.register(cwd, .None) }
+    j.known.timings.push(handoff.took("prepare", t)?)
+}
+/// The checkout the thread runs in: B's main checkout, a worktree already on the branch (reused, so setup runs once per
+/// branch and machine), or a new worktree from `start`. Without a start commit yet, waits for the code.
+fn find_checkout(mut j: Job, start: Option<str>) needs { kit.Machine, store.Writes, work.Queue, std.tasks.Tasks } fails { kit.Error } {
+    let p = j.asked.prepare.clone()
+    let main = handoff.left(j.repo)?.main
+    if !p.worktree { return use_checkout(mut j, main)? }
+    if p.branch.is_some() { for w in handoff.code.worktrees(main)? { if w.branch == p.branch { return use_checkout(mut j, w.path)? } } }
+    let from = start ?? return
+    if !handoff.code.ensure_commit(main, from)? { return }
+
+    let name = handoff.base_name(main)
+    let folder = "${handoff.worktrees_dir()? ?? ""}/$name"
+    let path = "$folder/$name-${j.row.id[0..8]}"
+    files.make_dirs(folder, 0x1ed)?
+    if !files.exists(path) { handoff.code.add_worktree(main, path, p.branch, from)? }
+    j.known.created = true
+    use_checkout(mut j, path)?
+}
+fn use_checkout(mut j: Job, cwd: str) needs { store.Writes } fails { kit.Error } {
+    let before = handoff.left_in(cwd).get()?
+    j.known.cwd = .Some(cwd.clone())
+    j.known.earlier = .None
+    if before is .Some(l) {
+        if l.created { j.known.created = true }
+        if l.needs_setup { j.known.needs_setup = true }
+        j.known.earlier = l.code.clone()
+    }
+    let _ = j.save()?
+    handoff.left_in(cwd).clear()?
+}
+
+/// False while it has not come.
+fn take_manifest(mut j: Job) -> bool needs { home.Home, std.sys.Fs } fails { kit.Error } {
+    let text = files.text(manifest_file(j.row.id)) ?? return false
+    let m = handoff.left(handoff.read_part<handoff.Manifest>(text, true)?)?.check()?
+    j.row.thread = m.source_thread_id.clone()
+    j.manifest = .Some(m)
+    true
+}
+
+// Apply
+
+fn apply(mut j: Job) needs { kit.Machine, store.Writes, work.Queue, handoff.Memory, std.sys.Random, std.tasks.Tasks } fails { kit.Error } {
+    let t = std.time.Timer.start()
+    let (node, id, source) = (store.node_id()?, j.row.id.clone(), j.asked.source.clone())
+    let (m, main) = (handoff.left(j.manifest)?, handoff.left(j.repo)?.main)
+    let is_present = if m.bundle { handoff.code.fetch_bundle(main, "${handoff.dir_of(id)}/files/bundle", id)? } else { handoff.code.ensure_commit(main, m.snapshot.sha)? }
+    // The code builds on a commit origin no longer has (a force-push): nothing here can recover it.
+    if !is_present { fail kit.user("the thread's code builds on a commit that is not on origin; push or fetch its branch on the source, then hand it off again") }
+
+    if j.known.cwd is .None { find_checkout(mut j, .Some(m.head_sha.clone()))? }
+    let cwd = j.known.cwd.clone() ?? fail kit.user("could not create a worktree for the thread")
+    let before = handoff.code.git(cwd, ["rev-parse", "HEAD"])?
+    // Parked only while it is exactly what that attempt wrote; a change made here since is this machine's own.
+    let earlier: Option<handoff.LeftCode> = if j.known.earlier is .Some(l) && l.session_id == m.session_id { .Some(l.clone()) } else { .None }
+    let parked = "agentgate: left by a failed handoff ($id)"
+    if earlier is .Some(l) && !j.known.restoring { let _ = handoff.code.stash_if_unchanged(cwd, l.snapshot, parked)? }
+    let sent_head: Option<str> = if cwd == main { .None } else if earlier is .Some(l) { .Some(l.head_sha.clone()) } else { handoff.head_that_left(m.session_id).get()? }
+
+    match handoff.code.move_to_source(cwd, m.branch, m.head_sha, m.snapshot, j.known.restoring, sent_head)? {
+        .Kept(why) => {
+            j.known.code_taken = .Some(false)
+            j.known.warnings.push("Kept $node's code in $cwd: $why")
+            let edits = m.checkout_files()
+            if !edits.is_empty() { j.known.warnings.push("Your changes to ${std.text.join(edits, ", ")} stayed on $source with the code") }
+        }
+        .Took { replaced, restore } => {
+            if restore is .Some(top) {
+                j.known.restoring = true
+                let _ = j.save()?
+                handoff.code.restore(top, m.snapshot.sha)?
+            }
+            j.known.code_taken = .Some(true)
+            if !replaced.is_empty() {
+                let n = replaced.len()
+                let names = "${std.text.join(replaced.slice(0, std.num.min(n, 5)), ", ")}${if n > 5 { " and ${n - 5} more" } else { "" }}"
+                j.known.warnings.push("Replaced $node's own $names in $cwd with the versions from ${m.source}; $node's are in git stash")
+            }
+            // The source still had those changes and has sent them again, or newer ones.
+            if earlier.is_some() { handoff.code.drop_stash(cwd, parked)? }
+            place_edits(mut j, cwd, m)?
+            // Synced files come before setup for repositories without buncargo (buncargo's pull after setup installs it).
+            if !files.exists("${handoff.code.checkout_top(cwd)?}/dev.config.ts") { fill_files(mut j, cwd)? }
+
+            // Setup runs once, after the arriving code and env files are in place, overlapping with place and import. Only
+            // where something needs it: a reused worktree already has its dependencies.
+            if j.known.created || j.known.needs_setup || handoff.code.manifests_changed(cwd, before, m.snapshot.sha)? {
+                j.known.needs_setup = true
+                let _ = j.save()?
+                start_setup(j)
+            }
+
+            // The thread came back: the changes and head this machine recorded when it left are superseded by the arriving code.
+            if sent_head.is_some() { handoff.head_that_left(m.session_id).clear()? }
+            if handoff.stash_that_left(m.session_id).get()? is .Some(message) {
+                handoff.code.drop_stash(cwd, message)?
+                handoff.stash_that_left(m.session_id).clear()?
+            }
+        }
+    }
+    handoff.code.drop_ref(main, id)?
+    j.known.timings.push(handoff.took("apply", t)?)
+}
+
+/// The source checkout's own edits to gitignored files, written once the code moved here. They then differ from the file
+/// store, so buncargo keeps them as local edits. A file this checkout edited itself is kept, with a warning.
+fn place_edits(mut j: Job, cwd: str, m: handoff.Manifest) needs { kit.Machine, db.Db, work.Queue, std.tasks.Tasks } fails { kit.Error } {
+    let edits = m.checkout_files()
+    if edits.is_empty() { return }
+    let top = handoff.code.checkout_top(cwd)?
+    let key = checkout.key(top)?
+    let kept: Vec<str> = []
+    for path in edits {
+        let data = std.sys.Fs.read("${handoff.dir_of(j.row.id)}/files/checkout-files/$path") catch { e => fail kit.io(e) }
+        if !checkout.place_edit(key, top, path, data)? { kept.push(path.clone()) }
+    }
+    if !kept.is_empty() { j.known.warnings.push("Kept ${store.node_id()?}'s own ${std.text.join(kept, ", ")} in $top; the changes from ${j.asked.source} to them are not there") }
+}
+/// The repository's checkout files into the checkout: run before setup for non-buncargo repositories, and after setup
+/// (once buncargo is installed) for buncargo ones. A failure is a warning.
+fn fill_files(mut j: Job, cwd: str) needs { kit.Machine, store.Writes, work.Queue, std.tasks.Tasks } fails { kit.Error } {
+    if j.known.filled { return }
+    try {
+        let top = handoff.code.checkout_top(cwd)?
+        let key = checkout.key(top)?
+        if j.known.created { checkout.remember(top, key)? }
+        checkout.fill(top, key, .None)?
+    } catch { e => {
+        if e is .Cancelled { fail e }
+        j.known.warnings.push("The repository's gitignored files are not in $cwd: ${e.logged()}")
+    } }
+    j.known.filled = true
+    let _ = j.save()?
+}
+
+// Place
+
+fn place(mut j: Job) needs { store.Writes, t3.Reach, work.Queue } fails { kit.Error } {
+    let t = std.time.Timer.start()
+    let m = handoff.left(j.manifest)?
+    let placed = t3.client()?.rpc({ mut r =>
+        // The same provider instance as on the source when this T3 Code has one by that id, else the driver's default one.
+        let at = if j.placed is .Some(p) { p.clone() } else {
+            let found = r.provider_instance(m.driver, store.str_in(m.model_selection, "instanceId"), handoff.default_home(m.driver))?
+            Placed { instance_id: found.id, home: found.home, import_id: .Some(found.import_id), imported: false }
+        }
+        if j.known.thread_id is .None { j.known.thread_id = known_thread(mut r, at.imports_as(), m.session_id)? }
+        at
+    })?
+    placed.imported = j.known.thread_id.is_none()
+    j.placed = .Some(placed.clone())
+    let _ = j.save()?
+    // T3 imports from the main checkout; the session resumes in the checkout the thread runs in.
+    let to = handoff.session.Placing { cwd: handoff.left(j.known.cwd)?, old_paths: m.old_paths.clone(), import_cwd: if placed.imported { .Some(handoff.left(j.repo)?.main) } else { .None } }
+    handoff.session.place(m.driver, placed.home, m.session_id, "${handoff.dir_of(j.row.id)}/files/session", m.session_files(), to)?
+    j.known.timings.push(handoff.took("place", t)?)
+}
+
+/// The id T3 gives the thread it makes for an imported session.
+fn imported_thread(import_id: str, session: str) -> str { "import:$import_id:$session" }
+/// Whether T3 has a thread. No, when it does not answer for it.
+@derive(Copy, Eq)
+enum InT3 { Yes, Deleted, No }
+fn in_t3(mut r: t3.Rpc, id: str) -> InT3 needs { web.Sockets, work.Queue, std.sys.Clock, std.sys.Random } fails { kit.Error } {
+    match try r.projection(id) {
+        .Ok(p) => if p.thread.deleted_at is .Some(_) { .Deleted } else { .Yes }
+        .Err(e) => if handoff.is_stopped(e) { fail e } else { .No }
+    }
+}
+/// The thread on this node that already holds the session: the one it had before the thread left (a round trip), or the
+/// one an earlier import created. T3's import only knows its own imports, so asking it again would duplicate a thread
+/// this node created itself. A candidate counts only while T3 still has its thread.
+fn known_thread(mut r: t3.Rpc, import_id: str, session: str) -> Option<str>
+    needs { web.Sockets, db.Db, work.Queue, std.sys.Clock, std.sys.Random } fails { kit.Error }
+{
+    if handoff.thread_that_left(session).get()? is .Some(id) { if in_t3(mut r, id)? == .Yes { return .Some(id) } }
+    let id = imported_thread(import_id, session)
+    if in_t3(mut r, id)? == .Yes { .Some(id) } else { .None }
+}
+
+// Import
+
+fn import_thread(mut j: Job) needs { store.Writes, t3.Reach, work.Queue } fails { kit.Error } {
+    let t = std.time.Timer.start()
+    let (m, repo, placed, cwd) = (handoff.left(j.manifest)?, handoff.left(j.repo)?, handoff.left(j.placed)?, handoff.left(j.known.cwd)?)
+    t3.client()?.rpc({ mut r =>
+        if placed.imported { j.known.thread_id = ask_to_import(mut r, repo, placed, m.session_id)? }
+        let thread = j.known.thread_id.clone() ?? fail not_imported(mut r, placed, m.session_id)?
+        if placed.imported { now_live(mut j)? } else { copy_history(mut j, m, thread)? }
+
+        let p = r.projection(thread)?
+        now_live(mut j)?
+        if p.thread.archived_at.is_some() { r.dispatch("thread.unarchive", thread)? }
+        // T3 files every imported session under Settled, out of the sidebar's active list.
+        if p.thread.settled_override == .Some("settled") { r.dispatch("thread.unsettle", thread, [("reason", .Str("user"))])? }
+        r.dispatch("thread.metadata.update", thread, [
+            ("worktreePath", if cwd == repo.main { .Null } else { .Str(cwd.clone()) }), ("branch", if m.branch is .Some(b) { .Str(b.clone()) } else { .Null }), ("title", .Str(m.title.clone())),
+        ])?
+        r.dispatch("thread.runtime-mode.set", thread, [("runtimeMode", .Str(m.runtime_mode.clone()))])?
+        r.dispatch("thread.interaction-mode.set", thread, [("interactionMode", .Str(m.interaction_mode.clone()))])?
+        r.dispatch("thread.model-selection.set", thread, [("modelSelection", setup.with(m.model_selection, "instanceId", .Str(placed.instance_id.clone())))])?
+    })?
+    j.known.timings.push(handoff.took("import", t)?)
+    if placed.imported { handoff.session.after_import(m.driver, placed.home, m.session_id, cwd, repo.main)? }
+}
+/// T3 Code has the thread from the import, or before a thread brought back is unarchived: from then on a failure leaves
+/// it here with a warning, and the source can no longer take it back.
+fn now_live(mut j: Job) needs { store.Writes } fails { kit.Error } {
+    j.known.live = true
+    let _ = j.save()?
+}
+/// The thread T3 made of the session, if it did.
+fn ask_to_import(mut r: t3.Rpc, repo: Repo, placed: Placed, session: str) -> Option<str>
+    needs { web.Sockets, db.Db, work.Queue, std.sys.Clock, std.sys.Random } fails { kit.Error }
+{
+    let project = "{\"projectId\":${std.json.encode<str>(repo.project_id ?? "")}}"
+    let _: std.json.Value = r.call("agentSessions.import", project)?
+    // Imported threads are named after the session.
+    if known_thread(mut r, placed.imports_as(), session)? is .Some(id) { return .Some(id) }
+    // Older T3 Code builds may need a full scan before import sees a newly placed transcript.
+    let _: std.json.Value = r.call("agentSessions.scan", "{}")?
+    let _: std.json.Value = r.call("agentSessions.import", project)?
+    known_thread(mut r, placed.imports_as(), session)?
+}
+fn not_imported(mut r: t3.Rpc, placed: Placed, session: str) -> kit.Error
+    needs { web.Sockets, db.Db, work.Queue, std.sys.Clock, std.sys.Random } fails { kit.Error }
+{
+    let node = store.node_id()?
+    kit.user(if in_t3(mut r, imported_thread(placed.imports_as(), session))? == .Deleted { "this thread was deleted in T3 Code on $node, which does not import its session a second time" }
+        else { "T3 Code on $node did not import the session" })
+}
+
+/// A reused thread lacks what the session got on other machines since it left here: writes those messages into its T3
+/// Code history (history.blood). Never fails the handoff; the agent has them in its session either way.
+fn copy_history(mut j: Job, m: handoff.Manifest, thread: str) needs { home.Home, db.Db, std.sys.Fs, std.sys.Clock } fails { kit.Error } {
+    // Off, a dev daemon, or a thread that left here before agentgate counted its session's records.
+    if !store.settings()?.t3_handoff_history { return }
+    let state_dir = handoff.t3_state_dir() ?? return
+    let from = handoff.lines_that_left(m.session_id).get()? ?? 0
+    if from == 0 { return }
+    try {
+        let now = kit.iso(kit.now())
+        let transcript = m.session_files().get_cloned(0) ?? fail kit.user("the session's transcript did not arrive")
+        let messages = handoff.history.session_messages("${handoff.dir_of(j.row.id)}/files/session/$transcript", from, now, m.driver)? ?? fail kit.user("the session was rewritten there")
+        let _ = handoff.history.append_to_thread(handoff.history.t3_database(state_dir, t3.state()?.url)?, thread, j.row.id, messages, now)?
+    } catch { e => {
+        if e is .Cancelled { fail e }
+        j.known.warnings.push("The messages from ${j.asked.source} are not in this thread's history in T3 Code (${e.logged()}); the agent still has them. agentgate t3 history off stops copying them.")
+    } }
+}
+
+// Continue
+
+pub const CONTINUE: str = "Continue where you left off."
+pub fn restart_tasks(tasks: Vec<str>) -> str {
+    let list = std.text.join(["- $t" for t in tasks], "\n")
+    "These background tasks were running on the other machine and stopped when the thread moved here:\n$list\nStart again the ones that are still needed."
+}
+/// A turn still running after this is working, not failing on its first message (T3's import bug fails fast).
+const FIRST_TURN: i64 = 120_000
+
+/// False when the daemon stops first.
+fn carry_on(mut j: Job) -> bool needs { handoff.All } fails { kit.Error } {
+    let m = handoff.left(j.manifest)?
+    let thread = handoff.left(j.known.thread_id)?
+    if !wait_for_setup(mut j)? { return false }
+    fill_files(mut j, handoff.left(j.known.cwd)?)?
+
+    let words: Vec<str> = if m.was_working { [CONTINUE] } else { [] }
+    if !m.background.is_empty() { words.push(restart_tasks(m.background)) }
+    if !words.is_empty() && !j.known.continued {
+        let t = std.time.Timer.start()
+        t3.client()?.rpc({ mut r =>
+            j.known.continued = true
+            let _ = j.save()?
+            if !goes_on(mut r, thread, std.text.join(words, "\n\n"))? { j.known.warnings.push("Could not continue the agent on ${store.node_id()?}; open the thread in T3 Code there") }
+        })?
+        j.known.timings.push(handoff.took("continue", t)?)
+        let _ = j.save()?
+    }
+    if handoff.is_stopping() { return false }
+
+    // Behind whatever runs now, in order, as the user queued them. T3 starts the first at once if the thread is idle.
+    if j.known.requeued < m.queued.len() {
+        let t = std.time.Timer.start()
+        t3.client()?.rpc({ mut r =>
+            for i in j.known.requeued..m.queued.len() {
+                j.known.requeued = i + 1
+                let _ = j.save()?
+                let _ = r.send_message(thread, m.queued[i], true)?
+            }
+        })?
+        j.known.timings.push(handoff.took("queue", t)?)
+    }
+    handoff.drop_files(j.row.id)
+    true
+}
+fn wait_for_setup(mut j: Job) -> bool needs { store.Writes, work.Queue, handoff.Memory } fails { kit.Error } {
+    let is_owed = (j.known.needs_setup || j.known.created) && !j.known.setup_done && handoff.left(j.repo)?.setup_command.is_some()
+    loop {
+        if handoff.is_stopping() { return false }
+        match handoff.Memory.setup(j.row.id) {
+            .Some(.Ended { warnings, timings }) => {
+                j.known.warnings.append_cloned(warnings)
+                j.known.timings.append_cloned(timings)
+                break
+            }
+            // The daemon stopped during setup, which stopped it too: run it again before the agent goes on.
+            .None => if is_owed { start_setup(j) } else { break }
+            .Some(.Running | .Stopping) => ()
+        }
+        handoff.pause(50)
+    }
+    handoff.Memory.forget_setup(j.row.id)
+    j.known.setup_done = true
+    let _ = j.save()?
+    true
+}
+/// Has the agent go on with `text`. False when it failed twice.
+fn goes_on(mut r: t3.Rpc, thread: str, text: str) -> bool
+    needs { web.Sockets, work.Queue, handoff.Memory, std.sys.Clock, std.sys.Random } fails { kit.Error }
+{
+    if turn(mut r, thread, text)? { return true }
+    // Not cut short by a stop: `continued` is recorded, so a restart would not send it.
+    std.sys.Clock.sleep(std.time.millis(handoff.Memory.pace().retry_ms.to_i64()))
+    turn(mut r, thread, text)?
+}
+/// Sends `text` and waits for how its turn ends, or long enough to see that it works. False when it failed.
+fn turn(mut r: t3.Rpc, thread: str, text: str) -> bool
+    needs { web.Sockets, work.Queue, handoff.Memory, std.sys.Clock, std.sys.Random } fails { kit.Error }
+{
+    let id = r.send_message(thread, text, false)?
+    let until = kit.now() + FIRST_TURN
+    loop {
+        let runs = r.projection(thread)?.runs
+        let at = runs.find_index({ x => x.user_message_id == .Some(id.clone()) })
+        let status = if at is .Some(i) { runs[i].status.clone() } else { "unknown" }
+        if t3.is_terminal(status) || kit.now() > until || handoff.is_stopping() { return status != "failed" }
+        handoff.pause(handoff.Memory.pace().poll_ms)
+    }
+}

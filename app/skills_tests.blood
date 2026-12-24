@@ -1,0 +1,10 @@
+namespace view.skills
+
+test "a skill's source reads as where it came from" {
+    assert origin(.None, 900) == "Hand-written · 900 B" && origin(.Some("owner/repo"), 4096) == "skills.sh · owner/repo · 4 KB" && origin(.Some("owner/repo@plan"), 1) == "skills.sh · owner/repo@plan · 1 B"
+    assert origin(.Some("/Users/me/x"), 1) == "Local folder · 1 B" && origin(.Some("https://github.com/o/r.git"), 1) == "o/r · 1 B" && origin(.Some("git@github.com:o/r"), 1) == "git@github.com:o/r · 1 B"
+    assert is_instructions("/home/me/.codex/AGENTS.md") && !is_instructions("/x/skills/AGENTS.md-old")
+}
+test "only the frontmatter's name changes, and text without one stays" {
+    assert renamed("---\ndescription: name: x\nname: my-skill\n---\nname: y", "a") == "---\ndescription: name: x\nname: a\n---\nname: y" && renamed("name: x", "a") == "name: x"
+}

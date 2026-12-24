@@ -1,0 +1,97 @@
+/// The database: its tables, and reading its rows.
+namespace store
+
+/// Every table and index, created on open when missing. Only `records` syncs; the rest is node-local.
+const SCHEMA: [str; 27] = [
+    "create table if not exists records (kind text not null, id text not null, rev integer not null, node text not null, updated_at integer not null, deleted integer not null default 0, data text not null, seq integer not null, primary key (kind, id))",
+    "create index if not exists records_seq on records(seq)",
+    "create table if not exists local_seq (value integer not null)",
+    "create table if not exists peers (node text primary key, url text, token text, cursor integer default 0, last_seen integer)",
+    "create table if not exists token_usage (hour integer not null, provider text not null, model text not null, input integer not null, output integer not null, cache_read integer not null, cache_write integer not null, primary key (hour, provider, model))",
+    "create table if not exists cursor_tokens (account text not null, hour integer not null, model text not null, input integer not null, output integer not null, cache_read integer not null, cache_write integer not null, primary key (account, hour, model))",
+    "create table if not exists antigravity_tokens (file text not null, hour integer not null, model text not null, input integer not null, output integer not null, cache_read integer not null, cache_write integer not null, primary key (file, hour, model))",
+    "create table if not exists token_records (record text not null, node text not null, hour integer not null, provider text not null, model text not null, account text not null, input integer not null, output integer not null, cache_read integer not null, cache_write integer not null, primary key (hour, record, provider, model, account)) without rowid",
+    "create index if not exists token_records_record on token_records(record)",
+    "create index if not exists token_records_cursor on token_records(hour) where provider = 'cursor'",
+    "create table if not exists local (key text primary key, value text)",
+    "create table if not exists handoffs (id text not null, role text not null, thread text not null, target text not null, step text not null, state text not null, error text, created_at integer not null, updated_at integer not null, primary key (role, id))",
+    "create table if not exists proxy_requests (seq integer primary key autoincrement, id text unique not null, at integer not null, provider text not null, account text not null, model text not null, outcome text not null, failure text, bytes integer not null, data text not null)",
+    "create table if not exists proxy_attempts (id text primary key, request_id text not null, number integer not null, bytes integer not null, data text not null)",
+    "create index if not exists proxy_requests_time on proxy_requests(at)",
+    "create index if not exists proxy_attempts_request on proxy_attempts(request_id)",
+    "create table if not exists relay_counters (grp text not null, generation text not null, node text not null, key text not null, counter integer not null, primary key (grp, generation, node, key))",
+    "create table if not exists relay_pending (grp text primary key, generation text not null, checkpoint integer not null, body text not null)",
+    // What older versions kept, dropped on every open. Not a migration, so an older agentgate still opens the store.
+    "drop table if exists request_log",
+    "drop table if exists factory_items",
+    "drop table if exists factory_runs",
+    "drop table if exists factory_events",
+    "drop table if exists factory_writebacks",
+    "drop table if exists session_usage",
+    // Separate equalities use the primary key index instead of scanning every multi-megabyte skill row.
+    "delete from records where kind = 'secret'",
+    "delete from records where kind = 'factoryFolder'",
+    "delete from local where key in ('factoryFolder', 't3:knownRepos', 'tokens:antigravityPublished') or key glob 'factory:*'",
+]
+
+const EXPECTED_OBJECTS: [str; 18] = [
+    "records", "records_seq", "local_seq", "peers", "token_usage", "cursor_tokens", "antigravity_tokens",
+    "token_records", "token_records_record", "token_records_cursor", "local", "handoffs",
+    "proxy_requests", "proxy_attempts", "proxy_requests_time", "proxy_attempts_request",
+    "relay_counters", "relay_pending",
+]
+const RETIRED_TABLES: [str; 6] = [
+    "request_log", "factory_items", "factory_runs", "factory_events", "factory_writebacks", "session_usage",
+]
+
+/// Set once every peer was asked again for the project groups that an older version skipped.
+const REREAD: Note = Note.at("sync:projectGroups")
+
+/// True when the database already has every current table and index and none of the retired ones or pending migrations.
+priv fn is_current() -> bool needs { db.Db } fails { kit.Error } {
+    let version = int_at(db.Db.query("pragma user_version", [])?, 0, 0)
+    if version > 2 { fail kit.user("database was created by a newer agentgate version") }
+    if version < 2 { return false }
+    let objs = db.Db.query("select name from sqlite_master where type in ('table', 'index')", [])?
+    let have: Set<str> = Set.new()
+    for i in 0..objs.len() { let _ = have.insert(str_at(objs, i, 0)) }
+    for name in EXPECTED_OBJECTS { if !have.contains(name) { return false } }
+    for name in RETIRED_TABLES { if have.contains(name) { return false } }
+    if db.Db.query("select 1 from local_seq", [])?.is_empty() { return false }
+    if !db.Db.query("select 1 from records where kind = 'secret' limit 1", [])?.is_empty() { return false }
+    if !db.Db.query("select 1 from records where kind = 'factoryFolder' limit 1", [])?.is_empty() { return false }
+    if !db.Db.query("select 1 from local where key in ('factoryFolder', 't3:knownRepos', 'tokens:antigravityPublished') or key glob 'factory:*' limit 1", [])?.is_empty() { return false }
+    let behind = !(get<protocol.Node>(node_id()?)? is .Some(n) && (n.protocol ?? 0) >= protocol.PROJECT_GROUP_PROTOCOL)
+    if behind && REREAD.get()? is .None && !db.Db.query("select 1 from peers where cursor > 0 limit 1", [])?.is_empty() { return false }
+    true
+}
+
+/// Creates what is missing. Fails on a store a newer agentgate wrote.
+pub fn prepare() needs { db.Db } fails { kit.Error } {
+    let _ = db.Db.query("pragma journal_mode = wal", [])?
+    if is_current()? { return }
+    db.tx({ =>
+        let version = int_at(db.Db.query("pragma user_version", [])?, 0, 0)
+        if version > 2 { fail kit.user("database was created by a newer agentgate version") }
+        for sql in SCHEMA { let _ = db.Db.run(sql, [])? }
+        // Earlier peer pulls could have skipped groups. The relay already re-reads on every startup.
+        let behind = !(get<protocol.Node>(node_id()?)? is .Some(n) && (n.protocol ?? 0) >= protocol.PROJECT_GROUP_PROTOCOL)
+        if behind && REREAD.get()? is .None && db.Db.query("select 1 from peers where cursor > 0", [])?.len() > 0 {
+            let _ = db.Db.run("update peers set cursor = 0", [])?
+            REREAD.put("1")?
+        }
+        if db.Db.query("select 1 from local_seq", [])?.is_empty() { let _ = db.Db.run("insert into local_seq values (0)", [])? }
+        if version < 2 { let _ = db.Db.run("pragma user_version = 2", [])? }
+    })?
+}
+
+// Values and rows
+
+pub fn text(s: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(s) }
+pub fn int(n: i64) -> bsqlite.OwnedVal { bsqlite.OwnedVal.Int(n) }
+pub fn nullable(s: Option<str>) -> bsqlite.OwnedVal { if s is .Some(v) { text(v) } else { bsqlite.OwnedVal.Null } }
+
+/// A row's column as text, or empty for null.
+pub fn str_at(r: bsqlite.RowSet, row: u64, col: u64) -> str { if r.cell(row, col) is .Some(c) { c.as_str() ?? "" } else { "" } }
+pub fn opt_at(r: bsqlite.RowSet, row: u64, col: u64) -> Option<str> { if r.cell(row, col) is .Some(c) { c.as_str() } else { .None } }
+pub fn int_at(r: bsqlite.RowSet, row: u64, col: u64) -> i64 { if r.cell(row, col) is .Some(c) { c.as_i64() ?? 0 } else { 0 } }

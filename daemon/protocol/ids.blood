@@ -1,0 +1,147 @@
+/// Names and limits every module shares: projects, groups, skills and their files.
+namespace protocol
+
+pub const API_VERSION: u64 = 6
+pub const MAX_RECORD: u64 = 4 * 1024 * 1024
+/// Encoded, about 2.8 MiB decoded, leaving room in one record for paths and metadata.
+pub const MAX_SKILL: u64 = 3_932_160
+pub const MAX_SKILL_FILES: u64 = 5000
+pub const MAX_AGENTS_MD: u64 = 256 * 1024
+pub const SKILL_MARKER: str = ".agentgate-rev"
+/// Earlier machines skip group records and catch up after upgrading.
+pub const PROJECT_GROUP_PROTOCOL: u64 = 19
+
+pub fn is_lower(b: u8) -> bool { b >= 'a' && b <= 'z' }
+pub fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+pub fn is_alnum(b: u8) -> bool { is_lower(b) || is_digit(b) || (b >= 'A' && b <= 'Z') }
+
+/// Every byte of `s` passes, and it has 1 to `max` of them.
+@inline
+pub fn all(s: str, max: u64, ok: u8 -> bool from { ok }) -> bool {
+    if s.is_empty() || s.len() > max { return false }
+    for b in std.bytes.of_str(s) { if !ok(b) { return false } }
+    true
+}
+
+/// A skill's id: lowercase letters, digits, dots, dashes and underscores, not starting with one of the last three.
+pub fn is_skill_id(s: str) -> bool {
+    all(s, 128, { b => is_lower(b) || is_digit(b) || b == '.' || b == '_' || b == '-' }) && (is_lower(s.byte(0)) || is_digit(s.byte(0)))
+}
+
+fn is_slug(s: str) -> bool {
+    all(s, 64, { b => is_lower(b) || is_digit(b) || b == '-' }) && s.byte(0) != '-'
+}
+fn has_space(s: str) -> bool { for c in s.chars() { if c <= 32 || c == 0xa0 || c == 0xfeff || c == 0x2028 || c == 0x2029 { return true } }; false }
+
+pub fn is_virtual(project: str) -> bool { project.starts_with("@") }
+pub fn is_group(id: str) -> bool { id.starts_with("group:") && !id.contains("/") }
+pub fn is_repository(id: str) -> bool { id != "*" && !is_virtual(id) && !is_group(id) }
+
+/// `*`, a GitHub `owner/repo`, or a virtual project `@name` (GitHub owners can't start with `@`).
+pub fn is_project_id(id: str) -> bool {
+    if id == "*" { return true }
+    if !is_within(id, 512) || has_space(id) { return false }
+    if is_virtual(id) { return is_slug(id[1..].clone()) }
+    let parts = id.split("/")
+    parts.len() == 2 && !parts[0].is_empty() && !parts[1].is_empty()
+}
+/// Groups can be assigned tools, but cannot be checkouts, MCP sessions or public endpoints.
+pub fn is_assignment_id(id: str) -> bool {
+    if is_group(id) { return is_slug(id["group:".len()..].clone()) }
+    is_project_id(id)
+}
+
+/// A name safe as a relative file path: no way out of its folder, nothing hidden from Git's or our own bookkeeping.
+pub fn is_safe_path(path: str) -> bool {
+    if path.starts_with("/") || path.contains("\\") { return false }
+    for b in std.bytes.of_str(path) { if b < 32 { return false } }
+    let parts = path.split("/")
+    if parts.len() > 32 { return false }
+    for p in parts { if p.is_empty() || p == "." || p == ".." || p == ".git" || p == SKILL_MARKER { return false } }
+    true
+}
+
+/// Any name a person types as an id: "PostHog Work" becomes "posthog-work", "Café" "cafe". Empty when nothing usable
+/// is left.
+pub fn slugify(name: str) -> str {
+    let out: str = ""
+    let gap = false
+    for c in unaccent(name).chars() {
+        let ch: u32 = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+        if (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') {
+            if gap && !out.is_empty() { out.push("-") }
+            gap = false
+            std.text.push_scalar(mut out, ch)
+        } else { gap = true }
+        if out.len() >= 64 { break }
+    }
+    out
+}
+
+/// Latin letters without their accents, as Unicode decomposition would split them off. Other letters stay.
+fn unaccent(s: str) -> str {
+    let out: str = ""
+    for c in s.chars() {
+        let plain: str = if c < 0xc0 { "" }
+            else if c <= 0xc5 || (c >= 0xe0 && c <= 0xe5) || (c >= 0x100 && c <= 0x105) { "a" }
+            else if c == 0xc7 || c == 0xe7 || (c >= 0x106 && c <= 0x10d) { "c" }
+            else if c >= 0x10e && c <= 0x10f { "d" }
+            else if (c >= 0xc8 && c <= 0xcb) || (c >= 0xe8 && c <= 0xeb) || (c >= 0x112 && c <= 0x11b) { "e" }
+            else if c >= 0x11c && c <= 0x123 { "g" }
+            else if (c >= 0xcc && c <= 0xcf) || (c >= 0xec && c <= 0xef) || (c >= 0x128 && c <= 0x130) { "i" }
+            else if c == 0xd1 || c == 0xf1 || (c >= 0x143 && c <= 0x148) { "n" }
+            else if (c >= 0xd2 && c <= 0xd6) || (c >= 0xf2 && c <= 0xf6) || (c >= 0x14c && c <= 0x151) { "o" }
+            else if c >= 0x154 && c <= 0x159 { "r" }
+            else if c >= 0x15a && c <= 0x161 { "s" }
+            else if c >= 0x162 && c <= 0x165 { "t" }
+            else if (c >= 0xd9 && c <= 0xdc) || (c >= 0xf9 && c <= 0xfc) || (c >= 0x168 && c <= 0x173) { "u" }
+            else if c == 0xdd || c == 0xfd || c == 0xff || (c >= 0x176 && c <= 0x178) { "y" }
+            else if c >= 0x179 && c <= 0x17e { "z" }
+            else { "" }
+        if plain.is_empty() { std.text.push_scalar(mut out, c) } else { out.push(plain) }
+    }
+    out
+}
+
+/// Standard base64 with its padding, and no stray bits.
+pub fn is_base64(s: str) -> bool {
+    s.is_empty() || (try std.enc.base64_decode_vec(s, .Standard)) is .Ok(_)
+}
+pub fn decoded_size(data: str) -> u64 {
+    let padding: u64 = if data.ends_with("==") { 2 } else if data.ends_with("=") { 1 } else { 0 }
+    data.len() / 4 * 3 - padding
+}
+
+/// A connected skill repository, normalized to its lowercase https URL.
+pub fn is_skill_repo(url: str) -> bool {
+    let rest = std.text.strip_prefix(url, "https://github.com/") ?? return false
+    let (owner, repo) = kit.split_once(rest, "/") ?? return false
+    url.len() <= 256 && all(owner, 256, { b => is_lower(b) || is_digit(b) || b == '-' })
+        && all(repo, 256, { b => is_lower(b) || is_digit(b) || b == '-' || b == '.' || b == '_' })
+}
+
+/// A model identifier, not a URL or arbitrary text.
+pub fn is_model_id(s: str) -> bool {
+    all(s, 128, { b => is_alnum(b) || b == '.' || b == '_' || b == ':' || b == '/' || b == '-' }) && is_alnum(s.byte(0)) && !s.contains("://")
+}
+
+/// What POSIX shells accept as a variable's name.
+pub fn is_shell_var(s: str) -> bool {
+    all(s, 128, { b => is_alnum(b) || b == '_' }) && !is_digit(s.byte(0))
+}
+/// An OpenCode credential or integration id, which goes on its command line, so it can never read as a flag.
+pub fn is_opencode_id(s: str) -> bool {
+    all(s, 256, { b => is_alnum(b) || b == '_' || b == '.' || b == ':' || b == '@' || b == '-' }) && (is_alnum(s.byte(0)) || s.byte(0) == '_')
+}
+/// An unpadded base64url string of `len` characters.
+pub fn is_b64url(s: str, len: u64) -> bool {
+    s.len() == len && all(s, len, { b => is_alnum(b) || b == '_' || b == '-' })
+}
+
+/// Each value once, in order.
+pub fn unique(xs: Vec<str>) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for x in xs { if seen.insert(x.clone()) { out.push(x.clone()) } }
+    out
+}

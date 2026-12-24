@@ -1,0 +1,376 @@
+/// A minimal client for the T3 Code server on this machine (loopback HTTP and its Effect RPC WebSocket). Talks to
+/// unmodified upstream T3 Code; the shapes below are the fields of its contracts we use.
+namespace t3
+
+/// What it takes to reach a T3 Code: its socket, here or on another machine, and its files.
+pub bundle Reach = { web.Sockets, home.Home, http.Client, http.HostLookup, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+
+/// T3's ORCHESTRATION_PROTOCOL_VERSION. It changed once in T3's history; a mismatch fails loudly.
+const PROTOCOL: str = "2"
+/// Bearer tokens live 30 days with no refresh token; ask for a new pairing a few days ahead.
+const REPAIR_AHEAD: i64 = 3 * 86_400_000
+
+/// The link T3 gives MCP clients outside it (its shared `hostedThreadLink`): app.t3.codes offers the desktop app, the
+/// mobile app or itself, so it opens a thread on any machine from any machine. A T3 Code started with
+/// `T3CODE_HOSTED_APP_URL` links to that host instead; agentgate cannot see the setting and keeps app.t3.codes.
+pub fn hosted_thread_link(environment: str, thread: str) -> str { "https://app.t3.codes/threads/${hosted_segment(environment)}/${hosted_segment(thread)}" }
+fn hosted_segment(id: str) -> str {
+    let out: str = ""
+    for b in std.bytes.of_str(id) {
+        if protocol.is_alnum(b) || b == '-' || b == '_' { out.push_byte(b) } else { out.push("%${std.text.fmt_hex_u64_upper(b.to_u64(), 2)}") }
+    }
+    out
+}
+
+// What T3 Code answers with
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Run { pub id: str, pub status: str, pub user_message_id: Option<str>, pub ordinal: Option<f64>, pub queue_position: Option<f64> }
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Lineage { pub relationship_to_parent: Option<str> }
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Thread {
+    pub id: str
+    pub project_id: str
+    pub title: str
+    pub provider_instance_id: str
+    pub branch: Option<str>
+    pub worktree_path: Option<str>
+    pub status: str
+    pub archived_at: Option<str>
+    pub updated_at: str
+    pub created_at: str
+    /// "settled" moves a thread to T3's Settled section; absent on older servers.
+    pub settled_override: Option<str>
+    /// When a snoozed thread wakes; absent on older servers.
+    pub snoozed_until: Option<str>
+    pub pending_runtime_request: Option<std.json.Value>
+    pub latest_user_message_at: Option<str>
+    pub activity_run_started_at: Option<str>
+    /// Sidebar order (pins and drag order); optional on older servers.
+    pub unsettled_at: Option<str>
+    pub pinned_at: Option<str>
+    pub pin_order_key: Option<str>
+    pub active_order_key: Option<str>
+    /// A subagent thread is a delegated child of another thread; T3 nests it under its parent.
+    pub lineage: Option<Lineage>
+}
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Script { pub command: str, pub run_on_worktree_create: bool = false }
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Identity { pub canonical_key: Option<str>, pub display_name: Option<str>, pub name: Option<str> }
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Project {
+    pub id: str
+    pub title: str
+    pub workspace_root: str
+    @std.Json(default: true) pub scripts: Vec<Script>
+    pub repository_identity: Option<Identity>
+}
+@derive(std.Json)
+pub struct Shell { pub threads: Vec<Thread>, pub projects: Vec<Project> }
+/// What T3 runs in a new worktree of the project.
+pub fn setup_command(scripts: Vec<Script>) -> Option<str> { for s in scripts { if s.run_on_worktree_create { return .Some(s.command.clone()) } }; .None }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ThreadState {
+    pub id: str
+    pub project_id: str
+    pub title: str
+    pub provider_instance_id: str
+    pub model_selection: std.json.Value
+    pub runtime_mode: str
+    pub interaction_mode: str
+    pub branch: Option<str>
+    pub worktree_path: Option<str>
+    pub active_provider_thread_id: Option<str>
+    pub archived_at: Option<str>
+    /// T3 still answers for a thread the user deleted, but shows it nowhere.
+    pub deleted_at: Option<str>
+    pub settled_override: Option<str>
+}
+/// Server-made messages (notifications, delegated results) carry `notification` or `delegated_completion`.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Said {
+    pub id: str
+    pub text: str
+    @std.Json(default: true) pub attachments: Vec<std.json.Value>
+    pub notification: Option<std.json.Value>
+    pub delegated_completion: Option<std.json.Value>
+}
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct NativeRef { pub native_id: Option<str>, pub strength: str }
+@derive(std.Json)
+pub struct BackgroundTask { pub kind: Option<str>, pub description: Option<str> }
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ProviderThread {
+    pub id: str
+    pub driver: str
+    pub native_thread_ref: Option<NativeRef>
+    /// Claude's background commands, monitors and agents, which outlive the turn that started them.
+    @std.Json(default: true) pub pending_background_tasks: Vec<BackgroundTask>
+}
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Projection {
+    pub thread: ThreadState
+    pub runs: Vec<Run>
+    @std.Json(default: true) pub messages: Vec<Said>
+    pub provider_threads: Vec<ProviderThread>
+}
+/// The provider thread that holds the thread's agent session now.
+pub fn Projection.active(p: Projection) -> Option<ProviderThread> {
+    for t in p.provider_threads { if p.thread.active_provider_thread_id == .Some(t.id.clone()) { return .Some(t.clone()) } }
+    .None
+}
+pub fn Projection.background(p: Projection) -> Vec<BackgroundTask> { if p.active() is .Some(t) { t.pending_background_tasks } else { [] } }
+
+/// Run states that still hold the thread.
+pub fn is_active(status: str) -> bool { status == "preparing" || status == "starting" || status == "running" || status == "waiting" }
+/// A thread whose turn is going or about to: the active states, and a turn queued behind one. T3 counts `waiting` as
+/// active too, as the turn waits on background work such as a command or a subagent; a thread that waits on a person
+/// has a pending request instead.
+pub fn is_working(status: str) -> bool { is_active(status) || status == "queued" }
+pub fn is_terminal(status: str) -> bool {
+    status == "completed" || status == "interrupted" || status == "failed" || status == "cancelled" || status == "rolled_back"
+}
+
+// The connection
+
+pub struct Client { pub url: str, priv token: str, pub node: str }
+
+fn Client.request(c: Client, move req: http.ClientRequest, path: str) -> str needs { http.Client } fails { kit.Error } {
+    let sent = req.with_timeout(web.within(30_000)).with_max_response_bytes(64 * 1024 * 1024)
+    sent.headers.set("Authorization", "Bearer ${c.token}") ?? ()
+    sent.headers.set("x-t3-orchestration-protocol", PROTOCOL) ?? ()
+    let r = web.fetch(sent) catch {
+        kit.Error.Cancelled => fail kit.Error.Cancelled
+        _ => fail kit.user("T3 Code on ${c.node} is not reachable at ${c.url}")
+    }
+    let text = std.text.from_utf8_lossy(r.body)
+    if r.status == 426 || text.contains("orchestration_protocol_incompatible") { fail kit.user("T3 Code on ${c.node} uses a newer protocol; update agentgate") }
+    if r.status == 401 || r.status == 403 { fail kit.user("T3 Code on ${c.node} rejected agentgate's token; pair it again") }
+    if !r.is_ok() { fail kit.user("T3 Code on ${c.node} answered ${r.status} for $path") }
+    text
+}
+fn Client.get<T: std.Json>(c: Client, path: str) -> T needs { http.Client } fails { kit.Error } {
+    let text = c.request(http.ClientRequest.get("${c.url}$path"), path)?
+    std.json.decode<T>(text) catch { _ => fail kit.user("T3 Code on ${c.node} sent an unreadable answer for $path") }
+}
+
+/// Omits idle subagents and older settled threads (ignored by older T3 servers): shrinks large histories by ~20x.
+pub fn Client.shell(c: Client) -> Shell
+    needs { http.Client } fails { kit.Error } { c.get<Shell>("/api/orchestration/shell?omitIdleSubagents=1&omitOlderSettled=1")? }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Environment { environment_id: str }
+/// The id T3's thread links name this T3 Code by.
+pub fn Client.environment_id(c: Client) -> str needs { http.Client } fails { kit.Error } {
+    let id = c.get<Environment>("/.well-known/t3/environment")?.environment_id
+    if id.is_empty() { fail kit.user("T3 Code on ${c.node} did not name its environment") }
+    id
+}
+
+/// One short-lived WebSocket for a batch of RPC calls.
+pub linear struct Rpc { priv conn: http.WsConn, priv node: str, priv next: u64 }
+
+@derive(std.Json)
+struct Ticket { ticket: str }
+/// A WebSocket to T3's Effect RPC endpoint, opened with a single-use ticket.
+fn Client.open(c: Client) -> Rpc
+    needs { web.Sockets, http.Client, http.HostLookup, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { kit.Error }
+{
+    let answer = c.request(http.ClientRequest.post("${c.url}/api/auth/websocket-ticket"), "/api/auth/websocket-ticket")?
+    let t = std.json.decode<Ticket>(answer) catch { _ => fail kit.user("T3 Code on ${c.node} sent an unreadable answer for /api/auth/websocket-ticket") }
+    let query = handoff.form([("wsTicket", t.ticket), ("orchestrationProtocol", PROTOCOL)])
+    let url = "ws${std.text.strip_prefix(c.url, "http") ?? c.url}/ws?$query"
+    let big: u64 = 256 * 1024 * 1024
+    let config = http.WsDialConfig { allow_insecure: true, allow_private_ips: true, client: http.WsClientConfig { max_frame_bytes: big, max_message_bytes: big } }
+    let conn = http.WsConn.connect(url, [], .None, config) catch { e => {
+        if std.tasks.scope_cancelled() { fail kit.Error.Cancelled }
+        // An upgrade refused for the protocol shows up only on an HTTP read.
+        let _ = c.shell()?
+        fail kit.user("T3 Code on ${c.node} ${if is_late(e) { "did not open a WebSocket" } else { "refused the WebSocket" }}")
+    } }
+    Rpc { conn: move conn, node: c.node.clone(), next: 0 }
+}
+fn is_late(e: http.WsConnError) -> bool { e is .Transport(.Timeout) }
+fn close(move r: Rpc) needs { web.Sockets, std.sys.Clock, std.sys.Random } {
+    let Rpc { conn, .. } = move r
+    http.WsConn.close(move conn, http.WsClose.normal(), 1000)
+}
+
+/// Runs `body` with a WebSocket of its own.
+@inline
+pub fn Client.rpc<T>(c: Client, body: (mut Rpc) -> T from { body } fails E) -> T
+    needs { web.Sockets, http.Client, http.HostLookup, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { kit.Error, E }
+{
+    let r = open(c)?
+    defer close(move r)
+    body(mut r)?
+}
+
+@derive(std.Json)
+struct Exit { _tag: str, @std.Json(raw: true) value: str = "null", @std.Json(raw: true) cause: str = "null" }
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Frame { @std.Json(rename: "_tag") tag: str, request_id: Option<str>, exit: Option<Exit> }
+
+const ANSWER_NS: u64 = 120_000_000_000
+/// Calls a method with JSON text as its payload.
+pub fn Rpc.call<T: std.Json>(mut r: Rpc, method: str, payload: str) -> T
+    needs { web.Sockets, std.sys.Clock, std.sys.Random } fails { kit.Error }
+{
+    r.next += 1
+    let id = "${r.next}"
+    let until = std.sys.Clock.now() + ANSWER_NS
+    r.send("{\"_tag\":\"Request\",\"id\":\"$id\",\"tag\":${std.json.encode<str>(method)},\"payload\":$payload,\"headers\":[]}", until)?
+    loop {
+        let event = r.conn.next_event(until) catch { e => {
+            if std.tasks.scope_cancelled() { fail kit.Error.Cancelled }
+            fail kit.user("T3 Code on ${r.node} ${if is_late(e) { "did not answer $method" } else { "closed the WebSocket" }}")
+        } }
+        match event {
+            .Some(.Message(.Text(text))) => {
+                // Anything else is not an RPC frame.
+                let f = std.json.decode<Frame>(text) ?? continue
+                if f.tag == "Ping" { r.send("{\"_tag\":\"Pong\"}", until)?; continue }
+                if f.tag != "Exit" || f.request_id != .Some(id.clone()) { continue }
+                let exit = f.exit ?? continue
+                if exit._tag != "Success" { fail failure(r.node, exit.cause) }
+                return std.json.decode<T>(exit.value) catch { b => fail kit.user("T3 Code on ${r.node} answered $method in a form agentgate cannot read (${b.path() ?? "the answer"})") }
+            }
+            .None | .Some(.Closed(_)) => fail kit.user("T3 Code on ${r.node} closed the WebSocket")
+            _ => ()
+        }
+    }
+}
+fn Rpc.send(mut r: Rpc, text: str, until: u64) needs { web.Sockets, std.sys.Clock, std.sys.Random } fails { kit.Error } {
+    r.conn.send_text(text, until) catch { _ => {
+        if std.tasks.scope_cancelled() { fail kit.Error.Cancelled }
+        fail kit.user("T3 Code on ${r.node} closed the WebSocket")
+    } }
+}
+
+/// T3 Code refused a call because agentgate's token lacks a permission. Newer T3 Code splits permissions finer (in
+/// October 2026 cloning moved to `source-control:write`) and never widens a token it issued, so only a new pairing helps.
+pub fn is_denied(e: kit.Error) -> bool { e.refused() == 403 }
+
+/// Effect RPC failures carry a cause list of `{ _tag: "Fail", error }` / `{ _tag: "Die", defect }`.
+fn failure(node: str, cause: str) -> kit.Error {
+    let v = std.json.Value.parse(cause) ?? .Null
+    let causes: Vec<std.json.Value> = if v is .List(items) { [items.get(i).clone() for i in 0..items.len()] } else { [v] }
+    let said: Vec<str> = []
+    for c in causes {
+        let e: std.json.Value = c.get("error") ?? (c.get("defect") ?? c.clone())
+        if store.str_in(e, "_tag") == .Some("EnvironmentAuthorizationError") {
+            let permission = store.str_in(e, "requiredPermission") ?? (store.str_in(e, "requiredScope") ?? "undefined")
+            return kit.Error.Call { status: 403, reason: "T3 Code on $node has not given agentgate the $permission permission; pair it again: Connect T3 Code under Machines on the T3 Code page, or agentgate t3 connect on $node" }
+        }
+        said.push(if e is .Str(s) { s.clone() } else { store.str_in(e, "message") ?? (store.str_in(e, "_tag") ?? "request failed") })
+    }
+    let why = std.text.join(said, "; ")
+    kit.user("T3 Code on $node: ${if why.is_empty() { "request failed" } else { why }}")
+}
+
+// Orchestration
+
+/// A command about one thread, with what else it takes.
+pub fn Rpc.dispatch(mut r: Rpc, kind: str, thread: str, more: Vec<(str, std.json.Value)> = [])
+    needs { web.Sockets, std.sys.Clock, std.sys.Random } fails { kit.Error }
+{
+    let c = std.json.object()
+    c.push("type", .Str(kind.clone()))
+    c.push("threadId", .Str(thread.clone()))
+    for (k, v) in more { c.push(k, v.clone()) }
+    c.push("commandId", .Str(kit.uuid()))
+    let _: std.json.Value = r.call("orchestration.dispatchCommand", c.finish().encode())?
+}
+pub fn Rpc.projection(mut r: Rpc, thread: str) -> Projection needs { web.Sockets, std.sys.Clock, std.sys.Random } fails { kit.Error } {
+    r.call<Projection>("orchestration.getThreadProjection", "{\"threadId\":${std.json.encode<str>(thread)}}")?
+}
+/// Sends `text` as the user's message, now or behind what runs; its id.
+pub fn Rpc.send_message(mut r: Rpc, thread: str, text: str, queued: bool) -> str
+    needs { web.Sockets, std.sys.Clock, std.sys.Random } fails { kit.Error }
+{
+    let id = kit.uuid()
+    let mode = std.json.object()
+    mode.push("type", .Str(if queued { "queue_after_active" } else { "start_immediately" }))
+    r.dispatch("message.dispatch", thread, [
+        ("messageId", .Str(id.clone())), ("text", .Str(text.clone())), ("attachments", js.of<Vec<str>>([])), ("dispatchMode", mode.finish()),
+        ("createdBy", .Str("user")), ("creationSource", .Str("web")),
+    ])?
+    id
+}
+
+// Which home a provider's sessions live in
+
+fn real(path: str) -> str needs { home.Home, std.sys.Fs } {
+    let at = home.expand(path)
+    let whole = std.path.normalize(if at.starts_with("/") { at } else { std.path.join(std.sys.Fs.resolve(".") ?? "/", at) })
+    // A home that does not exist yet compares by its path.
+    handoff.session.real_path(whole)
+}
+fn str_of(v: Option<view std.json.Value>, key: str) -> str { if v is .Some(o) { handoff.trimmed(store.str_in(o, key) ?? "") } else { "" } }
+fn is_off(v: std.json.Value) -> bool { v.get_view("enabled") is .Some(.Bool(on)) && !on }
+
+/// A provider instance of T3's, and the home its sessions live in.
+pub struct ProviderHome { pub id: str, pub home: str }
+/// A driver's provider instances, from T3's settings, the way T3's session scanner finds them: enabled
+/// `providerInstances` entries plus the default instance named after the driver, which comes first. The home is
+/// `homePath`, else the home variable in the instance's environment (for Codex only without a shadow home), else
+/// `default_home` (the driver's default home, ~/.claude or ~/.codex).
+pub fn Rpc.provider_homes(mut r: Rpc, driver: handoff.session.Driver, default_home: str) -> Vec<ProviderHome>
+    needs { web.Sockets, home.Home, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { kit.Error }
+{
+    let config: std.json.Value = r.call("server.getConfig", "{}")?
+    let settings = if config.get_view("settings") is .Some(s) { s.clone() } else { fail kit.user("T3 Code on ${r.node} answered server.getConfig in a form agentgate cannot read (settings)") }
+    let variable = if driver == .Codex { "CODEX_HOME" } else { "CLAUDE_CONFIG_DIR" }
+    let out: Vec<ProviderHome> = []
+    let has_default = false
+    if settings.get_view("providerInstances") is .Some(.Object { keys, values }) {
+        for i in 0..keys.len() {
+            let v = values.get(i)
+            if keys.get(i) == driver.id() { has_default = true }
+            let config = v.get_view("config")
+            if store.str_in(v, "driver") != .Some(driver.id()) || is_off(v) || (config is .Some(c) && is_off(c)) { continue }
+            let at = str_of(config, "homePath")
+            if at.is_empty() && !(driver == .Codex && !str_of(config, "shadowHomePath").is_empty()) && v.get_view("environment") is .Some(.List(vars)) {
+                for n in 0..vars.len() { if store.str_in(vars.get(n), "name") == .Some(variable.clone()) { at = handoff.trimmed(store.str_in(vars.get(n), "value") ?? "") } }
+            }
+            out.push(ProviderHome { id: keys.get(i).clone(), home: at })
+        }
+    }
+    if !has_default {
+        let own = if settings.get_view("providers") is .Some(p) { str_of(p.get_view(driver.id()), "homePath") } else { "" }
+        out.push(ProviderHome { id: driver.id(), home: own })
+    }
+    let first = out.filter({ o => o.id == driver.id() })
+    first.append_cloned(out.filter({ o => o.id != driver.id() }))
+    [ProviderHome { id: o.id.clone(), home: real(if o.home.is_empty() { default_home.clone() } else { o.home.clone() }) } for o in first]
+}
+
+pub struct Instance { pub id: str, pub home: str, pub import_id: str }
+/// The provider instance of `driver` a thread runs with here, and the home its sessions live in: `instance` when this
+/// T3 Code has it turned on, else the driver's first instance. T3 imports a home's sessions once, as threads named after
+/// the first instance using that home: `import_id`.
+pub fn Rpc.provider_instance(mut r: Rpc, driver: handoff.session.Driver, instance: Option<str>, default_home: str) -> Instance
+    needs { web.Sockets, home.Home, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { kit.Error }
+{
+    let homes = r.provider_homes(driver, default_home)?
+    if homes.is_empty() { fail kit.user("T3 Code has no ${if driver == .Codex { "Codex" } else { "Claude" }} provider turned on") }
+    let mine = homes[homes.find_index({ h => instance == .Some(h.id.clone()) }) ?? 0]
+    let first = homes[homes.find_index({ h => h.home == mine.home }) ?? 0]
+    Instance { id: mine.id.clone(), home: mine.home.clone(), import_id: first.id.clone() }
+}

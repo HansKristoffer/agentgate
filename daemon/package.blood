@@ -1,0 +1,20 @@
+Package {
+    name: "agentgate"
+    version: "0.57.2" // x-release-please-version
+    entry: "agentgate.main"
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http.tls", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "zip", source: .Blood }
+        Dep { name: "tar", source: .Blood }
+        Dep { name: "toml", source: .Blood }
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "yaml", source: .Blood }
+        Dep { name: "watch", source: .Blood, caps: [.Clock, .Env, .Fs], allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: ["getrlimit", "setrlimit"]
+        macos: Link { c_sources: ["native/darwin_x64.c"], c_flags: ["-std=c11", "-Wall", "-Wextra"] }
+    }
+}
