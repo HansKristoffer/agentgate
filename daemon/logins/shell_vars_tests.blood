@@ -76,13 +76,15 @@ priv fn hooks() needs { ag.All } fails { kit.Error } {
     let r = proc.run(["/bin/bash", "-c", ". '${home.under(".bashrc")}'; printf %s \"$$TOKEN\""], proc.Options { timeout_ms: 5000 })?
     assert r.out == "abc"
 
-    // A T3 Code service from before BASH_ENV was set shows as needing a restart; this test's own process is one.
-    logins.put_file("pid", "${std.sys.Process.pid()}\n")?
-    note_stale()?
-    assert status()?.setup.restart == .Some(["t3code"])
-    logins.put_file("pid", "0\n")?
-    note_stale()?
-    assert status()?.setup.restart is .None
+    // A T3 Code service from before BASH_ENV was set shows as needing a restart; this test's own process is one (needs /proc on Linux).
+    if std.os.target() is .Linux {
+        logins.put_file("pid", "${std.sys.Process.pid()}\n")?
+        note_stale()?
+        assert status()?.setup.restart == .Some(["t3code"])
+        logins.put_file("pid", "0\n")?
+        note_stale()?
+        assert status()?.setup.restart is .None
+    }
 
     assert setup_shell(true)?.changes.len() == 3
     assert logins.get_file(".bashrc") == "$ubuntu\n" && logins.get_file("dotfiles/profile") == "export EDITOR=vi\n"
