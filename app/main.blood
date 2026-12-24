@@ -23,10 +23,14 @@ pub fn prepare() -> Model needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.
     m
 }
 
+/// How far from the left macOS blurs the desktop behind the window, which `ui` calls the sidebar's width and cuts to the
+/// window's. Wider than any window, so the blur also shows around the card and not only in the sidebar.
+const BLURRED: f32 = 100000.0
+
 fn window(m: Model, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     let size = ui.app.Size { w: m.memory.width.to_f32(), h: m.memory.height.to_f32() }
     sh.window_with(ui.app.MAIN, "Agentgate", ui.app.WindowSpec {
-        kind: .Standard { initial_size: size, min: .Some(ui.app.Size { w: 760.0, h: 560.0 }), toolbar: .Unified { sidebar_w: 240.0 } }
+        kind: .Standard { initial_size: size, min: .Some(ui.app.Size { w: 760.0, h: 560.0 }), toolbar: .Unified { sidebar_w: BLURRED } }
         theme: if m.look.dark { .Dark } else { .Light }
         motion: if m.still { .Reduced } else { .Full }
         capacity: 1024
