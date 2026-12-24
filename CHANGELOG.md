@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.58.1](https://github.com/HansKristoffer/agentgate/compare/v0.58.0...v0.58.1) (2026-12-24)
+
+
+### Bug Fixes
+
+* **app:** the blurred desktop shows around the content card again ([#267](https://github.com/HansKristoffer/agentgate/issues/267)) ([6082a72](https://github.com/HansKristoffer/agentgate/commit/6082a7253bb1a28174838dbed414929ab734ce00))
+
 ## [0.58.0](https://github.com/HansKristoffer/agentgate/compare/v0.57.2...v0.58.0) (2026-12-24)
 
 

@@ -1,6 +1,6 @@
 Package {
     name: "agentgate"
-    version: "0.58.0" // x-release-please-version
+    version: "0.58.1" // x-release-please-version
     entry: "agentgate.main"
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
