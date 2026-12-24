@@ -2,20 +2,25 @@ namespace watching
 
 @derive(Copy, Eq)
 priv enum Look { Links, Checkouts, Nothing }
-/// Whether that work is asked for within `ms`. Takes everything else that was asked for.
+/// Whether that work is asked for within `ms`. Matches the first retry of a fresh `soon()` call (`50 ms` for links,
+/// `100 ms` for checkouts) so earlier events' 5–10 s retries do not force multi-second sleeps between assertions.
 priv fn asks(what: Look, ms: u64) -> bool needs { ag.All } {
     let until = std.sys.Clock.now() + ms * 1_000_000
     let found = false
     while std.sys.Clock.now() < until && !found {
         while work.Queue.next() is .Some(j) {
             work.Queue.done(j)
-            if match j { .LinkSkills(_) => what == .Links, .SyncCheckouts(_) => what == .Checkouts, _ => false } { found = true }
+            if match j {
+                .LinkSkills { after: 50 } => what == .Links,
+                .SyncCheckouts { after: 100 } => what == .Checkouts,
+                _ => false,
+            } { found = true }
         }
         std.sys.Clock.sleep(std.time.millis(5))
     }
     found
 }
-/// Lets the retries an event asked for run out.
+/// Drains any immediate follow-up event from the watcher before the next step.
 priv fn settle(ms: u64) needs { ag.All } { let _ = asks(.Nothing, ms) }
 
 priv fn notices(dir: str) needs { ag.All, std.os.Libc } fails { kit.Error } {
@@ -33,21 +38,23 @@ priv fn notices(dir: str) needs { ag.All, std.os.Libc } fails { kit.Error } {
     if r is .Err(e) { fail e.clone() }
 }
 priv fn seen(dir: str) needs { ag.All } fails { kit.Error } {
-    settle(10_600)
+    // Wait for the initial Links watch to attach and fire its startup pass, then drain any setup echo.
+    assert asks(.Links, 3000)
+    settle(400)
     disk.put("${home.dir()}/other.txt", "x")?
     disk.put("$dir/repo/.git/index", "x")?
     assert !asks(.Links, 300)
     disk.put("${home.dir()}/AGENTS.md.swp", "x")?
     disk.rename("${home.dir()}/AGENTS.md.swp", "${home.dir()}/AGENTS.md")?
     assert asks(.Links, 3000)
-    settle(10_600)
+    settle(400)
     let _ = fixtures.sh("$dir/repo", ["worktree", "add", "-q", "$dir/tree"])?
     assert asks(.Links, 3000)
     // A store that appears later is found, and then its changes.
     let at = "${checkout.root()}/github.com/o/r"
     disk.make(at)?
     assert asks(.Checkouts, 5000)
-    settle(5600)
+    settle(400)
     disk.put("$at/manifest.json", "{}")?
     assert asks(.Checkouts, 3000)
 }
