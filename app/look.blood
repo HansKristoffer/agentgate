@@ -4,7 +4,7 @@ namespace look
 @derive(Copy)
 pub struct Look {
     pub dark: bool
-    /// The window behind the card. On macOS the sidebar shows the desktop through it.
+    /// The window behind the sidebar and the card. macOS shows the blurred desktop there instead.
     pub window: ui.Color
     pub surface: ui.Color
     /// Menus, dialogs and the shown side of a segmented control.
