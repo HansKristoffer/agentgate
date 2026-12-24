@@ -11,7 +11,7 @@ Package {
     ]
     ffi: Ffi {
         symbols: ["agentgate_*", "blood_ui_post_event", "blood_ui_clipboard_write"]
-        macos: Link { c_sources: ["native/mac.m"], c_flags: ["-std=c23", "-fobjc-arc", "-Wall", "-Wextra"], frameworks: ["AppKit"] }
+        macos: Link { c_sources: ["native/mac.m", "native/darwin_x64.m"], c_flags: ["-std=c23", "-fobjc-arc", "-Wall", "-Wextra"], frameworks: ["AppKit"] }
         linux: Link { c_sources: ["native/linux.c"], c_flags: ["-std=c11", "-Wall", "-Wextra"] }
     }
 }
