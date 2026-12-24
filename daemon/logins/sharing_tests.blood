@@ -321,7 +321,9 @@ test "agy's login goes from a Mac's Keychain to a server's files, installing agy
                 provide { Machine.Mac } { rs = agy_mac()? }
             }
             let e = b.store()?
-            provide { home.Home.Of(b.config()), db.Db.Live(move e), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } { agy_linux(rs)? }
+            provide { home.Home.Of(b.config()), db.Db.Live(move e), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } {
+                provide { Machine.Linux } { agy_linux(rs)? }
+            }
             let f = c.store()?
             provide { home.Home.Of(c.config()), db.Db.Live(move f), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } {
                 provide { Machine.Mac } { agy_second_mac(rs)? }

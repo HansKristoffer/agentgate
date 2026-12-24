@@ -66,6 +66,7 @@ pub fn run(argv: Vec<str>, o: Options) -> Result needs { kit.Machine } fails { k
         child.close_stdin()
         let exited: Option<std.sys.Exit> = .None
         let late = false
+        let over = false
         let out_buf = std.bytes.Bytes.new()
         let err_buf = std.bytes.Bytes.new()
         let stdout_eof = false
@@ -76,14 +77,17 @@ pub fn run(argv: Vec<str>, o: Options) -> Result needs { kit.Machine } fails { k
         defer std.sync.Channel.release(move wait_ch)
         let backoff_ns: u64 = 1_000_000
         let waited_ns: u64 = 0
-        while exited is .None && !late {
+        while exited is .None && !late && !over {
             let spent = std.num.max(std.sys.Clock.now() - started, waited_ns)
             if spent >= limit || std.tasks.scope_cancelled() { late = true; break }
             let got_data = false
             if !stdout_eof {
                 match (try child.read_stdout_within(mut out_buf, 0)) {
                     .Ok(0) => { stdout_eof = true }
-                    .Ok(_) => { got_data = true }
+                    .Ok(_) => {
+                        got_data = true
+                        if o.max_output > 0 && out_buf.len() > o.max_output { over = true; break }
+                    }
                     .Err(std.sys.IoError { kind: .TimedOut | .WouldBlock, .. }) => ()
                     .Err(_) => { stdout_eof = true }
                 }
@@ -91,7 +95,10 @@ pub fn run(argv: Vec<str>, o: Options) -> Result needs { kit.Machine } fails { k
             if !stderr_eof {
                 match (try child.read_stderr_within(mut err_buf, 0)) {
                     .Ok(0) => { stderr_eof = true }
-                    .Ok(_) => { got_data = true }
+                    .Ok(_) => {
+                        got_data = true
+                        if o.max_output > 0 && err_buf.len() > o.max_output { over = true; break }
+                    }
                     .Err(std.sys.IoError { kind: .TimedOut | .WouldBlock, .. }) => ()
                     .Err(_) => { stderr_eof = true }
                 }
@@ -110,6 +117,27 @@ pub fn run(argv: Vec<str>, o: Options) -> Result needs { kit.Machine } fails { k
                 waited_ns += nap
                 backoff_ns = std.num.min(backoff_ns * 2, 250_000_000)
             }
+        }
+        // Drain any remaining pipe bytes before `IoChild.close` decodes UTF-8, so a multi-byte character cannot split across the boundary.
+        if !late && !over {
+            while !stdout_eof {
+                match (try child.read_stdout_within(mut out_buf, 0)) {
+                    .Ok(0) => { stdout_eof = true }
+                    .Ok(_) => if o.max_output > 0 && out_buf.len() > o.max_output { over = true; break }
+                    .Err(_) => { stdout_eof = true }
+                }
+            }
+            while !over && !stderr_eof {
+                match (try child.read_stderr_within(mut err_buf, 0)) {
+                    .Ok(0) => { stderr_eof = true }
+                    .Ok(_) => if o.max_output > 0 && err_buf.len() > o.max_output { over = true; break }
+                    .Err(_) => { stderr_eof = true }
+                }
+            }
+        }
+        if over {
+            std.sys.IoChild.abort(move child)
+            fail kit.Error.Io { path: argv[0].clone(), why: "its output exceeds its limit" }
         }
         if late {
             std.sys.IoChild.abort(move child)

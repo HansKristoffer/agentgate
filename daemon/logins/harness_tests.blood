@@ -3,6 +3,7 @@
 namespace logins
 
 pub layer Machine.Mac: Machine { fn is_mac() -> bool { true } }
+pub layer Machine.Linux: Machine { fn is_mac() -> bool { false } }
 
 pub struct Box { pub dir: str, pub name: str }
 pub fn Box.home(b: Box) -> str { "${b.dir}/${b.name}" }

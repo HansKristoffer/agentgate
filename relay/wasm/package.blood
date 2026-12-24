@@ -1,7 +1,7 @@
-/// The relay as one WebAssembly module: `blood build relayw.main --emit cdylib --target wasm32-unknown-unknown`.
+/// The relay as one WebAssembly module: `blood build relayw.step --emit cdylib --target wasm32-unknown-unknown`.
 Package {
     name: "relayw"
-    entry: "relayw.main"
+    entry: "relayw.step"
     deps: [Dep { name: "relayd" }]
     ffi: Ffi {
         symbols: ["relay_step", "relay_sql", "relay_rows", "relay_out"]

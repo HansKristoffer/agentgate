@@ -164,7 +164,7 @@ pub fn dial(project: str, serial: u64) -> socket.Dial needs { home.Home, db.Db, 
     socket.Dial { url: socket.ws_url("${r.relay}/e/${r.key}/connect"), headers }
 }
 pub fn up(project: str, serial: u64) needs { store.Watcher, Endpoints } { report(project, serial, true, .None) }
-/// Returns the least the next attempt waits. Close codes from apps/relay/src/remote.ts.
+/// Returns the least the next attempt waits. Close codes from relay/endpoint.blood.
 pub fn down(project: str, serial: u64, d: socket.Down) -> u64 needs { db.Db, store.Watcher, Endpoints } {
     let s = current(project, serial) ?? return 0
     let key = s.remote.key

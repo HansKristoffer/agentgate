@@ -14,7 +14,7 @@ Terms whose meaning matters across agentgate. Constraints belong in the [overvie
 | seq, change feed | The local counter every write or merge bumps; peers pull everything after a cursor.                                                     |
 | Local state      | The `local` table and other node-only tables. Never synced or backed up.                                                                |
 | Peer             | A direct Tailscale pairing: a row in `peers` with a bearer token and cursor.                                                            |
-| Lease            | A cross-process lock with an expiry, stored in `local` (`acquireLease`).                                                                |
+| Lease            | A cross-process lock with an expiry, stored in `local` (`store.acquire_lease`).                                                         |
 
 ## Relay
 
@@ -32,7 +32,7 @@ Terms whose meaning matters across agentgate. Constraints belong in the [overvie
 
 | Term               | Meaning                                                                                  |
 | ------------------ | ---------------------------------------------------------------------------------------- |
-| Provider           | Claude, Codex or Cursor. Each has an adapter in `llm/`.                                  |
+| Provider           | Claude, Codex or Cursor. Each has an adapter in `daemon/llm/`.                           |
 | Account            | A pooled provider subscription: an `account` record plus its `credential`.               |
 | Pool               | The enabled accounts the proxy routes each request among.                                |
 | Pin                | The user's preferred account for a provider; the pool falls back when it is unavailable. |

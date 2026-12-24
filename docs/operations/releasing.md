@@ -37,6 +37,18 @@ To bump the Blood toolchain, Clang, musl or QEMU versions, update the pinned ver
 
 The public key in `app/updater.blood` (matching earlier Tauri releases) rejects any update not signed with the updater key. Keep that key: without it, or after changing it without a migration, installed copies can never update again.
 
+## Going back
+
+The Blood daemon opens the same store and speaks the same sync, relay and handoff protocols as `0.57.2`, so machines can roll back without recreating their store:
+
+- **Quick rollback for CLI installs:** move the latest pointers back so `install.sh`, `agentgate update` and `npm install -g @hanskristoffer/agentpool` serve `0.57.2` again:
+  ```sh
+  gh release edit v0.57.2 --latest
+  npm dist-tag add @hanskristoffer/agentpool@0.57.2 latest
+  ```
+- **Mac app rollback:** the app's updater (`app/updater.blood`) only offers versions higher than the installed one, so Macs that already updated cannot downgrade through the updater. Install the `0.57.2` DMG by hand, or revert the Blood cutover on `main` and cut a higher release version.
+- **Full rollback:** revert the squash commit on `main` and merge the resulting Release Please PR so every machine updates forward to the TypeScript build.
+
 ## Landing page
 
 `apps/site` is a static Astro page. It reads the latest GitHub release at build time to link the DMG, so rebuild it after a release. In Cloudflare Pages, keep the repository root as the root directory, set the build command to `bun run build:site` and the output directory to `apps/site/dist`. Set `GITHUB_TOKEN` in the build environment if the release lookup hits GitHub's rate limit. To upload from your machine instead: `bun run --filter @agentgate/site deploy`.

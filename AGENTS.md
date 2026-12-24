@@ -76,11 +76,13 @@ An empty store is a bad test. With your dev daemon stopped, run `bun run seed-de
 ## Verifying
 
 - Use the smallest proof that the change works: `scripts/env.sh blood check`, `scripts/env.sh blood lint daemon/main.blood`, and `scripts/env.sh blood test daemon/<area>` (or a single `*_tests.blood` file).
+- Daemon behavior changes ship with focused tests for that behavior. Test meaningful logic and observable behavior, not wiring or a mirror of the implementation.
 - Put tests in `<file>_tests.blood` beside the file (`daemon/kit/example_tests.blood` shows the harness). `cli.typed("env ls")` types a command as a person does and returns what it printed; `cli.answered(name, json)` is the app's call.
 - Format JS/TS/JSON/MD files you changed with `bun fmt --no-script <files>`. CI fails on unformatted files.
 - Full local suites when needed: `bun scripts/test.ts [check unit app relay-shell] [--release]` and `bun scripts/try-update.ts` (install/update round-trip in offline Docker). Do not run repo-wide builds unless the task calls for them; CI owns the full matrix.
 - Fake time through `std.sys.Clock.Test`, and stub HTTP through `http.Client.Stub`. Prefer awaiting the event that marks a milestone over sleeping.
 - Live provider traffic, real logins, two physical machines, macOS builds/signing and installed services are outside Linux CI. Say when a change needs one of those checks rather than claiming it works.
+- Do not verify in the desktop app or a browser unless the developer asks for it.
 - Before calling work done, check the diff against [CODING_STANDARDS.md](CODING_STANDARDS.md).
 
 ## Pull requests
@@ -109,7 +111,7 @@ Most code changes do not need a documentation change. Agents can read the code.
 
 ## Where code lives
 
-- `daemon/` is the `agentgate` program (daemon, CLI and `agentgate mcp`). `kit/` has `kit.Error`, `web` (HTTP server and sharded client), `proc`, `files`, `home`, `db`, `kit.Crew`. `protocol/` has record types and rules. `store/` has records, merge, change feed and backups. `app/` has `work`, `cli`, `areas`, `status` and the daemon loop. One folder per area (`llm/`, `mcp/`, `sync/`, `skills/`, `logins/`, `handoff/`, `setup/`, `shim/`).
+- `daemon/` is the `agentgate` program (daemon, CLI and `agentgate mcp`). `kit/` has `kit.Error`, `web` (HTTP server and sharded client), `proc`, `files`, `home`, `db`, `kit.Crew`. `protocol/` has record types and rules. `store/` has records, merge, change feed and backups. `ops/` has the `@derive(ops.Family)` framework and CLI word parser. `app/` has `work`, `cli`, `areas`, `status` and the daemon loop. One folder per area (`llm/`, `mcp/` including `mcp/shim/`, `projects/`, `sync/`, `skills/`, `logins/`, `handoff/`, `setup/`).
 - `app/` is the native Blood desktop app (macOS release; tests also compile on Linux with `scripts/linux-app.sh`).
 - `relay/` is the Cloudflare Worker and Durable Object relay. Every decision is Blood compiled to WebAssembly (`relay/build.sh` → `dist/relay.wasm`); `relay/worker/shell.js` is the thin JavaScript Cloudflare requires (`relay/worker/shell.test.ts` fuzzes it).
 - `apps/site/` is the static Astro landing page.
@@ -131,4 +133,6 @@ Architecture and its constraints: [docs/internals/overview.md](docs/internals/ov
 - **Cancellation & deadlines:** `HttpStream`, `http.Client`, `proc.run` and `Changes.wait` end on scope cancel; long loops check `work.Queue.is_stopping()`. Every network call and child process has a deadline.
 - **Errors:** `fails { kit.Error }`. Only `User`, `Invalid`, `Conflict`, `Status` and `Call` are ever shown. Never put a token, header, command environment, argument list or URL credentials in an error or log line.
 - **Blood traps:** integer overflow, out-of-range indexing and failed `assert` stop the daemon. Use `get_view`, `checked_*` and fallible parsing on external input. `bsqlite` falls back to a full-table scan on multi-param `IN (?,?,...)` predicates (prefer indexed equality). Call `try_send` before `close()` on a channel if another thread may be blocked in `recv_timeout`.
+- **Transports stay thin.** A CLI command, control operation, API route or MCP tool parses input, calls one shared function, and maps errors. Put the logic where every entry point can reach it.
+- **Comments and dependencies.** Comments explain why and how a thing is used, and move when the code moves — do not narrate each line. Prefer Blood's standard library first; a new dependency needs a reason a few lines of code cannot meet.
 - **Signatures & docs:** `scripts/env.sh blood map --sig 'std.text.*'` (or any name under `std`, `http`, `bsqlite`).

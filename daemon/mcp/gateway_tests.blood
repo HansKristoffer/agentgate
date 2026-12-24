@@ -1,5 +1,4 @@
-/// The gateway between a client and a server of its own, over a real socket. `parity/mcp` does the same with the MCP SDK
-/// on both ends, and with programs.
+/// The gateway between a client and a server of its own, over a real socket.
 namespace mcp
 
 /// A hosted server without sessions, which counts what it is asked: `echo` answers its arguments, `boom` a 500.

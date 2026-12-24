@@ -1,4 +1,4 @@
-/// What the daemon's control API answers with, as the app reads it (packages/protocol). Kinds are kept as the text they
+/// What the daemon's control API answers with, as the app reads it (daemon/protocol/). Kinds are kept as the text they
 /// arrive as, and a field a daemon may leave out has a default: a paired machine can run another version.
 namespace data
 

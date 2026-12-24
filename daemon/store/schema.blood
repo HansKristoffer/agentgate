@@ -69,7 +69,6 @@ priv fn is_current() -> bool needs { db.Db } fails { kit.Error } {
 /// Creates what is missing. Fails on a store a newer agentgate wrote.
 pub fn prepare() needs { db.Db } fails { kit.Error } {
     let _ = db.Db.query("pragma journal_mode = wal", [])?
-    let _ = db.Db.query("pragma synchronous = normal", [])?
     if is_current()? { return }
     db.tx({ =>
         let version = int_at(db.Db.query("pragma user_version", [])?, 0, 0)

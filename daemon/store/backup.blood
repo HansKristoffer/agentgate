@@ -26,21 +26,8 @@ fn public_mcp(m: protocol.Mcp) -> protocol.Mcp {
 }
 
 pub fn export_backup(secrets: bool) -> Backup needs { db.Db, std.sys.Clock } fails { kit.Error } {
-    let out: Vec<BackupRecord> = []
-    let r = db.Db.query("select $COLUMNS from records where deleted = 0 order by kind, id", [])?
-    for i in 0..r.len() {
-        let row = travelling(rec_at(r, i))
-        let .Some(kind) = Kind.from_id(row.kind) else { continue }
-        if !secrets && kind.is_secret() { continue }
-        let data = std.json.Value.parse(row.data) ?? continue
-        if !secrets && kind == .Project { data = without(data, ["remote", "files"]) }
-        if !secrets && kind == .Mcp {
-            let m = decoded<protocol.Mcp>(row.data) ?? continue
-            data = std.json.Value.parse(std.json.encode(public_mcp(m))) ?? continue
-        }
-        out.push(BackupRecord { kind: row.kind.clone(), id: row.id.clone(), data })
-    }
-    Backup { agentgate: 4, secrets, exported_at: kit.iso(kit.now()), from: node_id()?, records: out }
+    let raw = std.text.from_utf8_lossy(export_backup_json(secrets)?)
+    std.json.decode<Backup>(raw) catch { _ => fail kit.Error.Internal("exported backup could not be decoded") }
 }
 
 /// Streams the backup JSON by splicing stored JSON objects directly instead of parsing megabytes of skills/tokens into a DOM.

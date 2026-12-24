@@ -19,7 +19,7 @@ pub layer web.App.Daemon: web.App needs { ag.All, control.All } {
 /// `path` is `root` or below it.
 fn is_under(path: str, root: str) -> bool { path == root || (path.starts_with(root) && path.matches_at(root.len(), "/")) }
 
-/// Browsers send these on every request a page makes; the CLI, the app's Rust client and MCP clients never do.
+/// Browsers send these on every request a page makes; the CLI, the desktop app and MCP clients never do.
 fn is_from_browser(r: web.Request) -> bool { !(r.header("Origin") ?? "").is_empty() || !(r.header("Sec-Fetch-Site") ?? "").is_empty() }
 
 /// Whether a page or an extension in a browser sent this. Narrower than `is_from_browser`: a desktop app built on

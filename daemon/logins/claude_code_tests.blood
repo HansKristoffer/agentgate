@@ -65,7 +65,8 @@ priv fn signs_in() needs { ag.All } fails { kit.Error } {
             let _ = start()?
             cancel()?
             assert login()? == .Some(Login { email: .None, state: .NeedsLogin, error: .None })
-            assert !files.exists("/proc/${logins.get_file("pid").trim()}")
+            let pid = (try std.num.parse_u64(logins.get_file("pid").trim())).ok() ?? 0
+            assert pid > 0 && ((try std.sys.Process.kill(pid, 0)) is .Err(e) && e.code == std.os.ESRCH)
         }
         work.Queue.stop()
         std.tasks.Task.join_ok(move helper)

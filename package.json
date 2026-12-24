@@ -7,8 +7,11 @@
     "apps/site"
   ],
   "devDependencies": {
+    "@cloudflare/vitest-pool-workers": "^0.22.0",
+    "@cloudflare/workers-types": "^5.20261002.1",
     "@tauri-apps/cli": "^2",
     "@types/bun": "latest",
+    "vitest": "^4.1.0",
     "wrangler": "^4.147"
   },
   "scripts": {
@@ -17,7 +20,8 @@
     "cli": "scripts/dev.sh",
     "check": "bun scripts/test.ts check",
     "test": "bun scripts/test.ts",
-    "typecheck": "bun check --no-script -p tsconfig.json",
+    "test:workers": "bun scripts/test.ts relay-workers",
+    "typecheck": "bun check --no-script -p tsconfig.json && bun check --no-script -p relay/tsconfig.workers.json",
     "fmt": "bun fmt --no-script .",
     "build": "scripts/build.sh",
     "build:relay": "relay/build.sh",

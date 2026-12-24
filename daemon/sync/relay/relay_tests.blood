@@ -19,8 +19,7 @@ test "crypto vectors are pinned" {
     ] { assert (try keys.open(other.aad(), blob)) is .Err(.Unreadable) }
 }
 
-/// A machine named `me` in memory and a relay that answers what the test says. The rest of the engine runs against the
-/// relay's own code in `parity/sync.ts`.
+/// A machine named `me` in memory and a relay that answers what the test says.
 priv fn on_machine(case: str) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Error } {
     provide { http.DnsLookup, http.Client.Stub(.empty()) } {
         let c = kit.test_home("/tmp/none")

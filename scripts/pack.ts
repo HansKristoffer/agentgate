@@ -20,13 +20,13 @@ if (targets.some((t) => !ALL.includes(t)) || (publish && only.length))
 const { version } = await Bun.file(join(root, "package.json")).json();
 
 // What is in the binaries. Blood's notices come with the compiler that built them.
-const compiler = resolve(
-  Bun.spawnSync([join(import.meta.dir, "env.sh"), "sh", "-c", "command -v blood"])
-    .stdout.toString()
-    .trim(),
-  "..",
-);
+const found = Bun.spawnSync([join(import.meta.dir, "env.sh"), "sh", "-c", "command -v blood"]);
+const bloodBin = found.stdout.toString().trim();
+if (found.exitCode !== 0 || !bloodBin)
+  throw new Error(`cannot locate blood via scripts/env.sh: ${found.stderr.toString().trim()}`);
+const compiler = resolve(bloodBin, "..");
 const text = (path: string) => readFileSync(path, "utf8").trim();
+mkdirSync(dist, { recursive: true });
 const notices = join(dist, "THIRD-PARTY-NOTICES.txt");
 writeFileSync(
   notices,

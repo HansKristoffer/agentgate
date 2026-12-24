@@ -21,6 +21,11 @@ priv fn processes() needs { home.Home, Sys } fails { kit.Error } {
     assert proc.which("sh") is .Some(_)
     assert proc.which("no-such-program") is .None
     assert (try proc.run(["no-such-program"], proc.Options { timeout_ms: 200 })) is .Err(_)
+    // Multi-byte UTF-8 across pipe reads stays intact on exit, and output past max_output fails early.
+    let euro = std.text.repeat("€", 96_000)
+    let big = proc.run(["cat"], proc.Options { timeout_ms: 5000, input: euro.clone() })?
+    assert big.ok && big.out == euro && !big.out.contains("\u{fffd}")
+    assert (try proc.run(["cat"], proc.Options { timeout_ms: 5000, input: std.text.repeat("a", 4096), max_output: 1024 })) is .Err(_)
 }
 
 priv fn on_disk(dir: str) needs { Sys } fails { kit.Error } {
@@ -141,6 +146,44 @@ test "a transaction whose commit fails is undone" {
     provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } {
         let d = db.open(":memory:")?
         provide { db.Db.Live(move d) } { refused_commit()? }
+    }
+}
+
+/// A cancelled task waiting for the database gate still waits until the active transaction finishes.
+priv fn cancelled_db_writer(start: view std.sync.Channel<()>, ran: Atomic<bool>) needs { db.Db, std.tasks.Tasks } {
+    let _ = try start.recv()
+    scope {
+        std.tasks.scope_token().cancel()
+        let _ = try db.Db.run("insert into gate_t values (2)", [])
+    }
+    ran.store(true, .Release)
+}
+priv fn gate_holds_cancelled() needs { db.Db, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let _ = db.Db.run("create table gate_t (n integer)", [])?
+    let start: std.sync.Channel<()> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move start)
+    let ran: Atomic<bool> = Atomic.new(false)
+    scope {
+        let t = fork { cancelled_db_writer(start, ran) }
+        let rolled = try db.tx({ =>
+            let _ = db.Db.run("insert into gate_t values (1)", [])?
+            let _ = start.send(())
+            std.sys.Clock.sleep(std.time.millis(30))
+            assert !ran.load(.Acquire)
+            fail user("rollback")
+        })
+        assert rolled is .Err(_)
+        std.tasks.Task.join_ok(move t)
+    }
+    assert ran.load(.Acquire)
+    // Row 1 rolled back and row 2 ran after the transaction, so only row 2 remains.
+    assert store.int_at(db.Db.query("select count(*) from gate_t where n = 2", [])?, 0, 0) == 1
+    assert store.int_at(db.Db.query("select count(*) from gate_t where n = 1", [])?, 0, 0) == 0
+}
+test "a cancelled task cannot bypass the database gate" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let d = db.open(":memory:")?
+        provide { db.Db.Live(move d) } { gate_holds_cancelled()? }
     }
 }
 

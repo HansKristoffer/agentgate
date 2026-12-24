@@ -3,7 +3,7 @@
 /// the choice when it is sent. `assign.open_for` is the whole dialog for something that exists.
 namespace assign
 
-// The rules (packages/protocol/src/skills.ts, project-assignment.ts, skill-assignment.ts)
+// The rules (daemon/protocol/ids.blood, daemon/store/projects.blood)
 
 pub fn is_group(id: str) -> bool { id.starts_with("group:") && !id.contains("/") }
 pub fn is_virtual(id: str) -> bool { id.starts_with("@") }

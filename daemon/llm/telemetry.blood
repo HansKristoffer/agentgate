@@ -199,8 +199,9 @@ pub layer Meter.Live: Meter {
             plan_flush(mut s)
         }
     }
-    fn begin_flush() { let _ = flushing.recv() ?? 0u8 }
-    fn end_flush() { let _ = flushing.send(0u8) }
+    // Acquire and release inside defer so a cancelled flusher cannot slip past the gate or hang the active flusher on release.
+    fn begin_flush() { defer { let _ = try flushing.recv() } }
+    fn end_flush() { defer { let _ = flushing.send(0u8) } }
     fn take_batch() -> PendingBatch {
         state.with { mut s =>
             let out = std.mem.replace(mut s.batch, empty_batch())
@@ -482,23 +483,25 @@ priv fn trim(finishes: u64) needs { db.Db, Meter, std.sys.Clock } fails { kit.Er
         // Fast bottom-up path: the `rows - most` oldest rows by `seq asc` are exactly those with `row_number() over (order by seq desc) > most`.
         let excess = rows - most
         if excess <= 0 { return }
-        let oldest = db.Db.query("select seq, id, outcome, bytes from proxy_requests order by seq asc limit ?", [store.int(excess)])?
-        if oldest.is_empty() { return }
-        let max_seq = store.int_at(oldest, oldest.len() - 1, 0)
-        let ids: Vec<str> = []
-        let freed: i64 = 0
-        for i in 0..oldest.len() {
-            if store.str_at(oldest, i, 2) == "pending" { continue }
-            ids.push(store.str_at(oldest, i, 1))
-            freed += store.int_at(oldest, i, 3)
-        }
-        if ids.is_empty() { return }
-        db.tx({ =>
+        let (trimmed, freed) = db.tx({ =>
+            let oldest = db.Db.query("select seq, id, outcome, bytes from proxy_requests order by seq asc limit ?", [store.int(excess)])?
+            if oldest.is_empty() { return (0i64, 0i64) }
+            let max_seq = store.int_at(oldest, oldest.len() - 1, 0)
+            let ids: Vec<str> = []
+            let bytes_freed: i64 = 0
+            for i in 0..oldest.len() {
+                if store.str_at(oldest, i, 2) == "pending" { continue }
+                ids.push(store.str_at(oldest, i, 1))
+                bytes_freed += store.int_at(oldest, i, 3)
+            }
+            if ids.is_empty() { return (0i64, 0i64) }
             delete_attempts_batch(ids)?
             let _ = db.Db.run("delete from proxy_requests where seq <= ? and outcome != 'pending'", [store.int(max_seq)])?
+            (ids.len().to_i64(), bytes_freed)
         })?
+        if trimmed == 0 { return }
         let (cur_rows, cur_bytes) = Meter.counts()
-        if cur_rows >= 0 { Meter.set_counts(std.num.max(0i64, cur_rows - ids.len().to_i64()), std.num.max(0i64, cur_bytes - freed)) }
+        if cur_rows >= 0 { Meter.set_counts(std.num.max(0i64, cur_rows - trimmed), std.num.max(0i64, cur_bytes - freed)) }
         return
     }
     db.tx({ =>

@@ -68,17 +68,22 @@ priv fn settles_across(dir: str, far: str) needs { ag.All } fails { kit.Error } 
     let to: Vec<Place> = [Place { on: true, skills: .Some(.Linked(far.clone())) }]
     fixtures.folder(mine, "alpha", "Mine.")?
     disk.link("SKILL.md", "$mine/link")?
-    let raw = std.bytes.Bytes.new()
-    raw.push_str("$mine/scripts-")
-    raw.push_byte(0xe9)
-    let odd = std.path.OsPath.from_bytes(raw)
-    std.sys.Fs.write_os(odd, [1u8]) catch { e => fail kit.io(e) }
-    sync_to(to)?
-    assert conflicts()? == [mine.clone()]
-    assert fixtures.refusal(try { let _ = resolve_in(to, mine, .Agentgate)? }).contains("not UTF-8")
-    assert (std.sys.Fs.exists_os(odd) ?? false) && fixtures.read("$mine/SKILL.md").contains("Mine.") && disk.names("$dir/home/skill-backups") == .Some([])
-
-    std.sys.Fs.remove_os(odd) catch { e => fail kit.io(e) }
+    // APFS forbids non-UTF-8 filenames at creation time; Linux tests the partial-copy refusal path.
+    if !(std.os.target() is .MacOs) {
+        let raw = std.bytes.Bytes.new()
+        raw.push_str("$mine/scripts-")
+        raw.push_byte(0xe9)
+        let odd = std.path.OsPath.from_bytes(raw)
+        std.sys.Fs.write_os(odd, [1u8]) catch { e => fail kit.io(e) }
+        sync_to(to)?
+        assert conflicts()? == [mine.clone()]
+        assert fixtures.refusal(try { let _ = resolve_in(to, mine, .Agentgate)? }).contains("not UTF-8")
+        assert (std.sys.Fs.exists_os(odd) ?? false) && fixtures.read("$mine/SKILL.md").contains("Mine.") && disk.names("$dir/home/skill-backups") == .Some([])
+        std.sys.Fs.remove_os(odd) catch { e => fail kit.io(e) }
+    } else {
+        sync_to(to)?
+        assert conflicts()? == [mine.clone()]
+    }
     let backup = resolve_in(to, mine, .Agentgate)? ?? ""
     assert fixtures.read("$backup/SKILL.md").contains("Mine.") && disk.target("$backup/link") == .Some("SKILL.md")
     assert disk.target(mine) == .Some("$dir/home/skills/alpha")

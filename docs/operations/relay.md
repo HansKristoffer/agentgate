@@ -52,7 +52,7 @@ Settings are `[vars]` in `relay/wrangler.toml`:
 - **Restricting a self-hosted relay:** `wrangler secret put RELAY_KEY` makes every request carry that key. Configure it on each machine with `AGENTGATE_RELAY_KEY`, or with `agentgate relay key <value>` (stored locally, never synced or shown). It is not part of the invite.
 - Plain-HTTP relays are refused unless `AGENTGATE_RELAY_ALLOW_HTTP=1` is set, which is meant for local development (`wrangler dev`).
 
-`bun scripts/test.ts relay relay-shell` runs the Blood unit tests and the `relay/worker/shell.test.ts` trap-safety and fuzz suite against `dist/relay.wasm` on `bun:sqlite`.
+`bun scripts/test.ts relay relay-shell` runs the Blood unit tests, the `relay/worker/shell.test.ts` trap-safety and 60,000-round fuzz suite on `bun:sqlite`, and the `relay/workers/*.worker.ts` Durable Objects suite in real `workerd`. Building `dist/relay.wasm` on macOS requires Homebrew LLVM and LLD (`brew install llvm lld`; `relay/build.sh` detects them automatically) because Apple Clang lacks the `wasm32` backend.
 
 ## Remote MCP endpoints
 

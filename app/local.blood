@@ -263,7 +263,7 @@ pub fn refresh_daemon() needs { Machine, std.sys.Fs, std.sys.Random, std.sys.Pro
 /// Puts the app in `archive`, a `.tar.gz`, where `app` is now. The old one comes back if the new one can't take its place.
 pub fn swap_app(app: str, archive: [u8]) needs { Machine, std.sys.Fs, std.sys.Random, std.sys.Process } fails { work.Failed } {
     let folder = std.path.parent(app) ?? ""
-    let name = app[folder.len() + 1..].clone()
+    let name = std.path.file_name(app) ?? "Agentgate.app"
     // Beside the app, so that both renames stay on one disk.
     let seed: Vec<u8> = std.sys.Random.bytes(8) ?? []
     let temp = "$folder/.agentgate-update-${std.enc.hex_str(seed)}"
@@ -271,8 +271,9 @@ pub fn swap_app(app: str, archive: [u8]) needs { Machine, std.sys.Fs, std.sys.Ra
     let done = try {
         private_write("$temp/app.tar.gz", archive)?
         let _ = command(["/usr/bin/tar", "-xzf", "$temp/app.tar.gz", "-C", temp.clone()], 300_000)?
+        let incoming = if (std.sys.Fs.exists("$temp/Agentgate.app") ?? false) { "$temp/Agentgate.app" } else { "$temp/$name" }
         std.sys.Fs.rename(app, "$temp/old") catch { e => fail io(e) }
-        std.sys.Fs.rename("$temp/$name", app) catch { e => { std.sys.Fs.rename("$temp/old", app) ?? (); fail io(e) } }
+        std.sys.Fs.rename(incoming, app) catch { e => { std.sys.Fs.rename("$temp/old", app) ?? (); fail io(e) } }
     }
     std.sys.Fs.remove_tree(temp) ?? ()
     done?

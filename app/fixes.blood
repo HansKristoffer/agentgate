@@ -1,4 +1,4 @@
-/// Everything the user has to fix by hand, each pointing at the page where they fix it (packages/protocol/attention.ts).
+/// Everything the user has to fix by hand, each pointing at the page where they fix it (daemon/app/attention.blood).
 /// What clears on its own (a reached limit, an offline laptop, an expired login a machine refreshes by itself) or that
 /// the user chose (a disabled account) is left out.
 namespace fixes

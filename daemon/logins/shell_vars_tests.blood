@@ -139,7 +139,9 @@ test "setup hooks bash and the user manager once, moves an old block, and undo r
         let r = try {
             let (a, b, c) = (logins.Box { dir: t.path(), name: "a" }, logins.Box { dir: t.path(), name: "b" }, logins.Box { dir: t.path(), name: "c" })
             let d = a.store()?
-            provide { home.Home.Of(a.config()), db.Db.Live(move d), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } { hooks()? }
+            provide { home.Home.Of(a.config()), db.Db.Live(move d), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } {
+                provide { logins.Machine.Linux } { hooks()? }
+            }
             let e = b.store()?
             provide { home.Home.Of(b.config()), db.Db.Live(move e), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } {
                 provide { logins.Machine.Mac } { on_a_mac()? }
@@ -173,7 +175,9 @@ test "a startup file that is not UTF-8 stays as it is, and the others are still 
         let r = try {
             let a = logins.Box { dir: t.path(), name: "a" }
             let d = a.store()?
-            provide { home.Home.Of(a.config()), db.Db.Live(move d), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } { odd_bytes()? }
+            provide { home.Home.Of(a.config()), db.Db.Live(move d), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } {
+                provide { logins.Machine.Linux } { odd_bytes()? }
+            }
         }
         std.r#test.TempDir.close(move t)?
         if r is .Err(e) { fail e }

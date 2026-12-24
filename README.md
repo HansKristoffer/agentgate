@@ -6,7 +6,7 @@ One daemon per machine that:
 - hosts **MCP servers** and gives each GitHub repo its own set (e.g. a separate PostHog project per repo), plus general ones for every repo;
 - **shares** all of it between your machines over Tailscale or an end-to-end encrypted relay, and keeps working when the other machines are offline.
 
-T3 Code (or plain Claude Code / Codex) runs the sessions; agentgate sits underneath. The optional **Tauri macOS app** controls your local or remote setup. The daemon and CLI work independently, including on headless Linux servers. There is no web UI. See [running agentgate](docs/operations/running.md).
+T3 Code (or plain Claude Code / Codex) runs the sessions; agentgate sits underneath. The optional **native macOS app** controls your local or remote setup. The daemon and CLI work independently, including on headless Linux servers. There is no web UI. See [running agentgate](docs/operations/running.md).
 
 ## Using the Claude Desktop app
 
@@ -19,7 +19,7 @@ Agentgate's MCP servers also work in Desktop's Code tab. See [Using Agentgate wi
 
 ## Install
 
-Requirements: Linux or macOS, [Tailscale](https://tailscale.com) or a relay (see below) to connect machines, `claude` and/or `codex` CLIs for logging in, and Node (`npx`) or uv (`uvx`) for any stdio MCP servers you add.
+Requirements: Linux or macOS, [Tailscale](https://tailscale.com) or a relay (see below) to connect machines, `claude` and/or `codex` CLIs for logging in, and Node (`npx`) or uv (`uvx`) for any stdio MCP servers you add. Outbound connections use direct IPv4 and TLS 1.3 with your system CA certificates (`HTTPS_PROXY` and `NODE_EXTRA_CA_CERTS` are not supported, so machines that reach the internet only through an HTTP proxy cannot run this version). On machines with up to 16 CPUs, up to 84 concurrent long-lived model and tool requests run at once; additional requests return `503` so clients retry.
 
 ```sh
 npm install -g @hanskristoffer/agentpool   # installs the `agentgate` command (and an `agentpool` alias)
@@ -333,8 +333,8 @@ bun install
 bun run seed-dev-store               # optional: realistic data from your install, without its logins
 bun run cli -- init                  # or an empty node
 bun start                            # foreground daemon, no app required
-bun run dev                          # daemon plus the Tauri app with Vite hot reload (Rust + Xcode tools required)
-bun test
+bun run dev                          # daemon plus the native Blood desktop app on macOS (Xcode command-line tools required)
+bun scripts/test.ts                  # checks, unit tests, app tests, and relay shell/worker suites
 bun run typecheck
 ```
 

@@ -109,6 +109,34 @@ priv fn batched_and_raw() needs { llm.fake.Lab } fails { kit.Error } {
     assert token_history.per_model(0)? == "[{\"provider\":\"claude\",\"model\":\"claude-sonnet-4-5\",\"input\":13,\"output\":7,\"cacheRead\":0,\"cacheWrite\":0}]"
 }
 
+/// A cancelled flusher waiting behind an active flush must not bypass the gate or deadlock release.
+priv fn cancelled_flusher(start: view std.sync.Channel<()>, done: Atomic<bool>) needs { Meter, db.Db, store.Watcher, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let _ = try start.recv()
+    scope {
+        std.tasks.scope_token().cancel()
+        flush()
+    }
+    done.store(true, .Release)
+}
+priv fn flush_gate_under_cancel() needs { llm.fake.Lab } fails { kit.Error } {
+    enable_batching()
+    let start: std.sync.Channel<()> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move start)
+    let nap: std.sync.Channel<()> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move nap)
+    let done: Atomic<bool> = Atomic.new(false)
+    scope {
+        let t = fork { cancelled_flusher(start, done) }
+        Meter.begin_flush()
+        let _ = start.send(())
+        let _ = nap.recv_timeout(30_000_000)
+        assert !done.load(.Acquire)
+        Meter.end_flush()
+        std.tasks.Task.join_ok(move t)
+    }
+    assert done.load(.Acquire)
+}
+
 /// Runs scenario `n`; false when there is none.
 priv fn scenario(n: u64) -> bool needs { llm.fake.Lab } fails { kit.Error } {
     llm.fake.begin()?
@@ -119,6 +147,7 @@ priv fn scenario(n: u64) -> bool needs { llm.fake.Lab } fails { kit.Error } {
         3 => secrets()?,
         4 => news()?,
         5 => batched_and_raw()?,
+        6 => flush_gate_under_cancel()?,
         _ => return false,
     }
     true

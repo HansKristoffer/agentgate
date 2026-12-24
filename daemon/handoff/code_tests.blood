@@ -93,12 +93,14 @@ fn spaced(root: str) needs { ag.All } fails { kit.Error } {
     handoff.testing.repos(root, ["a", "b"])?
     let (a, b) = ("$root/a", "$root/b")
     for at in [a.clone(), b.clone()] { write("$at/.git/info/exclude", " notes\n*.tmp\n")? }
-    // Not UTF-8, so Git cannot be asked for it by name. It stays, and nothing else stays because of it.
-    let odd = std.bytes.Bytes.new()
-    odd.push_str("$a/caf")
-    odd.push_byte(0xe9)
-    odd.push_str(".tmp")
-    std.sys.Fs.close_quiet(std.sys.Fs.open_mode_os(std.path.OsPath.from_bytes(odd.view_of()), .CreateNew, 0o600) catch { e => fail kit.io(e) })
+    // Not UTF-8, so Git cannot be asked for it by name. It stays, and nothing else stays because of it. APFS forbids non-UTF-8 names.
+    if !(std.os.target() is .MacOs) {
+        let odd = std.bytes.Bytes.new()
+        odd.push_str("$a/caf")
+        odd.push_byte(0xe9)
+        odd.push_str(".tmp")
+        std.sys.Fs.close_quiet(std.sys.Fs.open_mode_os(std.path.OsPath.from_bytes(odd.view_of()), .CreateNew, 0o600) catch { e => fail kit.io(e) })
+    }
     write("$a/ notes", "from a\n")?
     write("$a/.env", "from a\n")?
     write("$b/ notes", "b's own\n")?

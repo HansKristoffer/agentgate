@@ -143,9 +143,13 @@ test "Vercel's refresh token goes to agentgate and no machine's CLI keeps it" {
             let (a, b, c) = (Box { dir: t.path(), name: "a" }, Box { dir: t.path(), name: "b" }, Box { dir: t.path(), name: "c" })
             let rs: Vec<store.Rec> = []
             let d = a.store()?
-            provide { home.Home.Of(a.config()), db.Db.Live(move d), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } { rs = vercel_shares()? }
+            provide { home.Home.Of(a.config()), db.Db.Live(move d), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } {
+                provide { Machine.Linux } { rs = vercel_shares()? }
+            }
             let e = b.store()?
-            provide { home.Home.Of(b.config()), db.Db.Live(move e), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } { vercel_receives(rs)? }
+            provide { home.Home.Of(b.config()), db.Db.Live(move e), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } {
+                provide { Machine.Linux } { vercel_receives(rs)? }
+            }
             let f = c.store()?
             provide { home.Home.Of(c.config()), db.Db.Live(move f), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } {
                 provide { Machine.Mac } { vercel_mac()? }
@@ -162,7 +166,7 @@ test "a refresh token Vercel already replaced is not taken for a new login" {
             let a = Box { dir: t.path(), name: "a" }
             let d = a.store()?
             provide { home.Home.Of(a.config()), db.Db.Live(move d), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } {
-                provide { http.Client.Stub(.empty()) } { vercel_spent()? }
+                provide { http.Client.Stub(.empty()), Machine.Linux } { vercel_spent()? }
             }
         }
         std.r#test.TempDir.close(move t)?

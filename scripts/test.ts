@@ -34,6 +34,12 @@ const suites: Suite[] = [
     run: ["bun", "test", "--preload", "./relay/worker/preload.ts", "./relay/worker/shell.test.ts"],
     needsRelay: true,
   },
+  {
+    part: "relay-shell",
+    name: "relay-workers",
+    run: ["bunx", "vitest", "run", "--root", "relay"],
+    needsRelay: true,
+  },
 ];
 
 /** Release Please writes the version into every line it is told of; one that was missed would release a wrong one. */

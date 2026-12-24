@@ -115,14 +115,16 @@ test "a link is told from what it leads to" {
             remove_all("$dir/f")?
             assert names(dir) == .Some(["a", "b", "c"]) && names("$dir/none") is .None
             assert target("$dir/b") == .Some("a") && target("$dir/a") is .None
-            // A name `copy` cannot carry over fails it, as what it copies is removed after.
-            make("$dir/g/h")?
-            let odd = std.path.OsPath.from_bytes(std.bytes.of_str("$dir/g/h/x"))
-            let raw = std.bytes.Bytes.new()
-            raw.push_bytes(odd.view_of())
-            raw.push_byte(0xe9)
-            std.sys.Fs.write_os(std.path.OsPath.from_bytes(raw), [1u8]) catch { e => fail kit.io(e) }
-            assert (try copy("$dir/g", "$dir/i")) is .Err(_)
+            // A name `copy` cannot carry over fails it, as what it copies is removed after. APFS forbids non-UTF-8 names.
+            if !(std.os.target() is .MacOs) {
+                make("$dir/g/h")?
+                let odd = std.path.OsPath.from_bytes(std.bytes.of_str("$dir/g/h/x"))
+                let raw = std.bytes.Bytes.new()
+                raw.push_bytes(odd.view_of())
+                raw.push_byte(0xe9)
+                std.sys.Fs.write_os(std.path.OsPath.from_bytes(raw), [1u8]) catch { e => fail kit.io(e) }
+                assert (try copy("$dir/g", "$dir/i")) is .Err(_)
+            }
         }
         std.r#test.TempDir.close(move t)?
         if r is .Err(e) { fail e }

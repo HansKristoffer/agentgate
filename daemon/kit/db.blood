@@ -37,6 +37,7 @@ const MAX_STMTS: u64 = 32
 priv linear struct Handle {
     db: bsqlite.Database
     stmts: Vec<CachedStmt>
+    victim: u64
 }
 
 priv struct KindCache {
@@ -98,7 +99,7 @@ priv fn conn_state() -> Conn {
     }
 }
 priv fn shared(move opened: bsqlite.Database) -> Mutex<Handle> {
-    Mutex.new(Handle { db: move opened, stmts: Vec.new_linear<CachedStmt>() })
+    Mutex.new(Handle { db: move opened, stmts: Vec.new_linear<CachedStmt>(), victim: 0u64 })
 }
 priv fn fresh_cache() -> Mutex<Cache> {
     Mutex.new(Cache {
@@ -267,7 +268,9 @@ priv fn run_cached(mut h: Handle, sql: str, params: [bsqlite.OwnedVal]) -> i64 n
         move stmt
     } else {
         if h.stmts.len_linear() >= MAX_STMTS {
-            if move (try h.stmts.pop_linear()) is .Ok(CachedStmt { stmt, .. }) { finish_stmt(move stmt, mut h.db) }
+            let idx = h.victim % h.stmts.len_linear()
+            h.victim += 1
+            if move (try h.stmts.swap_remove(idx)) is .Ok(CachedStmt { stmt, .. }) { finish_stmt(move stmt, mut h.db) }
         }
         h.db.prepare(sql)?
     }
@@ -321,10 +324,11 @@ priv fn gate_new() -> std.sync.Channel<u8> {
 priv fn gate_close(move gate: std.sync.Channel<u8>) { std.sync.Channel.release(move gate) }
 priv fn hold(c: Conn, gate: view std.sync.Channel<u8>) -> bool {
     let mine = c.owner.load(.Acquire) == std.tasks.job_id()
-    if !mine { let _ = try gate.recv() }
+    // Receive inside defer so a cancelled task still acquires the gate instead of running concurrently inside another transaction.
+    if !mine { defer { let _ = try gate.recv() } }
     !mine
 }
-priv fn unhold(gate: view std.sync.Channel<u8>) { let _ = gate.send(0u8) }
+priv fn unhold(gate: view std.sync.Channel<u8>) { defer { let _ = gate.send(0u8) } }
 
 pub layer Db.Live(move opened: bsqlite.Database): Db needs { std.sys.Fs } {
     let gate: std.sync.Channel<u8> = gate_new()
