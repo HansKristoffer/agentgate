@@ -12,8 +12,9 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # Formatting, script types, landing page, Blood types/lint, and the unit/app/relay tests on Linux.
-  check:
+  # Formatting, script types, landing page, Blood types/lint, and the app and relay tests on Linux. The daemon's tests
+  # take as long as all of that, so they run beside it, in unit.
+  static:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -33,40 +34,77 @@ jobs:
           key: blood-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/env.sh', 'package.lock') }}
       # What the app needs to be compiled on Linux, which only its tests are.
       - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev libxcb1-dev libharfbuzz-dev libfreetype-dev libfontconfig-dev
-      - run: bun scripts/test.ts check unit app relay-shell
+      - run: bun scripts/test.ts check relay app relay-shell
+
+  # The daemon's tests on both kinds of Linux machine. QEMU tries the Arm program in program; this is a real one, which
+  # also compiles: the compiler is young, and what it makes for Arm differs.
+  unit:
+    name: unit (${{ matrix.cpu }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      matrix:
+        include:
+          - { cpu: x64, os: ubuntu-24.04, suites: daemon }
+          - { cpu: arm64, os: ubuntu-24.04-arm, suites: unit }
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0; the version is packageManager in package.json
+      - uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with: *toolchain
+      - run: bun scripts/test.ts ${{ matrix.suites }}
 
   # The Linux programs of a release, each tried on the oldest CPU it is for.
-  build:
+  program:
+    name: program (${{ matrix.target }})
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    strategy:
+      matrix:
+        target: [linux-x64, linux-arm64]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0; the version is packageManager in package.json
       - uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
         with: *toolchain
-      - run: scripts/build.sh linux-x64 linux-arm64
+      - run: scripts/build.sh ${{ matrix.target }}
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: linux
+          name: ${{ matrix.target }}
           path: dist/agentgate-linux-*
+          if-no-files-found: error
 
-  # QEMU tried the Arm program in build. This is a real one, which also compiles and runs the unit tests: the compiler is
-  # young, and what it makes for Arm differs.
-  arm64:
-    needs: build
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 20
+  # Branch protection asks for check, build and arm64 by name and takes a skipped job as passed, so these run whatever
+  # became of the jobs they stand for and fail without them.
+  check:
+    needs: [static, unit]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
     steps:
+      - run: '[ "${{ needs.static.result }} ${{ needs.unit.result }}" = "success success" ]'
+  build:
+    needs: program
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - run: '[ "${{ needs.program.result }}" = success ]'
+  # Also tries the Arm program on a real Arm machine.
+  arm64:
+    needs: [program, unit]
+    if: always()
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - run: '[ "${{ needs.program.result }} ${{ needs.unit.result }}" = "success success" ]'
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0; the version is packageManager in package.json
-      - uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
-        with: *toolchain
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: linux
+          name: linux-arm64
           path: dist
       - run: chmod +x dist/agentgate-linux-arm64 && bun scripts/smoke.ts dist/agentgate-linux-arm64
-      - run: bun scripts/test.ts unit
 
   # Install and update from 0.57.2 to this source and back, against stand-ins for GitHub and npm.
   update:
