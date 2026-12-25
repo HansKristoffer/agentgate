@@ -79,18 +79,62 @@ jobs:
         with: *toolchain
       - run: bun scripts/try-update.ts
 
-  # Everything that differs on a Mac, in one job, as the account has few macOS runners: the unit tests, both programs (the
-  # Intel one under Rosetta) and the app. The release's own job builds the same again beside release-please's commit.
-  mac:
+  # Everything that differs on a Mac: the tests, and the programs of a release (the Intel ones run under Rosetta). At most
+  # four at once, as the account has five macOS runners for all its repositories. The daemon's tests and the Intel
+  # program each take as long as the rest together: that program is one link that uses one core. The release's own jobs
+  # build the same again beside release-please's commit.
+  mac-part:
+    name: mac (${{ matrix.part }})
     if: github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'chore(main)')
     runs-on: macos-latest
-    timeout-minutes: 40
+    timeout-minutes: 25
+    strategy:
+      matrix:
+        include:
+          - part: daemon tests
+            run: bun scripts/test.ts daemon
+          - part: other tests, Intel app
+            artifact: mac-intel-app
+            run: bun scripts/test.ts check relay app && app/package-mac.sh compile x64
+          - part: arm64 programs
+            artifact: mac-arm64
+            run: scripts/build.sh darwin-arm64 && app/package-mac.sh compile arm64
+          - part: Intel program
+            artifact: mac-intel
+            run: scripts/build.sh darwin-x64
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0; the version is packageManager in package.json
-      - run: bun install --frozen-lockfile
       - uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
         with: *toolchain
-      - run: bun scripts/test.ts check unit app
-      - run: scripts/build.sh darwin-arm64 darwin-x64
-      - run: app/package-mac.sh
+      - run: ${{ matrix.run }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: matrix.artifact
+        with:
+          name: ${{ matrix.artifact }}
+          path: |
+            dist/agentgate-darwin-*
+            dist/app-*
+          if-no-files-found: error
+
+  # The app from those programs. Branch protection asks for this job by name and takes a skipped one as passed, so it
+  # runs whatever became of the parts and fails without them.
+  mac:
+    needs: mac-part
+    if: always() && (github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'chore(main)'))
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - run: '[ "${{ needs.mac-part.result }}" = success ]'
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0; the version is packageManager in package.json
+      - uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with: *toolchain
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: mac-*
+          path: dist
+          merge-multiple: true
+      # An artifact does not keep that a file may be run.
+      - run: chmod +x dist/agentgate-darwin-arm64 dist/agentgate-darwin-x64 dist/app-arm64 dist/app-x64
+      - run: app/package-mac.sh assemble
