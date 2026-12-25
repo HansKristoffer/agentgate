@@ -24,14 +24,15 @@ jobs:
       - run: bun fmt --no-script --check .
       - run: bun run typecheck
       - run: bun run build:site
-      # The compiler, Clang and musl, which scripts/env.sh downloads and checks, and Blood's packages. Not .blood: it is
-      # 600 MB, and saves a minute of the tests at best.
+      # The compiler, Clang and musl, which scripts/env.sh downloads and checks, Blood's packages, and the objects it
+      # compiled, which it finds by their content. Each job has its own, since a key is saved once: under a shared one all
+      # got the objects of whichever job ended first. Not .blood: it is 600 MB, and saves a minute of the tests at best.
       - uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
         with: &toolchain
           path: |
             ~/.cache/agentgate
             ~/.cache/blood
-          key: blood-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/env.sh', 'package.lock') }}
+          key: blood-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ strategy.job-index }}-${{ hashFiles('scripts/env.sh', 'package.lock') }}
       # What the app needs to be compiled on Linux, which only its tests are.
       - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev libxcb1-dev libharfbuzz-dev libfreetype-dev libfontconfig-dev
       - run: bun scripts/test.ts check relay app relay-shell
