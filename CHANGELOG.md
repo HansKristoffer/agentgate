@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.59.0](https://github.com/HansKristoffer/agentgate/compare/v0.58.1...v0.59.0) (2026-12-25)
+
+
+### ⚠ BREAKING CHANGES
+
+* less code, about 35 bugs fixed, and 0.58.0 is the oldest supported version ([#274](https://github.com/HansKristoffer/agentgate/issues/274))
+
+### Bug Fixes
+
+* less code, about 35 bugs fixed, and 0.58.0 is the oldest supported version ([#274](https://github.com/HansKristoffer/agentgate/issues/274)) ([4f7b1b8](https://github.com/HansKristoffer/agentgate/commit/4f7b1b855cc38ee5acda4564831868c22b6c3599))
+
 ## [0.58.1](https://github.com/HansKristoffer/agentgate/compare/v0.58.0...v0.58.1) (2026-12-24)
 
 
