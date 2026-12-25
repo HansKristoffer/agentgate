@@ -238,9 +238,13 @@ pub fn item_wrong(m: app.Model, mut v: ui.View<app.Msg>, key: str, words: str) {
     item(m, mut v, key) { mut v => text(mut v, "text", words, style(m.look.danger, 13.0)) }
 }
 /// What a group says when it has nothing to show. `which` is an icon, or none.
-pub fn empty(m: app.Model, mut v: ui.View<app.Msg>, key: str, title: str, about: str) {
+pub fn empty(m: app.Model, mut v: ui.View<app.Msg>, key: str, title: str, about: str, which: Option<look.Icon> = .None) {
     let s = v.style(ui.Style { bg: .Some(m.look.surface), pad: ui.Insets.xy(24.0, 28.0) })
     v.col(key, ui.Box { gap: 6.0, align: .Center, style: s }) { mut v =>
+        if which is .Some(it) {
+            icon(mut v, "icon", it, 22.0, m.look.faint)
+            v.spacer("gap", .Fixed(1.0), .Fixed(2.0))
+        }
         if !title.is_empty() { centered(mut v, "title", title, style(m.look.ink, 14.0, ui.FACE_SEMIBOLD), 480.0) }
         if !about.is_empty() { centered(mut v, "about", about, style(m.look.muted, 13.0), 380.0) }
     }
@@ -356,7 +360,7 @@ pub fn menu(m: app.Model, mut v: ui.View<app.Msg>, name: str, items: () -> Vec<a
 fn field_look(m: app.Model, name: str) -> ui.Style {
     let edge = if m.missing == name { m.look.danger } else { m.look.field_border }
     ui.Style {
-        bg: .Some(if m.look.dark { m.look.surface } else { m.look.surface }), border: .Some(edge), hover_border: .Some(look.stepped(edge, m.look.ink, 0.12)), pressed_border: .Some(m.look.accent)
+        bg: .Some(m.look.surface), border: .Some(edge), hover_border: .Some(look.stepped(edge, m.look.ink, 0.12)), pressed_border: .Some(m.look.accent)
         border_w: 1.0, radius: 7.0, pad: ui.Insets.xy(11.0, 9.5), color: .Some(m.look.ink), font: look.font(13.5)
     }
 }

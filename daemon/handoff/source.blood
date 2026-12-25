@@ -19,7 +19,8 @@ pub enum Step {
     Send
     /// Asks B until it has the thread. Silence is no reason to give up here: only B or the user can say it is over.
     Await
-    /// B has the thread: archives it here and parks the code that went. What fails is a warning, and is tried again.
+    /// B has the thread: archives it here and parks the code that went. What fails is a warning, and is tried again. Then
+    /// asks B until it is done, for the warnings it still adds.
     Finish
     Done
     Failed
@@ -56,7 +57,6 @@ pub struct Found {
     pub workspace_root: str
     pub cwd: str
     pub remote_url: str
-    // Null for none: the TypeScript version refuses a row that leaves these out.
     pub worktree_path: Option<str>
     pub branch: Option<str>
     pub base_sha: Option<str>
@@ -86,9 +86,10 @@ pub struct Known {
     @std.Json(omit_empty: true) pub dest_thread_id: Option<str> = .None
     @std.Json(omit_empty: true) pub code_taken: Option<bool> = .None
     @std.Json(omit_empty: true) pub remote_timings: Option<Vec<handoff.Timing>> = .None
-    // By `finish`: when it tries again, and how often it has.
+    // By `finish`: when it archives again, how often it has tried, and when that was over, done or given up on.
     @std.Json(omit_empty: true) pub finish_at: Option<i64> = .None
     pub finish_tries: i64 = 0
+    @std.Json(omit_empty: true) pub settled_at: Option<i64> = .None
 
     pub warnings: Vec<str> = []
     pub timings: Vec<handoff.Timing> = []
@@ -98,14 +99,7 @@ pub struct Job { pub row: handoff.Row, pub step: Step, pub known: Known, pub fou
 
 /// What a row means. One that lacks what the steps before its own leave fails here, with the reason.
 pub fn Job.of(row: handoff.Row) -> Job needs { store.Writes, home.Home, std.sys.Fs } fails { kit.Error } {
-    match try read(row) {
-        .Ok(j) => j
-        .Err(e) => {
-            let refused = row.clone()
-            refused.refuse(e)?
-            read(refused)?
-        }
-    }
+    read(row) catch { e => read(row.refused(e)?)? }
 }
 fn read(row: handoff.Row) -> Job fails { kit.Error } {
     let step = Step.from_name(row.step) ?? fail kit.user("unknown step")
@@ -160,13 +154,16 @@ const RELAY_MAX: u64 = 512 * 1024 * 1024
 const UPLOADS: u64 = 6
 const LOST: i64 = 30 * 60_000
 const FINISH_TRIES: i64 = 120
+/// B runs the setup script and starts the agent once it has the thread, which can take this long.
+const LAST_WORDS: i64 = 30 * 60_000
 const CALL_MS: u64 = 30_000
+/// For a question the next tick asks again. A stop waits for the call under way, so a machine that sleeps must not hold it.
+const ASK_AGAIN_MS: u64 = 3_000
 
 /// Starts handing `thread` (on this node) to `target`. Resolves the thread before returning, so a thread that cannot
 /// move fails here; the agent is interrupted only after the caller has the job id.
 pub fn start(thread: str, target: str) -> str needs { handoff.All } fails { kit.Error } {
     let node = store.node_id()?
-    if target == node { fail kit.user("the thread already runs on this node") }
     let id = kit.uuid()
     handoff.Memory.starting(id, true)
     defer handoff.Memory.starting(id, false)
@@ -191,7 +188,7 @@ pub fn start(thread: str, target: str) -> str needs { handoff.All } fails { kit.
 pub fn run(id: str) needs { handoff.All } fails { kit.Error } {
     loop {
         let .Some(j) = Job.load(id)? else { return }
-        if handoff.is_stopping() { return }
+        if work.is_over() { return }
         match try take(mut j) {
             .Ok(.Some(next)) => { j.step = next; let _ = j.save()? }
             .Ok(.None) => return
@@ -201,12 +198,8 @@ pub fn run(id: str) needs { handoff.All } fails { kit.Error } {
     }
 }
 fn give_up(mut j: Job, why: str) needs { store.Writes, t3.Reach } fails { kit.Error } {
-    // Finishing, B has the thread: only archiving it here is left.
-    if j.step == .Finish {
-        j.known.warnings.push(why.clone())
-        let _ = j.save()?
-        return
-    }
+    // Finishing, B has the thread, and the tick tries again: never the abort below.
+    if j.step == .Finish { fail kit.Error.Internal(why.clone()) }
     // Best effort: the destination's copy is removed if it can be reached.
     let _ = try handoff.peer_call(j.row.target, "DELETE", "/handoff/${j.row.id}", .None, CALL_MS)
     if j.fail_with(why)? { give_back(mut j)? }
@@ -249,9 +242,6 @@ fn resolve(mut j: Job) needs { t3.Reach, db.Db, work.Queue, std.sys.Process, std
         let native = p.active()
         let named = if native is .Some(n) { n.driver.clone() } else { "" }
         let driver = handoff.session.Driver.from_id(named) ?? fail kit.user(handoff.session.unmovable(named))
-        if driver == .Codex && store.nodes_below(handoff.session.CODEX_PROTOCOL)?.contains(j.row.target) {
-            fail kit.user("update agentgate on ${j.row.target} to hand off Codex threads")
-        }
         let session = if native is .Some(n) && n.native_thread_ref is .Some(f) && f.strength == "strong" { f.native_id.clone() ?? "" } else { "" }
         if session.is_empty() { fail kit.user("the thread has no agent session to move yet") }
         (p, r.provider_instance(driver, .Some(p.thread.provider_instance_id.clone()), handoff.default_home(driver))?.home, driver, session)
@@ -307,7 +297,7 @@ fn stop(mut j: Job)
         while p.runs.any({ x => t3.is_working(x.status) }) {
             if kit.now() > until { fail kit.user("the agent did not stop within 60 seconds") }
             handoff.pause(250)
-            if handoff.is_stopping() { fail kit.Error.Cancelled }
+            if work.is_over() { fail kit.Error.Cancelled }
             p = r.projection(thread)?
         }
 
@@ -318,7 +308,10 @@ fn stop(mut j: Job)
             if !p.background().is_empty() && !p.runs.is_empty() {
                 let latest = p.runs[p.runs.len() - 1].id.clone()
                 let stopped = try r.dispatch("run.interrupt", thread, [("runId", .Str(latest)), ("reason", reason.clone())])
-                if stopped is .Err(_) { j.known.warnings.push("Background tasks may still be running on ${store.node_id()?}; stop them in T3 Code there.") }
+                if stopped is .Err(e) {
+                    if handoff.is_stopped(e) { fail e }
+                    j.known.warnings.push("Background tasks may still be running on ${store.node_id()?} (${e.logged()}); stop them in T3 Code there.")
+                }
             }
         }
     })?
@@ -399,10 +392,8 @@ fn pack(mut j: Job) needs { kit.Machine, db.Db, work.Queue, std.sys.Random, std.
     }
     let packed = [handoff.File { path: path.clone(), size: (std.sys.Fs.stat("$out/$path") catch { e => fail kit.io(e) }).len } for path in paths]
 
-    // A later handoff back here finds the thread that held this session (round trips reuse threads), and the records
-    // added elsewhere in the meantime.
+    // A later handoff back here finds the thread that held this session (round trips reuse threads).
     handoff.thread_that_left(f.session_id).put(j.row.thread)?
-    if session.files.get_view(0) is .Some(transcript) { let _ = handoff.lines_that_left(f.session_id).put(handoff.history.session_lines("$out/session/$transcript")?)? }
 
     j.packed = .Some(Packed { head_sha, snapshot, bundle, files: packed })
     j.known.timings.push(handoff.took("package", t)?)
@@ -415,8 +406,9 @@ fn listed_files(remote: str) -> Option<Vec<str>> needs { db.Db } fails { kit.Err
 }
 /// Gitignored files the checkout changed from its file store: the thread's own `.env.local` edits. Never what fails a
 /// handoff; they stay here with a warning instead.
-fn local_edits(mut j: Job, top: str, listed: Vec<str>) -> Vec<str> needs { kit.Machine, db.Db } fails { kit.Error } {
+fn local_edits(mut j: Job, top: str, listed: Vec<str>) -> Vec<str> needs { kit.Machine, db.Db, work.Queue } fails { kit.Error } {
     checkout.local_edits(top, listed) catch { e => {
+        if handoff.is_stopped(e) { fail e }
         j.known.warnings.push("Changes to gitignored files stayed on ${store.node_id()?}: ${e.logged()}")
         []
     } }
@@ -465,27 +457,21 @@ fn upload(target: str, id: str, all: Vec<handoff.File>)
 {
     let next: Atomic<u64> = Atomic.new(0u64)
     let failed: Atomic<bool> = Atomic.new(false)
-    let errors: std.sync.Channel<kit.Error> = std.sync.Channel.new(0)
+    let first: Option<kit.Error> = .None
     scope {
-        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        for _ in 0..std.num.min(UPLOADS, all.len()) { tasks.push_linear(fork { upload_some(target, id, all, next, failed, errors) }) }
-        Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok(move t) }
+        let tasks = Vec.new_linear<std.tasks.Task<(), kit.Error>>()
+        for _ in 0..std.num.min(UPLOADS, all.len()) { tasks.push_linear(fork { upload_some(target, id, all, next, failed)? }) }
+        Vec.drain_with(move tasks) { move t => if std.tasks.Task.join(move t) is .Err(e) && first is .None { first = .Some(e) } }
     }
-    let first = errors.try_recv()
-    std.sync.Channel.release(move errors)
-    if first is .Ok(e) { fail e }
+    if first is .Some(e) { fail e }
 }
-fn upload_some(target: str, id: str, all: Vec<handoff.File>, next: Atomic<u64>, failed: Atomic<bool>, errors: std.sync.Channel<kit.Error>)
-    needs { home.Home, db.Db, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random }
+fn upload_some(target: str, id: str, all: Vec<handoff.File>, next: Atomic<u64>, failed: Atomic<bool>)
+    needs { home.Home, db.Db, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { kit.Error }
 {
     loop {
         let i = next.fetch_add(1, .AcqRel)
         if i >= all.len() || failed.load(.Acquire) { return }
-        if (try upload_file(target, id, all[i], failed)) is .Err(e) {
-            failed.store(true, .Release)
-            let _ = errors.try_send(e.clone())
-            return
-        }
+        upload_file(target, id, all[i], failed) catch { e => { failed.store(true, .Release); fail e } }
     }
 }
 /// One chunk size for Tailscale and the relay, each gzipped on its own.
@@ -499,7 +485,7 @@ fn upload_file(target: str, id: str, f: handoff.File, failed: Atomic<bool>)
         if failed.load(.Acquire) { return }
         let chunk = std.bytes.Bytes.new()
         let _ = std.sys.Fs.read_at(fd, offset, std.num.min(channel.CHUNK, f.size - offset), mut chunk) catch { e => fail kit.io(e) }
-        let query = handoff.form([("path", f.path.clone()), ("offset", "$offset")])
+        let query = web.query([("path", f.path.clone()), ("offset", "$offset")])
         let _ = handoff.peer_send(target, "PUT", "/handoff/$id/files?$query", "application/gzip", std.compress.gzip.compress(chunk.view_of()), 120_000)?
         offset += channel.CHUNK
         if offset >= f.size { return }
@@ -510,13 +496,12 @@ fn upload_file(target: str, id: str, f: handoff.File, failed: Atomic<bool>)
 
 /// True once B has the thread. False when the daemon stops first, or the user cancelled.
 fn wait(mut j: Job) -> bool
-    needs { store.Writes, home.Home, work.Queue, http.Client, handoff.Memory, std.sys.Fs, std.sys.Random } fails { kit.Error }
+    needs { store.Writes, home.Home, work.Queue, http.Client, std.sys.Fs, std.sys.Random } fails { kit.Error }
 {
     let t = std.time.Timer.start()
     let to = j.row.target.clone()
-    let poll = handoff.Memory.pace().poll_ms
     loop {
-        if handoff.is_stopping() || !(Job.load(j.row.id)? is .Some(now) && now.step == .Await) { return false }
+        if work.is_over() || !(Job.load(j.row.id)? is .Some(now) && now.step == .Await) { return false }
         match try handoff.peer_ask<handoff.Report>(to, "GET", "/handoff/${j.row.id}", .None, CALL_MS) {
             .Ok(r) => {
                 j.known.lost_since = .None
@@ -525,13 +510,12 @@ fn wait(mut j: Job) -> bool
                     // The destination has everything it needs: the packed output (up to 1 GiB) need not wait for finish.
                     handoff.drop_files(j.row.id)
                     j.known.timings.push(handoff.took("await $to", t)?)
-                    j.known.dest_thread_id = r.thread_id
+                    j.known.dest_thread_id = r.thread_id.clone()
                     j.known.code_taken = r.code_taken
-                    j.known.remote_timings = r.timings
-                    j.known.warnings.append_cloned(r.warnings ?? [])
+                    let _ = hear(mut j, r)
                     return true
                 }
-                handoff.pause(poll)
+                handoff.pause(handoff.POLL_MS)
             }
             .Err(e) => {
                 if handoff.is_stopped(e) { return false }
@@ -542,10 +526,19 @@ fn wait(mut j: Job) -> bool
                 let _ = j.save()?
                 if kit.now() - since > LOST && (try handoff.peer_call(to, "DELETE", "/handoff/${j.row.id}", .None, CALL_MS)) is .Ok(_) { fail kit.user("lost contact with $to") }
                 // Backs off five poll intervals while the destination is unreachable.
-                handoff.pause(poll * 5)
+                handoff.pause(handoff.POLL_MS * 5)
             }
         }
     }
+}
+
+/// Notes the timings and warnings B has so far. True when that says something new.
+fn hear(mut j: Job, r: handoff.Report) -> bool {
+    let news = (r.warnings ?? []).filter({ w => !j.known.warnings.contains(w) })
+    let is_new = !news.is_empty() || j.known.remote_timings != r.timings
+    j.known.warnings.append_cloned(news)
+    j.known.remote_timings = r.timings.clone()
+    is_new
 }
 
 /// The answer to cancelling a handoff that waits for its destination. `aborted`: the destination stopped its side and
@@ -563,7 +556,7 @@ pub fn cancel(id: str) -> Cancelled needs { store.Writes, t3.Reach, work.Queue }
     match j.step {
         .Await => ()
         .Done | .Failed => fail kit.user("the handoff already ended")
-        .Finish => fail kit.user("$to already has the thread; it is being archived on $node")
+        .Finish => fail kit.user("$to already has the thread")
         .Resolve | .Stop | .Package | .Send => fail kit.user("only a handoff waiting for its destination can be cancelled; this one is still sending")
     }
     let aborted = match try handoff.peer_call(to, "DELETE", "/handoff/$id", .None, CALL_MS) {
@@ -571,7 +564,8 @@ pub fn cancel(id: str) -> Cancelled needs { store.Writes, t3.Reach, work.Queue }
         .Err(e) => {
             // Whoever asked is gone, or the daemon stops: the destination may never have been asked.
             if handoff.is_stopped(e) { fail e }
-            if is_refusal(e) { fail kit.user("$to already imported the thread; the handoff finishes once $node hears back") }
+            // Only this refusal says that it has the thread: one that unpaired this node answers 401.
+            if handoff.refusal(e) == 409 { fail kit.user("$to already imported the thread; the handoff finishes once $node hears back") }
             false
         }
     }
@@ -593,21 +587,41 @@ pub fn cancel(id: str) -> Cancelled needs { store.Writes, t3.Reach, work.Queue }
 
 // Finish
 
-/// True once there is nothing left to do here. Tries again every 30 seconds for an hour, then leaves it to the user.
+/// True once the thread is archived here and B is done with it too. Archiving is tried again every 30 seconds for an
+/// hour, then left to the user.
 fn finish(mut j: Job) -> bool needs { store.Writes, t3.Reach, work.Queue, std.sys.Process, std.tasks.Tasks } fails { kit.Error } {
-    if j.known.finish_at is .Some(at) && kit.now() < at { return false }
-    let .Err(e) = try archive(mut j) else { return true }
-    if handoff.is_stopped(e) { fail e }
-    let node = store.node_id()?
-    j.known.finish_tries += 1
-    if j.known.finish_tries >= FINISH_TRIES {
-        j.known.warnings.push("Stopped retrying on $node: archive the thread in T3 Code there if it is still open")
-        return true
+    let settled = j.known.settled_at ?? {
+        if j.known.finish_at is .Some(at) && kit.now() < at { return false }
+        let node = store.node_id()?
+        let not_yet = "Could not archive the thread on $node yet"
+        if (try archive(mut j)) is .Err(e) {
+            if handoff.is_stopped(e) { fail e }
+            j.known.finish_tries += 1
+            if j.known.finish_tries < FINISH_TRIES {
+                if j.known.finish_at is .None { j.known.warnings.push("$not_yet (${e.logged()}); retrying") }
+                j.known.finish_at = .Some(kit.now() + 30_000)
+                let _ = j.save()?
+                return false
+            }
+            j.known.warnings.push("Stopped retrying on $node (${e.logged()}): archive the thread in T3 Code there if it is still open")
+        }
+        j.known.warnings.retain({ w => !w.starts_with(not_yet) })
+        // Saved before B is asked: archiving again would undo what the user does with the thread meanwhile.
+        j.known.settled_at = .Some(kit.now())
+        let _ = j.save()?
+        kit.now()
     }
-    if j.known.finish_at is .None { j.known.warnings.push("Could not archive the thread on $node yet (${e.logged()}); retrying") }
-    j.known.finish_at = .Some(kit.now() + 30_000)
-    let _ = j.save()?
-    false
+    // What goes wrong on B after the import is a warning there, which the user looks for here.
+    let is_late = kit.now() - settled > LAST_WORDS
+    match try handoff.peer_ask<handoff.Report>(j.row.target, "GET", "/handoff/${j.row.id}", .None, ASK_AGAIN_MS) {
+        .Ok(r) => {
+            let is_new = hear(mut j, r)
+            if r.step == "done" || r.step == "failed" || is_late { return true }
+            if is_new { let _ = j.save()? }
+            false
+        }
+        .Err(e) => if handoff.is_stopped(e) { fail e } else { is_late || handoff.refusal(e) == 404 }
+    }
 }
 fn archive(mut j: Job) needs { t3.Reach, db.Db, work.Queue, std.sys.Process, std.tasks.Tasks } fails { kit.Error } {
     let (f, p) = (handoff.left(j.found)?, handoff.left(j.packed)?)

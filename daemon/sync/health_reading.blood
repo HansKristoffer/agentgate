@@ -22,11 +22,9 @@ priv fn whole(s: str) -> u64 { std.text.parse_u64(s) ?? 0 }
 priv fn text(path: str) -> str needs { std.sys.Fs } { files.text(path) ?? "" }
 /// Names in a folder, or none when it is not there (no /sys/block in some containers).
 priv fn names(dir: str) -> Vec<str> needs { std.sys.Fs } { [e.name.clone() for e in std.sys.Fs.list(dir) ?? []] }
-/// The fields of a line, split on any run of blanks.
-priv fn fields(line: str) -> Vec<str> { [f.clone() for f in line.replace("\t", " ").split(" ") if !f.is_empty()] }
 /// The value after `name` at the start of a line.
 priv fn value_of(text: str, name: str) -> str {
-    for line in text.lines() { if line.starts_with(name) { return fields(line[name.len()..].clone()).get_cloned(0) ?? "" } }
+    for line in text.lines() { if line.starts_with(name) { return line[name.len()..].split_whitespace().get_cloned(0) ?? "" } }
     ""
 }
 priv fn at(f: Vec<str>, i: u64) -> f64 { number(f.get_cloned(i) ?? "") }
@@ -37,7 +35,7 @@ priv fn physical_disks() -> Vec<str>
 /// The interface the default route uses: the public one.
 priv fn public_interface() -> str needs { std.sys.Fs } {
     for line in text("/proc/net/route").lines() {
-        let f = fields(line)
+        let f = line.split_whitespace()
         if f.len() > 1 && f[1] == "00000000" { return f[0].clone() }
     }
     "eth0"
@@ -62,7 +60,7 @@ priv fn processes() -> Vec<Process> needs { std.sys.Fs } {
         let stat = text("/proc/$pid/stat")
         if argv0.is_empty() || stat.is_empty() { continue }
         // The name in parentheses can hold spaces; the fields after it are fixed.
-        let f = fields(stat[(std.text.rfind(stat, ")") ?? 0) + 1..].clone())
+        let f = stat[(std.text.rfind(stat, ")") ?? 0) + 1..].split_whitespace()
         if f.len() < 22 { continue }
         out.push(Process { pid: whole(pid), parent: whole(f[1]), program: program_name(argv0), ticks: at(f, 11) + at(f, 12), memory: at(f, 21) * PAGE_BYTES })
     }
@@ -71,12 +69,12 @@ priv fn processes() -> Vec<Process> needs { std.sys.Fs } {
 priv fn counters() -> Counters needs { std.sys.Fs, std.sys.Clock } {
     let c = Counters { at_ns: std.sys.Clock.now(), idle: 0.0, total: 0.0, busy_ms: 0.0, read: 0.0, written: 0.0, received: 0.0, sent: 0.0, processes: processes() }
     // First line of /proc/stat: cpu user nice system idle iowait irq softirq steal ...
-    let cpu = fields(text("/proc/stat").lines().get_cloned(0) ?? "")
+    let cpu = (text("/proc/stat").lines().get_cloned(0) ?? "").split_whitespace()
     for i in 1..std.num.max(cpu.len(), 1) { c.total += at(cpu, i) }
     c.idle = at(cpu, 4) + at(cpu, 5)
     let disks = physical_disks()
     for line in text("/proc/diskstats").lines() {
-        let f = fields(line)
+        let f = line.split_whitespace()
         if f.len() < 13 || !disks.contains(f[2]) { continue }
         c.read += at(f, 5) * 512.0
         c.written += at(f, 9) * 512.0
@@ -85,7 +83,7 @@ priv fn counters() -> Counters needs { std.sys.Fs, std.sys.Clock } {
     let name = "${public_interface()}:"
     for line in text("/proc/net/dev").lines() {
         if !line.trim().starts_with(name) { continue }
-        let f = fields(line.trim()[name.len()..].clone())
+        let f = line.trim()[name.len()..].split_whitespace()
         c.received = at(f, 0)
         c.sent = at(f, 8)
     }
@@ -98,16 +96,13 @@ priv fn memory() -> Memory needs { std.sys.Fs } {
     Memory { total_gb: round(total / GB), used_gb: round((total - available) / GB), available_gb: round(available / GB), used_percent: percent(total - available, total) }
 }
 priv fn output(argv: Vec<str>, timeout_ms: u64) -> str needs { kit.Machine } {
-    let bin = proc.which(argv[0]) ?? return ""
-    let words = argv.clone()
-    words[0] = bin
-    let r = (try proc.run(words, proc.Options { timeout_ms })).ok() ?? return ""
+    let r = (try proc.run(argv, proc.Options { timeout_ms })).ok() ?? return ""
     if r.ok { r.out } else { "" }
 }
 /// The file system `/` is on: blocks, their size, what a user may still take, and inodes.
 priv fn disk() -> Disk needs { kit.Machine } { disk_of(output(["stat", "-f", "-c", "%b %S %a %c %d", "/"], 3000)) }
 priv fn disk_of(answer: str) -> Disk {
-    let f = fields(answer.trim())
+    let f = answer.split_whitespace()
     let total = at(f, 0) * at(f, 1)
     let free = at(f, 2) * at(f, 1)
     let inodes = at(f, 3)
@@ -170,14 +165,14 @@ priv fn slow_checks() -> Slow needs { kit.Machine, db.Db, http.Client, Sampler }
     if Sampler.slow() is .Some(s) && now - s.at < SERVICES_MS { return s }
     let s = Slow {
         at: now, tailscale: tailscale_running(), t3: if t3.state()?.url is .Some(url) { .Some(answers(url)) } else { .None },
-        worktrees: if handoff.worktrees_dir()? is .Some(d) { count_worktrees(d) } else { .None },
+        worktrees: count_worktrees(handoff.worktrees_dir()?),
     }
     Sampler.set_slow(s)
     s
 }
 
 /// A sample: what moved between two readings, and what is there now.
-priv fn measure(before: Counters, now: Counters) -> Machine needs { kit.Machine, db.Db, http.Client, Sampler } fails { kit.Error } {
+priv fn measure(before: Counters, now: Counters) -> Machine needs { kit.Machine, db.Db, http.Client, Sampler, lag.Lag } fails { kit.Error } {
     let seconds = (now.at_ns - before.at_ns).to_f64() / 1_000_000_000.0
     let ticks: Map<u64, f64> = Map.new()
     for p in before.processes { ticks.insert(p.pid, p.ticks) }
@@ -196,7 +191,7 @@ priv fn measure(before: Counters, now: Counters) -> Machine needs { kit.Machine,
     let top: Vec<Program> = [Program { cpu_cores: round(g.cpu_cores), memory_gb: round(g.memory_gb / GB), ..g.clone() } for g in groups.values()]
     top.sort_by { a, b => if a.cpu_cores != b.cpu_cores { b.cpu_cores.cmp(a.cpu_cores) } else { b.memory_gb.cmp(a.memory_gb) } }
     let oom = whole(value_of(text("/proc/vmstat"), "oom_kill "))
-    let load = fields(text("/proc/loadavg"))
+    let load = text("/proc/loadavg").split_whitespace()
     let cpus: u64 = 0
     for line in text("/proc/stat").lines() { if line.starts_with("cpu") && !line.starts_with("cpu ") { cpus += 1 } }
     let elapsed = now.total - before.total
@@ -204,7 +199,7 @@ priv fn measure(before: Counters, now: Counters) -> Machine needs { kit.Machine,
     let docker = proc.which("docker") is .Some(_)
     let busy = percent(now.busy_ms - before.busy_ms, seconds * 1000.0)
     Machine {
-        host: home.Home.config().hostname, checked_at: kit.iso(kit.now()), uptime_hours: round(at(fields(text("/proc/uptime")), 0) / 3600.0),
+        host: home.Home.config().hostname, checked_at: kit.iso(kit.now()), uptime_hours: round(at(text("/proc/uptime").split_whitespace(), 0) / 3600.0),
         cpus, cpu_used_percent: percent(elapsed - (now.idle - before.idle), elapsed),
         load: Load { one: round(at(load, 0)), five: round(at(load, 1)), fifteen: round(at(load, 2)), per_cpu_1m: if cpus > 0 { round(at(load, 0) / cpus.to_f64()) } else { 0.0 } },
         memory: memory(), disk: disk(), pressure: Pressure { cpu: pressure("cpu"), memory: pressure("memory"), io: pressure("io") },
@@ -217,7 +212,8 @@ priv fn measure(before: Counters, now: Counters) -> Machine needs { kit.Machine,
             oom_kills: OomKills { since_boot: oom, last_hour: oom - std.num.min(Sampler.first_oom() ?? oom, oom) },
         },
         services: Services { tailscale: slow.tailscale, docker: if docker { .Some(running(groups, "dockerd") > 0) } else { .None }, t3_code: slow.t3 },
-        daemon_lag: .None, top_processes: top.slice(0, std.num.min(top.len(), 8)), sample_seconds: (SAMPLE_MS / 1000).to_f64(), history: [],
+        daemon_lag: if lag.Lag.read() is .Some(l) { .Some(Lag { worst_ms: l.worst_ms.to_f64(), p99_ms: l.p99_ms.to_f64() }) } else { .None },
+        top_processes: top.slice(0, std.num.min(top.len(), 8)), sample_seconds: (SAMPLE_MS / 1000).to_f64(), history: [],
     }
 }
 priv fn running(groups: Map<str, Program>, name: str) -> u64 { if groups.get_view_str(name) is .Some(g) { g.processes } else { 0 } }

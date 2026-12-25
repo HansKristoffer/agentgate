@@ -30,13 +30,13 @@ fn tool(dir: str, on: bool, instructions: str) -> Place {
 }
 fn antigravity_places(own: str, instances: Vec<str>) -> Vec<Place> needs { home.Home, std.sys.Fs } {
     let shared = std.path.join(own, "skills")
-    let routed = is_routed(own)
+    let routed = setup.is_routed_by_us("$own/mcp_config.json")
     let use_shared = routed
     // agy also reads ~/.gemini/GEMINI.md, which other tools write, so agentgate's file goes beside its skills.
     let out: Vec<Place> = [Place { on: routed, instructions: .Some(std.path.join(own, "AGENTS.md")) }]
     for dir in instances {
         let folder = std.path.join(dir, "skills")
-        let on = is_routed(dir)
+        let on = setup.is_routed_by_us("$dir/mcp_config.json")
         // T3 may link several profiles to the same folder, even before the standalone CLI has run. Manage it once, and
         // never follow a link to a different folder.
         let linked = disk.is_link(folder)
@@ -46,15 +46,6 @@ fn antigravity_places(own: str, instances: Vec<str>) -> Vec<Place> needs { home.
     out.push(Place { on: use_shared, skills: .Some(.Copied(shared)) })
     out
 }
-/// Whether agy's MCP config in `dir` names this install.
-fn is_routed(dir: str) -> bool needs { home.Home, std.sys.Fs } {
-    let v = files.json<std.json.Value>("$dir/mcp_config.json") ?? return false
-    let entry = v.get_view("mcpServers") ?? return false
-    let ours = entry.get_view("agentgate") ?? return false
-    let env = ours.get_view("env") ?? return false
-    store.str_in(env, "AGENTGATE_HOME") == .Some(home.dir())
-}
-
 /// Whether two paths name the same folder, one of them perhaps through a link, even to a folder not made yet.
 fn same_dir(a: str, b: str) -> bool needs { std.sys.Fs } {
     if (try disk.real(a)) is .Ok(x) && (try disk.real(b)) is .Ok(y) { return x == y }

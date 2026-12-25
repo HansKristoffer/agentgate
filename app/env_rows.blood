@@ -43,7 +43,6 @@ pub fn forget(mut m: app.Model) {
 fn drop_fields(mut form: Map<str, str>, mut edits: Map<str, edit.Cursor>, n: u64) {
     for key in ["$NAME$n", "$VALUE$n"] { let _ = form.remove(key); let _ = edits.remove(key) }
 }
-/// The rows as they are now.
 pub fn now(m: app.Model) -> Vec<env_file.Row> {
     let out: Vec<env_file.Row> = []
     for l in m.env.lines {

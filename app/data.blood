@@ -67,7 +67,7 @@ pub struct QuotaWindow {
 pub struct QuotaHealth { @std.Json(omit_empty: true) pub error: Option<str> }
 @derive(Eq, std.Json)
 @std.Json(rename_all: "camelCase")
-pub struct Cooldown { pub scope: str, @std.Json(omit_empty: true) pub model: Option<str>, pub reason: str, pub retry_at: i64 }
+pub struct Cooldown { @std.Json(omit_empty: true) pub model: Option<str>, pub reason: str, pub retry_at: i64 }
 @derive(Eq, std.Json)
 pub struct ModelSnapshot { pub at: i64, pub models: Vec<str> }
 @derive(Eq, std.Json)
@@ -119,7 +119,6 @@ pub struct Detected { pub provider: Provider, pub email: str, @std.Json(omit_emp
 pub struct Server {
     pub id: str
     @std.Json(omit_empty: true) pub label: Option<str>
-    pub template: str
     pub transport: str
     pub mode: str
     pub endpoint: str
@@ -140,9 +139,9 @@ pub struct Preset {
     @std.Json(omit_empty: true) pub mode: Option<str>
     @std.Json(omit_empty: true) pub note: Option<str>
 }
-/// A tool of a server. `chars` is how long the definition is that an agent loads to call it; an older daemon sends none.
+/// A tool of a server. `chars` is how long the definition is that an agent loads to call it.
 @derive(Eq, std.Json)
-pub struct Tool { pub name: str, @std.Json(omit_empty: true) pub description: Option<str>, @std.Json(omit_empty: true) pub chars: Option<f64> }
+pub struct Tool { pub name: str, @std.Json(omit_empty: true) pub description: Option<str>, pub chars: f64 }
 @derive(Eq, std.Json)
 @std.Json(rename_all: "camelCase")
 pub struct ToolOption { @std.Json(omit_empty: true) pub max_result_chars: Option<f64>, @std.Json(omit_empty: true) pub defaults: Option<std.json.Value> }
@@ -183,14 +182,9 @@ pub struct Project {
     @std.Json(default: true) pub mcp: Map<str, str>
     @std.Json(omit_empty: true) pub members: Option<Vec<str>>
     @std.Json(default: true) pub skills: Vec<str>
-    @std.Json(default: true) pub skill_repos: Vec<str>
     pub inherit_defaults: bool = true
     @std.Json(omit_empty: true) pub remote: Option<Remote>
-    @std.Json(omit_empty: true) pub seen_at: Option<i64>
-    @std.Json(omit_empty: true) pub seen_on: Option<str>
-    @std.Json(omit_empty: true) pub t3_title: Option<str>
     @std.Json(omit_empty: true) pub files: Option<Vec<CheckoutFile>>
-    @std.Json(omit_empty: true) pub file_list: Option<Vec<str>>
     @std.Json(omit_empty: true) pub agents_md: Option<str>
     @std.Json(omit_empty: true) pub setup_script: Option<str>
     @std.Json(omit_empty: true) pub revision: Option<str>
@@ -203,9 +197,6 @@ pub struct Skill {
     pub id: str
     pub description: str = ""
     @std.Json(omit_empty: true) pub source: Option<str>
-    @std.Json(omit_empty: true) pub hash: Option<str>
-    @std.Json(omit_empty: true) pub content_hash: Option<str>
-    pub updated_at: i64
     pub size: i64 = 0
 }
 @derive(Eq, std.Json)
@@ -214,7 +205,6 @@ pub struct SkillRepo {
     pub url: str
     pub projects: Vec<str>
     pub skills: Vec<str>
-    @std.Json(omit_empty: true) pub commit: Option<str>
     @std.Json(omit_empty: true) pub synced_at: Option<i64>
     @std.Json(omit_empty: true) pub error: Option<str>
     pub skipped: Vec<str>
@@ -261,7 +251,6 @@ pub struct Node {
     pub id: str
     @std.Json(omit_empty: true) pub url: Option<str>
     pub always_on: bool = false
-    @std.Json(omit_empty: true) pub protocol: Option<i64>
     @std.Json(omit_empty: true) pub version: Option<str>
     @std.Json(omit_empty: true) pub routing: Option<Routing>
     @std.Json(omit_empty: true) pub t3: Option<bool>
@@ -357,23 +346,14 @@ pub struct Settings {
     @std.Json(default: true) pub aliases: Vec<Alias>
     pub codex_quota_polling: bool = false
     pub t3_project_sync: bool = false
-    pub t3_handoff_history: bool = true
-}
-@derive(Copy, Eq, std.Json)
-pub struct Capabilities { pub quota: bool, pub models: bool, pub session: bool, pub probe: bool }
-@derive(Copy, Eq, std.Json)
-pub struct ProviderCapabilities { pub claude: Capabilities, pub codex: Capabilities, pub cursor: Capabilities }
-pub fn ProviderCapabilities.of(p: ProviderCapabilities, provider: Provider) -> Capabilities {
-    match provider { .Claude => p.claude, .Codex => p.codex, .Cursor => p.cursor }
 }
 @derive(Eq, std.Json)
 @std.Json(rename_all: "camelCase")
-pub struct Daemon { pub version: str, pub build: str, pub project_assignments: bool = false, pub providers: ProviderCapabilities }
+pub struct Daemon { pub version: str, pub build: str }
 
 @derive(Eq, std.Json)
 @std.Json(rename_all: "camelCase")
 pub struct Status {
-    pub api_version: i64
     pub node: str
     pub accounts: Vec<AccountStatus>
     @std.Json(omit_empty: true) pub local_claude_login: Option<LocalClaudeLogin>
@@ -397,10 +377,7 @@ pub struct Status {
     pub logins: Vec<SharedLogin>
     @std.Json(omit_empty: true) pub shell_vars: Option<ShellVars>
 }
-pub fn Status.account(d: Status, id: str) -> Option<AccountStatus> {
-    for a in d.accounts { if a.account.id == id { return .Some(a.clone()) } }
-    .None
-}
+pub fn Status.account(d: Status, id: str) -> Option<AccountStatus> { d.accounts.find({ a => a.account.id == id }) }
 /// The account's label, or its id when it is gone.
 pub fn Status.label(d: Status, account: str) -> str {
     for a in d.accounts { if a.account.id == account { return a.account.label.clone() } }

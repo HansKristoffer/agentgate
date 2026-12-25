@@ -11,10 +11,11 @@ priv fn run_cleanups(force: bool) needs { store.Writes, home.Home, work.Queue, h
     for job in wanted {
         if !force && job.next_at > kit.now() { continue }
         let g = group(job.invite) catch { _ => continue }
-        if job.service_key is .Some(k) { g.service_key = .Some(k.clone()) }
+        // A group left goes out with the key it was queued with. One queued without gets today's only on the relay in use.
+        g.service_key = if job.service_key.is_some() { job.service_key.clone() } else { service_key_for(g.url)? }
         let gone = match (try call(g, .Delete, "", "")) {
             .Ok(_) => true
-            .Err(e) => { if ended() { fail e }; e.refused() == 404 }
+            .Err(e) => { if work.is_over() { fail e }; e.refused() == 404 }
         }
         db.tx({ =>
             let list = cleanups()?
@@ -88,7 +89,7 @@ priv fn seed(invite: str, g: Group)
 {
     let _ = Turns.start(invite)
     let _ = reconcile(.Active, g) catch { e => {
-        if !ended() { Target.Active.edit({ mut m => m.push_error = .Some(message(e)) })? }
+        if !work.is_over() { Target.Active.edit({ mut m => m.push_error = .Some(message(e)) })? }
         fail e
     } }
 }
@@ -151,7 +152,7 @@ pub fn rotate() -> Rotated needs { Round } fails { kit.Error } {
             })?
         }
         if (try rotation_step(true)) is .Err(e) {
-            if !ended() { abandon_rotation()? }
+            if !work.is_over() { abandon_rotation()? }
             fail e
         }
         tell_if(ROTATED_AT.set(.None)?)
@@ -193,11 +194,9 @@ pub fn invite() -> Option<str> needs { db.Db } fails { kit.Error } { INVITE.get(
 /// The relay this node uses: its group's, else the configured default.
 pub fn url() -> str
     needs { home.Home, db.Db } fails { kit.Error } { if invite()? is .Some(i) { parse_invite(i)?.url } else { default_url() } }
-/// A service key is for a self-hosted relay: it never goes to the hosted one, which an older endpoint may point at,
-/// unless that is the relay this node uses.
-pub fn service_key_for(at: str) -> Option<str> needs { home.Home, db.Db } fails { kit.Error } {
-    if trimmed(at) != DEFAULT_URL || trimmed(url()?) == DEFAULT_URL { service_key()? } else { .None }
-}
+/// The service key belongs to the relay this node uses, and goes to no other: an older endpoint may point at one.
+pub fn service_key_for(at: str) -> Option<str>
+    needs { home.Home, db.Db } fails { kit.Error } { if trimmed(at) == trimmed(url()?) { service_key()? } else { .None } }
 
 /// The ways one node reaches another.
 @derive(Copy, Eq, Show, std.Json)

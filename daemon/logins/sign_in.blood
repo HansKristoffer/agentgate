@@ -25,7 +25,7 @@ pub fn sign_in(id: protocol.LoginId, which: Which, screen: programs.Screen) -> s
         .Gcloud => { gcloud.sign_in(screen)?; .None }
         .Github | .InfisicalIdentity | .Opencode | .Antigravity | .Vercel => fail no_sign_in(id)
     }
-    if work.Queue.is_stopping() || std.tasks.scope_cancelled() { fail kit.Error.Cancelled }
+    if work.is_over() { fail kit.Error.Cancelled }
     if !store.has(.Login, id.id())? && revision(id)? != before {
         fail kit.user("Sharing was stopped during sign-in. The login stays on this machine.")
     }

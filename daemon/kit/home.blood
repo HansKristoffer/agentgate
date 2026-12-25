@@ -47,16 +47,7 @@ pub fn live_only(what: str) needs { Home } fails { kit.Error } {
     }
 }
 
-/// CRC-32 (IEEE), which the port of a checkout is derived with.
-fn crc32(data: [u8]) -> u32 {
-    let crc: u32 = 0xffff_ffff
-    for b in data {
-        crc = crc ^ b.to_u32()
-        for _ in 0..8 { crc = if crc & 1 == 1 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 } }
-    }
-    ~crc
-}
-pub fn dev_port(checkout: str) -> u16 { (17_000 + crc32(checkout) % 1000).to_u16() }
+pub fn dev_port(checkout: str) -> u16 { (17_000 + std.hash.crc32(checkout) % 1000).to_u16() }
 
 /// The checkout this program was built in: the nearest folder above it with this workspace and Git. Its state stays in
 /// the checkout's gitignored `.agentgate`, on a port derived from its path, so a dev daemon never touches the install.

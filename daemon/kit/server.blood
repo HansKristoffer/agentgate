@@ -21,10 +21,6 @@ pub struct Request {
     pub peer: str = ""
 }
 
-/// The body was longer than this path takes.
-@derive(Copy, Eq, Show)
-pub struct TooLarge { pub limit: u64 }
-
 /// The client left, or the daemon is stopping: nothing more can be written.
 @derive(Copy, Eq, Show)
 pub struct Gone {}
@@ -92,8 +88,6 @@ priv enum Answer { None, Whole, Open, Ended }
 
 pub fn Exchange.status(x: Exchange) -> u16 { x.status }
 pub fn Exchange.answered(x: Exchange) -> bool { x.status != 0 }
-/// The client left while it was being answered.
-pub fn Exchange.is_gone(x: Exchange) -> bool { x.broken }
 
 fn reason(status: u16) -> str {
     match status {
@@ -144,16 +138,7 @@ priv fn Conn.rest(mut c: Conn, crowded: Atomic<bool>) needs { std.sys.Poll } fai
 }
 
 priv fn Conn.write(mut c: Conn, tx: std.bytes.Bytes, within_ns: u64 = WRITE_NS) needs { Sockets } fails { Gone } {
-    let at: u64 = 0
-    while at < tx.len() {
-        match (try std.sys.Net.send_from(c.fd, tx, at)) {
-            .Ok(n) => { at += n },
-            .Err(e) => {
-                if !(e.kind is std.sys.IoKind.WouldBlock) && !e.is_interrupted() { fail Gone {} }
-                if !c.ready(true, within_ns)? && !e.is_interrupted() { fail Gone {} }
-            },
-        }
-    }
+    c.write_pair(tx.view_of(), b"", within_ns)?
 }
 
 priv fn Conn.write_pair(mut c: Conn, a: [u8], b: [u8], within_ns: u64 = WRITE_NS) needs { Sockets } fails { Gone } {
@@ -176,15 +161,7 @@ priv fn Conn.write_pair(mut c: Conn, a: [u8], b: [u8], within_ns: u64 = WRITE_NS
 }
 
 priv fn Exchange.push(mut x: Exchange, tx: std.bytes.Bytes) needs { Sockets } fails { Gone } {
-    if x.broken { fail Gone {} }
-    if x.conn.len_linear() == 0 {
-        x.memory.push_bytes(tx)
-        return
-    }
-    if (try x.conn[0].write(tx)) is .Err(_) {
-        x.broken = true
-        fail Gone {}
-    }
+    x.push_pair(tx.view_of(), b"")?
 }
 priv fn Exchange.push_pair(mut x: Exchange, a: [u8], b: [u8]) needs { Sockets } fails { Gone } {
     if x.broken { fail Gone {} }
@@ -229,14 +206,7 @@ priv fn Exchange.send(mut x: Exchange, status: u16, headers: http.ClientHeaders,
     x.sent = headers.clone()
     let bare = status == 204 || status == 304
     let tx = head(status, headers, if bare { "" } else { "Content-Length: ${body.len()}\r\n" }, x.close)
-    if bare || x.req.method == "HEAD" || body.len() == 0 {
-        x.push(tx) ?? ()
-    } else if body.len() <= 4096 {
-        tx.push_bytes(body)
-        x.push(tx) ?? ()
-    } else {
-        x.push_pair(tx.view_of(), body) ?? ()
-    }
+    x.push_pair(tx.view_of(), if bare || x.req.method == "HEAD" { body[0..0] } else { body }) ?? ()
 }
 
 /// `name: value` pairs as headers. Traps on a name or value that is not one: only for text we wrote.
@@ -249,13 +219,7 @@ pub fn headers(pairs: Vec<(str, str)>) -> http.ClientHeaders {
     h
 }
 
-/// Answers with JSON text.
-pub fn Exchange.json(mut x: Exchange, status: u16, text: str) needs { Sockets } {
-    x.reply(status, headers([("Content-Type", "application/json"), ("Cache-Control", "no-store")]), text)
-}
-
-/// Answers with pre-encoded JSON bytes without re-checking UTF-8.
-pub fn Exchange.json_bytes(mut x: Exchange, status: u16, body: [u8]) needs { Sockets } {
+pub fn Exchange.json(mut x: Exchange, status: u16, body: [u8]) needs { Sockets } {
     x.reply(status, headers([("Content-Type", "application/json"), ("Cache-Control", "no-store")]), body)
 }
 
@@ -364,8 +328,8 @@ priv fn parse(rx: [u8], head: http.RequestHead, listener: Listener) -> Request {
     req
 }
 
-/// A request as it came in. `refused`: its body is longer than its path takes, and was not read.
-priv struct Received { req: Request, keep_alive: bool, refused: Option<TooLarge> = .None }
+/// A request as it came in. `refused`: the limit of its path, which its body exceeds, so it was not read.
+priv struct Received { req: Request, keep_alive: bool, refused: Option<u64> = .None }
 /// The next request on a connection, or none when the client is done or sent something else than one.
 priv fn next(mut c: Conn, listener: Listener) -> Option<Received>
     needs { Sockets, App } fails { Gone }
@@ -392,13 +356,13 @@ priv fn next(mut c: Conn, listener: Listener) -> Option<Received>
             if c.rx.len() == 0 { c.fill(IDLE_NS)? }
             let used = match (try decoder.feed(c.rx, mut body)) { .Ok(n) => n, .Err(_) => fail Gone {} }
             c.rx.consume(used)
-            if body.len() > limit { return .Some(Received { req, keep_alive: false, refused: .Some(TooLarge { limit }) }) }
+            if body.len() > limit { return .Some(Received { req, keep_alive: false, refused: .Some(limit) }) }
             if used == 0 && !decoder.is_done() { c.fill(IDLE_NS)? }
         }
         req.body = std.bytes.Bytes.into_vec(move body)
     } else if head.content_length > 0 {
         let want = head.content_length
-        if want > limit { return .Some(Received { req, keep_alive: false, refused: .Some(TooLarge { limit }) }) }
+        if want > limit { return .Some(Received { req, keep_alive: false, refused: .Some(limit) }) }
         while c.rx.len() < want {
             let need = std.num.min(want - c.rx.len(), MAX_READ_CHUNK)
             c.fill(IDLE_NS, std.num.max(need, READ_CHUNK))?
@@ -474,7 +438,7 @@ priv fn converse(move fd: std.os.Fd, listener: Listener, hall: Hall, streams: st
             // In a crowd a client is told not to come back on this connection, rather than find it closed.
             close: !keep_alive || refused.is_some() || hall.crowded.load(.Acquire),
         }
-        if refused is .Some(l) { x.error(413, "request exceeds ${l.limit / 1024 / 1024} MiB") } else { answer(mut x, hall.long) }
+        if refused is .Some(l) { x.error(413, "request exceeds ${l / 1024 / 1024} MiB") } else { answer(mut x, hall.long) }
         if !x.answered() { x.error(500, "request failed") }
         let more = x.answer != .Open && !x.broken && !x.close
         let Exchange { conn: back, stays, .. } = move x

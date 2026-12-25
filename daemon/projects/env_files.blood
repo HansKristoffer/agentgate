@@ -137,7 +137,7 @@ pub fn set(project: str, path: str, text: str, expected: Option<str>) -> Saved n
 }
 fn did_not_follow(cwd: str, e: kit.Error) needs { std.sys.Stdio } fails { kit.Error } {
     if e is .Cancelled { fail kit.Error.Cancelled }
-    kit.log("checkout files: $cwd: ${skills.why(e)}")
+    kit.log("checkout files: $cwd: ${e.logged()}")
 }
 /// The part of a save no other write may come between.
 fn save(project: str, path: str, text: str, expected: Option<str>, plain: Vec<str>) -> Followed needs { skills.All } fails { kit.Error } {

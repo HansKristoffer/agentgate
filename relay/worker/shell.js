@@ -22,11 +22,11 @@ const respond = (reply, raw) => {
   const body = reply.raw ? raw : reply.body;
   return new Response(body.length ? body : null, { status: reply.status, headers: reply.headers });
 };
-const broken = () =>
-  new Response('{"error":"relay error"}', { status: 500, headers: { "content-type": "application/json" } });
+const refuse = (status, error) => Response.json({ error }, { status });
+const broken = () => refuse(500, "relay error");
 const log = (error) => console.error(`relay request failed: ${error?.name} ${error?.message}`);
 
-/** The body, or undefined when it is larger than `max`. */
+/** The body, undefined when it is larger than `max`, or the answer to a sender that stalled. */
 async function readBody(req, max) {
   // The header is checked first so an oversized sender is refused without reading its body.
   if (Number(req.headers.get("content-length") ?? 0) > max) return undefined;
@@ -34,7 +34,12 @@ async function readBody(req, max) {
   if (!reader) return new Uint8Array();
   const chunks = [];
   let size = 0;
-  const deadline = setTimeout(() => void reader.cancel().catch(() => {}), BODY_DEADLINE_MS);
+  let late = false;
+  const deadline = setTimeout(() => {
+    late = true;
+    // The read under way then fails in workerd; the Streams standard ends it as a whole body does.
+    reader.cancel().catch(() => {});
+  }, BODY_DEADLINE_MS);
   try {
     for (;;) {
       const { done, value } = await reader.read();
@@ -46,9 +51,12 @@ async function readBody(req, max) {
       }
       chunks.push(value);
     }
+  } catch (error) {
+    if (!late) throw error;
   } finally {
     clearTimeout(deadline);
   }
+  if (late) return refuse(408, "the body took too long");
   if (chunks.length === 1) return chunks[0];
   const bytes = new Uint8Array(size);
   let at = 0;
@@ -73,14 +81,11 @@ class Shell extends DurableObject {
     this.object = object;
     this.settings = settings(env);
   }
-  now() {
-    return Date.now();
-  }
 
   /** Runs one step. What it wrote rolls back when it throws; its state and effects count only when it did not. */
   step(event, body) {
     const { sql } = this.ctx.storage;
-    const all = { object: this.object, now: this.now(), random: random(), settings: this.settings, state: this.state };
+    const all = { object: this.object, now: Date.now(), random: random(), settings: this.settings, state: this.state };
     const out = this.transact(() =>
       step({ ...all, ...event }, body, (query, args) => [...sql.exec(query, ...args).raw()]),
     );
@@ -133,6 +138,7 @@ class Shell extends DurableObject {
         extra = { then: next.then };
         if (next.kind === "read") {
           body = await readBody(req, next.max);
+          if (body instanceof Response) return body;
           extra.over = !body;
         } else if (next.kind === "ask") {
           extra.answer = (await this.env[next.object].getByName(next.name)[next.op](...next.args)) ?? null;
@@ -213,17 +219,13 @@ export class RelayGroup extends Shell {
   constructor(ctx, env) {
     super("group", ctx, env);
   }
-  /** A request from the Worker; `body` is its bytes. */
+  /** A request from the Worker, whose bytes are `body`, or a channel asking whether a token is a member's. */
   serve(request, body) {
     return this.run({ kind: "request", request, body });
   }
-  /** The same for a channel, and for a Worker of the version before this one, which sends and expects parsed JSON. */
-  async handle({ body, query = {}, ...request }) {
-    const json = body === undefined ? undefined : JSON.stringify(body);
-    const r = await this.serve({ ...request, query: String(new URLSearchParams(query)) }, json);
-    const retry = r.headers.find(([name]) => name === "retry-after")?.[1];
-    const parsed = JSON.parse(typeof r.body === "string" ? r.body : new TextDecoder().decode(r.body));
-    return { status: r.status, body: parsed, ...(retry && { retryAfter: Number(retry) }) };
+  /** What a channel object of relay 0.58 calls while a deploy rolls out: objects do not all change version at once. */
+  handle(request) {
+    return this.serve(request);
   }
 }
 
@@ -236,9 +238,6 @@ export class RelayAdmission extends Shell {
   }
   release(id) {
     return this.run({ kind: "release", id });
-  }
-  count() {
-    return this.run({ kind: "count" });
   }
 }
 
@@ -287,6 +286,7 @@ async function route(req, env) {
     return object.fetch(new Request(req.url, { method, headers: next.headers, body, signal }));
   }
   const body = next.max ? await readBody(req, next.max) : undefined;
+  if (body instanceof Response) return body;
   if (next.max && !body) return respond(next.over);
   return respond(await object.serve(next.request, body));
 }

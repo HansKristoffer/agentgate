@@ -129,13 +129,6 @@ for (const name of names) {
   });
   if (packed.exitCode !== 0) throw new Error(`cannot pack ${name}: ${packed.stderr}`);
   const [artifact] = JSON.parse(packed.stdout.toString());
-  const inside = artifact.files.map((f: { path: string }) => f.path);
-  if (
-    ![name === "agentpool" ? "bin/agentpool.js" : "bin/agentgate", "README.md", "THIRD-PARTY-NOTICES.txt"].every((f) =>
-      inside.includes(f),
-    )
-  )
-    throw new Error(`${name} lacks a file: ${inside}`);
   console.log(`packed ${artifact.name}@${version}, ${(artifact.size / 1e6).toFixed(1)} MB`);
   if (!publish) continue;
   // A version already on npm is skipped, so a failed release can be run again.

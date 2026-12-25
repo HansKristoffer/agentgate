@@ -11,14 +11,9 @@ const IGNORE_MARK: str = "# agentgate: links into this machine's ~/.config/agent
 
 @derive(Eq, std.Json)
 pub struct Trouble { pub path: str, pub message: str }
-/// `attempted_at` is when the current errors were first seen, `succeeded_at` when the last clean run of passes began.
+/// What the last pass could not do.
 @derive(Eq, std.Json)
-@std.Json(rename_all: "camelCase")
-pub struct Health {
-    @std.Json(omit_empty: true) pub attempted_at: Option<i64>
-    @std.Json(omit_empty: true) pub succeeded_at: Option<i64>
-    pub errors: Vec<Trouble>
-}
+pub struct Health { pub errors: Vec<Trouble> }
 
 /// One pass over the disk: what it goes by, and what it found.
 pub struct Pass {
@@ -39,7 +34,7 @@ pub struct Pass {
 fn Pass.went(mut p: Pass, path: str, result: Result<(), kit.Error>) -> bool needs { std.sys.Stdio } fails { kit.Error } {
     let .Err(e) = result else { return true }
     if e is .Cancelled { fail kit.Error.Cancelled }
-    let message = skills.why(e)
+    let message = e.logged()
     kit.log("skills: $path: $message")
     p.errors.push(Trouble { path: path.clone(), message })
     false
@@ -100,7 +95,7 @@ fn sorted(xs: Vec<str>) -> Vec<str> { let out = xs.clone(); out.sort(); out }
 
 const HEALTH: store.Slot<Health> = store.Slot.at("skillHealth")
 pub fn health() -> Health
-    needs { db.Db } fails { kit.Error } { HEALTH.get()? ?? Health { attempted_at: .None, succeeded_at: .None, errors: [] } }
+    needs { db.Db } fails { kit.Error } { HEALTH.get()? ?? Health { errors: [] } }
 
 /// A skill, a project or a worktree list changed: sync now, and again shortly, since a new worktree's Git files can
 /// land after the folder.
@@ -115,15 +110,10 @@ fn sync_to(to: Vec<Place>) needs { skills.All } fails { kit.Error } {
 }
 /// The caller has the `Links` turn.
 fn pass(to: Vec<Place>) needs { skills.All } fails { kit.Error } {
-    let attempted = kit.now()
-    let previous = health()?
     let p = Pass { asked: kept()?, was_idle: skills.memory({ mut k => k.idle.clone() }).clone(), idle: Map.new() }
     let _ = p.went(skills.agents_md_path(), try skills.sync_agents_md())?
     let _ = p.went(root(), try write_and_link(mut p, to))?
-    // Written only when the errors change, not on every pass.
-    if previous.attempted_at is .Some(_) && previous.errors == p.errors { return }
-    let succeeded_at: Option<i64> = if p.errors.is_empty() { .Some(attempted) } else { previous.succeeded_at }
-    skills.keep(HEALTH, .Some(Health { attempted_at: .Some(attempted), succeeded_at, errors: p.errors.clone() }))?
+    skills.keep(HEALTH, .Some(Health { errors: p.errors.clone() }))?
 }
 
 fn write_and_link(mut p: Pass, to: Vec<Place>) needs { skills.All } fails { kit.Error } {
@@ -203,9 +193,7 @@ fn link_checkout(mut p: Pass, main: str, project: str)
 /// Makes our links in `dir` exactly `wanted`, and returns the ones now there. Entries we did not create are never
 /// touched; a clash is reported unless the user kept it.
 fn link_dir(mut p: Pass, dir: str, wanted: Vec<str>) -> Vec<str> needs { home.Home, std.sys.Fs } fails { kit.Error } {
-    let have = disk.names(dir)
-    if have is .None && wanted.is_empty() { return [] }
-    for name in have ?? [] { if !wanted.contains(name) && is_our_link("$dir/$name") { disk.unlink("$dir/$name")? } }
+    for name in disk.names(dir) ?? [] { if !wanted.contains(name) && is_our_link("$dir/$name") { disk.unlink("$dir/$name")? } }
     for id in wanted {
         let path = "$dir/$id"
         let to = "${root()}/$id"
@@ -268,6 +256,6 @@ fn mirror(tree: str) needs { kit.Machine, db.Db } fails { kit.Error } {
 enum Tracked { Yes, No, Unknown }
 /// Whether the repository tracks `path`; not known when git did not answer in time.
 fn tracked(cwd: str, path: str, timeout_ms: u64) -> Tracked needs { kit.Machine } fails { kit.Error } {
-    let r = proc.run([proc.which("git") ?? "git", "ls-files", "--error-unmatch", "--", path.clone()], proc.Options { timeout_ms, cwd: cwd.clone() })?
+    let r = proc.run(["git", "ls-files", "--error-unmatch", "--", path.clone()], proc.Options { timeout_ms, cwd: cwd.clone() })?
     if r.timed_out || r.code is .None { .Unknown } else if r.ok { .Yes } else { .No }
 }

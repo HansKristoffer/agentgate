@@ -151,7 +151,7 @@ pub fn refresh(id: str) needs { credentials.Renewal } fails { kit.Error } {
     let .Vercel { expires_at, holder: .Some(holder), refresh_token: .Some(_), needs_login, .. } = l else { return }
     if needs_login == .Some(true) { return }
     let asked = store.get<protocol.RefreshRequest>("login:$id")? is .Some(r)
-        && credentials.token_hash(.Login, std.json.encode<protocol.Login>(l)) == .Some(r.token_hash.clone())
+        && credentials.Held.Shared(l.clone()).hash() == r.token_hash
     let valid = expires_at is .None || (expires_at ?? 0) > kit.now()
     if !credentials.may_refresh(.Shared(l.clone()))? && !(asked && holder == store.node_id()?) && valid { return }
     let _ = credentials.refresh_with(.Login, id, credentials.Options { force: asked, background: true }, { h => try exchange(h) })?

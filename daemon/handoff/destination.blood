@@ -111,14 +111,7 @@ pub struct Job {
 
 /// What a row means. One that lacks what the steps before its own leave fails here, with the reason.
 pub fn Job.of(row: handoff.Row) -> Job needs { store.Writes, home.Home, std.sys.Fs } fails { kit.Error } {
-    match try read(row) {
-        .Ok(j) => j
-        .Err(e) => {
-            let refused = row.clone()
-            refused.refuse(e)?
-            read(refused)?
-        }
-    }
+    read(row) catch { e => read(row.refused(e)?)? }
 }
 fn read(row: handoff.Row) -> Job fails { kit.Error } {
     let step = Step.from_name(row.step) ?? fail kit.user("unknown step")
@@ -257,7 +250,7 @@ fn fail_here(mut j: Job, why: str) needs { store.Writes, home.Home, std.sys.Fs }
 pub fn run(id: str) needs { handoff.All, skills.All } fails { kit.Error } {
     loop {
         let .Some(j) = Job.load(id)? else { return }
-        if handoff.is_stopping() { return }
+        if work.is_over() { return }
         match try take(mut j) {
             .Ok(.Some(next)) => { j.step = next; let _ = j.save()? }
             .Ok(.None) => return
@@ -271,8 +264,11 @@ fn give_up(mut j: Job, why: str) needs { store.Writes, home.Home, handoff.Memory
     // Imported: the thread lives here now, and a failure must not make the source take it back.
     let queued = if j.manifest is .Some(m) { m.queued.len() } else { 0 }
     let unsent = std.u64.saturating_sub(queued, j.known.requeued)
-    let more = if unsent == 0 { "" } else { " ($unsent queued message${if unsent == 1 { " was" } else { "s were" }} not sent again)" }
-    j.known.warnings.push("$why; the thread is here, continue it in T3 Code$more")
+    let missing: Vec<str> = []
+    // Counted before it was sent, so nothing tells whether the last one arrived.
+    if j.known.requeued > 0 { missing.push("queued message ${j.known.requeued} may not have arrived") }
+    if unsent > 0 { missing.push("$unsent queued message${if unsent == 1 { " was" } else { "s were" }} not sent again") }
+    j.known.warnings.push("$why; the thread is here, continue it in T3 Code${if missing.is_empty() { "" } else { " (${std.text.join(missing, "; ")})" }}")
     handoff.drop_files(j.row.id)
     j.step = .Done
     let _ = j.save()?
@@ -307,10 +303,11 @@ fn find_checkout(mut j: Job, start: Option<str>) needs { kit.Machine, store.Writ
     if !p.worktree { return use_checkout(mut j, main)? }
     if p.branch.is_some() { for w in handoff.code.worktrees(main)? { if w.branch == p.branch { return use_checkout(mut j, w.path)? } } }
     let from = start ?? return
-    if !handoff.code.ensure_commit(main, from)? { return }
+    // A fetch that failed says nothing yet: the code itself is still to come.
+    if !(handoff.code.ensure_commit(main, from) catch { e => if e is .User(_) { false } else { fail e } }) { return }
 
-    let name = handoff.base_name(main)
-    let folder = "${handoff.worktrees_dir()? ?? ""}/$name"
+    let name = disk.name(main)
+    let folder = "${handoff.worktrees_dir()?}/$name"
     let path = "$folder/$name-${j.row.id[0..8]}"
     files.make_dirs(folder, 0x1ed)?
     if !files.exists(path) { handoff.code.add_worktree(main, path, p.branch, from)? }
@@ -487,7 +484,7 @@ fn import_thread(mut j: Job) needs { store.Writes, t3.Reach, work.Queue } fails 
     t3.client()?.rpc({ mut r =>
         if placed.imported { j.known.thread_id = ask_to_import(mut r, repo, placed, m.session_id)? }
         let thread = j.known.thread_id.clone() ?? fail not_imported(mut r, placed, m.session_id)?
-        if placed.imported { now_live(mut j)? } else { copy_history(mut j, m, thread)? }
+        if placed.imported { now_live(mut j)? }
 
         let p = r.projection(thread)?
         now_live(mut j)?
@@ -501,6 +498,8 @@ fn import_thread(mut j: Job) needs { store.Writes, t3.Reach, work.Queue } fails 
         r.dispatch("thread.interaction-mode.set", thread, [("interactionMode", .Str(m.interaction_mode.clone()))])?
         r.dispatch("thread.model-selection.set", thread, [("modelSelection", setup.with(m.model_selection, "instanceId", .Str(placed.instance_id.clone())))])?
     })?
+    // T3 Code cannot add messages to a thread it already has; the agent reads them in its session either way.
+    if !placed.imported { j.known.warnings.push("Messages from while the thread was away show only in T3 Code on ${j.asked.source}; the agent still has them") }
     j.known.timings.push(handoff.took("import", t)?)
     if placed.imported { handoff.session.after_import(m.driver, placed.home, m.session_id, cwd, repo.main)? }
 }
@@ -531,25 +530,6 @@ fn not_imported(mut r: t3.Rpc, placed: Placed, session: str) -> kit.Error
         else { "T3 Code on $node did not import the session" })
 }
 
-/// A reused thread lacks what the session got on other machines since it left here: writes those messages into its T3
-/// Code history (history.blood). Never fails the handoff; the agent has them in its session either way.
-fn copy_history(mut j: Job, m: handoff.Manifest, thread: str) needs { home.Home, db.Db, std.sys.Fs, std.sys.Clock } fails { kit.Error } {
-    // Off, a dev daemon, or a thread that left here before agentgate counted its session's records.
-    if !store.settings()?.t3_handoff_history { return }
-    let state_dir = handoff.t3_state_dir() ?? return
-    let from = handoff.lines_that_left(m.session_id).get()? ?? 0
-    if from == 0 { return }
-    try {
-        let now = kit.iso(kit.now())
-        let transcript = m.session_files().get_cloned(0) ?? fail kit.user("the session's transcript did not arrive")
-        let messages = handoff.history.session_messages("${handoff.dir_of(j.row.id)}/files/session/$transcript", from, now, m.driver)? ?? fail kit.user("the session was rewritten there")
-        let _ = handoff.history.append_to_thread(handoff.history.t3_database(state_dir, t3.state()?.url)?, thread, j.row.id, messages, now)?
-    } catch { e => {
-        if e is .Cancelled { fail e }
-        j.known.warnings.push("The messages from ${j.asked.source} are not in this thread's history in T3 Code (${e.logged()}); the agent still has them. agentgate t3 history off stops copying them.")
-    } }
-}
-
 // Continue
 
 pub const CONTINUE: str = "Continue where you left off."
@@ -557,6 +537,9 @@ pub fn restart_tasks(tasks: Vec<str>) -> str {
     let list = std.text.join(["- $t" for t in tasks], "\n")
     "These background tasks were running on the other machine and stopped when the thread moved here:\n$list\nStart again the ones that are still needed."
 }
+/// T3 reports the failed first turn while its Claude process is still going down; a Claude process started within a
+/// second of that finds no login and answers "Not logged in". The retry waits this long.
+const RETRY_MS: i64 = 10_000
 /// A turn still running after this is working, not failing on its first message (T3's import bug fails fast).
 const FIRST_TURN: i64 = 120_000
 
@@ -579,7 +562,7 @@ fn carry_on(mut j: Job) -> bool needs { handoff.All } fails { kit.Error } {
         j.known.timings.push(handoff.took("continue", t)?)
         let _ = j.save()?
     }
-    if handoff.is_stopping() { return false }
+    if work.is_over() { return false }
 
     // Behind whatever runs now, in order, as the user queued them. T3 starts the first at once if the thread is idle.
     if j.known.requeued < m.queued.len() {
@@ -599,7 +582,7 @@ fn carry_on(mut j: Job) -> bool needs { handoff.All } fails { kit.Error } {
 fn wait_for_setup(mut j: Job) -> bool needs { store.Writes, work.Queue, handoff.Memory } fails { kit.Error } {
     let is_owed = (j.known.needs_setup || j.known.created) && !j.known.setup_done && handoff.left(j.repo)?.setup_command.is_some()
     loop {
-        if handoff.is_stopping() { return false }
+        if work.is_over() { return false }
         match handoff.Memory.setup(j.row.id) {
             .Some(.Ended { warnings, timings }) => {
                 j.known.warnings.append_cloned(warnings)
@@ -619,16 +602,16 @@ fn wait_for_setup(mut j: Job) -> bool needs { store.Writes, work.Queue, handoff.
 }
 /// Has the agent go on with `text`. False when it failed twice.
 fn goes_on(mut r: t3.Rpc, thread: str, text: str) -> bool
-    needs { web.Sockets, work.Queue, handoff.Memory, std.sys.Clock, std.sys.Random } fails { kit.Error }
+    needs { web.Sockets, work.Queue, std.sys.Clock, std.sys.Random } fails { kit.Error }
 {
     if turn(mut r, thread, text)? { return true }
     // Not cut short by a stop: `continued` is recorded, so a restart would not send it.
-    std.sys.Clock.sleep(std.time.millis(handoff.Memory.pace().retry_ms.to_i64()))
+    std.sys.Clock.sleep(std.time.millis(RETRY_MS))
     turn(mut r, thread, text)?
 }
 /// Sends `text` and waits for how its turn ends, or long enough to see that it works. False when it failed.
 fn turn(mut r: t3.Rpc, thread: str, text: str) -> bool
-    needs { web.Sockets, work.Queue, handoff.Memory, std.sys.Clock, std.sys.Random } fails { kit.Error }
+    needs { web.Sockets, work.Queue, std.sys.Clock, std.sys.Random } fails { kit.Error }
 {
     let id = r.send_message(thread, text, false)?
     let until = kit.now() + FIRST_TURN
@@ -636,7 +619,7 @@ fn turn(mut r: t3.Rpc, thread: str, text: str) -> bool
         let runs = r.projection(thread)?.runs
         let at = runs.find_index({ x => x.user_message_id == .Some(id.clone()) })
         let status = if at is .Some(i) { runs[i].status.clone() } else { "unknown" }
-        if t3.is_terminal(status) || kit.now() > until || handoff.is_stopping() { return status != "failed" }
-        handoff.pause(handoff.Memory.pace().poll_ms)
+        if t3.is_terminal(status) || kit.now() > until || work.is_over() { return status != "failed" }
+        handoff.pause(handoff.POLL_MS)
     }
 }

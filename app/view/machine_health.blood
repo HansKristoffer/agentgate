@@ -221,8 +221,7 @@ pub fn page(m: app.Model, node: str, mut v: ui.View<app.Msg>) {
 }
 @inline
 fn section(m: app.Model, mut v: ui.View<app.Msg>, name: str, body: (mut ui.View<app.Msg>) -> ()) {
-    let key = name.clone()
-    v.col(key, ui.Box { gap: 10.0 }) { mut v =>
+    v.col(name, ui.Box { gap: 10.0 }) { mut v =>
         title(m, mut v, name)
         body(mut v)
     }
@@ -263,16 +262,15 @@ fn sections(m: app.Model, h: data.Health, mut v: ui.View<app.Msg>) {
     if !kept.is_empty() { section(m, mut v, "Storage hygiene") { mut v => strip(m, mut v, "tiles", kept) } }
     section(m, mut v, "Workload") { mut v =>
         let idle = w.runners.total - w.runners.busy
-        let tiles = [
+        let tiles: Vec<Tile> = [
             Tile { name: "Agents running", value: words.plain(w.agents.claude + w.agents.codex), about: "Claude Code ${words.plain(w.agents.claude)} · Codex ${words.plain(w.agents.codex)}" }
             Tile { name: "CI runners busy", value: "${words.plain(w.runners.busy)} of ${words.plain(w.runners.total)}", about: if w.runners.total > 0.0 && idle <= 0.0 { "Every runner busy, jobs queue" } else { "${words.plain(idle)} idle" }, level: level(if w.runners.total > 0.0 { w.runners.busy / w.runners.total } else { 0.0 }, 0.75, 1.0) }
             Tile { name: "Containers running", value: words.plain(w.containers.running), about: if w.containers.disk is .Some(d) { "Images ${docker(d.images)}, volumes ${docker(d.volumes)}" } else { "Disk use not measured yet" } }
             Tile { name: "Out-of-memory kills", value: words.plain(w.oom_kills.last_hour), about: "In the last hour, ${words.plain(w.oom_kills.since_boot)} since boot", level: if w.oom_kills.last_hour > 0.0 { .Critical } else { .Fine } }
         ]
         // How late agentgate's own event loop ran: a tenth of a second is noticeable, half a second stalls requests.
-        let all: Vec<Tile> = [x.clone() for x in tiles]
-        if h.daemon_lag is .Some(l) { all.push(Tile { name: "Agentgate event loop", value: "${words.plain(l.worst_ms)} ms", about: "Worst, p99 ${words.plain(l.p99_ms)} ms, last minute", level: level(l.worst_ms / 1000.0, 0.1, 0.5) }) }
-        strip(m, mut v, "tiles", all)
+        if h.daemon_lag is .Some(l) { tiles.push(Tile { name: "Agentgate event loop", value: "${words.plain(l.worst_ms)} ms", about: "Worst, p99 ${words.plain(l.p99_ms)} ms, last minute", level: level(l.worst_ms / 1000.0, 0.1, 0.5) }) }
+        strip(m, mut v, "tiles", tiles)
     }
     section(m, mut v, "Pressure and I/O") { mut v =>
         strip(m, mut v, "tiles", [

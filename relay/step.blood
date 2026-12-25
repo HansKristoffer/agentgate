@@ -12,7 +12,6 @@ namespace core
 pub struct Headers {
     pub authorization: Option<str> = .None
     pub upgrade: Option<str> = .None
-    @std.Json(rename: "content-type") pub content_type: Option<str> = .None
     @std.Json(rename: "content-length") pub content_length: Option<str> = .None
     @std.Json(rename: "mcp-protocol-version") pub mcp_version: Option<str> = .None
     @std.Json(rename: "x-relay-key") pub relay_key: Option<str> = .None
@@ -121,11 +120,6 @@ pub fn Reply.with(move r: Reply, name: str, value: str) -> Reply {
     r.headers.push([name.clone(), value.clone()])
     move r
 }
-/// Without `cache-control`, which some answers never had.
-pub fn Reply.plain(move r: Reply) -> Reply {
-    r.headers.truncate(1)
-    move r
-}
 pub fn Reply.retry(move r: Reply, seconds: i64) -> Reply { r.with("retry-after", "$seconds") }
 
 /// A JSON answer the relay itself gives; never cached.
@@ -203,6 +197,11 @@ pub struct Step { pub e: Event, pub state: State, pub effects: Vec<Effect>, pub 
 pub fn Step.then(x: Step, name: str) -> bool { x.e.then == name }
 pub fn Step.alarm(mut x: Step, at: i64) { x.effects.push(.Alarm(at)) }
 pub fn Step.close(mut x: Step, socket: u64, code: u16, reason: str) { x.effects.push(.Close { socket, code, reason: reason.clone() }) }
+/// Refuses with `refused`, or with a 429 once too many logins failed.
+pub fn Step.unauthorized(mut x: Step, move refused: Reply) -> Next {
+    let limited = x.state.failures.hit(x.e.settings.failed_auth(), x.e.now, 1)
+    .Reply(if limited is .Some(s) { fault(429, "too many failed attempts", "").retry(s) } else { move refused })
+}
 /// The step's random bytes `[from, from + 16)`: 0 for a map's key, 16 for an id.
 pub fn Step.random(x: Step, from: u64) -> [u8; 16] {
     let out: [u8; 16] = [0u8; 16]

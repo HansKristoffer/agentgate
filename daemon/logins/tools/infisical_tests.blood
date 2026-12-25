@@ -35,16 +35,10 @@ priv fn profiles_here(bindings: str) needs { ag.All } fails { kit.Error } {
 priv fn names_in(config: std.json.Value) -> Vec<str> { [store.str_in(p, "name") ?? "" for p in foreign.items(config, "profiles")] }
 
 priv fn every_profile() -> Vec<store.Rec> needs { ag.All } fails { kit.Error } {
-    boot(16)?
+    boot()?
     profiles_here("{\"/Users/me/code\":\"me--globex\"}")?
-    // A node from before profiles gets the default one only.
-    node("b", 12)?
     let _ = share(.Some(.Infisical))?
-    let old = shared(.Infisical)?
-    assert old.get_view("sessions") is .None && store.str_in(old, "keyring") == .Some("session-me--acme")
-    assert names_in(json(store.str_in(old, "config") ?? "")) == ["me--acme"]
-    // Once it runs a current agentgate, the next round shares every profile.
-    node("b", 16)?
+    assert store.str_in(shared(.Infisical)?, "keyring") == .Some("session-me--acme")
     put_file("state.work", "expired")?
     sync_all([.Infisical])?
     let row = list()?[0].clone()
@@ -58,7 +52,7 @@ priv fn every_profile() -> Vec<store.Rec> needs { ag.All } fails { kit.Error } {
     records()?
 }
 priv fn profiles_arrive(rs: Vec<store.Rec>) needs { ag.All } fails { kit.Error } {
-    boot(16)?
+    boot()?
     // One checkout bound to a profile A shares and another to one of its own, which the shared login replaces.
     let mine = "{\"directoryProfiles\":{\"/home/me/work\":\"work\",\"/home/me/mine\":\"mine\"}}"
     put_file(CONFIG, mine)?
@@ -86,7 +80,7 @@ priv fn names_map(rows: Vec<(str, str)>) -> Map<str, str> {
 }
 
 priv fn signs_in() needs { ag.All } fails { kit.Error } {
-    boot(16)?
+    boot()?
     profiles_here("{}")?
     assert why(try sign_in(.Infisical, .Default, .App(0))).contains("Infisical is not shared; run infisical login")
     assert why(try sign_in(.Github, .Default, .App(0))) == "github has no browser sign-in"
@@ -113,12 +107,8 @@ priv fn signs_in() needs { ag.All } fails { kit.Error } {
     assert log_of("infisical").contains("login --profile work\n") && !log_of("infisical").contains("login --profile me")
     assert shared(.Infisical)?.encode().contains("\"work\":\"session-new\\n\"")
 }
-/// The daemon's loop.
-priv fn drain() needs { ag.All } {
-    while !work.Queue.is_stopping() { run_jobs() ?? (); std.sys.Clock.sleep(std.time.millis(5)) }
-}
 priv fn other_sign_ins() needs { ag.All } fails { kit.Error } {
-    boot(16)?
+    boot()?
     profiles_here("{}")?
     let _ = share(.Some(.Infisical))?
     assert why(try sign_in(.Infisical, .Known("nobody"), .App(0))).contains("has no profile nobody")
@@ -152,7 +142,7 @@ priv fn other_sign_ins() needs { ag.All } fails { kit.Error } {
 priv fn tree(project: str, trees: Vec<str>) -> skills.Tree { skills.Tree { project: project.clone(), trees: trees.clone() } }
 priv fn bindings() -> str needs { ag.All } { (foreign.field(value_at(CONFIG), "directoryProfiles") ?? .Null).encode() }
 priv fn repos_bound() needs { ag.All } fails { kit.Error } {
-    boot(16)?
+    boot()?
     profiles_here("{\"/code/globex\":\"me--globex\",\"/code\":\"work\"}")?
     let sessions = names_map([("me--acme", ""), ("me--globex", ""), ("work", "")])
     let trees: Vec<skills.Tree> = [tree("acme/globex", ["/code/globex", "/wt/globex"]), tree("acme/plain", ["/elsewhere/plain"]), tree("acme/deep", ["/code/a/b"])]
@@ -189,51 +179,25 @@ priv fn repos_bound() needs { ag.All } fails { kit.Error } {
 test "every signed-in Infisical profile reaches every machine, which keeps its own directory bindings" {
     provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
         let t = std.r#test.TempDir.with_prefix("ag")?
-        let r = try {
-            let (a, b) = (Box { dir: t.path(), name: "a" }, Box { dir: t.path(), name: "b" })
-            let rs: Vec<store.Rec> = []
-            let d = a.store()?
-            provide { home.Home.Of(a.config()), db.Db.Live(move d), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } { rs = every_profile()? }
-            let e = b.store()?
-            provide { home.Home.Of(b.config()), db.Db.Live(move e), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } { profiles_arrive(rs)? }
-        }
-        std.r#test.TempDir.close(move t)?
-        if r is .Err(e) { fail e }
+        defer std.r#test.TempDir.close_quiet(move t)
+        let (a, b) = (Box { dir: t.path(), name: "a" }, Box { dir: t.path(), name: "b" })
+        let rs: Vec<store.Rec> = []
+        let d = a.store()?
+        provide { home.Home.Of(a.config()), db.Db.Live(move d), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } { rs = every_profile()? }
+        let e = b.store()?
+        provide { home.Home.Of(b.config()), db.Db.Live(move e), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } { profiles_arrive(rs)? }
     }
 }
-test "signing in to Infisical again in the daemon picks the expired profile, answers with the address, and shares it" {
-    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
-        let t = std.r#test.TempDir.with_prefix("ag")?
-        let r = try {
-            let a = Box { dir: t.path(), name: "a" }
-            let d = a.store()?
-            provide { home.Home.Of(a.config()), db.Db.Live(move d), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } { signs_in()? }
-        }
-        std.r#test.TempDir.close(move t)?
-        if r is .Err(e) { fail e }
+/// Runs one case on a machine of its own.
+priv fn runs(which: u64) needs { kit.Sys, std.sys.Env } fails { kit.Error, std.sys.IoError } {
+    let t = std.r#test.TempDir.with_prefix("ag")?
+    defer std.r#test.TempDir.close_quiet(move t)
+    let a = Box { dir: t.path(), name: "a" }
+    let d = a.store()?
+    provide { home.Home.Of(a.config()), db.Db.Live(move d), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } {
+        match which { 0 => signs_in()?, 1 => other_sign_ins()?, _ => repos_bound()? }
     }
 }
-test "Infisical profiles are added, removed and refused in words that say what to do" {
-    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
-        let t = std.r#test.TempDir.with_prefix("ag")?
-        let r = try {
-            let a = Box { dir: t.path(), name: "a" }
-            let d = a.store()?
-            provide { home.Home.Of(a.config()), db.Db.Live(move d), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } { other_sign_ins()? }
-        }
-        std.r#test.TempDir.close(move t)?
-        if r is .Err(e) { fail e }
-    }
-}
-test "a repository's Infisical profile is bound in every checkout, never over the user's own binding" {
-    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
-        let t = std.r#test.TempDir.with_prefix("ag")?
-        let r = try {
-            let a = Box { dir: t.path(), name: "a" }
-            let d = a.store()?
-            provide { home.Home.Of(a.config()), db.Db.Live(move d), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } { repos_bound()? }
-        }
-        std.r#test.TempDir.close(move t)?
-        if r is .Err(e) { fail e }
-    }
-}
+test "signing in to Infisical again in the daemon picks the expired profile, answers with the address, and shares it" { provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } { runs(0)? } }
+test "Infisical profiles are added, removed and refused in words that say what to do" { provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } { runs(1)? } }
+test "a repository's Infisical profile is bound in every checkout, never over the user's own binding" { provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } { runs(2)? } }

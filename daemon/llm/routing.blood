@@ -75,8 +75,6 @@ priv fn unbind(mut m: std.OrderedMap<str, Bound>, account: str) {
     for (key, b) in m.entries() { if b.account == account { let _ = m.remove(key) } }
 }
 
-pub fn reset(account: str) needs { Sessions } { Sessions.drop_account(account) }
-
 /// The account each provider last answered from; the proxy writes it on a successful response.
 pub fn active(by: protocol.Provider) -> store.Note { store.Note.at("active:${by.id()}") }
 /// The models an account had when they were last asked for.

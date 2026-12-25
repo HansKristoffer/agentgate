@@ -11,10 +11,10 @@ priv fn on_machine(case: str) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys
                 store.prepare()?
                 store.this_node().put("mac")?
                 for id in ["mac", "nas"] {
-                    let _ = store.put(protocol.Node { id: id.clone(), url: .None, always_on: id == "nas", protocol: .None, version: .None, routing: .None, login_problems: .None, login_checked: .None, t3: .None })?
+                    let _ = store.put(protocol.Node { id: id.clone(), always_on: id == "nas" })?
                 }
                 let _ = store.put(protocol.Project { inherit_defaults: false, ..protocol.Project.new("@grok") })?
-                match case { "records" => records()?, "deletions" => deletions_wait()?, "socket" => sockets()?, "answers" => answers()?, _ => { assert false } }
+                match case { "records" => records()?, "deletions" => deletions_wait()?, "socket" => sockets()?, "answers" => answers()?, "relays" => relays()?, _ => { assert false } }
             }
         }
     }
@@ -31,7 +31,7 @@ priv fn records() needs { ag.All } fails { kit.Error } {
     let made = enable("@grok", .None)?
     let r = mine()?
     // An always-on machine serves by default.
-    assert r.served_by == "nas" && made.url == "https://relay.test/mcp/${r.key}" && protocol.is_b64url(r.key, 22) && protocol.is_b64url(r.secret, 43)
+    assert r.served_by == "nas" && made.url == "https://relay.test/mcp/${r.key}" && protocol.is_b64url(r.key, 22, 22) && protocol.is_b64url(r.secret, 43, 43)
     assert (try enable("o/r", .None)) is .Err(.User(_)) && (try enable("@grok", .Some("nobody"))) is .Err(.User(_)) && (try show("@none")) is .Err(.User(_))
     let shown = std.json.encode(projects.shown(project()?)?)
     assert shown.contains(made.url) && !shown.contains(made.secret) && !shown.contains(r.token) && !shown.contains("connected")
@@ -75,6 +75,30 @@ priv fn deletions_wait() needs { ag.All, http.ClientStubCtrl, std.sys.Clock.Test
 test "a deletion the relay keeps failing is retried at most hourly" { provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_machine("deletions")? } }
 
 priv fn state() -> Summary needs { ag.All } fails { kit.Error } { summary(project()?)? ?? fail kit.Error.Unreadable }
+
+priv fn relays() needs { ag.All, http.ClientStubCtrl } fails { kit.Error } {
+    relay.set_service_key(.Some("k"))?
+    http.ClientStubCtrl.on(.Put, .Any, 200, "{}")
+    http.ClientStubCtrl.on(.Delete, .Any, 200, "{}")
+    // Served on the relay in use, then left behind on it by a move to another.
+    for (at, key) in [("https://relay.test", Option<str>.Some("k")), ("https://old.test", .None)] {
+        let _ = store.put(protocol.Project { remote: .Some(fresh(at, "mac", true)), ..project()? })?
+        reconcile()?
+        let s = Endpoints.get("@grok") ?? fail kit.Error.Unreadable
+        let to = dial("@grok", s.serial)?
+        assert to.headers.find({ h => h.0 == "x-relay-key" }) == (if key is .Some(k) { .Some(("x-relay-key", k.clone())) } else { .None })
+        queue_delete(s.remote)?
+        delete_queued()?
+        let sent: Vec<Option<str>> = [r.headers.get("x-relay-key") for r in http.ClientStubCtrl.requests() if r.url.starts_with("$at/")]
+        assert sent.len() >= 2 && sent.all({ k => k == key })
+    }
+    // A new URL stays on its relay until this machine is in a group, then goes to that group's.
+    assert regenerate("@grok", .None)?.url.starts_with("https://old.test/mcp/")
+    store.set_local("relay:invite", relay.make_invite("https://new.test")?)?
+    assert regenerate("@grok", .None)?.url.starts_with("https://new.test/mcp/")
+}
+test "an endpoint on another relay gets no service key, and a new URL moves it to the group's" { provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_machine("relays")? } }
+
 priv fn sockets() needs { ag.All, http.ClientStubCtrl } fails { kit.Error } {
     let _ = enable("@grok", .Some("mac"))?
     http.ClientStubCtrl.on(.Put, .Any, 200, "{}")
@@ -132,7 +156,7 @@ priv fn sockets() needs { ag.All, http.ClientStubCtrl } fails { kit.Error } {
     let _ = regenerate("@grok", .Some("nas"))?
     DELETIONS.clear()?
     reconcile()?
-    assert Endpoints.get("@grok") is .None && deletions()?.len() == 1 && deletions()?[0].key == gone
+    assert Endpoints.get("@grok") is .None && deletions()?.len() == 1 && deletions()?[0].key == gone && PUSHED.ids()?.is_empty()
 }
 test "an endpoint follows its record and what the relay does with it" { provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_machine("socket")? } }
 

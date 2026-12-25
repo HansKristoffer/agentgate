@@ -2,12 +2,8 @@
 /// edit here changes only the keys it means to change: numbers, key order and even half an emoji stay as they were.
 namespace js
 
-/// Stands for a UTF-16 half that has no pair, which `str` cannot hold: a prompt cut in the middle of an emoji leaves
-/// one in ~/.claude.json. Its four hex digits follow.
-const HALF: str = "\u{1}\u{e0ff}"
-
-/// `JSON.parse`.
-pub fn parse(text: str) -> std.json.Value fails { std.json.Bad } { value(std.json.Value.parse(with_halves(text))?) }
+/// `JSON.parse`, with numbers, key order and repeated keys as they were written.
+pub fn parse(text: str) -> std.json.Value fails { std.json.Bad } { std.json.Value.parse(with_halves(text))? }
 
 /// `JSON.stringify(v)`.
 pub fn compact(v: std.json.Value) -> str { std.text.replace(v.encode(), "\\u0001\u{e0ff}", "\\u") }
@@ -23,6 +19,8 @@ fn hex4(b: [u8], at: u64) -> u64 {
     std.num.parse_u64_radix(std.text.from_utf8_lossy(b[at..at + 4]), 16) ?? 0
 }
 
+/// `text` with "\u{1}\u{e0ff}" and four hex digits for each UTF-16 half that has no pair, which `str` cannot hold: a
+/// prompt cut in the middle of an emoji leaves one in ~/.claude.json.
 fn with_halves(text: str) -> str {
     if !text.contains("\\u") { return text.clone() }
     let b = std.bytes.of_str(text)
@@ -43,41 +41,6 @@ fn with_halves(text: str) -> str {
         i = end
     }
     std.text.from_utf8_lossy(out)
-}
-
-/// Whether an object lists this key before its others: a whole number.
-pub fn is_index(key: str) -> bool {
-    if key.is_empty() || key.len() > 10 || (key.len() > 1 && key.byte(0) == '0') { return false }
-    for b in std.bytes.of_str(key) { if b < '0' || b > '9' { return false } }
-    (std.num.parse_u64(key) ?? 0xffff_ffff) < 0xffff_ffff
-}
-
-/// Whole numbers as keys come first, in order. A key given twice keeps its first place and its last value.
-fn value(v: std.json.Value) -> std.json.Value {
-    match v {
-        .Number(_) => if v.as_f64() is .Some(n) { .Number(std.json.Number { text: number(n) }) } else { .Null }
-        .List(items) => {
-            let out: buf<std.json.Value> = std.buf.new()
-            for i in 0..items.len() { out.push(value(items.get(i))) }
-            .List(out)
-        }
-        .Object { keys, values } => {
-            let seen: Map<str, u64> = Map.new()
-            let indexes: Vec<(u64, u64)> = []
-            let rest: Vec<u64> = []
-            for i in 0..keys.len() {
-                let key = keys.get(i)
-                if !seen.contains(key) { if is_index(key) { indexes.push((std.num.parse_u64(key) ?? 0, i)) } else { rest.push(i) } }
-                seen.insert(key.clone(), i)
-            }
-            indexes.sort_by { a, b => a.0.cmp(b.0) }
-            let out = std.json.object()
-            for (_, i) in indexes { out.push(keys.get(i), value(values.get(seen.lookup(keys.get(i)) ?? i))) }
-            for i in rest { out.push(keys.get(i), value(values.get(seen.lookup(keys.get(i)) ?? i))) }
-            out.finish()
-        }
-        _ => v.clone()
-    }
 }
 
 /// A number as JavaScript prints it: the shortest digits that read back the same, in plain form from 1e-6 up to 1e21.
@@ -106,7 +69,6 @@ pub fn number(n: f64) -> str {
 
 // Between a struct and JSON of any shape
 
-/// `v` as JSON.
 pub fn of<T: std.Json>(v: T) -> std.json.Value { std.json.Value.parse(std.json.encode<T>(v)) ?? .Null }
 /// JSON a caller sent, as the struct it should be. What does not fit is a 400 that names the field.
 pub fn input<T: std.Json>(v: std.json.Value) -> T fails { kit.Error } {

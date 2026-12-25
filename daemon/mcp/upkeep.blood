@@ -71,8 +71,6 @@ priv fn retry_failed(now: i64) needs { db.Db, work.Queue, link.Links, Sessions, 
     }
     for (id, n) in tried { if (try link.arrival(n, 0)) is .Ok(_) { tell_users(id)? } }
 }
-/// Refreshes one server's login if it must be. `requested`: a paired machine asked, and nobody here waits for it.
-pub fn refresh(id: str, requested: bool) needs { credentials.Renewal } fails { kit.Error } { let _ = oauth.refresh(id, false, requested)? }
 
 /// A server's tools as they are now, for the app to show.
 pub fn look(server: str)

@@ -3,13 +3,9 @@
 /// repository.
 namespace t3_scripts
 
-/// The node protocol that keeps `setupScript` on project records (`store.NODE_PROTOCOL`).
-const SETUP_SCRIPT_PROTOCOL: u64 = 15
-
 /// Sets, or with no command removes, the setup command of `project` on every machine.
 pub fn set_setup_script(project: str, command: Option<str>) needs { store.Writes } fails { kit.Error } {
     let kept: Option<str> = if command == .Some("") { .None } else { command.clone() }
-    if kept.is_some() { store.require_protocol(SETUP_SCRIPT_PROTOCOL, "drop a project's setup command when they save it")? }
     db.tx({ =>
         let p = store.get<protocol.Project>(project)? ?? protocol.Project.new(project)
         p.setup_script = kept.clone()
@@ -31,36 +27,12 @@ fn id_of(script: std.json.Value) -> str { store.str_in(script, "id") ?? "" }
 fn runs(script: std.json.Value) -> bool { script.get_view("runOnWorktreeCreate") is .Some(.Bool(on)) && on }
 /// The script with `runOnWorktreeCreate` as given.
 fn running(script: std.json.Value, on: bool) -> std.json.Value { setup.with(script, "runOnWorktreeCreate", .Bool(on)) }
-/// Equal whatever the key order.
-fn same(a: std.json.Value, b: std.json.Value) -> bool {
-    if a is .Object { keys, values } {
-        if !b.is_object() || a.len() != b.len() { return false }
-        for i in 0..keys.len() {
-            let .Some(other) = b.get_view(keys.get(i)) else { return false }
-            if !same(values.get(i), other) { return false }
-        }
-        return true
-    }
-    if a is .List(items) {
-        if !b.is_array() || a.len() != b.len() { return false }
-        for i in 0..items.len() {
-            let .Some(other) = b.at_view(i) else { return false }
-            if !same(items.get(i), other) { return false }
-        }
-        return true
-    }
-    a == b
-}
-fn items_of(v: Option<view std.json.Value>) -> Option<Vec<std.json.Value>> {
-    if v is .Some(.List(items)) { .Some([items.get(i).clone() for i in 0..items.len()]) } else { .None }
-}
-fn list(items: Vec<std.json.Value>) -> std.json.Value { js.of(items) }
 
 /// The project's own scripts. Newer T3 keeps them in `projectSettingsOverrides`, older T3 in `projectScriptOverrides`; a
 /// patch of the older key works on both, as newer T3 translates it.
 fn own_scripts(settings: std.json.Value, id: str) -> Option<Vec<std.json.Value>> {
-    if settings.get_view("projectSettingsOverrides") is .Some(all) && all.get_view(id) is .Some(one) && items_of(one.get_view("defaultProjectScripts")) is .Some(s) { return .Some(s) }
-    if settings.get_view("projectScriptOverrides") is .Some(all) { items_of(all.get_view(id)) } else { .None }
+    if settings.get_view("projectSettingsOverrides") is .Some(all) && all.get_view(id) is .Some(one) && llm.list_in(one, "defaultProjectScripts") is .Some(s) { return .Some(s) }
+    if settings.get_view("projectScriptOverrides") is .Some(all) { llm.list_in(all, id) } else { .None }
 }
 
 /// Gives each T3 project of a repository with a setup command that command as its only setup script: the project's
@@ -69,7 +41,7 @@ fn own_scripts(settings: std.json.Value, id: str) -> Option<Vec<std.json.Value>>
 /// project left with exactly T3's default scripts goes back to using the defaults. Other projects stay as they are.
 pub fn sync(mut r: t3.Rpc, projects: Vec<Here>) needs { web.Sockets, db.Db, std.sys.Clock, std.sys.Random } fails { kit.Error } {
     let settings: std.json.Value = r.call("server.getSettings", "{}")?
-    let defaults = items_of(settings.get_view("defaultProjectScripts")) ?? []
+    let defaults = llm.list_in(settings, "defaultProjectScripts") ?? []
     let paused = paused_scripts().get()? ?? Map.new()
     let patch = std.json.object()
     let changes: u64 = 0
@@ -86,14 +58,14 @@ pub fn sync(mut r: t3.Rpc, projects: Vec<Here>) needs { web.Sockets, db.Db, std.
             let mine: Vec<std.json.Value> = [std.json.Value.parse("{\"id\":\"$SCRIPT_ID\",\"name\":\"Setup\",\"command\":${std.json.encode<str>(c)},\"icon\":\"configure\",\"runOnWorktreeCreate\":true,\"async\":false}") ?? .Null]
             let off = was.clone()
             for s in others { mine.push(if runs(s) { running(s, false) } else { s.clone() }); if runs(s) { off.push(id_of(s)) } }
-            next = list(mine)
+            next = js.of(mine)
             paused.insert(p.id.clone(), protocol.unique(off).filter({ id => others.any({ s => id_of(s) == id }) }))
         } else if current is .Some(own) && own.any({ s => id_of(s) == SCRIPT_ID }) {
-            let restored = list([if was.contains(id_of(s)) { running(s, true) } else { s.clone() } for s in others])
-            next = if same(restored, list(defaults)) { .Null } else { restored }
+            let restored = js.of([if was.contains(id_of(s)) { running(s, true) } else { s.clone() } for s in others])
+            next = if foreign.is_same(restored, js.of(defaults)) { .Null } else { restored }
             let _ = paused.shift_remove(p.id)
         } else { continue }
-        if !same(next, if current is .Some(own) { list(own) } else { .Null }) { patch.push(p.id, next); changes += 1 }
+        if !foreign.is_same(next, if current is .Some(own) { js.of(own) } else { .Null }) { patch.push(p.id, next); changes += 1 }
     }
     if changes == 0 { return }
     let _: std.json.Value = r.call("server.updateSettings", "{\"patch\":{\"projectScriptOverrides\":${patch.finish().encode()}}}")?

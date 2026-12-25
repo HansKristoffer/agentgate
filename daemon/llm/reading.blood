@@ -10,12 +10,7 @@ pub fn number_in(v: std.json.Value, key: str) -> Option<f64> {
     if v.get_view(key) is .Some(n) { n.as_f64() } else { .None }
 }
 /// A time in milliseconds.
-pub fn time_in(v: std.json.Value, key: str) -> Option<i64> { millis(store.str_in(v, key)?) }
-pub fn millis(rfc3339: str) -> Option<i64> { if (try std.time.parse_rfc3339(rfc3339)) is .Ok(t) { .Some(t.ns / 1_000_000) } else { .None } }
-/// Whether a field is set to something, as JavaScript sees it.
-pub fn is_truthy(v: std.json.Value, key: str) -> bool {
-    match v.get_view(key) { .None | .Some(.Null) | .Some(.Bool(false)) | .Some(.Str("")) => false, .Some(n) => n.as_f64() != .Some(0.0) }
-}
+pub fn time_in(v: std.json.Value, key: str) -> Option<i64> { kit.millis(store.str_in(v, key)?) }
 /// An object field.
 pub fn object_in(v: std.json.Value, key: str) -> Option<std.json.Value> {
     if v.get_view(key) is .Some(o) { if o is .Object { .. } { .Some(o.to_owned()) } else { .None } } else { .None }

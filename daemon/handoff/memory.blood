@@ -10,17 +10,6 @@ pub bundle All = {
 /// How a setup script went.
 pub enum Setup { Running, Stopping, Ended { warnings: Vec<str>, timings: Vec<Timing> } }
 
-/// How often a handoff looks and how long it waits. Tests hurry.
-@derive(Copy)
-pub struct Pace {
-    pub poll_ms: u64 = 1_000
-    /// A setup script still running after this is stopped with what it started.
-    pub setup_ms: u64 = 900_000
-    /// T3 reports the failed first turn while its Claude process is still going down; a Claude process started within a
-    /// second of that finds no login and answers "Not logged in". The retry waits this long.
-    pub retry_ms: u64 = 10_000
-}
-
 /// A short-lived answer, for listings.
 priv struct Cached<T> { value: T, until_ns: u64 }
 priv fn fresh<T: std.Clone>(c: Option<Cached<T>>, now: u64) -> Option<T> { if c is .Some(x) && x.until_ns > now { .Some(x.value.clone()) } else { .None } }
@@ -36,10 +25,9 @@ priv struct Kept {
     movable: Option<Cached<Vec<str>>>
     environments: Map<str, Cached<str>>
     views: Map<str, Cached<Told>>
-    pace: Pace
 }
 priv fn nothing_kept() -> Mutex<Kept> {
-    Mutex.new(Kept { starting: Set.new(), setups: Map.new(), received: Map.new(), movable: .None, environments: Map.new(), views: Map.new(), pace: Pace {} })
+    Mutex.new(Kept { starting: Set.new(), setups: Map.new(), received: Map.new(), movable: .None, environments: Map.new(), views: Map.new() })
 }
 
 pub shareable service Memory {
@@ -68,8 +56,6 @@ pub shareable service Memory {
     fn told(node: str) -> Option<Told>
     fn set_told(node: str, view: Told)
     fn forget_told(node: str)
-    fn pace() -> Pace
-    fn set_pace(p: Pace)
 }
 pub layer Memory.Live: Memory needs { std.sys.Clock } {
     let kept: Mutex<Kept> = nothing_kept()
@@ -107,6 +93,4 @@ pub layer Memory.Live: Memory needs { std.sys.Clock } {
         kept.with { mut k => k.views.insert(node.clone(), Cached { value: view.clone(), until_ns }) }
     }
     fn forget_told(node: str) { kept.with { mut k => let _ = k.views.remove(node) } }
-    fn pace() -> Pace { kept.with { mut k => k.pace } }
-    fn set_pace(p: Pace) { kept.with { mut k => k.pace = p } }
 }

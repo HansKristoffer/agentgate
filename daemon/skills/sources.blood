@@ -214,7 +214,7 @@ pub fn read_repo_skills(root: str, commit: str = "") -> RepoFetch needs { std.sy
             if !(e.kind is .Dir) || !disk.leads("$dir/${e.name}/SKILL.md") || out.skills.any({ k => k.id == id }) { continue }
             match (try read_skill("$dir/${e.name}")) {
                 .Ok(skill) => out.skills.push(skill.clone()),
-                .Err(x) => { out.unreadable.push(id); out.skipped.push("${e.name}: ${skills.why(x)}") },
+                .Err(x) => { out.unreadable.push(id); out.skipped.push("${e.name}: ${x.logged()}") },
             }
         }
     }
@@ -300,9 +300,8 @@ pub fn preview(source: str, selector: str = "*") -> Preview needs { kit.Machine,
 fn hold(source: str, selector: str, fetched: Vec<Fetched>, limit: u64 = PREVIEW_BYTES) -> Preview
     needs { skills.Memory, std.sys.Clock, std.sys.Random } fails { kit.Error }
 {
-    let checked = validated(fetched)?
     let p = Preview {
-        token: kit.uuid(), source: source.clone(), selector: selector.clone(), at: kit.now(), bytes: std.json.encode(checked).len(), skills: checked,
+        token: kit.uuid(), source: source.clone(), selector: selector.clone(), at: kit.now(), bytes: std.json.encode(fetched).len(), skills: fetched.clone(),
     }
     if p.bytes > limit { fail kit.user("skill preview exceeds the cache limit; select individual skills") }
     skills.memory { mut k =>

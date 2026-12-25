@@ -72,7 +72,7 @@ pub fn desktop_command() -> ops.Command {
         name: "desktop"
         help: [
             ("desktop", "Claude Desktop: mode, account in use, saved logins (macOS)")
-            ("desktop add [email] | use <account> | capture | forget <account>", "")
+            ("desktop add [email] | add cancel | use <account> | capture | forget <account>", "")
             ("desktop gateway on|off", "Desktop's Code tab uses the pool (no Chat, separate profile)")
         ]
         subs: ["add", "use", "capture", "forget", "gateway"]
@@ -93,12 +93,16 @@ pub fn desktop_typed(w: ops.Words) -> u8
             control.Desktop.use(login_named(s, "use", word)?)?
             say("switched; Claude Desktop is restarting")
         }
+        "add" if word == .Some("cancel") => {
+            control.Desktop.cancel_add()?
+            say(if s.pending_add is .Some(_) { "cancelled the sign-in" } else { "no sign-in was waiting" })
+        }
         "forget" => {
             control.Desktop.forget(login_named(s, "forget", word)?)?
             say("ok")
         }
         "gateway" => {
-            let on = word != .Some("off")
+            let on = ops.on_off(word) catch { _ => fail kit.user("desktop gateway on|off") }
             control.Desktop.gateway(on)?
             say(if on { "Claude Desktop's Code tab now uses the pool; keep the agentgate service running" } else { "Claude Desktop uses its own sign-in again" })
         }
@@ -145,11 +149,7 @@ priv fn desktop_lines(s: desktop.Status) -> Vec<str> needs { db.Db, std.sys.Cloc
 /// The fullest window every model shares. Windows that have reset count as 0.
 priv fn used_pct(u: Option<protocol.Usage>, now: i64) -> i64 {
     let most: f64 = 0.0
-    if u is .Some(x) { for w in x.windows {
-        // An old window carries its model family in its name, as `5h:opus`.
-        let shared = if w.scope is .Some(s) { s is .Account } else { (kit.split_once(w.name, ":") ?? ("", "")).1.is_empty() }
-        if shared && !(w.resets_at is .Some(at) && at != 0 && at <= now) && w.used_pct > most { most = w.used_pct }
-    } }
+    for w in quota.relevant(u, .None, now) { if w.used_pct > most { most = w.used_pct } }
     rounded(most)
 }
 
@@ -172,7 +172,7 @@ priv fn add_and_wait(expected: Option<str>)
             } else { "saved $id" })
             return
         }
-        // Gone before the 10 minutes were up: cancelled in the app, or another switch replaced it.
+        // Gone before the 10 minutes were up: cancelled, or another switch replaced it.
         if !desktop.is_adding()? {
             let reason = if kit.now() - started < 600_000 { "The sign-in was cancelled" } else { "Timed out waiting for the sign-in" }
             fail kit.user("$reason. Try again with: agentgate desktop add${if expected is .Some(e) { " $e" } else { "" }}")

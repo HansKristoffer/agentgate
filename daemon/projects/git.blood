@@ -21,7 +21,7 @@ pub fn parse_remote(url: str) -> Option<str> {
 
 /// A git command's output without the whitespace around it; none when it fails or runs past its deadline.
 pub fn output(cwd: str, args: Vec<str>, timeout_ms: u64 = 5000) -> Option<str> needs { kit.Machine } {
-    let argv: Vec<str> = [proc.which("git") ?? "git"]
+    let argv: Vec<str> = ["git"]
     argv.append_cloned(args)
     let r = proc.run(argv, proc.Options { timeout_ms, cwd: cwd.clone() }) catch { _ => return .None }
     if r.ok { .Some(r.out.trim()) } else { .None }
@@ -76,18 +76,24 @@ pub fn worktrees(git_dir: str) -> Vec<str> needs { std.sys.Fs } {
     out
 }
 
-/// Every checkout of the repository `cwd` is in, the main one first, as git lists them; without a bare repository and
-/// worktrees whose folder is gone.
-pub fn checkouts(cwd: str) -> Vec<str> needs { kit.Machine } {
-    let out: Vec<str> = []
-    for block in (output(cwd, ["worktree", "list", "--porcelain"], 10_000) ?? "").split("\n\n") {
-        let path = ""
+@derive(Eq)
+pub struct Tree { pub path: str, pub branch: Option<str> }
+/// The checkouts `git worktree list --porcelain` names, the main one first; without a bare repository and worktrees whose
+/// folder is gone.
+pub fn trees_in(listing: str) -> Vec<Tree> needs { std.sys.Fs } {
+    let out: Vec<Tree> = []
+    for block in listing.split("\n\n") {
+        let tree = Tree { path: "", branch: .None }
         let gone = false
         for line in block.split("\n") {
-            if line.starts_with("worktree ") { path = line[9..].clone() }
+            if line.starts_with("worktree ") { tree.path = line[9..].clone() }
+            if line.starts_with("branch ") { tree.branch = .Some(std.text.strip_prefix(line[7..].clone(), "refs/heads/") ?? line[7..].clone()) }
             if line == "bare" || line.starts_with("prunable") { gone = true }
         }
-        if !path.is_empty() && !gone && disk.leads(path) { out.push(path) }
+        if !gone && !tree.path.is_empty() && disk.leads(tree.path) { out.push(tree) }
     }
     out
 }
+/// Every checkout of the repository `cwd` is in.
+pub fn checkouts(cwd: str) -> Vec<str>
+    needs { kit.Machine } { [t.path.clone() for t in trees_in(output(cwd, ["worktree", "list", "--porcelain"], 10_000) ?? "")] }

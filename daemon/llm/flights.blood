@@ -77,19 +77,25 @@ pub fn wait(n: u64) -> Landing needs { Flights, std.tasks.Tasks } fails { kit.Er
     }
 }
 
+/// Waits for the run under way and returns what it came to. None: nobody runs it, so the caller does, and must `land` it.
+pub fn join(errand: Errand) -> Option<Landing> needs { Flights, std.tasks.Tasks } fails { kit.Error } {
+    while Flights.board(errand) is .Join(n) {
+        let r = try wait(n)
+        // Whoever ran it was cancelled, which says nothing about the work: this caller runs it.
+        if r is .Err(.Cancelled) && !std.tasks.scope_cancelled() { continue }
+        return .Some(r?)
+    }
+    .None
+}
 /// Runs `work` unless it already runs, and returns what the run came to.
 @inline
 pub fn once(errand: Errand, work: () -> Result<Landing, kit.Error> from { work }) -> Landing
     needs { Flights, std.tasks.Tasks } fails { kit.Error }
 {
-    match Flights.board(errand) {
-        .Join(n) => wait(n)?
-        .Lead => {
-            let out = work()
-            Flights.land(errand, out)
-            match out { .Ok(v) => v.clone(), .Err(e) => fail e.clone() }
-        }
-    }
+    if join(errand)? is .Some(landed) { return landed }
+    let out = work()
+    Flights.land(errand, out)
+    match out { .Ok(v) => v.clone(), .Err(e) => fail e.clone() }
 }
 /// Whether a run did anything.
 pub fn Landing.did(l: Landing) -> bool { l == Landing.Did(true) }

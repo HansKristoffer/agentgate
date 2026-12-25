@@ -162,21 +162,15 @@ pub fn end_session(id: str) needs { link.Links, Sessions } {
     link.Links.end_session(id)
 }
 
-/// A wait only a checkout's own daemon can set, for tests.
-priv fn timing(name: str, other: i64) -> i64 needs { home.Home } {
-    if !home.is_dev() { return other }
-    let ms: i64 = std.num.parse_i64(home.env(name) ?? "") ?? 0
-    if ms > 0 { ms } else { other }
-}
 /// How long a new session waits for its servers: `agentgate mcp` gives up on the handshake after 5 s, and one slow or
 /// hung server must not cost the session every tool.
-pub fn session_wait_ms() -> u64 needs { home.Home } { timing("AGENTGATE_MCP_WAIT_MS", 3000).to_u64() }
+pub const SESSION_WAIT_MS: u64 = 3000
 /// How long a session without a notification stream keeps its own servers. `agentgate mcp` asks for the stream again
 /// after a second, and one that was killed never does.
-priv fn gone_after_ms() -> i64 needs { home.Home } { timing("AGENTGATE_MCP_GONE_MS", 30_000) }
+priv const GONE_AFTER_MS: i64 = 30_000
 /// Looks, once it is time, whether the program behind a session that has no stream now is gone.
 pub fn leave_later(session: str)
-    needs { home.Home, work.Queue } { work.Queue.later(.McpLeave(session.clone()), gone_after_ms().to_u64() + 20) }
+    needs { work.Queue } { work.Queue.later(.McpLeave(session.clone()), GONE_AFTER_MS.to_u64() + 20) }
 /// Ends the sessions with servers of their own whose program is gone.
 pub fn leave()
-    needs { home.Home, link.Links, Sessions, std.sys.Clock } { for id in Sessions.left(kit.now() - gone_after_ms()) { end_session(id) } }
+    needs { link.Links, Sessions, std.sys.Clock } { for id in Sessions.left(kit.now() - GONE_AFTER_MS) { end_session(id) } }

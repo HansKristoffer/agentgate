@@ -5,32 +5,15 @@ namespace store
 pub fn nodes_below(protocol: u64) -> Vec<str> needs { db.Db } fails { kit.Error } {
     [n.id.clone() for n in list<protocol.Node>()? if (n.protocol ?? 0) < protocol]
 }
-pub fn require_protocol(protocol: u64, what: str) needs { db.Db } fails { kit.Error } {
-    let old = nodes_below(protocol)?
-    if !old.is_empty() { fail kit.user("Update agentgate on ${std.text.join(old, ", ")} first: older versions $what") }
-}
-
-/// SQLite `collate nocase` compares ASCII letters case-insensitively.
-priv fn ascii_eq_nocase(a: str, b: str) -> bool {
-    if a.len() != b.len() { return false }
-    for i in 0..a.len() {
-        let ba = a.byte(i)
-        let bb = b.byte(i)
-        let ca = if ba >= 65u8 && ba <= 90u8 { ba + 32u8 } else { ba }
-        let cb = if bb >= 65u8 && bb <= 90u8 { bb + 32u8 } else { bb }
-        if ca != cb { return false }
-    }
-    true
-}
 
 /// GitHub names are case-insensitive: a clone of `geysier/Gey-Mono` is the stored `Geysier/gey-mono`.
 pub fn canonical_project(project: str) -> str needs { db.Db } fails { kit.Error } {
     if project == "*" || has(.Project, project)? { return project.clone() }
-    for row in db.Db.rec_list("project")? { if ascii_eq_nocase(row.id, project) { return row.id.clone() } }
+    for row in db.Db.rec_list("project")? { if std.text.eq_ignore_ascii_case(row.id, project) { return row.id.clone() } }
     project.clone()
 }
 pub fn is_project_deleted(project: str) -> bool needs { db.Db } fails { kit.Error } {
-    for row in db.Db.rec_all_kind("project")? { if row.deleted == 1 && ascii_eq_nocase(row.id, project) { return true } }
+    for row in db.Db.rec_all_kind("project")? { if row.deleted == 1 && std.text.eq_ignore_ascii_case(row.id, project) { return true } }
     false
 }
 /// The groups a repository is a member of, by id.

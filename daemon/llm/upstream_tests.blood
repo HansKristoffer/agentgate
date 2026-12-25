@@ -66,7 +66,8 @@ priv fn soon(ok: () -> bool from { ok }) -> bool needs { std.sys.Clock } {
     for _ in 0..500 { if ok() { return true }; std.sys.Clock.sleep(std.time.millis(10)) }
     false
 }
-priv fn outcome() -> llm.Outcome needs { db.Db } {
+priv fn outcome() -> llm.Outcome needs { ag.All } {
+    telemetry.flush()
     let page = telemetry.requests(telemetry.Filter { limit: 1 }) ?? return .Pending
     page.requests[0].outcome
 }

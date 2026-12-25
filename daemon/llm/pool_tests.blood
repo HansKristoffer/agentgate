@@ -36,7 +36,8 @@ priv fn send_to(path: str, body: str, headers: Vec<(str, str)>) -> Reply needs {
 priv fn ask() -> Reply needs { llm.fake.Lab } {
     send_to("/anthropic/v1/messages?beta=true", BODY, [("authorization", "Bearer agentgate"), ("anthropic-beta", "claude-code-20250219")])
 }
-priv fn latest() -> telemetry.Request needs { db.Db } fails { kit.Error } {
+priv fn latest() -> telemetry.Request needs { llm.fake.Lab } fails { kit.Error } {
+    telemetry.flush()
     telemetry.requests(telemetry.Filter { limit: 1 })?.requests[0].clone()
 }
 
@@ -318,6 +319,8 @@ priv fn unrecorded() needs { llm.fake.Lab } fails { kit.Error } {
     let _ = db.Db.run("drop table proxy_requests", [])?
     let _ = db.Db.run("drop table token_usage", [])?
     assert ask().text == STREAM
+    telemetry.flush()
+    assert ask().text == STREAM
 }
 
 /// Oversized bodies, web pages and other machines are refused.
@@ -387,7 +390,6 @@ priv fn scenario(n: u64) -> bool needs { llm.fake.Lab } fails { kit.Error } {
     }
     true
 }
-// Every scenario has a daemon of its own. They share one test because each test compiles all it reaches again.
 test "the proxy picks, moves and answers" {
     let n: u64 = 0
     let more = true

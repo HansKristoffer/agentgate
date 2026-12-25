@@ -76,7 +76,7 @@ fn deadline(path: str) -> http.ClientTimeout {
 /// One request to the daemon's control API, and its JSON answer. Follows no redirect, so the token goes nowhere else.
 pub fn call(c: data.Connection, method: str, path: str, body: str) -> str needs { http.Client } fails { Failed } {
     let url = local.endpoint(c.url, path)?
-    let way = match method { "GET" => http.Method.Get, "POST" => http.Method.Post, "PUT" => http.Method.Put, "PATCH" => http.Method.Patch, "DELETE" => http.Method.Delete, _ => fail failed("Unsupported method") }
+    let way = if method == "GET" { http.Method.Get } else { http.Method.Post }
     let req = http.ClientRequest.new(way, url).with_timeout(deadline(path)).with_max_response_bytes(64 * 1024 * 1024)
     if c.token is .Some(t) && !t.is_empty() { req = req.with_bearer(t) catch { _ => fail failed("The admin token has characters a header can't hold.") } }
     if !body.is_empty() { req = req.with_json_body(body) }
@@ -150,7 +150,7 @@ pub fn run(c: data.Connection, job: Job) -> str needs { Sys } fails { Failed } {
         .Local(name) => local.action(c, name)?
         .Export { path, secrets } => {
             let text = call(c, "GET", "/backup?secrets=$secrets", "")?
-            local.private_write(path, local.pretty(text))?
+            local.private_write(path, std.json.format_pretty(text) ?? text)?
             ""
         }
         .Restore(path) => {
@@ -204,6 +204,8 @@ pub enum Event {
     Done { kind: Kind, generation: u64, result: Result<str, str> }
     Changed { generation: u64, topics: Vec<data.Topic> }
     Offer(updater.Offer)
+    /// Something that started by itself failed, in words for the user.
+    Wrong(str)
 }
 
 /// Ends the window's wait for input, from any thread, once `aim` said which window.

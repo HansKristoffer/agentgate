@@ -93,8 +93,8 @@ test "peer routes need the peer's token and a valid cursor" { provide { std.sys.
 
 priv fn skips_unreadable() needs { ag.All, http.ClientStubCtrl } fails { kit.Error } {
     add_peer("p")?
-    feed("p", 0, 200, page([rec(1, "setting", "settings", "{\"threshold\":1000}"), rec(2, "factoryFolder", "old", "{}"), account(3, "a")], 3, false))
-    assert pull("p")? == Pulled { total: 1, complete: true }
+    feed("p", 0, 200, page([rec(1, "setting", "settings", "{\"threshold\":1000}"), account(3, "a")], 3, false))
+    assert pull("p")?
     assert store.has(.Account, "a")? && !store.has(.Setting, "settings")? && cursor("p")? == 3
     let sent = http.ClientStubCtrl.requests()
     assert sent[0].headers.get("authorization") == .Some("Bearer tok")
@@ -205,7 +205,7 @@ priv fn awake() needs { ag.All, std.sys.Clock.TestControl } fails { kit.Error } 
 test "a gap between turns means the machine slept" { provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_machine("awake")? } }
 
 priv fn presence() needs { ag.All, http.ClientStubCtrl, std.sys.Clock.TestControl } fails { kit.Error } {
-    let _ = store.put(protocol.Node { id: "p", url: .None, protocol: .None, version: .None, routing: .None, login_problems: .None, login_checked: .None, t3: .None })?
+    let _ = store.put(protocol.Node { id: "p" })?
     add_peer("p")?
     feed("p", 0, 200, page([], 0, false))
     note_turn()?
@@ -292,11 +292,10 @@ priv fn turns() needs { ag.All } fails { kit.Error } {
     assert work.Queue.next() == .Some(.SyncPull("awake"))
     assert work.Queue.next() is .None
     // Two pokes during a pull bring exactly one more round after it.
-    let done = Pulled { total: 1, complete: true }
     let first = Memory.begin("asleep")
     let second = Memory.begin("asleep")
     assert first is .Some(serial) && second == .Some(serial) && Memory.outcome("asleep", serial) is .None
-    assert Memory.again("asleep", done) && !Memory.again("asleep", done)
-    assert Memory.outcome("asleep", first ?? 0) == .Some(.Ok(done)) && !Memory.is_pulling("asleep")
+    assert Memory.again("asleep", true) && !Memory.again("asleep", true)
+    assert Memory.outcome("asleep", first ?? 0) == .Some(.Ok(true)) && !Memory.is_pulling("asleep")
 }
 test "a poke during a pull brings one more round, and a hung peer holds back nobody" { provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_machine("turns")? } }

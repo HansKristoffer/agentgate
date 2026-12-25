@@ -2,7 +2,7 @@ namespace words
 
 const AT: i64 = 1_798_080_076_000
 
-test "counts, sizes and durations read as the React app wrote them" {
+test "counts, sizes and durations read naturally" {
     assert compact(317_800_000_000.0) == "317.8B" && compact(14_000_000.0) == "14M" && compact(24_210.0) == "24.2K" && compact(80.0) == "80" && compact(999_960.0) == "1M"
     assert duration(660_000.0) == "11 min" && duration(90_500.0) == "1 min 31 s" && duration(999.0) == "999 ms" && duration(5_400_000.0) == "1 h 30 min" && duration(7_200_000.0) == "2 h"
     assert bytes(16_777_216.0) == "16 MiB" && bytes(1536.0) == "1.5 KiB" && bytes(12.0) == "12 B"

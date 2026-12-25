@@ -22,11 +22,10 @@ test "only recorded cwd values change, and every other byte stays" {
     ], "\n")
 }
 
-test "text is measured and trimmed as JavaScript does" {
-    assert protocol.units("a\u{1f600}é") == 4 && protocol.first_units("a\u{1f600}é", 2) == "a" && protocol.first_units("a\u{1f600}é", 3) == "a\u{1f600}"
+test "text is trimmed and names are ordered as JavaScript does" {
     assert handoff.trimmed("\u{feff} \n a b\u{a0}\u{2003}") == "a b" && handoff.trimmed(" \t") == ""
     let names: Vec<str> = ["srv-b", "Srv-a", "srv_c", "srv1", "srva"]
-    names.sort_by { a, b => handoff.by_name(a, b) }
+    names.sort_by { a, b => logins.by_locale(a, b) }
     assert names == ["srv_c", "Srv-a", "srv-b", "srv1", "srva"]
 }
 

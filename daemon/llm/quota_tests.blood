@@ -99,7 +99,6 @@ priv fn scenario(n: u64) -> bool needs { llm.fake.Lab } fails { kit.Error } {
     }
     true
 }
-// Every scenario has a daemon of its own. They share one test because each test compiles all it reaches again.
 test "quota is recorded and polled" {
     let n: u64 = 0
     let more = true

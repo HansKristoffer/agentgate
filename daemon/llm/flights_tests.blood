@@ -14,6 +14,20 @@ priv fn together() needs { Flights, std.tasks.Tasks } {
     assert a && b && c && count.load(.Acquire) == 1
     assert !slowly(count) && count.load(.Acquire) == 2
 }
+priv fn after_cancelled(runs: Atomic<u64>) -> bool needs { Flights, std.tasks.Tasks } {
+    let landed = once(.ReadUsage("a"), { =>
+        std.tasks.sleep(std.time.millis(60)) ?? ()
+        if runs.fetch_add(1, .AcqRel) == 0 { .Err(.Cancelled) } else { .Ok(.Did(true)) }
+    }) ?? return false
+    landed.did()
+}
 test "whoever asks while it runs gets that run's outcome, and the next one runs again" {
     provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, Flights.Live } { together() }
+}
+test "whoever waits for a run whose caller was cancelled runs it" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, Flights.Live } {
+        let runs: Atomic<u64> = Atomic.new(0u64)
+        let (a, b) = all { after_cancelled(runs), after_cancelled(runs) }
+        assert a != b && runs.load(.Acquire) == 2
+    }
 }

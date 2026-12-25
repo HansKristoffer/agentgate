@@ -21,7 +21,6 @@ pub enum Msg {
     Answer(bool)
     /// Sends `then` once every field in `required` has text; otherwise says which one is missing.
     Submit { required: Vec<str>, then: Vec<Msg> }
-    Say(str)
     /// A failure, which stays until it is dismissed.
     Wrong(str)
     Copy { text: str, done: str }
@@ -95,7 +94,7 @@ pub struct Act {
 pub struct Question { pub text: str, pub ok: str, pub danger: bool = false, pub then: Vec<Msg> }
 pub struct Item { pub label: str, pub danger: bool = false, pub checked: bool = false, pub send: Vec<Msg> }
 /// `from` is what opened it, which gets the keyboard back.
-pub struct Popup { pub key: str, pub at: ui.Rect, pub from: ui.Id = ui.Id.none(), pub items: Vec<Item>, pub width: f32 = 0.0, pub lit: i64 = -1 }
+pub struct Popup { pub key: str, pub at: ui.Rect, pub from: ui.Id = ui.Id.none(), pub items: Vec<Item>, pub lit: i64 = -1 }
 pub struct Tip { pub text: str, pub at: ui.Rect, pub since: i64 = 0 }
 pub struct Toast {
     pub id: u64
@@ -106,7 +105,6 @@ pub struct Toast {
     pub until: i64 = 0
     pub action: str = ""
     pub act: Vec<Msg> = []
-    pub closed: Vec<Msg> = []
 }
 /// `settles` is set once it worked: the status read it waits for.
 struct Running { id: u64, name: str, keyed: bool, act: Act, settles: Option<u64> = .None }
@@ -162,8 +160,8 @@ pub struct Model {
     pub reply: str = ""
     pub window: ui.WindowInfo = ui.WindowInfo {}
     pub visible: bool = true
-    pub offer: Option<updater.Offer> = .None
-    dismissed: str = ""
+    /// The release the user was told of last.
+    offered: str = ""
     checked_at: i64 = 0
     running: Vec<Running> = []
     next: u64 = 1
@@ -193,6 +191,9 @@ pub fn Model.new(move facts: local.Facts, move memory: local.Memory, move zone: 
     let c = local.own(facts)
     Model { look: look.light(), now, zone, facts: move facts, memory: move memory, connection: c, form: Map.new(), edits: Map.new(), checked_at: now }
 }
+
+/// Said of an answer that does not decode.
+pub const UNREADABLE: str = "The daemon answered with something this version of the app can't read."
 
 // What views read
 
@@ -237,7 +238,6 @@ fn put_task(mut m: Model, kind: work.Kind, job: work.Job) {
     m.tasks.push(work.Task { kind: kind.clone(), generation: m.feed.generation, connection: m.connection.clone(), job: job.clone() })
 }
 
-/// Starts an action.
 pub fn Model.act(mut m: Model, move a: Act) {
     let id = m.next
     m.next += 1
@@ -270,7 +270,7 @@ fn arrived(mut m: Model, key: str) {
         claude_desktop.watch(mut m)
     } else if key == "desktop" {
         match try std.json.decode<data.Desktop>(text) { .Ok(d) => { m.desktop = .Some(d.clone()); claude_desktop.watch(mut m) }, .Err(_) => m.feed.refuse(key, "The daemon returned incompatible status data. Update Agentgate on both machines.") }
-    } else if !views.arrived(mut m, key, text) { m.feed.refuse(key, "The daemon answered with something this version of the app can't read.") }
+    } else if !views.arrived(mut m, key, text) { m.feed.refuse(key, UNREADABLE) }
 }
 
 /// First run on this machine: asks where Claude is used, so that Claude Desktop users land on their screen.
@@ -337,15 +337,19 @@ fn heard(mut m: Model, e: work.Event) {
     match e {
         .Changed { generation, topics } => if generation == m.feed.generation { m.feed.changed(topics) }
         .Offer(o) => {
-            if m.dismissed == o.version || (m.offer is .Some(had) && had.version == o.version) { return }
-            m.offer = .Some(o.clone())
-            toast(mut m, Toast { id: 0, text: "Agentgate ${o.version} is available.", action: "Restart to update", act: [.Act(Act { job: .Update(o.clone()), key: "update", then: [.SaidOk] })], closed: [.Fill([("app.dismissed", o.version.clone())])] })
+            if m.offered == o.version { return }
+            m.offered = o.version.clone()
+            toast(mut m, Toast { id: 0, text: "Agentgate ${o.version} is available.", action: "Restart to update", act: [.Act(Act { job: .Update(o.clone()), key: "update", then: [.SaidOk] })] })
         }
+        .Wrong(text) => m.wrong(text)
         .Done { kind, generation, result } => match kind {
             .Act(id) => finish(mut m, id, generation, result)
             .Read(key) => {
                 if m.feed.landed(generation, key, result, m.now) { arrived(mut m, key) }
-                if key == "status" { settle(mut m) }
+                if key == "status" {
+                    settle(mut m)
+                    if result is .Err(_) { claude_desktop.lost(mut m) }
+                }
             }
         }
     }
@@ -381,7 +385,6 @@ pub fn update(mut m: Model, move msg: Msg) {
             for key in required { if m.val(key).trim().is_empty() { m.missing = key.clone(); return } }
             for each in then { update(mut m, each.clone()) }
         }
-        .Say(text) => m.say(text)
         .Wrong(text) => m.wrong(text)
         .Copy { text, done } => { m.asks.push(.Copy(text)); m.say(done) }
         .Browse(url) => m.act(Act { job: .Browse(url), key: "browse", quiet: true })
@@ -411,7 +414,7 @@ pub fn update(mut m: Model, move msg: Msg) {
             let i = m.toasts.find_index({ t => t.id == id }) ?? return
             let t = m.toasts[i].clone()
             m.toasts.retain({ t => t.id != id })
-            for each in if act { t.act } else { t.closed } { update(mut m, each.clone()) }
+            if act { for each in t.act { update(mut m, each.clone()) } }
         }
         .All(list) => for each in list { update(mut m, each.clone()) }
         .Tick => tick(mut m)
@@ -452,7 +455,6 @@ pub fn update(mut m: Model, move msg: Msg) {
         .T3(it) => view.t3.update(mut m, it)
         .Factory(it) => view.factory.update(mut m, it)
     }
-    if !m.val("app.dismissed").is_empty() { m.dismissed = m.val("app.dismissed"); m.offer = .None; m.set("app.dismissed", "") }
 }
 
 /// Once a second, and after anything the user did.
@@ -461,7 +463,6 @@ fn tick(mut m: Model) {
     m.toasts.retain({ t => t.until == 0 || t.until > now })
     // An app that is left open for days looks for updates every four hours.
     if now - m.checked_at >= 4 * 3_600_000 { m.checked_at = now; m.asks.push(.CheckUpdate) }
-    views.tick(mut m)
 }
 /// Starts the reads that are due. `main` calls it after every turn.
 pub fn read_due(mut m: Model) {

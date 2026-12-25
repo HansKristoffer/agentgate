@@ -80,6 +80,11 @@ fn look_for_update(out: std.sync.Channel<work.Event>) needs { work.Sys, work.Wak
     if (try updater.check()) is .Ok(.Some(offer)) { work.post(out, .Offer(offer.clone())) }
 }
 
+/// Brings the installed daemon up to the one this app came with.
+fn update_daemon(out: std.sync.Channel<work.Event>) needs { work.Sys, work.Wake } {
+    if (try local.refresh_daemon()) is .Err(e) { work.post(out, .Wrong("Agentgate couldn't update its background service. ${e.why}")) }
+}
+
 /// Keeps the menu bar item as `claude_desktop.tray` has it; `shown` is what it shows now.
 fn tray(m: Model, mut shown: str) needs { native.Sys } {
     if !m.mac { return }
@@ -118,7 +123,7 @@ pub fn run(mut m: Model, move r: ui.app.Runner<ui.app.Main, Msg>, each: (mut Mod
     scope {
         let running = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for _ in 0..WORKERS { running.push_linear(fork { work.serve(tasks, events) }) }
-        running.push_linear(fork { local.refresh_daemon() ?? () })
+        running.push_linear(fork { update_daemon(events) })
         running.push_linear(fork { look_for_update(events) })
         m.asks.push(.Follow)
         let going = true

@@ -29,13 +29,7 @@ pub fn prepare(dir: str) needs { ag.All } fails { kit.Error } {
     disk.put("$dir/gitconfig", "[user]\n\tname = a\n\temail = a@b\n[init]\n\tdefaultBranch = main\n[uploadpack]\n\tallowFilter = true\n")?
 }
 
-pub fn sh(cwd: str, args: Vec<str>) -> str needs { ag.All } fails { kit.Error } {
-    let argv: Vec<str> = ["git"]
-    argv.append_cloned(args)
-    let r = proc.run(argv, proc.Options { timeout_ms: 20_000, cwd: cwd.clone() })?
-    if !r.ok { fail kit.Error.Internal("git ${args[0]}: ${r.err}") }
-    r.out.trim()
-}
+pub fn sh(cwd: str, args: Vec<str>) -> str needs { ag.All } fails { kit.Error } { handoff.testing.sh(cwd, args)? }
 /// A repository with one commit, and `trees` as worktrees of it.
 pub fn repo(at: str, trees: Vec<str>) needs { ag.All } fails { kit.Error } {
     disk.make(at)?

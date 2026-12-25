@@ -97,16 +97,11 @@ pub fn parse_headers(text: str) -> Map<str, str> fails { kit.Error } {
 }
 
 fn blank(id: str, template: str, transport: protocol.Transport, mode: protocol.Mode) -> protocol.Mcp {
-    protocol.Mcp {
-        id: id.clone(), label: .None, template: template.clone(), transport, url: .None, headers: .None, command: .None, args: .None,
-        env: .None, secrets: Map.new(), fields: Map.new(), mode, tools: .None, instructions: .None, max_result_chars: .None,
-        tool_options: .None, oauth: .None,
-    }
+    protocol.Mcp { id: id.clone(), template: template.clone(), transport, secrets: Map.new(), fields: Map.new(), mode }
 }
 fn check_name(id: str) fails { kit.Error } {
     if !is_valid_id(id) { fail kit.user("name: letters, digits, - and _ (it becomes the tool prefix)") }
 }
-/// A server at a URL.
 pub fn hosted_server(id: str, url: str, template: str = "custom") -> protocol.Mcp fails { kit.Error } {
     check_name(id)?
     // Not the parser's own words, which could quote a URL with its credentials.
@@ -139,7 +134,8 @@ pub fn readable_endpoint(url: Option<str>) -> str {
     "${u.origin()}${u.path}"
 }
 
-/// Older records may use `{{x}}` and `{{secret.x}}`, filled from their fields and secrets.
+/// Fills `{{x}}` and `{{secret.x}}` from the server's fields and secrets. A name that is not one of its fields is the
+/// user's own text, such as a tool's format string, and stays; a secret it does not have is left out.
 fn fill(text: str, m: protocol.Mcp) -> str {
     if !text.contains("{{") { return text.clone() }
     let out: str = ""
@@ -156,7 +152,7 @@ fn fill(text: str, m: protocol.Mcp) -> str {
             continue
         }
         out.push(text[at..open])
-        out.push((if name == key { m.fields.lookup(key) } else { m.secrets.lookup(key) }) ?? "")
+        out.push(if name == key { m.fields.lookup(key) ?? "{{$name}}" } else { m.secrets.lookup(key) ?? "" })
         at = end + 2
     }
     out.push(text[at..])

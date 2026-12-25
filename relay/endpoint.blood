@@ -60,27 +60,23 @@ fn request(mut x: core.Step, body: [u8]) -> core.Next needs { core.Sql } {
     let m = meta()
     let .Some(m) = m else { return .Reply(core.fault(404, "no such endpoint", "")) }
     if !m.admitted { return .Reply(core.fault(404, "no such endpoint", "")) }
-    if !core.is_same(m.token, hash) { return unauthorized(mut x, core.fault(401, "unauthorized", "")) }
+    if !core.is_same(m.token, hash) { return x.unauthorized(core.fault(401, "unauthorized", "")) }
     match op {
         "delete" => destroy(mut x, m.key)
         "connect" => connect(mut x)
         _ => .Reply(core.fault(400, "unknown operation", ""))
     }
 }
-fn unauthorized(mut x: core.Step, move refused: core.Reply) -> core.Next {
-    let limited = x.state.failures.hit(x.e.settings.failed_auth(), x.e.now, 1)
-    .Reply(if limited is .Some(s) { core.fault(429, "too many failed attempts", "").retry(s) } else { move refused })
-}
 
 fn update(mut x: core.Step, token: str, body: [u8]) -> core.Next needs { core.Sql } {
     if x.e.then.is_empty() { return .Read { max: UPDATE_BYTES, then: "body" } }
     let fixed = core.repaired(body)
     let text = core.either(fixed, body)
-    let given = core.parse_update(text) catch { std.json.Bad { .. } | core.Shape { .. } => return .Reply(core.fault(400, if core.is_json(text) { "invalid endpoint update" } else { "invalid JSON" }, "")) }
+    let given = core.parse_update(text) catch { std.json.Bad { .. } | core.Shape { .. } => return .Reply(core.fault(400, "invalid endpoint update", "")) }
     let m = meta()
     let now = x.e.now
     let admitted = m is .Some(v) && v.admitted
-    if admitted && m is .Some(v) && !core.is_same(v.token, token) { return unauthorized(mut x, core.fault(401, "unauthorized", "")) }
+    if admitted && m is .Some(v) && !core.is_same(v.token, token) { return x.unauthorized(core.fault(401, "unauthorized", "")) }
     let key = x.e.headers.key ?? ""
     let next = Meta { key: key.clone(), token: token.clone(), secret: given.secret_hash, enabled: given.enabled, last_active: now, admitted: true }
     if !admitted && !x.then("reserved") {
@@ -128,7 +124,7 @@ fn mcp(mut x: core.Step, body: [u8]) -> core.Next needs { core.Sql } {
     if first && x.state.requests.hit(x.e.settings.endpoint_requests(), x.e.now, 1) is .Some(s) { return .Reply(core.rpc_fault(429, "too many requests").retry(s)) }
     // Authenticate before reading the body.
     let secret = core.bearer(x.e.headers.authorization)
-    if !(secret is .Some(s) && core.is_same(m.secret, core.sha256_hex(s))) { return unauthorized(mut x, core.rpc_fault(401, "unauthorized")) }
+    if !(secret is .Some(s) && core.is_same(m.secret, core.sha256_hex(s))) { return x.unauthorized(core.rpc_fault(401, "unauthorized")) }
     let socket = match open(x, m) { .Ok(s) => s, .Err(r) => return .Reply(r.clone()) }
     if first { return .Read { max: REQUEST_BYTES, then: "body" } }
     if x.e.over { return .Reply(core.rpc_fault(413, "request too large")) }

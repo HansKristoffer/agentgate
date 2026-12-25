@@ -19,17 +19,12 @@ pub shareable service Link {
     /// Where the socket should be open, if anywhere. True when that changed.
     fn want(to: Option<socket.Dial>) -> bool
     fn wanted() -> Option<socket.Dial>
-    fn connected(on: bool)
-    fn is_connected() -> bool
 }
-priv struct Linked { wanted: Option<socket.Dial>, connected: bool }
-priv fn linked() -> Mutex<Linked> { Mutex.new(Linked { wanted: .None, connected: false }) }
+priv fn unwanted() -> Mutex<Option<socket.Dial>> { Mutex.new(.None) }
 pub layer Link.Live: Link {
-    let m: Mutex<Linked> = linked()
-    fn want(to: Option<socket.Dial>) -> bool { m.with { mut s => std.mem.replace(mut s.wanted, to.clone()) != to } }
-    fn wanted() -> Option<socket.Dial> { m.with { mut s => s.wanted.clone() } }
-    fn connected(on: bool) { m.with { mut s => s.connected = on } }
-    fn is_connected() -> bool { m.with { mut s => s.connected } }
+    let m: Mutex<Option<socket.Dial>> = unwanted()
+    fn want(to: Option<socket.Dial>) -> bool { m.with { mut s => std.mem.replace(mut s, to.clone()) != to } }
+    fn wanted() -> Option<socket.Dial> { m.with { mut s => s.clone() } }
 }
 
 // What travels
@@ -55,9 +50,8 @@ pub enum Way { Request, Reply }
 /// Both ways name the caller first.
 pub fn Call.aad(c: Call, way: Way) -> str {
     let word = match way { .Request => "req", .Reply => "res" }
-    "[2,${quoted(word)},${quoted(c.group)},${quoted(c.from)},${quoted(c.to)},${quoted(c.id)},${c.ts}]"
+    "[2,${relay.quoted(word)},${relay.quoted(c.group)},${relay.quoted(c.from)},${relay.quoted(c.to)},${relay.quoted(c.id)},${c.ts}]"
 }
-priv fn quoted(s: str) -> str { std.json.encode<str>(s) }
 priv fn too_large() -> kit.Error { kit.Error.Call { reason: "too large for the relay", status: 413 } }
 
 priv fn seal(keys: relay.Keys, place: str, meta: Meta, body: [u8]) -> str needs { std.sys.Random } fails { kit.Error } {
@@ -84,13 +78,10 @@ priv fn at(g: relay.Group, node: str, what: str) -> str {
     "$out/$what"
 }
 
-@derive(std.Json)
-priv struct Refusal { @std.Json(omit_empty: true) code: Option<str> }
 /// The relay's own refusal, as a message for the user. Its body is a known code at most, never shown raw.
 priv fn refusal(status: u16, body: [u8], node: str) -> kit.Error {
-    let code = if (try std.json.decode_bytes<Refusal>(body)) is .Ok(r) { r.code ?? "" } else { "" }
+    let code = if (try std.json.decode_bytes<relay.Refusal>(body)) is .Ok(r) { r.code ?? "" } else { "" }
     match status {
-        404 => kit.Error.Call { reason: "the relay does not support handoffs yet; update it", status }
         _ if code == "offline" => kit.Error.Call { reason: "$node is not reachable through the relay (offline, or T3 Code is not connected there)", status: 503 }
         _ if code == "timeout" => kit.Error.Call { reason: "$node did not answer through the relay in time", status: 504 }
         429 => kit.Error.Call { reason: "the relay is rate limiting handoffs; try again in a minute", status }
@@ -99,16 +90,15 @@ priv fn refusal(status: u16, body: [u8], node: str) -> kit.Error {
     }
 }
 
-/// Calls a peer route on another member of the relay group: `call("mac", "GET", "/health", [], 30_000)`. A body is
-/// gzip when it starts as one does, and JSON otherwise.
-pub fn call(node: str, method: str, path: str, body: Vec<u8>, timeout_ms: u64) -> http.ClientResponse
+/// Calls a peer route on another member of the relay group: `call("mac", "GET", "/health", "", [], 30_000)`.
+/// `kind` is the body's content type, or empty without a body.
+pub fn call(node: str, method: str, path: str, kind: str, body: Vec<u8>, timeout_ms: u64) -> http.ClientResponse
     needs { home.Home, db.Db, http.Client, std.sys.Clock, std.sys.Random } fails { kit.Error }
 {
     let me = store.node_id()?
     let .Some(g) = group()? else { fail kit.user("$node is not paired with $me over Tailscale or a relay") }
     let c = Call { group: g.keys.group.clone(), from: me.clone(), to: node.clone(), id: kit.uuid(), ts: kit.now() }
-    let gzip = body.len() > 1 && body[0] == 0x1f && body[1] == 0x8b
-    let kind: Option<str> = if body.is_empty() { .None } else if gzip { .Some("application/gzip") } else { .Some("application/json") }
+    let kind: Option<str> = if kind.is_empty() { .None } else { .Some(kind.clone()) }
     let sealed = seal(g.keys, c.aad(.Request), Meta { method: .Some(method.clone()), path: .Some(path.clone()), kind }, body)?
     let req = http.ClientRequest.post(at(g, node, "call")).with_text_body(std.json.encode(Envelope { v: 1, from: me, id: c.id.clone(), ts: c.ts, sealed }))
         .with_timeout(web.within(timeout_ms)).with_max_response_bytes(BODY_BYTES + 65_536)
@@ -124,7 +114,7 @@ pub fn call(node: str, method: str, path: str, body: Vec<u8>, timeout_ms: u64) -
 }
 
 /// A call with no body asking a member to pull from the relay now rather than on its next turn, so a machine paired only
-/// through the relay hears of a change in about a second. A member from before it answers 404 and pulls on its timer.
+/// through the relay hears of a change in about a second.
 const POKE: str = "/sync/poke"
 /// Members the relay has not seen pull for this long are asleep or gone; poking them only costs relay calls.
 const POKE_SEEN_WITHIN: i64 = 300_000
@@ -141,7 +131,7 @@ pub fn reconcile() needs { home.Home, db.Db, work.Queue, Link } fails { kit.Erro
     if Link.want(dial() ?? .None) { work.soon(.ChannelSocket) }
 }
 pub fn poke(node: str)
-    needs { home.Home, db.Db, http.Client, std.sys.Clock, std.sys.Random } fails { kit.Error } { let _ = call(node, "POST", POKE, [], 10_000)? }
+    needs { home.Home, db.Db, http.Client, std.sys.Clock, std.sys.Random } fails { kit.Error } { let _ = call(node, "POST", POKE, "", [], 10_000)? }
 priv fn dial() -> Option<socket.Dial> needs { home.Home, db.Db } fails { kit.Error } {
     let g = group()? ?? return .None
     .Some(socket.Dial { url: socket.ws_url(at(g, store.node_id()?, "connect")), headers: relay.headers(g.keys.auth, g.service_key) })
@@ -155,7 +145,6 @@ pub fn redial(to: socket.Dial) -> socket.Dial needs { home.Home, db.Db, work.Que
 /// The socket to the relay, for as long as one is wanted.
 pub fn keep_socket() needs { ag.All } {
     if Link.wanted() is .Some(to) { socket.keep(.Channel(to)) }
-    Link.connected(false)
 }
 
 @derive(std.Json)
@@ -164,12 +153,12 @@ priv struct Answer { t: str = "res", id: str, body: str }
 /// Answers a call from the socket. An unreadable, stale, replayed or self-addressed one gets an answer the caller can't
 /// open: no oracle for the relay.
 pub fn answer(f: socket.Frame) -> str
-    needs { handoff.All, health.Sampler, logins.Machine, std.sys.Stdio } { std.json.encode(Answer { id: f.id.clone(), body: sealed_answer(f.body) ?? "" }) }
+    needs { handoff.All, health.Sampler, lag.Lag, logins.Machine, std.sys.Stdio } { std.json.encode(Answer { id: f.id.clone(), body: sealed_answer(f.body) ?? "" }) }
 
 priv fn is_uuid(s: str) -> bool {
     s.len() == 36 && s.split("-").len() == 5 && protocol.all(s, 36, { b => b == '-' || protocol.is_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') })
 }
-priv fn sealed_answer(body: str) -> str needs { handoff.All, health.Sampler, logins.Machine, std.sys.Stdio } fails { kit.Error } {
+priv fn sealed_answer(body: str) -> str needs { handoff.All, health.Sampler, lag.Lag, logins.Machine, std.sys.Stdio } fails { kit.Error } {
     let env = std.json.decode<Envelope>(body) catch { std.json.Bad { .. } => fail kit.Error.Unreadable }
     let .Some(g) = group()? else { fail kit.Error.Unreadable }
     let me = store.node_id()?
@@ -196,7 +185,7 @@ priv fn sealed_answer(body: str) -> str needs { handoff.All, health.Sampler, log
 
 /// Runs an opened call through the peer routes, as the authenticated sender.
 priv fn run(from: str, given: Message) -> (u16, http.ClientHeaders, Vec<u8>)
-    needs { handoff.All, health.Sampler, logins.Machine, std.sys.Stdio }
+    needs { handoff.All, health.Sampler, lag.Lag, logins.Machine, std.sys.Stdio }
 {
     let method = given.meta.method ?? "GET"
     let x = web.call(method, "/peer${given.meta.path ?? "/"}", "", .Channel)
@@ -211,7 +200,7 @@ priv fn run(from: str, given: Message) -> (u16, http.ClientHeaders, Vec<u8>)
     web.into_reply(move x)
 }
 priv fn handled(mut x: web.Exchange) -> bool
-    needs { handoff.All, health.Sampler, logins.Machine, std.sys.Stdio } fails { kit.Error } { handoff.route(mut x)? || health.route(mut x)? }
+    needs { handoff.All, health.Sampler, lag.Lag, logins.Machine, std.sys.Stdio } fails { kit.Error } { handoff.route(mut x)? || health.route(mut x)? }
 
 /// The ids of calls answered, and until when each is kept.
 const ANSWERED: store.Slots<i64> = store.Slots.at("channelSeen:")

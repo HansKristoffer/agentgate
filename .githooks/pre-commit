@@ -15,12 +15,12 @@ has_blood=0
 
 while IFS= read -r file; do
   case "$file" in
-    *.ts|*.tsx|*.js|*.jsx|*.mjs|*.cjs|*.json|*.css|*.md)
+    *.ts|*.js|*.mjs|*.json|*.md)
       fmt_files+=("$file")
       ;;
   esac
   case "$file" in
-    *.ts|*.tsx)
+    *.ts)
       has_ts=1
       ;;
     *.blood)

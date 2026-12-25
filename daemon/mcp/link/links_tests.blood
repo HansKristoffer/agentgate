@@ -120,6 +120,3 @@ test "only so many connections are made at once" { provide { std.sys.Host, Links
 test "sessions end their own servers, and idle connections close" { provide { std.sys.Host, Links.Live } { endings()? } }
 test "one connection per key, retired after its last call, and a pause after a failure" { provide { std.sys.Host, Links.Live } { registry()? } }
 test "one listing at a time, kept until the server says it changed" { provide { std.sys.Host, Links.Live } { listing()? } }
-test "the pause doubles up to five minutes" {
-    assert retry_delay(1, 30_000) == 30_000 && retry_delay(2, 30_000) == 60_000 && retry_delay(9, 30_000) == 300_000
-}

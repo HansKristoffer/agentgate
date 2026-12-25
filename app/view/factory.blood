@@ -33,9 +33,6 @@ pub fn origin(connection: str, own: str, nodes: Vec<data.Node>, machine: str) ->
     let host = if u.host.contains(":") && !u.host.starts_with("[") { "[${u.host}]" } else { u.host.clone() }
     .Some("http://$host:$PORT")
 }
-/// One of its pages, by the part of the address after `#`.
-pub fn page_url(origin: str, hash: str) -> str { "$origin/${if hash.starts_with("#") { "" } else { "#" }}$hash" }
-
 /// The machine whose Factory is shown: the one chosen last, while it is still in the group.
 fn machine(m: app.Model, d: data.Status) -> str { if d.nodes.any({ n => n.id == m.memory.factory_machine }) { m.memory.factory_machine.clone() } else { d.node.clone() } }
 fn at(m: app.Model) -> Option<str> { if m.status is .Some(d) { origin(m.connection.url, d.node, d.nodes, machine(m, d)) } else { .None } }
@@ -94,7 +91,7 @@ pub fn actions(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
     if two { v.col("repo", ui.Box { w: .Hug }) { mut v => part.select(m, mut v, REPO, "Repository", repos, .Fixed(if wide { 180.0 } else { room * 0.5 })) } }
     part.icon_button(m, mut v, "refresh", "Refresh Factory", .RefreshCw, part.Button {}, send(.Look))
     let .Some(from) = at(m) else { return }
-    let new = app.Msg.Browse(page_url(from, "#/new"))
+    let new = app.Msg.Browse("$from/#/new")
     if wide { part.button(m, mut v, "new", "New issue", part.Button { kind: .Primary, icon: .Some(.Plus) }, new) } else { part.icon_button(m, mut v, "new", "New issue", .Plus, part.Button { kind: .Primary }, new) }
 }
 
@@ -134,7 +131,7 @@ fn board(m: app.Model, name: str, from: str, why: str, mut v: ui.View<app.Msg>) 
     v.col("pages", ui.Box { gap: 8.0 }) { mut v =>
         part.panel(m, mut v, "panel", "Open in your browser", "") { mut v =>
             for (title, about, hash, which) in PAGES {
-                part.item_button(m, mut v, title, .Browse(page_url(from, hash))) { mut v =>
+                part.item_button(m, mut v, title, .Browse("$from/$hash")) { mut v =>
                     part.machine_tile(m, mut v, which)
                     part.label(m, mut v, title, about)
                     part.icon(mut v, "out", .ExternalLink, 14.0, m.look.faint)
@@ -153,7 +150,7 @@ fn issue(m: app.Model, from: str, i: Issue, mut v: ui.View<app.Msg>) {
         }
         if i.derived is .Some(x) && !x.label.is_empty() { part.badge(m, mut v, "state", x.label, tone(x.tone)) }
         if i.thread_link is .Some(url) && url.starts_with("https://") { part.icon_button(m, mut v, "thread", "Open its thread in T3 Code", .SquareTerminal, part.Button { kind: .Ghost }, .Browse(url.clone())) }
-        part.button(m, mut v, "open", "Open", part.Button { icon: .Some(.ExternalLink), trailing: true }, .Browse(page_url(from, "#/issue/${words.encoded(i.id)}")))
+        part.button(m, mut v, "open", "Open", part.Button { icon: .Some(.ExternalLink), trailing: true }, .Browse("$from/#/issue/${words.encoded(i.id)}"))
     }
 }
 
@@ -195,18 +192,6 @@ fn setup(m: app.Model, d: data.Status, name: str, from: str, why: str, mut v: ui
         part.item(m, mut v, "3") { mut v =>
             number(m, mut v, "3")
             part.label(m, mut v, "Come back here and press Retry", "Once it runs on $name, this page shows its open issues and what waits for you, and opens its board, statistics and settings in your browser. You can switch between machines any time from the selector above.")
-        }
-    }
-    part.panel(m, mut v, "how", "How the Factory works", "Each issue runs as one T3 Code orchestrator thread with staged subagents.") { mut v =>
-        for (which, title, about) in [
-            (look.Icon.Layers, "Research & Plan", "Reproduces bugs, sizes the change, drafts an implementation plan, and collects only the open decisions that need your answer."),
-            (look.Icon.GitPullRequest, "Implement & Blind Review", "Runs each stage on the model your settings pick, reviews the diff in an isolated worktree, and attaches screenshots, benchmarks, and a PR overview."),
-            (look.Icon.CircleCheck, "Decide & Ship from anywhere", "Approve plans, answer questions, spin up a preview, and decide merges, whether the factory runs on this machine or a remote server on your tailnet."),
-        ] {
-            part.item(m, mut v, title) { mut v =>
-                part.icon(mut v, "icon", which, 16.0, m.look.muted)
-                part.label(m, mut v, title, about)
-            }
         }
     }
 }

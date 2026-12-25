@@ -90,17 +90,15 @@ pub fn command(name: str, w: ops.Words) -> u8
             _ => fail kit.user("settings show | settings set --file patch.json")
         }
         "setup" => {
-            let on = sub != .Some("off")
+            let on = if sub is .None { true } else { ops.on_off(sub) catch { _ => fail kit.user("setup --primary|--mcp [off]") } }
+            if sub.is_some() && !w.has("primary") && !w.has("mcp") { fail kit.user("setup --primary|--mcp [off]") }
             if w.has("primary") && w.value("node") is .Some(node) {
                 cli.initialized()?
                 cli.say(control.Nodes.route(node, on)?.message)
             } else { cli.say(if w.has("primary") { setup.route_here(on)? } else if w.has("mcp") { setup.mcp_here(on)? } else { setup.setup_here()? }) }
         }
         "service" => {
-            let action = service.Action.from(sub ?? "") ?? {
-                home.live_only("agentgate service ${sub ?? ""}")?
-                fail kit.user("service install|start|restart|stop|logs")
-            }
+            let action = service.Action.from_name(sub ?? "") ?? fail kit.user("service install|start|restart|stop|logs")
             let code = action.take()?
             if action == .Install && code == 0 { if setup.route_by_default(!w.has("no-routing"))? is .Some(routed) { cli.say(routed) } }
             return code
@@ -120,8 +118,11 @@ pub fn command(name: str, w: ops.Words) -> u8
     0
 }
 
-/// As JavaScript prints it, whose numbers have no `.0`.
-fn print_json<T: std.Json>(value: T) needs { std.sys.Stdio } { cli.say(js.pretty(js.parse(std.json.encode<T>(value)) ?? .Null)) }
+/// As JavaScript prints it, whose numbers have no `.0`. Only a number can end a line with one: a string ends in its quote.
+fn print_json<T: std.Json>(value: T) needs { std.sys.Stdio } {
+    let text = js.pretty(js.of(value))
+    cli.say(std.text.replace(std.text.replace(text, ".0,\n", ",\n"), ".0\n", "\n"))
+}
 fn file_json(path: str) -> std.json.Value needs { std.sys.Fs } fails { kit.Error } {
     let text = files.text(path) ?? fail kit.user("Couldn't read $path")
     js.parse(text) catch { _ => fail kit.user("$path is not valid JSON") }
@@ -143,7 +144,6 @@ fn init(given: Option<str>, always_on: bool) needs { kit.Machine, store.Writes, 
     let url: Option<str> = if ts is .Some(t) { .Some(t.url.clone()) } else if previous is .Some(p) { p.url.clone() } else { .None }
     let _ = store.put(protocol.Node {
         id: name.clone(), url, always_on: always_on || (previous is .Some(p) && p.always_on), protocol: .Some(store.NODE_PROTOCOL),
-        version: .None, routing: .None, login_problems: .None, login_checked: .None, t3: .None,
     })?
     cli.say("node $name${if always_on { " (always on)" } else { "" }}, store ${std.path.join(home.dir(), "agentgate.db")}")
     cli.say(if ts is .Some(t) { "tailnet: ${t.url}" } else { "Tailscale not found; the daemon will keep looking for it. Without Tailscale, connect machines with `agentgate pair --relay`." })

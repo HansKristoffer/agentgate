@@ -113,16 +113,12 @@ const REBUILT: [str; 34] = [
     ".output", ".vite", ".parcel-cache", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox", ".angular", ".nx",
     ".pnpm-store", "coverage", "playwright-report", "test-results",
 ]
-fn is_rebuilt(path: str) -> bool {
-    for part in path.split("/") { for r in REBUILT { if part == r { return true } } }
-    false
-}
+fn is_rebuilt(path: str) -> bool { path.split("/").any({ part => REBUILT.any({ r => r == part }) }) }
 
 /// A private folder for one git index, removed after `body`, so the real index stays as it is.
 @inline
 fn with_scratch<T>(body: str -> T from { body } fails E) -> T needs { home.Home, std.sys.Fs, std.sys.Random } fails { kit.Error, E } {
-    let dir = std.path.join(home.env("TMPDIR") ?? "/tmp", "agentgate-index-${kit.uuid()}")
-    std.sys.Fs.create_dir_mode(dir, 0x1c0) catch { e => fail kit.io(e) }
+    let dir = disk.scratch("agentgate-index-")?
     defer { std.sys.Fs.remove_tree(dir) ?? () }
     body(dir)?
 }
@@ -183,11 +179,12 @@ pub fn create_bundle(cwd: str, id: str, sha: str, out: str) -> bool needs { kit.
     true
 }
 
-/// Fetches a received bundle. False when its prerequisites are missing even after fetching origin.
+/// Fetches a received bundle. False when its prerequisites are missing even after fetching origin; a fetch that did not
+/// work fails with Git's reason.
 pub fn fetch_bundle(cwd: str, bundle: str, id: str) -> bool needs { kit.Machine, work.Queue, std.tasks.Tasks } fails { kit.Error } {
     if !works(cwd, ["bundle", "verify", bundle.clone()])? {
-        let _ = run(cwd, ["fetch", "origin"], Git { stops: true })?
-        if !works(cwd, ["bundle", "verify", bundle.clone()])? { return false }
+        let fetched = try git(cwd, ["fetch", "origin"], Git { stops: true })
+        if !works(cwd, ["bundle", "verify", bundle.clone()])? { if fetched is .Err(e) { fail e }; return false }
     }
     let _ = git(cwd, ["fetch", bundle.clone(), "${ref_of(id)}:${ref_of(id)}"], Git { stops: true })?
     true
@@ -196,11 +193,14 @@ pub fn fetch_bundle(cwd: str, bundle: str, id: str) -> bool needs { kit.Machine,
 pub fn drop_ref(cwd: str, id: str)
     needs { kit.Machine, work.Queue, std.tasks.Tasks } fails { kit.Error } { let _ = run(cwd, ["update-ref", "-d", ref_of(id)])? }
 
-/// Makes `sha` present, fetching origin only when it is missing: the common round trip needs no network.
+/// Makes `sha` present, fetching origin only when it is missing: the common round trip needs no network. A fetch that
+/// did not work fails with Git's reason.
 pub fn ensure_commit(cwd: str, sha: str) -> bool needs { kit.Machine, work.Queue, std.tasks.Tasks } fails { kit.Error } {
     if has_commit(cwd, sha)? { return true }
-    let _ = run(cwd, ["fetch", "origin"], Git { stops: true })?
-    has_commit(cwd, sha)?
+    let fetched = try git(cwd, ["fetch", "origin"], Git { stops: true })
+    if has_commit(cwd, sha)? { return true }
+    if fetched is .Err(e) { fail e }
+    false
 }
 
 /// Files here that restoring `sha` would overwrite with content git has no copy of, such as this machine's own `.env`.
@@ -297,24 +297,8 @@ pub fn drop_stash(cwd: str, message: str) needs { kit.Machine, work.Queue, std.t
     }
 }
 
-@derive(Eq)
-pub struct Tree { pub path: str, pub branch: Option<str> }
-/// `git worktree list --porcelain`; the main checkout comes first. A bare repository and worktrees whose folder is gone
-/// (prunable) are left out.
-pub fn worktrees(cwd: str) -> Vec<Tree> needs { kit.Machine, work.Queue, std.tasks.Tasks } fails { kit.Error } {
-    let out: Vec<Tree> = []
-    for block in git(cwd, ["worktree", "list", "--porcelain"])?.split("\n\n") {
-        let tree = Tree { path: "", branch: .None }
-        let gone = false
-        for line in block.split("\n") {
-            if line.starts_with("worktree ") && tree.path.is_empty() { tree.path = line[9..].clone() }
-            if line.starts_with("branch ") { tree.branch = .Some(std.text.strip_prefix(line[7..].clone(), "refs/heads/") ?? line[7..].clone()) }
-            if line == "bare" || line.starts_with("prunable") { gone = true }
-        }
-        if !gone && !tree.path.is_empty() && files.exists(tree.path) { out.push(tree) }
-    }
-    out
-}
+pub fn worktrees(cwd: str) -> Vec<git.Tree>
+    needs { kit.Machine, work.Queue, std.tasks.Tasks } fails { kit.Error } { git.trees_in(git(cwd, ["worktree", "list", "--porcelain"])?) }
 
 pub fn add_worktree(main: str, path: str, branch: Option<str>, start: str)
     needs { kit.Machine, work.Queue, std.tasks.Tasks } fails { kit.Error }
@@ -336,7 +320,7 @@ const MANIFESTS: [str; 11] = [
 pub fn manifests_changed(cwd: str, from: str, to: str) -> bool needs { kit.Machine, work.Queue, std.tasks.Tasks } fails { kit.Error } {
     if from == to { return false }
     for path in (maybe(cwd, ["diff", "--name-only", from.clone(), to.clone()])? ?? "").split("\n") {
-        let name = handoff.base_name(path)
+        let name = disk.name(path)
         for m in MANIFESTS { if name == m { return true } }
         if name.starts_with("requirements") && name.ends_with(".txt") { return true }
     }

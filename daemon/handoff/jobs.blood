@@ -56,8 +56,8 @@ pub struct View {
 
 // Rows
 
-/// A job as it is kept. The TypeScript version reads and writes the same rows: the names of the steps, and `state`, one
-/// flat JSON object that the steps fill in, stay as they are.
+/// A job as it is kept. An update can come in the middle of one, so the names of the steps, and `state`, one flat JSON
+/// object that the steps fill in, stay as they are.
 pub struct Row {
     pub side: Side
     pub id: str
@@ -105,12 +105,14 @@ pub fn Row.amend(r: Row) needs { db.Db, store.Watcher } fails { kit.Error } {
     let _ = db.Db.run("update handoffs set state = ? where role = ? and id = ?", [store.text(r.state), store.text(r.side.name()), store.text(r.id)])?
     store.Watcher.changed(.Threads)
 }
-/// Fails a row this version cannot continue: at a step it does not know, or without what the steps before must have left,
-/// as another version may write. It would otherwise wait for a step loop that cannot run it.
-pub fn Row.refuse(mut r: Row, why: kit.Error) needs { store.Writes, home.Home, std.sys.Fs } fails { kit.Error } {
-    r.error = .Some("${r.step} on ${store.node_id()?}: another version of agentgate wrote this handoff, and this one cannot continue it (${why.logged()})")
-    r.step = "failed"
-    if r.save()? { drop_files(r.id) }
+/// A row this version cannot continue, failed: one at a step it does not know, or without what the steps before must have
+/// left, as another version may write. It would otherwise wait for a step loop that cannot run it.
+pub fn Row.refused(r: Row, why: kit.Error) -> Row needs { store.Writes, home.Home, std.sys.Fs } fails { kit.Error } {
+    let out = r.clone()
+    out.error = .Some("${r.step} on ${store.node_id()?}: another version of agentgate wrote this handoff, and this one cannot continue it (${why.logged()})")
+    out.step = "failed"
+    if out.save()? { drop_files(out.id) }
+    out
 }
 /// Marks activity without taking the step loop's place as the writer (a received chunk keeps a slow upload alive).
 pub fn touch(side: Side, id: str) needs { db.Db, std.sys.Clock } fails { kit.Error } {
@@ -161,14 +163,15 @@ pub fn guarded(what: str, r: Result<(), kit.Error>) needs { work.Queue, std.sys.
     if r is .Err(e) && !is_stopped(e) { kit.log("handoff $what: ${e.logged()}") }
 }
 /// The daemon is stopping: a step is cut short, and runs again on the next start.
-pub fn is_stopped(e: kit.Error) -> bool needs { work.Queue } { e is .Cancelled || is_stopping() }
-pub fn is_stopping() -> bool needs { work.Queue } { work.Queue.is_stopping() || std.tasks.scope_cancelled() }
+pub fn is_stopped(e: kit.Error) -> bool needs { work.Queue } { e is .Cancelled || work.is_over() }
+/// How often a handoff looks at what it waits for.
+pub const POLL_MS: u64 = 1_000
 /// Waits `ms`, or less when the daemon stops.
 pub fn pause(ms: u64) needs { work.Queue, std.sys.Clock } {
     let until = std.sys.Clock.now() + ms * 1_000_000
     loop {
         let now = std.sys.Clock.now()
-        if now >= until || is_stopping() { return }
+        if now >= until || work.is_over() { return }
         std.sys.Clock.sleep(std.time.nanos(std.num.min(until - now, 100_000_000)))
     }
 }

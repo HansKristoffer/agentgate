@@ -2,14 +2,10 @@ namespace shell_vars
 
 priv fn one(name: str, value: Option<str>) -> Map<str, Option<str>> { let m: Map<str, Option<str>> = Map.new(); m.insert(name.clone(), value.clone()); m }
 priv fn names_and_text() needs { ag.All } fails { kit.Error } {
-    logins.boot(14)?
+    logins.boot()?
     let why = [logins.why(try set(one("MY-TOKEN", .Some("x")))), logins.why(try set(one("PATH", .Some("x")))), logins.why(try set(one("LD_PRELOAD", .Some("x")))), logins.why(try set(one("A", .Some("x\0y"))))]
     assert why[0].contains("not a variable name") && why[1].contains("can't be shared") && why[2].contains("can't be shared") && why[3].contains("NUL")
-    logins.node("b", 13)?
-    assert logins.why(try set(one("TOKEN", .Some("x")))) == "Update agentgate on b first: older versions can't keep shell variables"
-    // Removing needs no newer machine.
     assert set(one("TOKEN", .None))? == ["TOKEN"] && store.rec(.ShellVar, "TOKEN")? is .None
-    logins.node("b", 14)?
 
     let tricky = "it's $$HOME \"quoted\" `cmd` back\\slash"
     let _ = set(one("TRICKY", .Some(tricky.clone())))?
@@ -47,7 +43,7 @@ show) cat "$HOME/pid" ;;
 esac; true"#
 const CONF: str = ".config/environment.d/agentgate.conf"
 priv fn hooks() needs { ag.All } fails { kit.Error } {
-    logins.boot(14)?
+    logins.boot()?
     logins.fake("systemctl", SYSTEMCTL)?
     let ubuntu = "# ~/.bashrc\ncase $$- in\n    *i*) ;;\n      *) return;;\nesac\n\nalias ll='ls -l'"
     // What 0.48 and earlier wrote: the block at the end, after the return.
@@ -100,7 +96,7 @@ priv fn hooks() needs { ag.All } fails { kit.Error } {
     assert status()?.setup.bash_env == .Some(.Taken) && status()?.setup.off is .None
 }
 priv fn on_a_mac() needs { ag.All } fails { kit.Error } {
-    logins.boot(14)?
+    logins.boot()?
     // No bash files here, but its shell is bash.
     let c = setup_shell(false)?
     assert c.changes[0] == "${home.under(".zshenv")} loads the shell variables" && c.notes[0].contains("use zsh for them")
@@ -115,7 +111,7 @@ priv fn on_a_mac() needs { ag.All } fails { kit.Error } {
     assert n[1] == "${home.dir()}/claude/settings.json is not a JSON object, so Claude Code there was left without BASH_ENV."
 }
 priv fn in_a_checkout() needs { ag.All } fails { kit.Error } {
-    logins.boot(14)?
+    logins.boot()?
     logins.put_file(".bashrc", "mine")?
     let _ = set(one("TOKEN", .Some("abc")))?
     refresh()
@@ -123,41 +119,31 @@ priv fn in_a_checkout() needs { ag.All } fails { kit.Error } {
     assert logins.why(try setup_shell(false)).starts_with("Hooking shell variables into your shells would change this machine's real setup")
 }
 
-test "variables keep their exact text in every shell, and only names a machine can share are taken" {
-    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
-        let t = std.r#test.TempDir.with_prefix("ag")?
-        let r = try {
-            let a = logins.Box { dir: t.path(), name: "a" }
-            let d = a.store()?
-            provide { home.Home.Of(a.config()), db.Db.Live(move d), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } { names_and_text()? }
+/// Runs one case on a machine of its own.
+priv fn on_machine(case: str) needs { kit.Sys, std.sys.Env } fails { kit.Error, std.sys.IoError } {
+    let t = std.r#test.TempDir.with_prefix("ag")?
+    defer std.r#test.TempDir.close_quiet(move t)
+    let a = logins.Box { dir: t.path(), name: "a" }
+    let d = a.store()?
+    provide { home.Home.Of(if case == "checkout" { a.dev() } else { a.config() }), db.Db.Live(move d), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } {
+        match case {
+            "text" => names_and_text()?
+            "linux" => provide { logins.Machine.Linux } { hooks()? }
+            "odd bytes" => provide { logins.Machine.Linux } { odd_bytes()? }
+            "mac" => provide { logins.Machine.Mac } { on_a_mac()? }
+            _ => in_a_checkout()?
         }
-        std.r#test.TempDir.close(move t)?
-        if r is .Err(e) { fail e }
     }
 }
+test "variables keep their exact text in every shell, and only names a machine can share are taken" { provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } { on_machine("text")? } }
 test "setup hooks bash and the user manager once, moves an old block, and undo restores every file and stays undone" {
     provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
-        let t = std.r#test.TempDir.with_prefix("ag")?
-        let r = try {
-            let (a, b, c) = (logins.Box { dir: t.path(), name: "a" }, logins.Box { dir: t.path(), name: "b" }, logins.Box { dir: t.path(), name: "c" })
-            let d = a.store()?
-            provide { home.Home.Of(a.config()), db.Db.Live(move d), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } {
-                provide { logins.Machine.Linux } { hooks()? }
-            }
-            let e = b.store()?
-            provide { home.Home.Of(b.config()), db.Db.Live(move e), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } {
-                provide { logins.Machine.Mac } { on_a_mac()? }
-            }
-            let f = c.store()?
-            provide { home.Home.Of(c.dev()), db.Db.Live(move f), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } { in_a_checkout()? }
-        }
-        std.r#test.TempDir.close(move t)?
-        if r is .Err(e) { fail e }
+        for case in ["linux", "mac", "checkout"] { on_machine(case)? }
     }
 }
 /// A .bashrc in Latin-1, which writing back as UTF-8 text would change.
 priv fn odd_bytes() needs { ag.All } fails { kit.Error } {
-    logins.boot(14)?
+    logins.boot()?
     logins.fake("systemctl", "exit 1")?
     let rc = home.under(".bashrc")
     let mine = b"# Jos\xe9\nalias x=y\n"
@@ -171,17 +157,4 @@ priv fn odd_bytes() needs { ag.All } fails { kit.Error } {
         assert c.changes.any({ x => x.contains("/.profile ") }) && !c.changes.any({ x => x.contains("/.bashrc ") })
     }
 }
-test "a startup file that is not UTF-8 stays as it is, and the others are still hooked" {
-    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
-        let t = std.r#test.TempDir.with_prefix("ag")?
-        let r = try {
-            let a = logins.Box { dir: t.path(), name: "a" }
-            let d = a.store()?
-            provide { home.Home.Of(a.config()), db.Db.Live(move d), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } {
-                provide { logins.Machine.Linux } { odd_bytes()? }
-            }
-        }
-        std.r#test.TempDir.close(move t)?
-        if r is .Err(e) { fail e }
-    }
-}
+test "a startup file that is not UTF-8 stays as it is, and the others are still hooked" { provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } { on_machine("odd bytes")? } }

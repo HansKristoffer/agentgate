@@ -18,6 +18,16 @@ test "events are found however they are cut up, and leave what a resumed stream 
     }
 }
 
+test "a resumed stream starts over after the last event that was all here" {
+    let e = Events.new()
+    e.feed(b"id: 1\ndata: a\n\nid: 2\ndata: {\"js\ndata: {\"js")
+    assert e.pop() == .Some(Sent { data: "a" }) && e.pop() is .None && e.last_id == "1"
+    e.restart()
+    e.feed(b"data: b\n\nid: 2\ndata: {}\n\n")
+    assert e.pop() == .Some(Sent { data: "b" }) && e.last_id == "1"
+    assert e.pop() == .Some(Sent { data: "{}" }) && e.last_id == "2"
+}
+
 priv fn redirected(status: u16, location: str, post: bool) -> str needs { http.Client, http.ClientStubCtrl } fails { kit.Error } {
     http.ClientStubCtrl.clear_routes()
     http.ClientStubCtrl.clear_requests()

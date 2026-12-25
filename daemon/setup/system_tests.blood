@@ -29,10 +29,9 @@ test "one setting changes without a revision, several need the one they were rea
         let d = db.open(":memory:")?
         provide { db.Db.Live(move d) } {
             let t = std.r#test.TempDir.with_prefix("ag")?
+            defer std.r#test.TempDir.close_quiet(move t)
             let c = kit.test_home(t.path())
-            let r = provide { home.Home.Of(move c), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh, control.Live } { try patches() }
-            std.r#test.TempDir.close(move t)?
-            if r is .Err(e) { fail e }
+            provide { home.Home.Of(move c), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh, control.Live } { patches()? }
         }
     }
 }

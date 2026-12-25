@@ -17,7 +17,7 @@ pub fn token_request(url: str, body: Vec<(str, str)>, form: bool) -> std.json.Va
     if llm.text_in(v, "access_token") is .None || !lasts { fail llm.unreadable() }
     v
 }
-priv fn as_json(pairs: Vec<(str, str)>) -> str {
+pub fn as_json(pairs: Vec<(str, str)>) -> str {
     let o = std.json.object()
     for (k, v) in pairs { o.push(k, .Str(v.clone())) }
     o.finish().encode()

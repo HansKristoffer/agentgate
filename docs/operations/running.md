@@ -1,7 +1,5 @@
 # Running agentgate
 
-The daemon owns the local SQLite store, subscription pool, MCP gateway and peer sync. The desktop app is an optional client of the JSON control API. Every paired machine can continue independently; Tailscale or the encrypted relay carries peer traffic.
-
 ## Backups and upgrades
 
 Back up before upgrading, and upgrade paired nodes together: a daemon refuses a peer or app on an incompatible version. Relay records use a versioned encrypted payload; upgrade every node, then run `agentgate relay reconcile` if incompatible entries were skipped. Re-run `agentgate setup --primary` (and `agentgate setup`, if T3 Code uses its folders) and reinstall the user service after changing `AGENTGATE_HOME`, `AGENTGATE_PORT` or the binary's location; the generated settings and service carry all three. Agentgate restores backups from every earlier release.

@@ -91,12 +91,13 @@ Each Linux machine can show its own health: CPU, load, memory, disk, time spent 
 
 - It works on Linux machines only, because it reads `/proc`. A Mac says so.
 - It takes the same sign-in as the rest of the app and reaches other machines over Tailscale or the relay. Nothing is served on your tailnet without a token. It shows program names and resource use, never command lines, credentials or accounts.
-- A machine on an older release can't report its health until you update it.
 - It measures only while someone is looking. The charts start when you first open it and stop a minute after the last view; the next view, like a restart, starts them over.
 
 ## T3 Code
 
 T3 Code's default Claude and Codex instances run your own Claude Code and Codex, which the first `agentgate service install` routes through agentgate, so there is nothing to set in T3 Code. One instance per provider covers every account; the daemon switches eligible accounts when quota is exhausted. Account-specific continuations require their original account; if it is unavailable, the client receives an explicit restart error. In the app's **Accounts** screen, click an account's pin to prefer it for its provider. The pin applies to the next request in every routed session and syncs to paired machines; while the pinned account has no room, the pool falls back to another one. Click the pin again to go back to automatic. The CLI equivalent is `agentgate accounts pin <id>` / `agentgate accounts unpin <id>`.
+
+For routing strategies, searchable **Activity** and per-account checks, see [the proxy guide](docs/user/proxy.md).
 
 **Cursor** accounts can be added too (`agentgate login cursor`, or **Add account** in the app). Agentgate keeps their logins, shows each account's monthly plan usage, counts their tokens in the overview chart (read from Cursor's usage history every 15 minutes), and syncs the accounts to paired machines. Agent runs are pooled like Claude and Codex: set `CURSOR_API_BASE_URL` to `http://127.0.0.1:<port>/cursor` (the address `agentgate status` prints, with `/cursor` on the end). Other Cursor calls keep the CLI's own login.
 
@@ -142,7 +143,7 @@ What to expect:
 - If the other machine's checkout has its own changes or commits, it keeps them and the handoff reports a warning. Your uncommitted changes then stay where they were.
 - If the other machine has its own version of a gitignored file the thread brings, such as a plan edited there, that version goes to a `git stash` there and the handoff reports a warning.
 - The first time a thread arrives on a machine, T3 Code fails the first message sent to it there. agentgate sends that message for you, asking the agent to reply "Ready", and sends it again when it fails, so your own first message works. A thread that was working then gets "Continue where you left off.", and messages you had queued are queued again behind it, in order. Background tasks such as a command watching a PR are stopped on the machine the thread leaves, and the agent is told which ones were running so it can start them again. Later trips to the same machine reuse the thread and skip this.
-- A thread that comes back to a machine shows the messages it got on your other machines in the meantime. T3 Code cannot add them to a thread itself, so agentgate writes them into T3 Code's own database, which T3 Code does not support. If T3 Code misbehaves after a handoff, turn this off with `agentgate t3 history off` or **Show messages from other machines** on the T3 Code page: the thread then shows only what happened on that machine, and the agent still has the whole conversation.
+- A thread that comes back to a machine shows only what happened there, because T3 Code cannot add messages to a thread it already has. The agent still has the whole conversation, and the handoff reports a warning that names the machine showing the rest.
 - The first time a thread arrives on a machine, T3 Code's import also picks up other recent Claude Code or Codex sessions run in that project's main checkout, so threads that ran there can show up twice. Threads in worktrees are not affected, and later trips skip the import.
 - A handoff that fails before the other machine has the thread leaves it where it was, and your queued messages are queued there again. One left waiting for a machine that went away can be cancelled with **Cancel** under **Recent handoffs** or `agentgate handoffs cancel <id>`. If that machine cannot be reached, it may already have the thread: check it before you carry on where you are.
 - Through the relay, a handoff can move up to 512 MiB of code and session; the relay sees only encrypted data, its size and timing. Pair over Tailscale for larger repositories.
@@ -155,13 +156,9 @@ A repository can have a setup command that T3 Code runs in each new worktree of 
 
 Turn on **Keep projects in sync** on the T3 Code page, or run `agentgate t3 sync on`, and a GitHub project you add in T3 Code on one machine shows up in T3 Code on your other machines. Machines check every 30 seconds, and opening the T3 Code page checks right away. Each machine needs T3 Code connected as above. A machine that already has a checkout of the repository gets a project for that checkout. Otherwise T3 Code clones it into the clone folder (`agentgate t3 dirs`) with that machine's own GitHub login, so `gh` must be signed in there (`agentgate logins share` does that for every machine). It clones over HTTPS, or over SSH when that machine's existing checkouts use SSH. Removing a project only removes it on that machine, and agentgate never adds it back there. A clone that failed is the exception: remove it in T3 Code and agentgate tries again.
 
-The proxy provides quota freshness and reset visibility, searchable **Activity** with request attempts and stream outcomes, bounded retries and local cooldowns, routing strategies and optional session affinity, model discovery/aliases/policies, batch verification, and revision-safe configuration previews. See [the proxy guide](docs/user/proxy.md) for controls, CLI examples, defaults, and upgrade requirements. Codex background usage polling is opt-in pending live endpoint validation.
-
 ## Project groups
 
 Create a group in **Projects → New group** or under **Use in** while connecting an MCP server, writing or installing a skill, or connecting a synced skill repository. Each repository you add to the group gets its servers and skills automatically. Edit the group or open a repository's **Groups** tab to change membership.
-
-Machines running agentgate before v0.56.0 skip groups. Keep direct assignments until those machines have updated and caught up. Rename MCP servers on an updated machine so group assignments follow the new name.
 
 To turn an existing list of repositories into a group, open **⋯ → Choose groups and projects → New group** on a server or skill. The selected repositories are already checked. **Create group** saves the group and selects it in the original form. **Clear duplicates** removes direct selections covered by the group, keeping custom tool prefixes. Review the selection and save.
 

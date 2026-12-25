@@ -137,7 +137,7 @@ priv fn replace_conversation(path: str, rows: Vec<HourRow>) -> Option<i64> needs
 priv const PUBLISHED: store.Slot<i64> = store.Slot.at("tokens:published")
 
 const FOLD_AFTER: i64 = 90 * DAY
-/// Well under the 1 MiB record limit of older relays and daemons; a month heavier than this stays in days.
+/// A month heavier than this stays in days, so no record grows large.
 const MAX_MONTH: u64 = 524_288
 
 /// The month a day (`2026-06-10`) is in: the id of its last day, and when it ends.
@@ -148,10 +148,8 @@ priv fn month_of(day: str) -> Option<(str, i64)> {
     .Some((kit.iso(last * DAY)[..10].clone(), (last + 1) * DAY))
 }
 /// Days older than 90 fold into one record per month, so the synced history stops growing by a record a day. A month
-/// folds once all of it is that old, under the id of its last day: that id then never belongs to a live day record, and a
-/// node on the previous version, which skips records whose date is before the range it reads, still reads the month for
-/// any range that reaches into it. The month's rows are its days' rows, so the totals do not change; the days become
-/// tombstones.
+/// folds once all of it is that old, under the id of its last day: that id then never belongs to a live day record. The
+/// month's rows are its days' rows, so the totals do not change; the days become tombstones.
 priv fn fold(me: str) needs { store.Writes } fails { kit.Error } {
     let months: std.OrderedMap<str, Vec<protocol.Tokens>> = std.OrderedMap.new()
     for r in store.list<protocol.Tokens>()? {

@@ -102,7 +102,7 @@ fn group_members(before: Vec<str>, members: Vec<str>, action: Option<Action>) ->
 }
 
 @derive(std.Json)
-pub struct Saved { pub id: str, pub revision: str, @std.Json(omit_empty: true) pub on: Option<bool> = .None }
+pub struct Saved { pub id: str, pub revision: str }
 
 /// Changes a project, creating it when new.
 pub fn set(e: Edit, action: Option<Action> = .None) -> Saved needs { store.Writes } fails { kit.Error } {
@@ -172,8 +172,6 @@ pub struct Shown {
     pub skills: Vec<str>
     pub skill_repos: Vec<str>
     pub inherit_defaults: bool
-    @std.Json(omit_empty: true) pub seen_at: Option<i64>
-    @std.Json(omit_empty: true) pub seen_on: Option<str>
     @std.Json(omit_empty: true) pub t3_title: Option<str>
     @std.Json(omit_empty: true) pub file_list: Option<Vec<str>>
     @std.Json(omit_empty: true) pub agents_md: Option<str>
@@ -187,7 +185,7 @@ pub fn shown(p: protocol.Project) -> Shown needs { db.Db, remote.Endpoints } fai
     if p.files is .Some(all) { files = .Some([FileName { path: f.path.clone(), updated_at: f.updated_at.clone() } for f in all if f.deleted != .Some(true)]) }
     Shown {
         id: p.id.clone(), mcp: p.mcp.clone(), members: p.members.clone(), skills: p.skills.clone(), skill_repos: p.skill_repos.clone(),
-        inherit_defaults: p.inherit_defaults, seen_at: p.seen_at, seen_on: p.seen_on.clone(), t3_title: p.t3_title.clone(),
+        inherit_defaults: p.inherit_defaults, t3_title: p.t3_title.clone(),
         file_list: p.file_list.clone(), agents_md: p.agents_md.clone(), setup_script: p.setup_script.clone(), files,
         remote: remote.summary(p)?, revision: store.revision(.Project, p.id)?,
     }

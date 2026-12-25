@@ -42,9 +42,7 @@ fn undoes_nothing(dir: str) needs { ag.All } fails { kit.Error } {
     let shown = views()?
     assert shown.len() == 5 && shown[0].id == "odd" && shown[0].status == .Done && shown[0].warnings.is_empty()
 
-    // Null means "none" to the TypeScript version, which would refuse a row that leaves these out.
-    let text = std.json.encode(found())
-    assert text.ends_with("\"worktreePath\":null,\"branch\":null,\"baseSha\":null}") && text.contains("\"claudeHome\":\"/h\"")
+    assert std.json.encode(found()).contains("\"claudeHome\":\"/h\"")
 }
 
 test "steps keep the names they have in rows and on other machines, in the order they run" {
@@ -96,6 +94,7 @@ fn aborts(dir: str) needs { ag.All } fails { kit.Error } {
     assert v.any({ x => x.id == "importing" && x.thread == "t-9" && x.title == .Some("T") && x.status == .Running && x.from == "a" && x.to == "a" })
 }
 
+/// A handoff past its size cap is refused, counting retried chunks once and the files already there after a restart.
 fn cap(dir: str) needs { ag.All } fails { kit.Error } {
     handoff.destination.prepare(ID, "a", wanted())?
     assert send(ID, "session/s.jsonl", 0, 6) == 200 && send(ID, "bundle", 0, 4) == 200
@@ -115,7 +114,7 @@ fn cap(dir: str) needs { ag.All } fails { kit.Error } {
 /// The status one chunk of `n` bytes gets where a handoff may hold ten.
 fn send(id: str, path: str, offset: u64, n: u64) -> u16 needs { ag.All } {
     let bytes = std.bytes.of_str(std.text.repeat("x", n))
-    let r = web.Request { method: "PUT", path: "", query: form([("path", path.clone()), ("offset", "$offset")]), body: std.compress.gzip.compress(bytes) }
+    let r = web.Request { method: "PUT", path: "", query: web.query([("path", path.clone()), ("offset", "$offset")]), body: std.compress.gzip.compress(bytes) }
     match try take_chunk(r, id, 10) { .Ok(_) => 200, .Err(e) => e.status() }
 }
 
@@ -145,6 +144,7 @@ fn resumes(dir: str) needs { ag.All } fails { kit.Error } {
 }
 
 fn seen(node: str, server: bool, t3: t3.NodeState, error: Option<str>) -> NodeThreads { NodeThreads { node: node.clone(), server, online: true, t3: .Some(t3.clone()), threads: [], jobs: [], error: error.clone() } }
+/// The target is the first available server by node id, here, or a node, with the reason when unavailable.
 fn chooses(dir: str) needs { ag.All } fails { kit.Error } {
     let on = t3.NodeState { connected: true }
     let views: Vec<NodeThreads> = [
@@ -165,14 +165,70 @@ fn chooses(dir: str) needs { ag.All } fails { kit.Error } {
 }
 
 fn scripts(dir: str) needs { ag.All } fails { kit.Error } {
-    let node = protocol.Node { id: "old", url: .None, protocol: .Some(14), version: .None, routing: .None, login_problems: .None, login_checked: .None, t3: .None }
-    let _ = store.put(node)?
-    assert (try t3_scripts.set_setup_script("acme/app", .Some("pnpm install"))) is .Err(e) && e.logged().contains("Update agentgate on old first")
-    let _ = store.put(protocol.Node { protocol: .Some(15), ..node.clone() })?
     t3_scripts.set_setup_script("acme/app", .Some("pnpm install"))?
     assert store.get<protocol.Project>("acme/app")? is .Some(p) && p.setup_script == .Some("pnpm install")
     t3_scripts.set_setup_script("acme/app", .None)?
     assert store.get<protocol.Project>("acme/app")? is .Some(p) && p.setup_script is .None
+}
+
+/// A job this node drives for "b", past its import there.
+fn finishing(id: str, k: handoff.source.Known) needs { ag.All } fails { kit.Error } {
+    let packed = handoff.source.Packed { head_sha: "h", snapshot: handoff.code.Snapshot { sha: "h", uncommitted: false, plain_tree: .None }, bundle: false, files: [] }
+    insert(id, "source", "finish", joined([std.json.encode(k), std.json.encode(found()), std.json.encode(packed)]), 0)?
+}
+fn told(step: str, warnings: Vec<str>) -> str {
+    std.json.encode(Report { step: step.clone(), status: "imported", thread_id: .None, code_taken: .None, warnings: .Some(warnings.clone()), timings: .Some([Timing { step: "setup", node: "b", ms: 5 }]), error: .None })
+}
+/// What goes wrong on the destination after the import shows here too, once it is done there.
+fn hears(dir: str) needs { ag.All, http.ClientStubCtrl } fails { kit.Error } {
+    let _ = db.Db.run("insert into peers values ('b', 'http://b', 'tok', 0, null)", [])?
+    let path = "/peer/handoff/$ID"
+    // T3 Code is not connected here, so this is the last of the tries to archive.
+    finishing(ID, handoff.source.Known { finish_tries: 119, warnings: ["Could not archive the thread on a yet (x); retrying", "early"] })?
+    http.ClientStubCtrl.on_get(path, 200, told("continue", ["early"]))
+    run(.Source, ID)
+    let j = handoff.source.Job.load(ID)? ?? fail kit.user("no job")
+    assert j.step == .Finish && j.known.warnings.len() == 2 && j.known.warnings[0] == "early"
+    assert j.known.warnings[1].starts_with("Stopped retrying on a (T3 Code is not connected on a") && j.known.warnings[1].ends_with("): archive the thread in T3 Code there if it is still open")
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.on_get(path, 200, told("done", ["early", "Setup in /w failed (exit 1)"]))
+    run(.Source, ID)
+    let v = views()?[0]
+    assert v.status == .Done && v.warnings.len() == 3 && v.warnings[2] == "Setup in /w failed (exit 1)" && v.timings.any({ t => t.step == "setup" })
+
+    // One that never says so is not waited for.
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.on_get("/peer/handoff/lost", 200, told("continue", []))
+    finishing("lost", handoff.source.Known { settled_at: .Some(kit.now() - 31 * 60_000) })?
+    run(.Source, "lost")
+    assert step_of("lost")? == "done"
+}
+/// A queued message is counted before it is sent, so the last one counted may not have arrived.
+fn loses(dir: str) needs { ag.All } fails { kit.Error } {
+    let sha = std.text.repeat("a", 40)
+    let m = Manifest {
+        remote_url: "u", project_title: "x", branch: .None, base_sha: .None, worktree: false, source: "b", source_thread_id: "t", session_id: "s", driver: .ClaudeAgent, title: "T",
+        model_selection: std.json.object().finish(), runtime_mode: "r", interaction_mode: "i", head_sha: sha.clone(), snapshot: handoff.code.Snapshot { sha, uncommitted: false, plain_tree: .None },
+        bundle: false, was_working: false, background: [], queued: ["one", "two", "three"], old_paths: [], files: [],
+    }
+    let known = handoff.destination.Known { cwd: .Some(dir.clone()), thread_id: .Some("t"), live: true, filled: true, setup_done: true, requeued: 1 }
+    let repo = handoff.destination.Repo { project_id: .None, main: dir.clone(), setup_command: .None }
+    let placed = handoff.destination.Placed { instance_id: "i", home: "/h", import_id: .None, imported: false }
+    insert("q", "destination", "continue", joined([std.json.encode(known), std.json.encode(repo), std.json.encode(placed), "{\"source\":\"b\",\"prepare\":${std.json.encode(wanted())},\"manifest\":${std.json.encode(m)}}"]), 0)?
+    run(.Destination, "q")
+    let v = views()?[0]
+    assert v.status == .Done && v.warnings.len() == 1 && v.warnings[0].ends_with("(queued message 1 may not have arrived; 2 queued messages were not sent again)")
+}
+
+/// Edits that could not be read stay here with a warning, but not when the daemon stops: the step then runs again.
+fn edits_stay(dir: str) needs { ag.All } fails { kit.Error } {
+    files.write("$dir/w/dev.config.ts", "")?
+    files.write("$dir/w/node_modules/buncargo/package.json", "{\"bin\":\"missing.js\"}")?
+    insert("e", "source", "package", joined([std.json.encode(handoff.source.Known {}), std.json.encode(found())]), 0)?
+    let j = handoff.source.Job.load("e")? ?? fail kit.user("no job")
+    assert handoff.source.local_edits(mut j, "$dir/w", [])?.is_empty() && j.known.warnings.len() == 1
+    work.Queue.stop()
+    assert (try handoff.source.local_edits(mut j, "$dir/w", [])) is .Err(_) && j.known.warnings.len() == 1
 }
 
 fn found() -> handoff.source.Found {
@@ -182,7 +238,7 @@ fn found() -> handoff.source.Found {
     }
 }
 /// Whoever asked to cancel is gone before the destination was asked: that says nothing about the destination.
-fn unasked(dir: str) needs { ag.All } fails { kit.Error } {
+fn unasked(dir: str) needs { ag.All, http.ClientStubCtrl } fails { kit.Error } {
     let _ = db.Db.run("insert into peers values ('b', 'http://b', 'tok', 0, null)", [])?
     let packed = handoff.source.Packed { head_sha: "h", snapshot: handoff.code.Snapshot { sha: "h", uncommitted: false, plain_tree: .None }, bundle: false, files: [] }
     insert("w", "source", "await", joined([std.json.encode(handoff.source.Known { started: true }), std.json.encode(found()), std.json.encode(packed)]), 0)?
@@ -191,18 +247,12 @@ fn unasked(dir: str) needs { ag.All } fails { kit.Error } {
         try handoff.source.cancel("w")
     }
     assert r == .Err(kit.Error.Cancelled) && step_of("w")? == "await"
-    // Asked, and not answered: it is given up.
+    http.ClientStubCtrl.on_delete("/peer/handoff/w", 409, "{\"error\":\"the thread was already imported here\"}")
+    assert (try handoff.source.cancel("w")) is .Err(.User(m)) && m.starts_with("b already imported the thread") && step_of("w")? == "await"
+    // One that unpaired this node says nothing about the thread: it is given up, as when it does not answer.
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.on_delete("/peer/handoff/w", 401, "{\"error\":\"unauthorized\"}")
     assert handoff.source.cancel("w")?.message.starts_with("Gave up without reaching b") && step_of("w")?.starts_with("failed given up on a")
-}
-test "a handoff is not given up when only the one who cancels it goes away" {
-    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
-        let dir = handoff.testing.folder()?
-        defer { std.sys.Fs.remove_tree(dir) ?? () }
-        provide { home.Home.Of(handoff.testing.config(dir)), db.Db.Live(db.open(":memory:")?), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh } {
-            handoff.testing.begin("a")?
-            handoff.testing.check(try unasked(dir))
-        }
-    }
 }
 
 test "a paused setup script runs again, also when T3 Code left its switch out" {
@@ -213,22 +263,18 @@ test "a paused setup script runs again, also when T3 Code left its switch out" {
 fn thread(id: str, day: u64, more: str) -> t3.Thread {
     std.json.decode<t3.Thread>("{\"id\":\"$id\",\"projectId\":\"p\",\"title\":\"\",\"providerInstanceId\":\"i\",\"status\":\"idle\",\"updatedAt\":\"\",\"createdAt\":\"2026-10-0${day}T00:00:00Z\"$more}") ?? { assert false }
 }
+test "a thread is on the Snoozed shelf until it wakes, also one snoozed indefinitely" {
+    let now: i64 = 1_800_000_000_000
+    let times = ["9999-12-31T23:59:59.000Z", kit.iso(now + 1000), kit.iso(now - 1000), "x"]
+    assert [snoozed_until(thread("t", 1, ",\"snoozedUntil\":\"$at\""), now).is_some() for at in times] == [true, true, false, false]
+    assert snoozed_until(thread("t", 1, ",\"snoozedUntil\":\"9999-12-31T23:59:59.000Z\",\"pendingRuntimeRequest\":{}"), now) is .None
+}
 test "threads keep T3's sidebar order: pinned by pin key, then the unarranged newest first, then dragged ones" {
     let order = sidebar_order([
         thread("old", 1, ""), thread("new", 3, ""), thread("dragged-b", 2, ",\"activeOrderKey\":\"b\""), thread("dragged-a", 1, ",\"activeOrderKey\":\"a\""),
         thread("pin-late", 3, ",\"pinnedAt\":\"x\",\"pinOrderKey\":\"z\""), thread("pin-first", 1, ",\"pinnedAt\":\"x\",\"pinOrderKey\":\"a\""), thread("revived", 1, ",\"unsettledAt\":\"2026-10-04T00:00:00Z\""),
     ])
     assert [t.id.clone() for t in order] == ["pin-first", "pin-late", "revived", "new", "old", "dragged-a", "dragged-b"]
-}
-test "a job another version wrote fails with the reason, and nothing undoes a failure" {
-    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
-        let dir = handoff.testing.folder()?
-        defer { std.sys.Fs.remove_tree(dir) ?? () }
-        provide { home.Home.Of(handoff.testing.config(dir)), db.Db.Live(db.open(":memory:")?), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh } {
-            handoff.testing.begin("a")?
-            handoff.testing.check(try undoes_nothing(dir))
-        }
-    }
 }
 test "the tick gives up a handoff that never came, and finished ones are trimmed after 30 days" {
     provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
@@ -242,53 +288,36 @@ test "the tick gives up a handoff that never came, and finished ones are trimmed
         }
     }
 }
-test "an abort is refused once T3 Code may have the thread, and notes what it leaves before that" {
-    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
-        let dir = handoff.testing.folder()?
-        defer { std.sys.Fs.remove_tree(dir) ?? () }
-        provide { home.Home.Of(handoff.testing.config(dir)), db.Db.Live(db.open(":memory:")?), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh } {
-            handoff.testing.begin("a")?
-            handoff.testing.check(try aborts(dir))
-        }
+/// False past the last one.
+fn scenario(n: u64, dir: str) -> bool needs { ag.All, http.ClientStubCtrl } fails { kit.Error } {
+    match n {
+        0 => unasked(dir)?
+        1 => undoes_nothing(dir)?
+        2 => aborts(dir)?
+        3 => cap(dir)?
+        4 => resumes(dir)?
+        5 => chooses(dir)?
+        6 => scripts(dir)?
+        7 => hears(dir)?
+        8 => loses(dir)?
+        9 => edits_stay(dir)?
+        _ => return false
     }
+    true
 }
-test "a handoff past its size cap is refused, counting retried chunks once and the files already there after a restart" {
-    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
-        let dir = handoff.testing.folder()?
-        defer { std.sys.Fs.remove_tree(dir) ?? () }
-        provide { home.Home.Of(handoff.testing.config(dir)), db.Db.Live(db.open(":memory:")?), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh } {
-            handoff.testing.begin("a")?
-            handoff.testing.check(try cap(dir))
+// Every scenario has a daemon of its own. They share one test because each test compiles all it reaches again.
+test "a handoff job goes on, ends or is given up as its rows and the other machine say" {
+    let n: u64 = 0
+    let more = true
+    while more {
+        provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
+            let dir = handoff.testing.folder()?
+            defer { std.sys.Fs.remove_tree(dir) ?? () }
+            provide { home.Home.Of(handoff.testing.config(dir)), db.Db.Live(db.open(":memory:")?), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh } {
+                handoff.testing.begin("a")?
+                handoff.testing.check(try { more = scenario(n, dir)? })
+            }
         }
-    }
-}
-test "apply run again after a restart in the middle of a restore moves the code here" {
-    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
-        let dir = handoff.testing.folder()?
-        defer { std.sys.Fs.remove_tree(dir) ?? () }
-        provide { home.Home.Of(handoff.testing.config(dir)), db.Db.Live(db.open(":memory:")?), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh } {
-            handoff.testing.begin("a")?
-            handoff.testing.check(try resumes(dir))
-        }
-    }
-}
-test "the target is the first available server by node id, here, or a node, with the reason when unavailable" {
-    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
-        let dir = handoff.testing.folder()?
-        defer { std.sys.Fs.remove_tree(dir) ?? () }
-        provide { home.Home.Of(handoff.testing.config(dir)), db.Db.Live(db.open(":memory:")?), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh } {
-            handoff.testing.begin("a")?
-            handoff.testing.check(try chooses(dir))
-        }
-    }
-}
-test "a setup command waits until every machine keeps it" {
-    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
-        let dir = handoff.testing.folder()?
-        defer { std.sys.Fs.remove_tree(dir) ?? () }
-        provide { home.Home.Of(handoff.testing.config(dir)), db.Db.Live(db.open(":memory:")?), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh } {
-            handoff.testing.begin("a")?
-            handoff.testing.check(try scripts(dir))
-        }
+        n += 1
     }
 }

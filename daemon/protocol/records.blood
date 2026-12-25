@@ -54,14 +54,6 @@ pub fn Credential.is_dead(c: Credential) -> bool { c.needs_login == .Some(true) 
 /// MCP OAuth state: the client registration and the tokens as the server gave them.
 @derive(Eq, std.Json)
 @std.Json(rename_all: "camelCase")
-pub struct OAuth {
-    @std.Json(omit_empty: true) pub redirect_uri: Option<str>
-    @std.Json(omit_empty: true) pub client: Option<std.json.Value>
-    @std.Json(omit_empty: true) pub tokens: Option<std.json.Value>
-}
-
-@derive(Eq, std.Json)
-@std.Json(rename_all: "camelCase")
 pub struct McpCredential {
     @std.Json(omit_empty: true) pub redirect_uri: Option<str>
     @std.Json(omit_empty: true) pub client: Option<std.json.Value>
@@ -139,26 +131,24 @@ pub enum Mode { Shared, PerSession }
 pub struct Mcp {
     pub id: str
     /// The name the user typed, shown in the app; `id` is its slug and the tool prefix.
-    @std.Json(omit_empty: true) pub label: Option<str>
+    @std.Json(omit_empty: true) pub label: Option<str> = .None
     pub template: str
     pub transport: Transport
-    @std.Json(omit_empty: true) pub url: Option<str>
-    @std.Json(omit_empty: true) pub headers: Option<Map<str, str>>
-    @std.Json(omit_empty: true) pub command: Option<str>
-    @std.Json(omit_empty: true) pub args: Option<Vec<str>>
-    @std.Json(omit_empty: true) pub env: Option<Map<str, str>>
+    @std.Json(omit_empty: true) pub url: Option<str> = .None
+    @std.Json(omit_empty: true) pub headers: Option<Map<str, str>> = .None
+    @std.Json(omit_empty: true) pub command: Option<str> = .None
+    @std.Json(omit_empty: true) pub args: Option<Vec<str>> = .None
+    @std.Json(omit_empty: true) pub env: Option<Map<str, str>> = .None
     @std.Json(default: true) pub secrets: Map<str, str>
     @std.Json(default: true) pub fields: Map<str, str>
     pub mode: Mode = .Shared
     /// Only these tools (the server's names) are offered to agents; absent offers every tool.
-    @std.Json(omit_empty: true) pub tools: Option<Vec<str>>
+    @std.Json(omit_empty: true) pub tools: Option<Vec<str>> = .None
     /// Replaces the server's own instructions to agents; empty hides them.
-    @std.Json(omit_empty: true) pub instructions: Option<str>
+    @std.Json(omit_empty: true) pub instructions: Option<str> = .None
     /// Results longer than this many characters are cut; 0 never cuts. Absent: the gateway's own limit.
-    @std.Json(omit_empty: true) pub max_result_chars: Option<u64>
-    @std.Json(omit_empty: true) pub tool_options: Option<Map<str, ToolOption>>
-    /// Accepted only from old databases and backups.
-    @std.Json(omit_empty: true) pub oauth: Option<OAuth>
+    @std.Json(omit_empty: true) pub max_result_chars: Option<u64> = .None
+    @std.Json(omit_empty: true) pub tool_options: Option<Map<str, ToolOption>> = .None
 }
 
 @derive(Eq, std.Json)
@@ -216,31 +206,26 @@ pub struct Project {
     pub id: str
     @std.Json(default: true) pub mcp: Map<str, str>
     /// Only on group:<name> records. Members keep their own assignments.
-    @std.Json(omit_empty: true) pub members: Option<Vec<str>>
+    @std.Json(omit_empty: true) pub members: Option<Vec<str>> = .None
     /// Skill ids linked into this repo's checkouts; on `*`, linked for every session.
     @std.Json(default: true) pub skills: Vec<str>
     /// GitHub repositories whose skills the daemon keeps installed and linked here.
     @std.Json(default: true) pub skill_repos: Vec<str>
     pub inherit_defaults: bool = true
-    @std.Json(omit_empty: true) pub remote: Option<Remote>
-    @std.Json(omit_empty: true) pub seen_at: Option<i64>
-    @std.Json(omit_empty: true) pub seen_on: Option<str>
+    @std.Json(omit_empty: true) pub remote: Option<Remote> = .None
     /// A T3 Code project for this repo exists on some node, under this title; set once by T3 project sync.
-    @std.Json(omit_empty: true) pub t3_title: Option<str>
+    @std.Json(omit_empty: true) pub t3_title: Option<str> = .None
     /// The repository's file store (gitignored files), synced to every machine.
-    @std.Json(omit_empty: true) pub files: Option<Vec<CheckoutFile>>
+    @std.Json(omit_empty: true) pub files: Option<Vec<CheckoutFile>> = .None
     /// Paths `agentgate project files add` keeps in the file store, for repositories without buncargo.
-    @std.Json(omit_empty: true) pub file_list: Option<Vec<str>>
+    @std.Json(omit_empty: true) pub file_list: Option<Vec<str>> = .None
     /// Global defaults only: the AGENTS.md every session reads, on every machine.
-    @std.Json(omit_empty: true) pub agents_md: Option<str>
+    @std.Json(omit_empty: true) pub agents_md: Option<str> = .None
     /// The command T3 Code runs in each new worktree of this repository.
-    @std.Json(omit_empty: true) pub setup_script: Option<str>
+    @std.Json(omit_empty: true) pub setup_script: Option<str> = .None
 }
 pub fn Project.new(id: str) -> Project {
-    Project {
-        id: id.clone(), mcp: Map.new(), members: .None, skills: [], skill_repos: [], remote: .None, seen_at: .None,
-        seen_on: .None, t3_title: .None, files: .None, file_list: .None, agents_md: .None, setup_script: .None,
-    }
+    Project { id: id.clone(), mcp: Map.new(), skills: [], skill_repos: [] }
 }
 
 @derive(Copy, Eq, std.Json)
@@ -250,21 +235,21 @@ pub struct Routing { pub claude: bool, pub codex: bool }
 @std.Json(rename_all: "camelCase")
 pub struct Node {
     pub id: str
-    @std.Json(omit_empty: true) pub url: Option<str>
+    @std.Json(omit_empty: true) pub url: Option<str> = .None
     pub always_on: bool = false
     /// Sync features this node's daemon understands (`store.NODE_PROTOCOL`).
-    @std.Json(omit_empty: true) pub protocol: Option<u64>
+    @std.Json(omit_empty: true) pub protocol: Option<u64> = .None
     /// The agentgate release this node's daemon last started as.
-    @std.Json(omit_empty: true) pub version: Option<str>
+    @std.Json(omit_empty: true) pub version: Option<str> = .None
     /// Whether this node's own ~/.claude and ~/.codex use agentgate (setup --primary).
-    @std.Json(omit_empty: true) pub routing: Option<Routing>
+    @std.Json(omit_empty: true) pub routing: Option<Routing> = .None
     /// Shared logins that do not work on this node, by login id, and why. Written only by that node.
-    @std.Json(omit_empty: true) pub login_problems: Option<Map<str, str>>
+    @std.Json(omit_empty: true) pub login_problems: Option<Map<str, str>> = .None
     /// The revision of each login in login_problems that the problem was found with, so a problem with a login since
     /// replaced is not taken for one with the new login.
-    @std.Json(omit_empty: true) pub login_checked: Option<Map<str, i64>>
+    @std.Json(omit_empty: true) pub login_checked: Option<Map<str, i64>> = .None
     /// Whether this node's agentgate is connected to its T3 Code. Absent when the node has no T3 Code.
-    @std.Json(omit_empty: true) pub t3: Option<bool>
+    @std.Json(omit_empty: true) pub t3: Option<bool> = .None
 }
 
 @derive(Eq, std.Json)
@@ -297,7 +282,8 @@ pub struct Settings {
     pub codex_quota_polling: bool = false
     /// Every node with T3 Code connected adds the GitHub projects the others' T3 Code has.
     pub t3_project_sync: bool = false
-    /// A thread that comes back to a machine gets the messages it had elsewhere written into T3 Code's own database.
+    /// Read by 0.58 alone, which writes a returning thread's messages into T3 Code's database unless this is off. Kept, so a
+    /// machine still on it does not turn that on again when another one saves the settings.
     pub t3_handoff_history: bool = true
 }
 

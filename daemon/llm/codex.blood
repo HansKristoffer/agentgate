@@ -31,7 +31,6 @@ priv fn resets(at: Option<f64>, after: Option<f64>, now: i64) -> Option<i64> {
 /// `x-<family>-<primary|secondary>-used-percent` and its companions.
 pub fn usage(h: http.ClientHeaders, now: i64) -> Option<llm.Observation> {
     let windows: Vec<protocol.QuotaWindow> = []
-    let most: f64 = 0.0
     for e in h.entries() {
         let name = std.text.lower(e.name)
         let slot = std.text.strip_suffix(name, "-used-percent") ?? continue
@@ -40,19 +39,17 @@ pub fn usage(h: http.ClientHeaders, now: i64) -> Option<llm.Observation> {
         let minutes = llm.number(.Some(h.get("$slot-window-minutes") ?? "0")) ?? continue
         let used = llm.number(h.get(name)) ?? continue
         if minutes <= 0.0 || used < 0.0 { continue }
-        most = std.f64.max(most, std.f64.min(100.0, used))
         windows.push(protocol.QuotaWindow {
             name: window_name(minutes, family[2..].clone()), used_pct: std.f64.min(100.0, used),
             resets_at: resets(llm.number(h.get("$slot-reset-at")), llm.number(h.get("$slot-reset-after-seconds")), now),
         })
     }
-    if windows.is_empty() { return .None }
-    .Some(llm.Observation { windows, status: if most >= 100.0 { .Exhausted } else if most >= 90.0 { .Limited } else { .Ok } })
+    llm.Observation.of(windows)
 }
 /// Whether a 429 is about the subscription's quota rather than a burst.
 pub fn is_quota(h: http.ClientHeaders, text: str, now: i64) -> bool {
     if text.contains("usage_limit_reached") || text.contains("usage_not_included") { return true }
-    if usage(h, now) is .Some(u) { u.status == .Exhausted } else { false }
+    if usage(h, now) is .Some(u) { u.windows.any({ w => w.used_pct >= 100.0 }) } else { false }
 }
 
 pub fn refresh(token: str) -> llm.Tokens needs { http.Client, std.sys.Clock } fails { kit.Error } {
@@ -106,13 +103,12 @@ pub fn discover_models(c: protocol.Credential) -> Vec<str> needs { http.Client }
 // Signing in
 
 pub fn authorize_url(challenge: str, state: str, email: Option<str>) -> str {
-    let q: Vec<(str, str)> = []
-    if email is .Some(e) { q.push(("login_hint", e.clone())) }
-    for pair in [
+    let q: Vec<(str, str)> = [
         ("response_type", "code"), ("client_id", CLIENT_ID), ("redirect_uri", REDIRECT_URI), ("scope", "openid profile email offline_access"),
         ("code_challenge", challenge.clone()), ("code_challenge_method", "S256"), ("id_token_add_organizations", "true"),
         ("codex_cli_simplified_flow", "true"), ("state", state.clone()), ("originator", "codex_cli_rs"),
-    ] { q.push(pair.clone()) }
+    ]
+    if email is .Some(e) { q.push(("login_hint", e.clone())) }
     "$AUTHORIZE_URL?${web.query(q)}"
 }
 

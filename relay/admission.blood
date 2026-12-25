@@ -17,11 +17,10 @@ pub fn step(x: core.Step) -> core.Next needs { core.Sql } {
     let id = x.e.id
     let answer = match x.e.kind {
         "reserve" => if reserve(x, id) is .Some(r) { std.json.Value.parse(std.json.encode(r)) ?? .Null } else { std.json.Value.Null }
-        "release" => {
+        _ => {
             core.run("delete from groups where id = ?", core.args().text(id))
             std.json.Value.Null
         }
-        _ => std.json.Value.from_i64(count("select count(*) from groups where id not like 'e:%'"))
     }
     .Value(answer)
 }

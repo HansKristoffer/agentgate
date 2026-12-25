@@ -26,15 +26,12 @@ fn request(mut x: core.Step, body: [u8]) -> core.Next {
     if x.state.auth is .None && x.e.then.is_empty() {
         let group = h.group ?? ""
         let asked = std.json.Value.parse(std.json.encode(core.GroupRequest { op: "nodes", group_id: group.clone(), auth_hash: auth, ip_hash: h.ip_hash ?? "" })) ?? .Null
-        return .Ask { object: "GROUPS", name: group, op: "handle", args: [asked], then: "asked", hold: false }
+        return .Ask { object: "GROUPS", name: group, op: "serve", args: [asked], then: "asked", hold: false }
     }
     if x.then("asked") && x.e.answer is .Some(a) && a.get_view("status") is .Some(s) && s.as_u64() == .Some(200) { x.state.auth = .Some(auth.clone()) }
-    if !(x.state.auth is .Some(known) && core.is_same(known, auth)) {
-        let limited = x.state.failures.hit(x.e.settings.failed_auth(), x.e.now, 1)
-        return .Reply(if limited is .Some(s) { core.fault(429, "too many failed attempts", "").retry(s) } else { core.fault(401, "unauthorized", "") })
-    }
+    if !(x.state.auth is .Some(known) && core.is_same(known, auth)) { return x.unauthorized(core.fault(401, "unauthorized", "")) }
     if h.op == .Some("call") { return call(mut x, node, body) }
-    if h.upgrade != .Some("websocket") { return .Reply(core.fault(426, "expected a WebSocket upgrade", "").plain()) }
+    if h.upgrade != .Some("websocket") { return .Reply(core.fault(426, "expected a WebSocket upgrade", "")) }
     if !core.is_node(node) { return .Reply(core.fault(400, "invalid node", "shape")) }
     let old = x.e.sockets.clone()
     // A node's new connection closes its older ones.

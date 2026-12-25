@@ -11,46 +11,42 @@ pub fn model_error(id: str) -> store.Note { store.Note.at("modelError:$id") }
 
 /// An account's models, asked from its provider and kept for routing.
 pub fn discover(id: str) -> Vec<str> needs { credentials.Renewal } fails { kit.Error } {
-    let _ = flights.once(.FindModels(id.clone()), { => try { flights.Landing.Did(find_models(id)?) } })?
+    let _ = flights.once(.FindModels(id.clone()), { => try { find_models(id)?; flights.Landing.Did(true) } })?
     let known = routing.models(id).get()? ?? fail kit.Error.Internal("Account changed during discovery")
     known.models
 }
-priv fn find_models(id: str) -> bool needs { credentials.Renewal } fails { kit.Error } {
-    let a = store.get<protocol.Account>(id)? ?? fail missing()
+priv fn find_models(id: str) needs { credentials.Renewal } fails { kit.Error } {
+    let a = store.get<protocol.Account>(id)? ?? fail kit.not_found("account")
     let started = store.revision(.Credential, id)?
     let said = try { with_timeout(std.time.millis(DISCOVER_MS)) { ask(id, a.provider) } } catch {
-        std.tasks.Timeout { .. } => Answer { login: started, models: .Err(llm.timed_out()) }
+        std.tasks.Timeout { .. } => credentials.Answer<Vec<str>> { login: .Some(started), said: .Err(llm.timed_out()) }
     }
+    // Without a login to ask with, nothing is known about the models.
+    let login = said.login ?? ""
     let models = try {
-        let found = protocol.unique(said.models?)
+        let found = protocol.unique(said.said?)
         if found.len() > MOST_MODELS || found.any({ m => !protocol.is_model_id(m) }) { fail llm.unreadable() }
         found
     } catch {
         e => {
-            if !std.tasks.scope_cancelled() && quota.is_unchanged(id, said.login)? {
+            if !std.tasks.scope_cancelled() && quota.is_unchanged(id, login)? {
                 llm.tell(model_error(id).set(.Some("Model discovery failed; previous results retained"))?)
             }
             fail e
         }
     }
-    if !quota.is_unchanged(id, said.login)? { fail kit.Error.Internal("Account changed during discovery") }
+    if !quota.is_unchanged(id, login)? { fail kit.Error.Internal("Account changed during discovery") }
     llm.tell(routing.models(id).put(routing.Models { at: kit.now(), models })?)
     llm.tell(model_error(id).set(.None)?)
-    true
 }
-/// What the provider said, and the revision of the login it was asked with: none when there was no login to ask with,
-/// which says nothing about the models.
-priv struct Answer { login: str, models: Result<Vec<str>, kit.Error> }
-priv fn ask(id: str, by: protocol.Provider) -> Answer needs { credentials.Renewal } {
-    let c = credentials.current(id) catch { e => return Answer { login: "", models: .Err(e) } }
-    Answer { login: store.revision(.Credential, id) ?? "", models: try provider.discover_models(by, c) }
+priv fn ask(id: str, by: protocol.Provider) -> credentials.Answer<Vec<str>> needs { credentials.Renewal } {
+    credentials.ask(id, { c => try provider.discover_models(by, c) })
 }
-priv fn missing() -> kit.Error { kit.Error.Internal("Account does not exist") }
 
 /// How each check of an account went.
 @derive(Copy, Eq, Show, std.Json)
 @std.Json(rename_all: "lowercase")
-pub enum Status { Ok, Failed, Unsupported, Obsolete }
+pub enum Status { Ok, Failed, Obsolete }
 @derive(Eq, std.Json)
 pub struct Check { pub status: Status, pub message: str }
 @derive(Eq, std.Json)
@@ -67,17 +63,17 @@ priv fn checked(r: Result<(), kit.Error>, message: str) -> Check {
         }
     }
 }
-priv fn unsupported(message: str) -> Check { Check { status: .Unsupported, message: message.clone() } }
 
 /// How to check an account: without spending quota, or with a `probe` of `model` too, one small model request.
 @derive(std.Json)
 @std.Json(deny_unknown_fields: true)
 pub struct Verify { pub probe: bool = false, @std.Json(omit_empty: true) pub model: Option<str> = .None }
 pub fn verify(id: str, how: Verify) -> Verification needs { credentials.Renewal, pool.Serving } fails { kit.Error } {
-    let a = store.get<protocol.Account>(id)? ?? fail missing()
+    let a = store.get<protocol.Account>(id)? ?? fail kit.not_found("account")
+    let skipped = Check { status: .Failed, message: "Not checked: the login is not usable" }
     let out = Checks {
-        credential: checked(try { let _ = credentials.current(id)? }, "Coordinated login is usable"),
-        quota: unsupported("Usage refresh unsupported"), models: unsupported("Model discovery unsupported"),
+        credential: checked(try { let _ = credentials.current(id)? }, "Coordinated login is usable"), quota: skipped.clone(), models: skipped.clone(),
+        probe: if how.probe { .Some(skipped) } else { .None },
     }
     let revision = store.revision(.Credential, id)?
     if out.credential.status == .Ok {
@@ -88,10 +84,7 @@ pub fn verify(id: str, how: Verify) -> Verification needs { credentials.Renewal,
         }
         out.quota = checked(used, "Read-only usage check passed")
         out.models = checked(models, "Model discovery passed")
-        if how.probe {
-            out.probe = .Some(if how.model is .Some(m) { checked(try reach(a, m), "Inference probe reached the requested account") }
-                else { unsupported("Choose a model for the inference probe") })
-        }
+        if how.probe && how.model is .Some(m) { out.probe = .Some(checked(try reach(a, m), "Inference probe reached the requested account")) }
     }
     if !quota.is_unchanged(id, revision)? {
         let obsolete = Check { status: .Obsolete, message: "Account changed; verify again" }
@@ -150,12 +143,12 @@ priv fn act(id: str, action: Action) -> ActionResult needs { credentials.Renewal
 }
 priv fn run(id: str, action: Action) -> ActionResult needs { credentials.Renewal, pool.Serving } fails { kit.Error } {
     if std.tasks.scope_cancelled() { fail kit.Error.Cancelled }
-    if !store.has(.Account, id)? { fail missing() }
+    if !store.has(.Account, id)? { fail kit.not_found("account") }
     let ok = true
     let result = match action {
         .Quota => std.json.Value.Bool(quota.refresh(id, true)?)
         .Models => js.of(discover(id)?)
-        .Refresh => { credentials.refresh_owned(.Credential, id, true)?; done("refreshed") }
+        .Refresh => { let _ = credentials.refresh_account(id, true)?; done("refreshed") }
         .ResetCooldown => { cooldown.reset(id); done("reset") }
         .Verify => {
             let v = verify(id, Verify {})?

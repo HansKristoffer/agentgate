@@ -84,11 +84,3 @@ pub fn Held.save(h: Held, by: str, dead: Option<bool>) -> Held needs { store.Wri
 pub fn Held.hash(h: Held) -> str { kit.sha256_hex(h.access()) }
 /// Names the refresh token, or the access token of a record without one.
 pub fn Held.refresh_id(h: Held) -> str { if h.refresh().is_empty() { h.hash() } else { kit.sha256_hex(h.refresh()) } }
-/// sha256 of a held record's access token, which a refresh request names.
-pub fn token_hash(kind: store.Kind, data: str) -> Option<str> {
-    let h: Held = match kind {
-        .Credential => .Account(store.decoded<protocol.Credential>(data)?), .McpCredential => .Mcp(store.decoded<protocol.McpCredential>(data)?),
-        .Login => .Shared(store.decoded<protocol.Login>(data)?), _ => return .None,
-    }
-    .Some(h.hash())
-}

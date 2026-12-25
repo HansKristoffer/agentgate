@@ -1,5 +1,6 @@
 import { exports } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
+import { opened } from "./socket.ts";
 
 // The node channel on real workerd: the group token gates it, a call goes over the target's socket and back, and a
 // dropped socket fails the call instead of replaying it.
@@ -22,23 +23,7 @@ const upgrade = (node: string, token = T) =>
   exports.default.fetch(`https://relay.test/g/${group}/n/${node}/connect`, {
     headers: { upgrade: "websocket", authorization: `Bearer ${token}` },
   });
-async function connect(node: string) {
-  const res = await upgrade(node);
-  expect(res.status).toBe(101);
-  const ws = res.webSocket!;
-  ws.accept();
-  const frames: any[] = [];
-  const waiters: (() => void)[] = [];
-  ws.addEventListener("message", (e) => {
-    frames.push(JSON.parse(e.data as string));
-    waiters.splice(0).forEach((w) => w());
-  });
-  const next = async () => {
-    while (!frames.length) await new Promise<void>((r) => waiters.push(r));
-    return frames.shift();
-  };
-  return { ws, next };
-}
+const connect = async (node: string) => opened(await upgrade(node));
 
 describe("node channel", () => {
   it("forwards a member's call over the target's socket and returns the sealed answer", async () => {

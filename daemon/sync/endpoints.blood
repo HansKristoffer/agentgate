@@ -110,7 +110,7 @@ pub fn reconcile() needs { db.Db, work.Queue, Endpoints } fails { kit.Error } {
         Endpoints.start(id, r)
         work.soon(.EndpointSocket(id.clone()))
     }
-    for key in DELETED.ids()? { if !used.contains(key) { DELETED.of(key).clear()? } }
+    for kept in [PUSHED, DELETED] { for key in kept.ids()? { if !used.contains(key) { kept.of(key).clear()? } } }
     if !deletions()?.is_empty() { work.soon(.EndpointDeletions) }
 }
 /// Pushes for one endpoint run one at a time, so an older secret can never land after a newer one.
@@ -184,15 +184,15 @@ pub fn down(project: str, serial: u64, d: socket.Down) -> u64 needs { db.Db, sto
 
 /// `retry` means this node did not start the request.
 @derive(std.Json)
-priv struct Response { t: str = "res", id: str, status: u16, headers: Map<str, str>, body: str, @std.Json(omit_empty: true) retry: Option<bool> }
+priv struct Response { t: str = "res", id: str, status: u16, headers: Map<str, str>, body: str, @std.Json(omit_empty: true) retry: Option<bool> = .None }
 priv fn response(id: str, status: u16, kind: str, body: str) -> str {
     let headers: Map<str, str> = Map.new()
     if !kind.is_empty() { headers.insert("content-type", kind.clone()) }
-    std.json.encode(Response { id: id.clone(), status, headers, body: body.clone(), retry: .None })
+    std.json.encode(Response { id: id.clone(), status, headers, body: body.clone() })
 }
 /// The JSON-RPC error an MCP request gets when no server handled it.
 priv fn failure(id: str, status: u16, code: i64, message: str) -> str {
-    response(id, status, "application/json", "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":$code,\"message\":${std.json.encode<str>(message)}},\"id\":null}")
+    response(id, status, "application/json", "{\"jsonrpc\":\"2.0\",\"error\":${rpc.error_of(code, message)},\"id\":null}")
 }
 pub fn busy(id: str) -> str { std.json.encode(Response { id: id.clone(), status: 503, headers: Map.new(), body: "", retry: .Some(true) }) }
 /// The answer to a request that took too long, which is cancelled.
@@ -201,7 +201,7 @@ pub fn late(project: str, serial: u64, id: str) -> str
 /// Status gets a fixed text: an error's own can carry a URL, a header or an upstream server's answer.
 priv fn failed_request(project: str, serial: u64, id: str, shown: str) -> str needs { store.Watcher, Endpoints } {
     if Endpoints.get(project) is .Some(s) { report(project, serial, s.connected, .Some(shown.clone())) }
-    failure(id, 500, -32603, "agentgate failed to handle the request")
+    failure(id, 500, rpc.INTERNAL_ERROR, "agentgate failed to handle the request")
 }
 
 /// Answers a client's request from the gateway, in this process: a public request must not borrow loopback's trust.

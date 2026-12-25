@@ -32,6 +32,8 @@ pub fn run_setup(id: str) needs { kit.Machine, store.Writes, work.Queue, handoff
     }
     handoff.Memory.end_setup(id, warnings, [handoff.took("setup", t)?])
 }
+/// A setup script still running after this is stopped with what it started.
+const SETUP_MS: u64 = 900_000
 struct Exited { code: u64, err: str }
 /// The script as T3 Code runs it. None when it was stopped for good or until the next start.
 fn run_script(id: str, repo: Repo, cwd: str) -> Option<Exited> needs { kit.Machine, work.Queue, handoff.Memory } fails { kit.Error } {
@@ -42,7 +44,7 @@ fn run_script(id: str, repo: Repo, cwd: str) -> Option<Exited> needs { kit.Machi
     // In its own process group, so what the script started stops with it.
     let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Capture, own_group: true, reset_sigpipe: true }
     let child = std.sys.spawn_io(c, options) catch { _ => fail kit.user("its shell could not be started") }
-    let limit = std.sys.Clock.now() + handoff.Memory.pace().setup_ms * 1_000_000
+    let limit = std.sys.Clock.now() + SETUP_MS * 1_000_000
     loop {
         let exited = child.wait_within(50_000_000) ?? .None
         if exited is .Some(x) {
@@ -59,7 +61,7 @@ fn run_script(id: str, repo: Repo, cwd: str) -> Option<Exited> needs { kit.Machi
         }
         let wanted = handoff.Memory.setup(id) is .Some(.Running)
         let late = std.sys.Clock.now() > limit
-        if !wanted || late || handoff.is_stopping() {
+        if !wanted || late || work.is_over() {
             std.sys.IoChild.abort(move child)
             return if wanted && late { .Some(Exited { code: 137, err: "" }) } else { .None }
         }

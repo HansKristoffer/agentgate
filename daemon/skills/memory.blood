@@ -16,14 +16,6 @@ pub struct Failure { pub times: u64, pub retry_at: i64, pub error: str }
 /// The skills a repository itself carries in a checkout, read again when its folders change or after a while.
 pub struct Carried { pub stamp: str, pub at: i64, pub skills: Vec<str> }
 
-/// Cached `/api/status` project & repo summaries, keyed on `db.Db.cache_gen()`.
-pub struct StatusCache {
-    pub gen: u64
-    pub shown: Vec<projects.Shown>
-    pub remote_projects: Vec<(u64, protocol.Project)>
-    pub repos: Vec<RepoSummary>
-}
-
 pub struct Kept {
     pub manifests: Map<str, Manifest>
     /// Worktrees that get no skills and hold none of ours, by path, with their skill folders' stamp when last read.
@@ -32,7 +24,6 @@ pub struct Kept {
     pub watched: Vec<str>
     pub unwatchable: Vec<str>
     pub listed: Option<Listed>
-    pub status_cache: Option<StatusCache>
     pub failures: Map<str, Failure>
     pub carried: Map<str, Carried>
     pub previews: Vec<skill_import.Preview>
@@ -54,7 +45,7 @@ pub shareable service Memory {
 
 priv fn fresh() -> Shared<Mutex<Kept>> {
     Shared.new_mutex(Kept {
-        manifests: Map.new(), idle: Map.new(), watched: [], unwatchable: [], listed: .None, status_cache: .None, failures: Map.new(), carried: Map.new(),
+        manifests: Map.new(), idle: Map.new(), watched: [], unwatchable: [], listed: .None, failures: Map.new(), carried: Map.new(),
         previews: [], importing: 0, reported: Set.new(),
     })
 }
@@ -83,6 +74,3 @@ pub fn keep<T: std.Json>(slot: store.Slot<T>, value: Option<T>) needs { db.Db, s
 }
 /// A list to keep: an empty one is not kept.
 pub fn some(all: Vec<str>) -> Option<Vec<str>> { if all.is_empty() { .None } else { .Some(all.clone()) } }
-
-/// Why something failed, for state and logs a person reads.
-pub fn why(e: kit.Error) -> str { e.shown() ?? e.logged() }

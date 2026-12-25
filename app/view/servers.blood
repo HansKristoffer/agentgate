@@ -39,10 +39,7 @@ pub fn arrived(mut m: app.Model, key: str, text: str) -> bool {
     if key == "presets" { m.servers.presets = std.json.decode<Vec<data.Preset>>(text) ?? return false }
     true
 }
-fn preset(m: app.Model, id: str) -> Option<data.Preset> {
-    for p in m.servers.presets { if p.id == id { return .Some(p.clone()) } }
-    .None
-}
+fn preset(m: app.Model, id: str) -> Option<data.Preset> { m.servers.presets.find({ p => p.id == id }) }
 pub fn entered(mut m: app.Model) { m.set(SEARCH, "") }
 pub fn typed(mut m: app.Model, key: str) {
     if key != "server.preset" { return }
@@ -63,10 +60,9 @@ fn item(m: app.Model) -> assign.Item { assign.Item { server: .Some(assign.slug(m
 fn is_address(s: str) -> bool { let t = s.trim(); (t.starts_with("http://") || t.starts_with("https://")) && !t.contains(" ") && !t.ends_with("//") }
 
 fn connect(mut m: app.Model) {
-    let d = m.status.clone() ?? return
     let id = m.val("server.preset")
     let http = m.val("server.mode") == "http"
-    let projects = if d.daemon.project_assignments { assign.picked(mut m, item(m)) ?? return } else { [] }
+    let projects = assign.picked(mut m, item(m)) ?? return
     m.servers.wrong = if id.is_empty() && http && !is_address(m.val("server.url")) { "Enter an address, such as https://example.com/mcp." } else { "" }
     if !m.servers.wrong.is_empty() { return }
     // The daemon turns the name into the id and tool prefix, and connects to a hosted server right away.
@@ -140,14 +136,12 @@ pub fn update(mut m: app.Model, move msg: Msg) {
             let r = std.json.Value.parse(m.reply) ?? .Null
             let id = work.text_of(m.reply, "id")
             if is_shown(m) { m.close() }
-            // An older daemon takes no projects with a new server.
-            if is_shown(m) && m.status is .Some(d) && !d.daemon.project_assignments { assign.open_for(mut m, .Server(id.clone())) }
             if r.get_view("needsLogin") is .Some(.Bool(true)) { m.act(sign_in(id, r.get_view("gcloud") is .Some(.Bool(true)))) }
             else { m.say(if assigned { "Server added and assigned" } else { "Server added without assignments" }) }
         }
         .Tools(id) => m.act(app.Act { job: test_job(id), key: "test:$id", then: [.Servers(.Tested)] })
         .Tested => if is_shown(m) {
-            let t = std.json.decode<data.Tested>(m.reply) catch { _ => { m.wrong("The daemon answered with something this version of the app can't read."); return } }
+            let t = std.json.decode<data.Tested>(m.reply) catch { _ => { m.wrong(app.UNREADABLE); return } }
             m.servers.offered = [x.name.clone() for x in t.tools if t.tuning.tools is .None || (t.tuning.tools is .Some(l) && l.contains(x.name))]
             m.set("tools.search", "")
             m.set("tools.instructions", if t.tuning.instructions is .Some(w) { if w.is_empty() { "hide" } else { "replace" } } else { "own" })
@@ -195,7 +189,7 @@ pub fn actions(m: app.Model, _d: data.Status, mut v: ui.View<app.Msg>) { part.bu
 const SEARCH: str = "servers.search"
 pub fn page(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
     part.card(m, mut v, "servers") { mut v =>
-        if d.servers.is_empty() { part.nothing(m, mut v, "none", .Boxes, "Connect your first MCP server", "Use a hosted server, a preset, or a local command."); return }
+        if d.servers.is_empty() { part.empty(m, mut v, "none", "Connect your first MCP server", "Use a hosted server, a preset, or a local command.", .Some(.Boxes)); return }
         if d.servers.len() > 6 || !m.val(SEARCH).is_empty() { part.search_row(m, mut v, SEARCH, "Search servers", "Search servers, groups or repositories") }
         let any = false
         for s in d.servers {
@@ -268,14 +262,10 @@ pub fn dialog(m: app.Model, d: data.Status, name: str, mut v: ui.View<app.Msg>) 
     }
 }
 fn add(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
-    let picks = d.daemon.project_assignments
     let id = m.val("server.preset")
     let http = m.val("server.mode") == "http"
-    shell.modal(m, mut v, "Connect an MCP server", if picks { part.dialog_width(v, part.PAIR) } else { WIDE }) { mut v =>
-        if picks { part.pair(mut v, { mut v => server_form(m, part.half(v), mut v) }, { mut v => assign.picker(m, d, item(m), part.half(v), mut v) }) } else {
-            server_form(m, WIDE - 40.0, mut v)
-            part.small(m, mut v, "note", "On this daemon version, choose projects after connecting.")
-        }
+    shell.modal(m, mut v, "Connect an MCP server", part.dialog_width(v, part.PAIR)) { mut v =>
+        part.pair(mut v, { mut v => server_form(m, part.half(v), mut v) }, { mut v => assign.picker(m, d, item(m), part.half(v), mut v) })
         part.wrong(m, mut v, "wrong", m.servers.wrong)
         shell.submit(m, mut v, "Connect server", if !id.is_empty() { ["server.name"] } else if http { ["server.name", "server.url"] } else { ["server.name", "server.command"] }, [.Servers(.Connect)], .Some(.ArrowRight))
     }
@@ -311,16 +301,16 @@ fn tools(m: app.Model, t: data.Tested, mut v: ui.View<app.Msg>) {
     let all = t.tools.len()
     let on = m.servers.offered.len()
     let size: f64 = 0.0
-    for x in t.tools { if m.servers.offered.contains(x.name) { size += x.chars ?? 0.0 } }
+    for x in t.tools { if m.servers.offered.contains(x.name) { size += x.chars } }
     let replaces = m.val("tools.instructions") == "replace"
     let inner = WIDE - 40.0
     shell.modal(m, mut v, "${t.tuning.id} · $all tools", WIDE) { mut v =>
         v.row("bar", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            part.small(m, mut v, "count", "$on of $all offered${if t.tools.any({ x => x.chars is .Some(_) }) { " · ${kilobytes(size)} of definitions" } else { "" }}")
+            part.small(m, mut v, "count", "$on of $all offered · ${kilobytes(size)} of definitions")
             part.button(m, mut v, "all", "Select all", part.Button { kind: .Ghost, off: on == all }, .Servers(.OfferAll(true)))
             part.button(m, mut v, "none", "None", part.Button { kind: .Ghost, off: on == 0 }, .Servers(.OfferAll(false)))
         }
-        if all > 8 { part.form_search(m, mut v, "tools.search", "Search tools", "Search $all tools") }
+        if all > 8 { part.search(m, mut v, "tools.search", "Search tools", "Search $all tools") }
         part.tall_card(m, mut v, "tools", std.num.max(180.0, std.num.min(420.0, v.vp().h - 150.0 - (if replaces { 470.0 } else { 340.0 })))) { mut v =>
             let any = false
             for x in t.tools {
@@ -346,7 +336,7 @@ fn tool(m: app.Model, x: data.Tool, mut v: ui.View<app.Msg>) {
             v.describe(if on { ui.CHECKED } else { 0 }, x.name)
             part.tick(m, mut v, on)
             part.code(m, mut v, "name", x.name)
-            if x.chars is .Some(n) && n > LARGE { part.badge(m, mut v, "large", "${kilobytes(n)} definition", .Warn) }
+            if x.chars > LARGE { part.badge(m, mut v, "large", "${kilobytes(x.chars)} definition", .Warn) }
         }
         part.small(m, mut v, "about", x.description.clone() ?? "")
         v.row("more", ui.Box { w: .Hug, gap: 4.0, align: .Center, style: v.style(ui.Style { radius: 5.0, hover_bg: .Some(m.look.fill), pad: ui.Insets.xy(1.0, 2.0) }) }) { mut v =>

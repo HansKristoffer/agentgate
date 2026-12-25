@@ -16,7 +16,7 @@ priv fn unreadable(root: str) needs { ag.All } fails { kit.Error } {
     assert (try claude_mcp(true, d.claude)) is .Err(.User(_))
     assert (try cursor_mcp(true, d)) is .Err(.User(_))
     assert (try separate(d.claude, d.codex)) is .Err(.User(_))
-    let _ = try keep(d)
+    let _ = try kept(d)
     assert std.bytes.eq(bytes("${d.codex}/config.toml"), toml) && std.bytes.eq(bytes("${d.claude}/.claude.json"), json) && std.bytes.eq(bytes(d.cursor), json)
 }
 
@@ -24,7 +24,7 @@ priv fn edit_many(root: str, n: u64) needs { ag.All } {
     for i in 0u64..40 { edit_claude_env(root, [("V${n}_$i", "x")], []) ?? () }
 }
 priv fn toggle(d: Dirs) needs { ag.All } {
-    for _ in 0..10 { let _ = primary(true, d.claude) ?? ""; let _ = keep(d) ?? []; let _ = primary(false, d.claude) ?? "" }
+    for _ in 0..10 { let _ = primary(true, d.claude) ?? ""; let _ = kept(d) ?? []; let _ = primary(false, d.claude) ?? "" }
 }
 priv fn at_once(root: str) needs { ag.All } fails { kit.Error } {
     let d = tools_in(root, "race", Installed {})?
@@ -61,7 +61,7 @@ priv fn off_wins(root: str) needs { ag.All } fails { kit.Error } {
     }
     assert back == 0
 }
-priv fn again(d: Dirs) needs { ag.All } { for _ in 0..6 { let _ = keep(d) ?? [] } }
+priv fn again(d: Dirs) needs { ag.All } { for _ in 0..6 { let _ = kept(d) ?? [] } }
 
 priv fn in_store(root: str, which: u64) needs { ag.All } fails { kit.Error } {
     store.prepare()?
@@ -72,12 +72,11 @@ priv fn careful(which: u64) needs { kit.Sys, std.sys.Env } fails { kit.Error, st
     let d = db.open(":memory:")?
     provide { db.Db.Live(move d) } {
         let t = std.r#test.TempDir.with_prefix("ag")?
+        defer std.r#test.TempDir.close_quiet(move t)
         let c = kit.test_home(t.path())
         c.env.insert("PATH", "${t.path()}/bin:/usr/bin:/bin")
         c.exe = "/opt/agentgate"
-        let r = provide { home.Home.Of(move c), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh } { try in_store(t.path(), which) }
-        std.r#test.TempDir.close(move t)?
-        if r is .Err(e) { fail e }
+        provide { home.Home.Of(move c), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh } { in_store(t.path(), which)? }
     }
 }
 test "a config that is not UTF-8 is refused, never taken for an empty one" {

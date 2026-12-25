@@ -2,12 +2,6 @@ namespace token_history
 
 const NOON: i64 = 1_790_856_000_000
 priv fn at(hour: i64, ms: i64 = 0) -> str { kit.iso(NOON - 12 * HOUR + hour * HOUR + ms) }
-/// A folder of a test's own.
-priv fn folder() -> str needs { llm.fake.Lab } fails { kit.Error } {
-    let dir = "${home.env("TMPDIR") ?? "/tmp"}/agentgate-tokens-${kit.uuid()}"
-    files.make_dirs(dir)?
-    dir
-}
 priv fn lines(path: str, all: Vec<str>) needs { llm.fake.Lab } fails { kit.Error } { files.write(path, "${std.text.join(all, "\n")}\n")? }
 priv fn usage(since: i64 = 0) -> str needs { llm.fake.Lab } fails { kit.Error } {
     let all = std.json.decode<Vec<ModelTokens>>(per_model(since)?) ?? []
@@ -26,7 +20,8 @@ priv fn turn(hour: i64, ms: i64) -> str {
 
 /// History from before the proxy counted comes from the logs, once.
 priv fn from_logs() needs { llm.fake.Lab } fails { kit.Error } {
-    let dir = folder()?
+    let dir = disk.scratch("agentgate-tokens-")?
+    defer { std.sys.Fs.remove_tree(dir) ?? () }
     // One line per content block repeats the message, and the last has its final output; the same session can sit in two
     // homes.
     lines("$dir/own/projects/p/s.jsonl", [
@@ -56,12 +51,12 @@ priv fn from_logs() needs { llm.fake.Lab } fails { kit.Error } {
     backfill(dirs)?
     assert usage()? == "codex/gpt-6 150,21,240,0 | claude/opus 16,7,60,8"
     assert PUBLISHED.get()? is .None
-    std.sys.Fs.remove_tree(dir) ?? ()
 }
 
 /// A Codex log with only a running total counts each request's share.
 priv fn running_totals() needs { llm.fake.Lab } fails { kit.Error } {
-    let dir = folder()?
+    let dir = disk.scratch("agentgate-tokens-")?
+    defer { std.sys.Fs.remove_tree(dir) ?? () }
     let total = "{\"timestamp\":\"@\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":IN,\"cached_input_tokens\":CA,\"output_tokens\":OUT}}}}"
     let all: Vec<str> = [turn(9, 0)]
     // The last but one is a replay, and the last started over.
@@ -71,7 +66,6 @@ priv fn running_totals() needs { llm.fake.Lab } fails { kit.Error } {
     lines("$dir/sessions/rollout-c.jsonl", all)?
     backfill(LogDirs { claude: [], codex: [dir.clone()] })?
     assert usage()? == "codex/gpt-6 160,13,100,0"
-    std.sys.Fs.remove_tree(dir) ?? ()
 }
 
 /// Totals are published by the day, and old days fold into months.
@@ -106,7 +100,7 @@ priv fn folded() -> str needs { db.Db } fails { kit.Error } {
     std.text.join(out, ",")
 }
 priv fn node(id: str) -> protocol.Node {
-    protocol.Node { id: id.clone(), url: .None, protocol: .None, version: .None, routing: .None, login_problems: .None, login_checked: .None, t3: .None }
+    protocol.Node { id: id.clone() }
 }
 
 /// Protobuf, for the fields read from Antigravity's rows.
@@ -143,7 +137,8 @@ priv fn conversation(path: str, rows: Vec<Vec<u8>>) needs { llm.fake.Lab } fails
 }
 /// Antigravity's usage comes from its conversations, and a rewind replaces it.
 priv fn antigravity_reads() needs { llm.fake.Lab } fails { kit.Error } {
-    let dir = folder()?
+    let dir = disk.scratch("agentgate-tokens-")?
+    defer { std.sys.Fs.remove_tree(dir) ?? () }
     let file = "$dir/cli/conversations/c1.db"
     conversation("$dir/app/conversations/c0.db", [call_row(8, "gemini-3-pro", 1, 1)])?
     conversation(file, [call_row(9, "gemini-3-pro", 10, 5), call_row(10, "claude-opus", 20, 7)])?
@@ -171,7 +166,6 @@ priv fn antigravity_reads() needs { llm.fake.Lab } fails { kit.Error } {
     collect_antigravity(dirs)?
     llm.fake.pass(60_000)
     assert usage()?.contains("antigravity/gemini-2 9,5,0,0") && http.ClientStubCtrl.requests()[0].headers.get("X-Codeium-Csrf-Token") == .Some("c")
-    std.sys.Fs.remove_tree(dir) ?? ()
 }
 
 priv fn event(ms: i64, model: str, input: i64, more: str = "") -> str {
@@ -189,13 +183,12 @@ priv fn cursor_reads() needs { llm.fake.Lab } fails { kit.Error } {
         c.access_token = "e30.${std.enc.base64_str("{\"sub\":\"auth0|user_1\"}", .UrlNoPad)}.sig"
         let _ = store.put(c)?
     }
-    let access = store.get<protocol.Credential>("mine")? is .Some(c) && c.access_token.len() > 0
     let reach = cursor.Reach { span: 3 * HOUR, page: 1000 }
     http.ClientStubCtrl.on_post(EVENTS, 200, page([event(0, "gpt-5", 5), event(60_000, "gpt-5", 7), event(HOUR, "gpt-5", 1), event(0, "auto", 3), "{\"timestamp\":\"1\",\"model\":\"old-plan\",\"tokenUsage\":null}"], 5))
     http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: 200, body: std.bytes.of_str("{}") }))
     cursor.poll_tokens(reach)?
     let sent = http.ClientStubCtrl.requests()
-    assert access && sent.len() == 2 && (sent[0].headers.get("cookie") ?? "").starts_with("WorkosCursorSessionToken=user_1%3A%3Ae30.")
+    assert sent.len() == 2 && (sent[0].headers.get("cookie") ?? "").starts_with("WorkosCursorSessionToken=user_1%3A%3Ae30.")
     assert usage()? == "cursor/gpt-5 13,3,30,6 | cursor/auto 3,1,10,2"
     // Within 15 minutes nothing is read; afterwards the week is replaced, not added to.
     cursor.poll_tokens(reach)?
@@ -225,7 +218,7 @@ priv fn weeks() needs { llm.fake.Lab } fails { kit.Error } {
     cursor.poll_tokens(cursor.Reach { span: 10 * DAY })?
     // Two weeks back in two reads, each an event list and a daily series.
     assert http.ClientStubCtrl.requests().len() == 4
-    assert store.local("cursorTokens:mine")? is .Some(s) && s.contains("\"coveredTo\":${NOON + 1 - 10 * DAY - (NOON + 1) % HOUR}")
+    assert store.local("cursorTokens:mine")? is .Some(s) && s.contains("\"coveredTo\":${NOON - 10 * DAY}")
 }
 
 priv fn insert(table: str, values: str) needs { db.Db } fails { kit.Error } { let _ = db.Db.run("insert into $table values $values", [])? }
@@ -234,16 +227,21 @@ priv fn record(node: str, hour: i64, input: i64) needs { llm.fake.Lab } fails { 
     let _ = store.put(protocol.Tokens { id: "$node:2026-10-01", node: node.clone(), rows: [row] })?
 }
 
+/// A request that used this many tokens.
+priv fn used(c: llm.Counts) needs { llm.fake.Lab } {
+    let t = telemetry.start(.Claude, [])
+    t.models(.Some("sonnet"), .Some("sonnet"))
+    t.finish_with(.Success, .None, .Eof, .None, .Some(c))
+}
 /// Tokens are summed per model and hour.
 priv fn counted() needs { llm.fake.Lab } fails { kit.Error } {
-    let t = telemetry.begin(.Claude, [])
     let hour = kit.now()
-    t.models(.Some("sonnet"), .Some("sonnet"))
-    t.tokens(llm.Counts { input: 10, output: 1 })
-    t.tokens(llm.Counts { input: 5, output: 1 })
-    t.tokens(llm.Counts {})
+    used(llm.Counts { input: 10, output: 1 })
+    used(llm.Counts { input: 5, output: 1 })
+    used(llm.Counts {})
     llm.fake.pass(DAY)
-    t.tokens(llm.Counts { input: 100, output: 1 })
+    used(llm.Counts { input: 100, output: 1 })
+    telemetry.flush()
     assert usage()? == "claude/sonnet 115,3,0,0" && usage(kit.now() - 60_000)? == "claude/sonnet 100,1,0,0"
     assert per_hour(0)? == "[[$hour,17],[${hour + DAY},101]]"
 }
@@ -302,7 +300,6 @@ priv fn scenario(n: u64) -> bool needs { llm.fake.Lab } fails { kit.Error } {
     }
     true
 }
-// Every scenario has a daemon of its own. They share one test because each test compiles all it reaches again.
 test "token history is read, published and summed" {
     let n: u64 = 0
     let more = true

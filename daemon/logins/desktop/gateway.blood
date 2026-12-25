@@ -26,10 +26,16 @@ pub fn gateway(on: bool) needs { home.Home, db.Db, App, std.sys.Fs, std.sys.Cloc
     say("", if on { "Claude Desktop now uses the pool (gateway mode)" } else { "Claude Desktop uses its own sign-in again" })
 }
 
+/// The gateway files' text in `gateway_paths` order, none for a missing one. Fails for one that could not be written back
+/// as it is.
+fn gateway_files() -> Vec<Option<str>> needs { home.Home, std.sys.Fs } fails { kit.Error } {
+    let _ = read_json(gateway_file())?
+    [if files.exists(p) { Option<str>.Some(files.to_edit(p)?) } else { Option<str>.None } for p in gateway_paths()]
+}
 /// Writes the gateway profile's mode. Desktop must not be running. A failed write puts the user's previous gateway setup
 /// back.
 fn set_gateway(on: bool) needs { home.Home, db.Db, App, std.sys.Fs, std.sys.Random } fails { kit.Error } {
-    let _ = gateway_before().put([files.text(p) for p in gateway_paths()])?
+    let _ = gateway_before().put(gateway_files()?)?
     if (try write_gateway(on)) is .Err(e) { restore_gateway()?; fail e }
     gateway_before().clear()?
 }

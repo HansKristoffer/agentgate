@@ -86,13 +86,8 @@ pub layer App.Live: App needs { kit.Machine, std.sys.Random } {
 priv fn silent() -> std.sys.SpawnOptions { std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true } }
 
 fn read_json(path: str) -> std.json.Value needs { std.sys.Fs } fails { kit.Error } {
-    if !files.exists(path) { return std.json.object().finish() }
-    let text = files.text(path) ?? fail kit.Error.Io { path: path.clone(), why: "could not be read" }
-    let v = std.json.Value.parse(text) catch { _ => fail kit.user("$path is not valid JSON; fix or remove it, then try again") }
+    let v = files.editable(path)?
     if !v.is_object() { fail kit.user("$path: expected an object") }
     v
 }
-fn write_json(path: str, v: std.json.Value) needs { App } fails { kit.Error } {
-    let text = v.encode()
-    App.write(path, std.json.format_pretty(text) ?? text)?
-}
+fn write_json(path: str, v: std.json.Value) needs { App } fails { kit.Error } { App.write(path, js.pretty(v))? }

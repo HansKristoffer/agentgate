@@ -111,7 +111,7 @@ pub fn bind_repo(project: str, profile: Option<str>) needs { store.Writes } fail
         let .Some(.Infisical { from, account, config, keyring, sessions, .. }) = logins.get(.Infisical)? else {
             fail kit.user("Infisical is not shared; share it from the machine with its login first")
         }
-        let .Some(known) = sessions else { fail kit.user("update agentgate on every machine to bind repositories to Infisical profiles") }
+        let .Some(known) = sessions else { fail kit.user("update agentgate on $from to bind repositories to Infisical profiles") }
         if profile is .Some(p) && !known.contains(p) {
             fail kit.user("$p is not a shared Infisical profile; the shared ones are ${std.text.join(known.keys(), ", ")}")
         }

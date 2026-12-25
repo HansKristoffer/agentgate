@@ -52,9 +52,8 @@ test "commands get input and environment, and a deadline ends the whole group" {
 test "files are replaced whole, keep their mode and their first original" {
     provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
         let t = std.r#test.TempDir.with_prefix("ag")?
-        let r = try on_disk(t.path())
-        std.r#test.TempDir.close(move t)?
-        if r is .Err(e) { fail e }
+        defer std.r#test.TempDir.close_quiet(move t)
+        on_disk(t.path())?
     }
 }
 
@@ -63,7 +62,7 @@ test "error text loses tokens, credentials and escapes" {
     assert proc.output_line("one\ntwo\nthree", 300, 2) == "two; three"
 }
 
-test "a checkout's port and the hashes match the TypeScript daemon's" {
+test "a checkout's port and the hashes keep their values" {
     assert home.dev_port("/home/dev/x") == 17354
     assert sha256_hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     assert db.NULL_REVISION == sha256_hex("null")
@@ -95,7 +94,7 @@ test "work that must finish runs on in a cancelled scope" {
 test "a UUID has its version and variant" {
     provide { std.sys.Random.Live } {
         let u = uuid()
-        assert u.len() == 36 && u[14..15] == "4" && u != uuid()
+        assert u.len() == 36 && u[14..15] == "4" && "89ab".contains(u[19..20]) && u != uuid()
     }
 }
 
@@ -126,13 +125,10 @@ priv fn sees_others(path: str) needs { db.Db, std.sys.Fs } fails { Error } {
 test "another process's commits are told from ours" {
     provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } {
         let t = std.r#test.TempDir.with_prefix("ag")?
+        defer std.r#test.TempDir.close_quiet(move t)
         let path = "${t.path()}/x.db"
-        let r = try {
-            let d = db.open(path)?
-            provide { db.Db.Live(move d) } { sees_others(path)? }
-        }
-        std.r#test.TempDir.close(move t)?
-        if r is .Err(e) { fail e }
+        let d = db.open(path)?
+        provide { db.Db.Live(move d) } { sees_others(path)? }
     }
 }
 /// A commit the database refuses, as a full disk makes it, leaves no transaction behind for the next one to trip over.

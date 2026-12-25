@@ -85,7 +85,7 @@ priv fn plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused
     }
 
     // fn {T}.answer(name: str, input: Value) -> Option<Value> needs { T }
-    let (only, field, whole) = (std.meta.declared_use(s, "ops.internal.only")?, std.meta.declared_use(s, "ops.internal.field")?, std.meta.declared_use(s, "ops.internal.whole")?)
+    let (only, field, whole) = (std.meta.declared_use(s, "ops.internal.only")?, std.meta.declared_use(s, "ops.internal.field")?, std.meta.declared_use(s, "js.input")?)
     let (answered, unasked) = (std.meta.declared_use(s, "ops.internal.answered")?, std.meta.declared_use(s, "ops.internal.unasked")?)
     let nothing = std.meta.declared_use(s, "ops.internal.nothing")?
     let arms: Vec<std.meta.MatchArm> = []

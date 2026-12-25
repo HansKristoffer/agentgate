@@ -91,9 +91,8 @@ pub fn own_status() -> Status needs { home.Home, db.Db, App, std.sys.Fs, std.sys
 /// Every 2 s: saves a sign-in that was waited for, and tells the app when what it shows moved, since the user signs in
 /// and quits Desktop behind the daemon.
 pub fn poll()
-    needs { store.Writes, home.Home, App, logins.Machine, logins.Memory, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { kit.Error }
+    needs { store.Writes, home.Home, App, logins.Memory, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { kit.Error }
 {
-    if !logins.Machine.is_mac() { return }
     let _ = poll_login()?
     if logins.Memory.has_moved(own_status()?) { store.Watcher.changed(.Desktop) }
 }

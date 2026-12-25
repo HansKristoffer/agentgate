@@ -118,7 +118,7 @@ pub fn status(mut m: app.Model) {
 }
 pub fn entered(mut m: app.Model) {
     match m.page {
-        .Settings => view.settings.entered(mut m), .Activity => view.activity.entered(mut m), .Servers => view.servers.entered(mut m)
+        .Settings => view.settings.entered(mut m), .Servers => view.servers.entered(mut m)
         .Skills => view.skills.entered(mut m), .T3 => view.t3.entered(mut m), _ => ()
     }
 }
@@ -147,8 +147,6 @@ pub fn closed(mut m: app.Model, name: str) {
         .Projects => view.projects.closed(mut m, name), .T3 => view.t3.closed(mut m, name), _ => ()
     }
 }
-/// Once a second.
-pub fn tick(mut m: app.Model) { match m.page { .Activity => view.activity.tick(mut m), _ => () } }
 /// The app connects to another daemon.
 pub fn forget(mut m: app.Model) {
     m.overview = view.overview.State {}

@@ -9,9 +9,7 @@ pub fn label(raw: str) -> str fails { kit.Error } {
     name
 }
 priv fn optional(raw: Option<str>) -> Option<str> fails { kit.Error } { if raw is .Some(l) { .Some(label(l)?) } else { .None } }
-/// What another server said, as a refusal of this operation.
-priv fn worded(e: kit.Error) -> kit.Error { if e is .Call { reason, .. } { kit.user(reason) } else { e.clone() } }
-/// The same for a code that a token endpoint did not take.
+/// What a token endpoint said of a code it did not take, as a refusal of this operation.
 pub fn refused(e: kit.Error) -> kit.Error {
     kit.user(if credentials.is_invalid_grant(e) { "the code is no longer valid; start again" } else { llm.why(e) })
 }
@@ -21,7 +19,7 @@ pub fn take_over(by: protocol.Provider, dir: str, name: Option<str>) -> str
     needs { kit.Machine, store.Writes, http.Client, cooldown.Timers, routing.Sessions, std.sys.Random } fails { kit.Error }
 {
     protocol.need(!dir.is_empty() && dir.len() <= 4096, "dir", "must have 1 to 4096 characters")?
-    provider.import_from(by, home.expand(dir), optional(name)?) catch { e => fail worded(e) }
+    provider.import_from(by, home.expand(dir), optional(name)?)?
 }
 
 // In the browser
@@ -85,7 +83,7 @@ pub fn finish(state: str, code: Option<str>) -> Finished
     let a = Attempts.get(state, kit.now()) ?? fail expired
     if a.by == .Cursor {
         // Cursor has no code to paste: waits for the browser sign-in, and answers before the app's request times out.
-        let id = cursor.finish(state, a.verifier, a.label) catch { e => fail worded(e) }
+        let id = cursor.finish(state, a.verifier, a.label)?
         if id is .None { return Finished { pending: .Some(true) } }
         cancel(state)
         return Finished { id }
@@ -94,7 +92,7 @@ pub fn finish(state: str, code: Option<str>) -> Finished
     let mine = Attempts.take(state, kit.now()) ?? fail expired
     let pasted = code ?? fail kit.user("Paste the code shown after signing in")
     protocol.need(!pasted.is_empty() && pasted.len() <= 8192, "code", "must have 1 to 8192 characters")?
-    Finished { id: .Some(provider.exchange(mine.by, pasted, mine.verifier, mine.label, state) catch { e => fail worded(e) }) }
+    Finished { id: .Some(provider.exchange(mine.by, pasted, mine.verifier, mine.label, state)?) }
 }
 pub fn cancel(state: str) needs { Attempts, std.sys.Clock } { let _ = Attempts.take(state, kit.now()) }
 
@@ -144,27 +142,15 @@ pub fn save(by: protocol.Provider, id: str, who: Who, t: llm.Tokens) -> str
 pub fn in_folder(tool: str, argv: Vec<str>, setting: str, config: Option<(str, str)>, import: str -> Result<str, kit.Error> from { import }) -> str
     needs { home.Home, std.sys.Fs, std.sys.Process, std.sys.Random } fails { kit.Error }
 {
-    let dir = temp_folder(tool)?
+    let dir = disk.scratch("agentgate-$tool-")?
     let done: Result<str, kit.Error> = try {
         if config is .Some(c) { files.write(std.path.join(dir, c.0), c.1)? }
-        if !in_terminal(argv, [(setting.clone(), dir.clone())])? { fail kit.user("$tool login failed") }
+        // Someone is typing, so it has no deadline.
+        if proc.hand_over(argv, 0, true, [(setting.clone(), dir.clone())])? != .Some(0) { fail kit.user("$tool login failed") }
         match import(dir) { .Ok(id) => id, .Err(e) => fail e }
     }
     match move done {
         .Ok(id) => { std.sys.Fs.remove_tree(dir) ?? (); id }
         .Err(e) => fail kit.user("Login was not imported: ${llm.why(e)}. Temporary login retained at $dir; retry import from that folder.")
     }
-}
-priv fn temp_folder(tool: str) -> str needs { home.Home, std.sys.Fs, std.sys.Random } fails { kit.Error } {
-    let dir = std.path.join(home.env("TMPDIR") ?? "/tmp", "agentgate-$tool-${kit.uuid()}")
-    std.sys.Fs.create_dir_mode(dir, 0x1c0) catch { e => fail kit.io(e) }
-    dir
-}
-/// Runs a command on this terminal and says whether it succeeded. Someone is typing, so it has no deadline.
-priv fn in_terminal(argv: Vec<str>, env: Vec<(str, str)>) -> bool needs { home.Home, std.sys.Fs, std.sys.Process } fails { kit.Error } {
-    let here = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
-    try {
-        let child = std.sys.spawn_io(proc.command(argv, proc.Options { timeout_ms: 0, env: env.clone() }), here)?
-        std.sys.IoChild.wait(move child)? == .Code(0)
-    } catch { std.sys.IoError { .. } => fail kit.user("${argv[0]} could not be started; is it installed?") }
 }

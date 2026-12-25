@@ -72,7 +72,6 @@ pub fn as_text(raw: [u8]) -> str {
 /// The string at `path`, or an empty one.
 pub fn text_at(line: [u8], path: [str]) -> str { as_text(raw_at(line, path)) }
 
-/// `text` as a JSON string.
 pub fn quote(text: str) -> str { std.json.encode<str>(text) }
 
 /// The object `line` without the members in `drop`, and with those in `add` after the rest. An empty `line` counts as
@@ -113,20 +112,17 @@ pub fn push_response(mut out: std.bytes.Bytes, id: str, o: Outcome) {
     out.push_str(id)
     out.push_byte('}')
 }
-/// The response to the request `id`.
 pub fn response(id: str, o: Outcome) -> str {
     let out = std.bytes.Bytes.new()
     push_response(mut out, id, o)
     std.bytes.Bytes.into_str_lossy(move out)
 }
-/// An error object. `data` is JSON text, or empty for none.
-pub fn error_of(code: i64, message: str, data: str = "") -> str {
-    let extra = if data.is_empty() { "" } else { ",\"data\":$data" }
-    "{\"code\":$code,\"message\":${quote(message)}$extra}"
+/// An error object.
+pub fn error_of(code: i64, message: str) -> str {
+    "{\"code\":$code,\"message\":${quote(message)}}"
 }
 pub fn no_such_method() -> Outcome { .Error(error_of(METHOD_NOT_FOUND, "Method not found")) }
 
-/// A tool result that is one text.
 pub fn tool_result(text: str, failed: bool) -> str {
     let head = if failed { "\"isError\":true," } else { "" }
     "{$head\"content\":[{\"type\":\"text\",\"text\":${quote(text)}}]}"

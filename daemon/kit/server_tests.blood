@@ -40,15 +40,16 @@ priv fn exercise(url: str) needs { kit.Sys } fails { kit.Error } {
     assert t.elapsed_ms() < 2000
 }
 
-/// Runs `exercise` against an `App` served on a free loopback port.
-priv fn over_socket() needs { kit.Sys, App } fails { std.sys.IoError, kit.Error } {
+/// Serves an `App` on a free loopback port while `run` uses it at the url it gets.
+@inline
+priv fn over_socket(run: (str) -> Result<(), kit.Error> from { run }) needs { kit.Sys, App } fails { std.sys.IoError, kit.Error } {
     let fd = listen(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), 0)?
     defer std.sys.Net.close_quiet(move fd)
     let stop: Atomic<bool> = Atomic.new(false)
     let url = "http://127.0.0.1:${port_of(fd)}"
     let out: Result<(), kit.Error> = scope {
         let server = fork { serve(fd, .Loopback, stop) ?? () }
-        let r = try exercise(url)
+        let r = run(url)
         stop.store(true, .Release)
         std.tasks.Task.join_ok(move server)
         r
@@ -58,7 +59,7 @@ priv fn over_socket() needs { kit.Sys, App } fails { std.sys.IoError, kit.Error 
 
 test "requests, streams, limits and fallbacks over a socket" {
     provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(client_config()), Echo } {
-        over_socket()?
+        over_socket({ url => try exercise(url) })?
     }
 }
 
@@ -127,23 +128,9 @@ priv fn one_long() needs { kit.Sys, App } {
     let let_in = reply_of(move short).0
     assert status == 503 && sent.get("Retry-After") == .Some("2") && let_in == 200
 }
-priv fn lounge() needs { kit.Sys, Notes, App } fails { std.sys.IoError, kit.Error } {
-    one_long()
-    let fd = listen(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), 0)?
-    defer std.sys.Net.close_quiet(move fd)
-    let stop: Atomic<bool> = Atomic.new(false)
-    let url = "http://127.0.0.1:${port_of(fd)}"
-    let out: Result<(), kit.Error> = scope {
-        let server = fork { serve(fd, .Loopback, stop) ?? () }
-        let r = try lounging(url)
-        stop.store(true, .Release)
-        std.tasks.Task.join_ok(move server)
-        r
-    }
-    if out is .Err(e) { fail e }
-}
 test "a stream outlives its handler, and long requests keep to their share" {
     provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(client_config()), Notes.Live, Lounge } {
-        lounge()?
+        one_long()
+        over_socket({ url => try lounging(url) })?
     }
 }

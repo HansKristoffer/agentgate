@@ -3,9 +3,6 @@
 /// a directory bound with `infisical profile bind` picks one (`infisical_repos.blood`).
 namespace logins.infisical
 
-/// The node protocol that understands every Infisical CLI profile (`sessions`).
-const PROFILES_PROTOCOL: u64 = 13
-
 fn config_file() -> str needs { home.Home } { home.under(".infisical/infisical-config.json") }
 fn keyring(profile: str) -> str needs { home.Home } { home.under("infisical-keyring/$profile") }
 
@@ -31,7 +28,7 @@ fn is_file_name(s: str) -> bool { !s.is_empty() && !s.contains("/") && !s.starts
 /// in the keyring file named after `activeProfile`; older configs name it by email.
 priv struct Active { name: Option<str>, email: Option<str> }
 fn active(config: std.json.Value) -> Active {
-    let .Some(name) = foreign.text(config, "activeProfile") else {
+    let .Some(name) = llm.text_in(config, "activeProfile") else {
         let email = store.str_in(config, "loggedInUserEmail")
         return Active { name: email.clone(), email }
     }
@@ -60,13 +57,12 @@ pub fn read() -> protocol.Login needs { home.Home, db.Db, std.sys.Fs } fails { k
     if !files.exists(keyring(profile)) { fail kit.user("the Infisical login file is missing; run `infisical login`") }
     let session = files.text(keyring(profile)) ?? fail kit.Error.Unreadable
 
-    // The default profile first, then every other one signed in here. A node from before `sessions` gets the default only.
-    let every = store.nodes_below(PROFILES_PROTOCOL)?.is_empty()
+    // The default profile first, then every other one signed in here.
     let sessions: Map<str, str> = Map.new()
     sessions.insert(profile.clone(), session.clone())
-    if every { for n in names(config) {
+    for n in names(config) {
         if n != profile && is_file_name(n) && files.text(keyring(n)) is .Some(t) && !t.is_empty() { sessions.insert(n.clone(), t.clone()) }
-    } }
+    }
     // Other machines get no profiles, users or keyring files beyond these.
     let listed = profiles(config).filter({ p => store.str_in(p, "name") is .Some(n) && sessions.contains(n) })
     let emails = [store.str_in(p, "email") for p in listed]
@@ -75,12 +71,12 @@ pub fn read() -> protocol.Login needs { home.Home, db.Db, std.sys.Fs } fails { k
     // Bindings name this machine's directories; every machine keeps its own (`apply`), and gets the repositories they cover.
     let shared = foreign.with(store.without(config, ["directoryProfiles"]), "loggedInUsers", .Some(foreign.list(users)))
     let has_list = config.get_view("profiles") is .Some(.List(_))
-    let text = foreign.with(shared, "profiles", if has_list { .Some(foreign.list(listed)) } else { .None }).encode()
-    let trees = if every { skills.checkout_trees()? } else { [] }
-    let repos: Map<str, str> = if every { db.tx({ => shared_repos(trees, own_bindings(config)?, sessions)? })? } else { Map.new() }
+    let sent = foreign.with(shared, "profiles", if has_list { .Some(foreign.list(listed)) } else { .None })
+    let trees = skills.checkout_trees()?
+    let repos: Map<str, str> = db.tx({ => shared_repos(trees, own_bindings(config)?, sessions)? })?
     .Infisical {
-        from: store.node_id()?, account: email, config: std.json.format_pretty(text) ?? text, keyring: session,
-        sessions: if every { .Some(sessions) } else { .None }, repos: if repos.is_empty() { .None } else { .Some(repos) },
+        from: store.node_id()?, account: email, config: js.pretty(sent), keyring: session,
+        sessions: .Some(sessions), repos: if repos.is_empty() { .None } else { .Some(repos) },
     }
 }
 
@@ -120,7 +116,7 @@ fn session_problem(account: str, profile: Option<str>) -> Option<str> needs { ki
         let status = store.str_in(s, "status")
         if status == .Some("rejected") { return .Some("Infisical rejected the session; it was signed out or revoked") }
         if status != .Some("expired") { return .None }
-        let exp = foreign.number(foreign.field(s, "token") ?? .Null, "exp")
+        let exp = llm.number_in(foreign.field(s, "token") ?? .Null, "exp")
         let day = if exp is .Some(e) { " on ${kit.iso((e * 1000.0).to_i64())[0..10]}" } else { "" }
         return .Some("the Infisical session expired$day")
     }
@@ -130,8 +126,7 @@ fn session_problem(account: str, profile: Option<str>) -> Option<str> needs { ki
 /// `infisical login status` first shipped in 0.43.86; an older CLI would take `status` as an argument and start a login.
 fn has_status(version: str) -> bool {
     let v = logins.first("([0-9]+\\.[0-9]+\\.[0-9]+)", version) ?? return false
-    let parts = v.split(".").map({ p => std.num.parse_u64(p) ?? 0 })
-    parts[0] != 0 || parts[1] > 43 || (parts[1] == 43 && parts[2] >= 86)
+    update.compare_versions(v, "0.43.86") >= 0
 }
 /// Asked of the CLI's own status command, when it has one that never starts a login; never includes a token. A login from
 /// before `sessions` is checked as the CLI's default profile, which it is on this machine.
@@ -166,7 +161,7 @@ pub fn profile_list(config: str, sessions: Map<str, str>, expired: Option<Map<st
     for name in sessions.keys() {
         let p = named(c, name) ?? .Null
         out.push(Profile {
-            name: name.clone(), email: store.str_in(p, "email"), organization: foreign.text(p, "organizationName"),
+            name: name.clone(), email: store.str_in(p, "email"), organization: llm.text_in(p, "organizationName"),
             problem: if expired is .Some(e) { e.lookup(name) } else { .None },
         })
     }

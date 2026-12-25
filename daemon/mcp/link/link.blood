@@ -115,7 +115,7 @@ pub fn arrival(n: u64, wait_ms: u64) -> Client needs { work.Queue, Links, std.sy
             .Starting => ()
         }
         if wait_ms != 0 && std.sys.Clock.now() >= until { fail Failure.TimedOut }
-        if std.tasks.scope_cancelled() || work.Queue.is_stopping() { fail Failure.Cancelled }
+        if work.is_over() { fail Failure.Cancelled }
         std.sys.Clock.sleep(std.time.millis(1))
     }
 }

@@ -37,7 +37,7 @@ pub fn step(x: core.Step) -> core.Next {
     match p[0] {
         "mcp" if n == 2 => {
             if method == "POST" { return to_endpoint(e, "mcp", p[1]) }
-            .Reply(core.rpc_fault(405, "Method not allowed").plain().with("allow", "POST"))
+            .Reply(core.rpc_fault(405, "Method not allowed").with("allow", "POST"))
         }
         "e" => {
             if n == 2 && method == "PUT" { return to_endpoint(e, "update", p[1]) }
@@ -59,29 +59,29 @@ pub fn step(x: core.Step) -> core.Next {
         _ => missing()
     }
 }
-fn missing() -> core.Next { .Reply(core.fault(404, "not found", "").plain()) }
+fn missing() -> core.Next { .Reply(core.fault(404, "not found", "")) }
 
 struct Passed { group: str = "", auth: str = "", ip: str }
 /// Where the deployment key and the group's token are checked. The limit per address comes after, in the shell.
 fn gate(e: core.Event, relay_key: bool, group: Option<str>) -> Result<Passed, core.Next> {
     let key = e.settings.key()
     if relay_key && !key.is_empty() && !core.is_same(core.sha256_hex(e.headers.relay_key ?? ""), core.sha256_hex(key)) {
-        return .Err(.Reply(core.fault(401, "relay key required", "relayKey").plain()))
+        return .Err(.Reply(core.fault(401, "relay key required", "relayKey")))
     }
     let out = Passed { ip: core.sha256_hex("agentgate-relay-ip/${e.headers.ip ?? "unknown"}") }
     if group is .Some(g) {
-        if !core.is_hex_id(g, 32) { return .Err(.Reply(core.fault(400, "invalid group", "shape").plain())) }
-        let .Some(token) = core.bearer(e.headers.authorization) else { return .Err(.Reply(core.fault(401, "unauthorized", "").plain())) }
+        if !core.is_hex_id(g, 32) { return .Err(.Reply(core.fault(400, "invalid group", "shape"))) }
+        let .Some(token) = core.bearer(e.headers.authorization) else { return .Err(.Reply(core.fault(401, "unauthorized", ""))) }
         out.group = g.clone()
         out.auth = core.sha256_hex(token)
     }
     .Ok(out)
 }
-fn limited() -> core.Reply { core.fault(429, "too many requests", "rate").plain().retry(60) }
+fn limited() -> core.Reply { core.fault(429, "too many requests", "rate").retry(60) }
 
 fn to_group(e: core.Event, op: str, group: str, query: str, has_body: bool) -> core.Next {
     let g = match gate(e, true, .Some(group.clone())) { .Ok(g) => g.clone(), .Err(n) => return n.clone() }
-    let over = core.fault(413, "request too large", "size").plain()
+    let over = core.fault(413, "request too large", "size")
     .Pass {
         object: "GROUPS", name: g.group.clone(), limit: g.ip.clone(), limited: limited(), headers: .None,
         request: .Some(core.GroupRequest { op: op.clone(), group_id: g.group, auth_hash: g.auth, ip_hash: g.ip, query: query.clone() }),
@@ -98,7 +98,6 @@ fn to_endpoint(e: core.Event, op: str, key: str) -> core.Next {
     let headers: Vec<Vec<str>> = [["x-agentgate-op", op.clone()], ["x-agentgate-key", key.clone()], ["x-agentgate-ip", g.ip.clone()]]
     let h = e.headers
     add(mut headers, "authorization", h.authorization)
-    add(mut headers, "content-type", h.content_type)
     add(mut headers, "content-length", h.content_length)
     add(mut headers, "mcp-protocol-version", h.mcp_version)
     add(mut headers, "upgrade", h.upgrade)

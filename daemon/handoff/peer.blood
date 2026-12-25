@@ -52,7 +52,7 @@ pub fn peer_send(node: str, method: str, path: str, kind: str, body: Vec<u8>, ti
     let answer = match way_to(node)? {
         .Some(.Tailnet(p)) => over_tailnet(p, method, path, kind, body, timeout_ms)?
         .Some(.Relay) => {
-            let r = channel.call(node, method, path, body, timeout_ms) catch { e => if e is .Cancelled { fail e } else { fail kit.user(e.shown() ?? "$node is not reachable") } }
+            let r = channel.call(node, method, path, kind, body, timeout_ms) catch { e => if e is .Cancelled { fail e } else { fail kit.user(e.shown() ?? "$node is not reachable") } }
             Answer { status: r.status, body: r.body }
         }
         .None => fail kit.user("$node is not paired with ${store.node_id()?} over Tailscale or a relay")

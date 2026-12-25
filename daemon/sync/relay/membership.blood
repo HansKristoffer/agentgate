@@ -1,5 +1,4 @@
-/// What this node keeps about the relay group it is in, and about groups it left. The TypeScript version reads and
-/// writes the same rows.
+/// What this node keeps about the relay group it is in, and about groups it left.
 namespace relay
 
 /// The group in use, or the one that a rotation fills before it takes over.
@@ -32,13 +31,13 @@ pub struct Membership {
     pub skipped: Option<Skipped> = .None
     /// Records too large for the relay, as `kind id`.
     pub oversize: Vec<str> = []
-    /// The largest blob its relay stores. Older relays say nothing about it.
+    /// The largest blob its relay stores. None before the first answer.
     pub blob_bytes: Option<u64> = .None
 }
 /// Why the group is not in sync, if something failed.
 pub fn Membership.problem(m: Membership) -> Option<str> { if m.push_error.is_some() { m.push_error.clone() } else { m.pull_error.clone() } }
 
-pub fn Membership.blob_limit(m: Membership) -> u64 { if (m.blob_bytes ?? 0) == 0 { OLD_BLOB_BYTES } else { std.num.min(m.blob_bytes ?? 0, BLOB_BYTES) } }
+pub fn Membership.blob_limit(m: Membership) -> u64 { std.num.min(m.blob_bytes ?? BLOB_BYTES, BLOB_BYTES) }
 
 priv struct Rows {
     invite: store.Note

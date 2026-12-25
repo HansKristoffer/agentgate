@@ -4,8 +4,6 @@ namespace mcp
 
 /// The `_meta` key that names the client calling through agentgate, such as Claude Code, for the server's history.
 const CALLER_META_KEY: str = "dev.agentgate/client"
-/// The name `agentgate mcp` had toward the daemon up to 0.57: a caller through it is named by it, never as it.
-const SHIM_CLIENT_NAME: str = "agentgate-shim"
 const KEEP_ALIVE_NS: u64 = 15_000_000_000
 /// How often a running call looks whether its client is still there.
 const LOOK_NS: u64 = 250_000_000
@@ -48,15 +46,14 @@ priv fn Turn.route(mut t: Turn, name: str) -> Option<Route> needs { link.All } f
 /// What servers are told of the client that said `initialize`, given its `clientInfo`.
 pub fn caller_of(info: str) -> str {
     let name = rpc.member(info, "name")
-    if name.is_empty() || rpc.as_text(name) == SHIM_CLIENT_NAME { return "" }
+    if name.is_empty() { return "" }
     rpc.with_members("", [], [("name", name), ("version", rpc.member(info, "version")), ("title", rpc.member(info, "title"))])
 }
 /// A request's `_meta` with the calling client named under `CALLER_META_KEY`, so the server behind agentgate can tell
-/// Claude Code from Codex. A name already there, which an `agentgate mcp` up to 0.57 set, stays. `progress` is our token
-/// for the call's progress.
+/// Claude Code from Codex. `progress` is our token for the call's progress.
 priv fn meta_for(caller: str, meta: str, progress: Option<u64>) -> str {
     let add: Vec<(str, str)> = []
-    if !caller.is_empty() && rpc.member(meta, CALLER_META_KEY).is_empty() { add.push((CALLER_META_KEY, caller.clone())) }
+    if !caller.is_empty() { add.push((CALLER_META_KEY, caller.clone())) }
     if progress is .Some(id) { add.push(("progressToken", "$id")) }
     if add.is_empty() { meta.clone() } else { rpc.with_members(meta, [], add) }
 }
@@ -72,7 +69,7 @@ priv fn Turn.say(t: Turn, mut x: web.Exchange, text: str) needs { web.Sockets } 
 priv fn call_ours(project: str, from: Source, tool: str, params: str) -> link.Event needs { handoff.All, skills.Memory } {
     let args = std.json.Value.parse(rpc.member(params, "arguments")) ?? std.json.object().finish()
     match (try { if from is .Skills { skill_tools.call(project, tool, args)? } else { handoff.call_tool(tool, args)? } }) {
-        .Ok(v) => .Answer(v.encode())
+        .Ok(v) => .Answer(v)
         .Err(e) => .Failed(.Broken(e.shown() ?? "the tool failed"))
     }
 }
@@ -154,11 +151,7 @@ priv fn Turn.invoke(t: Turn, to: Source, tool: str, request: str, params: str, m
     needs { handoff.All, link.All, skills.Memory } fails { link.Failure }
 {
     if to is .Server(v) && v.inst.mode == .Shared {
-        let config = if v.checked_gen != 0u64 && db.Db.cache_gen() == v.checked_gen {
-            v.config.clone()
-        } else {
-            t.allowed(v, tool) catch { e => fail link.Failure.of(e) }
-        }
+        let config = t.allowed(v, tool) catch { e => fail link.Failure.of(e) }
         if !link.Links.begin_call(v.client.n, config, kit.now()) { fail link.Failure.Broken("MCP configuration changed. List tools again.") }
         defer link.Links.end_call(v.client.n, kit.now())
         return t.forward(to, tool, request, params, mut x)?

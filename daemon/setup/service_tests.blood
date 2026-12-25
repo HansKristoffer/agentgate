@@ -51,21 +51,32 @@ priv fn readiness() needs { ag.All, http.ClientStubCtrl } fails { kit.Error } {
     assert late is .Err(.User(m)) && m.contains("did not become ready") && m.contains("cannot connect until the daemon is running")
 }
 
+priv fn refused_restart() needs { ag.All, http.ClientStubCtrl } fails { kit.Error } {
+    http.ClientStubCtrl.on_get("/api/changes", 200, "{}")
+    provide { home.Home.Of(home.Config { dev: false, ..home.Home.config() }) } {
+        for (status, want) in [("0", 0u8), ("5", 5u8)] {
+            program("systemctl", "exit $status")?
+            program("launchctl", "exit $status")?
+            assert Action.Restart.take()? == want
+        }
+    }
+}
+
 priv fn all(root: str) needs { ag.All, http.ClientStubCtrl } fails { kit.Error } {
     rotates(root)?
     own_process()?
     readiness()?
+    refused_restart()?
 }
-test "logs rotate in place, the service knows its own process, and readiness needs an answer" {
+test "logs rotate in place, the service knows its own process, readiness needs an answer, and a refused restart fails" {
     provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
         let d = db.open(":memory:")?
         provide { db.Db.Live(move d) } {
             let t = std.r#test.TempDir.with_prefix("ag")?
+            defer std.r#test.TempDir.close_quiet(move t)
             let c = kit.test_home(t.path())
             c.env.insert("PATH", "${t.path()}/bin:/usr/bin:/bin")
-            let r = provide { home.Home.Of(move c), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh } { try all(t.path()) }
-            std.r#test.TempDir.close(move t)?
-            if r is .Err(e) { fail e }
+            provide { home.Home.Of(move c), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh } { all(t.path())? }
         }
     }
 }

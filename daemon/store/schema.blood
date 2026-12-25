@@ -34,17 +34,9 @@ const SCHEMA: [str; 27] = [
     "delete from local where key in ('factoryFolder', 't3:knownRepos', 'tokens:antigravityPublished') or key glob 'factory:*'",
 ]
 
-const EXPECTED_OBJECTS: [str; 18] = [
-    "records", "records_seq", "local_seq", "peers", "token_usage", "cursor_tokens", "antigravity_tokens",
-    "token_records", "token_records_record", "token_records_cursor", "local", "handoffs",
-    "proxy_requests", "proxy_attempts", "proxy_requests_time", "proxy_attempts_request",
-    "relay_counters", "relay_pending",
-]
-const RETIRED_TABLES: [str; 6] = [
-    "request_log", "factory_items", "factory_runs", "factory_events", "factory_writebacks", "session_usage",
-]
-
-/// Set once every peer was asked again for the project groups that an older version skipped.
+/// The first node protocol that keeps project groups: a store last opened by an older version lacks the ones it skipped.
+const PROJECT_GROUP_PROTOCOL: u64 = 19
+/// Set once every peer was asked again for them.
 const REREAD: Note = Note.at("sync:projectGroups")
 
 /// True when the database already has every current table and index and none of the retired ones or pending migrations.
@@ -55,13 +47,16 @@ priv fn is_current() -> bool needs { db.Db } fails { kit.Error } {
     let objs = db.Db.query("select name from sqlite_master where type in ('table', 'index')", [])?
     let have: Set<str> = Set.new()
     for i in 0..objs.len() { let _ = have.insert(str_at(objs, i, 0)) }
-    for name in EXPECTED_OBJECTS { if !have.contains(name) { return false } }
-    for name in RETIRED_TABLES { if have.contains(name) { return false } }
+    for sql in SCHEMA {
+        let parts = sql.split(" exists ")
+        if parts.len() < 2 { continue }
+        if have.contains(parts[1].split(" ")[0]) != sql.starts_with("create ") { return false }
+    }
     if db.Db.query("select 1 from local_seq", [])?.is_empty() { return false }
     if !db.Db.query("select 1 from records where kind = 'secret' limit 1", [])?.is_empty() { return false }
     if !db.Db.query("select 1 from records where kind = 'factoryFolder' limit 1", [])?.is_empty() { return false }
     if !db.Db.query("select 1 from local where key in ('factoryFolder', 't3:knownRepos', 'tokens:antigravityPublished') or key glob 'factory:*' limit 1", [])?.is_empty() { return false }
-    let behind = !(get<protocol.Node>(node_id()?)? is .Some(n) && (n.protocol ?? 0) >= protocol.PROJECT_GROUP_PROTOCOL)
+    let behind = !(get<protocol.Node>(node_id()?)? is .Some(n) && (n.protocol ?? 0) >= PROJECT_GROUP_PROTOCOL)
     if behind && REREAD.get()? is .None && !db.Db.query("select 1 from peers where cursor > 0 limit 1", [])?.is_empty() { return false }
     true
 }
@@ -75,7 +70,7 @@ pub fn prepare() needs { db.Db } fails { kit.Error } {
         if version > 2 { fail kit.user("database was created by a newer agentgate version") }
         for sql in SCHEMA { let _ = db.Db.run(sql, [])? }
         // Earlier peer pulls could have skipped groups. The relay already re-reads on every startup.
-        let behind = !(get<protocol.Node>(node_id()?)? is .Some(n) && (n.protocol ?? 0) >= protocol.PROJECT_GROUP_PROTOCOL)
+        let behind = !(get<protocol.Node>(node_id()?)? is .Some(n) && (n.protocol ?? 0) >= PROJECT_GROUP_PROTOCOL)
         if behind && REREAD.get()? is .None && db.Db.query("select 1 from peers where cursor > 0", [])?.len() > 0 {
             let _ = db.Db.run("update peers set cursor = 0", [])?
             REREAD.put("1")?

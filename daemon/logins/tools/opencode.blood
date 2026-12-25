@@ -21,7 +21,7 @@ fn keys() -> Option<Vec<protocol.OpencodeKey>> needs { kit.Machine } fails { kit
         let c = all.get(i)
         let value = foreign.field(c, "value") ?? .Null
         if store.str_in(value, "type") != .Some("key") { continue }
-        let .Some(key) = foreign.text(value, "key") else { continue }
+        let .Some(key) = llm.text_in(value, "key") else { continue }
         let (id, integration) = (store.str_in(c, "id") ?? "", store.str_in(c, "integrationID") ?? "")
         if !protocol.is_opencode_id(id) || !protocol.is_opencode_id(integration) { continue }
         out.push(protocol.OpencodeKey {

@@ -30,12 +30,11 @@ fn without_block(text: str) -> str {
     "${text[0..from]}${text[to..]}"
 }
 
-/// The user's shell, as Bun reads it.
-fn shell() -> str needs { home.Home } { let s = home.env("SHELL") ?? ""; let parts = s.split("/"); parts[parts.len() - 1].clone() }
+/// The name of the user's shell, such as `zsh`.
+fn shell() -> str needs { home.Home } { std.path.file_name(home.env("SHELL") ?? "") ?? "" }
 /// The startup files that should load the file, for the shells this user has.
 fn hook_paths() -> Vec<str> needs { home.Home, logins.Machine, std.sys.Fs } {
-    let has = [n.clone() for n in ALL_HOOKS]
-    has.retain({ n => files.exists(home.under(n)) })
+    let has = [n.clone() for n in ALL_HOOKS if files.exists(home.under(n))]
     let out: Vec<str> = []
     if shell() == "zsh" || logins.Machine.is_mac() || has.contains(".zshenv") { out.push(home.under(".zshenv")) }
     if shell() == "bash" || has.contains(".bashrc") {

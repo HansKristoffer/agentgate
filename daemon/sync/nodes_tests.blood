@@ -19,8 +19,7 @@ priv fn on_machine(case: str) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys
 }
 priv fn node(id: str, version: str) -> protocol.Node {
     protocol.Node {
-        id: id.clone(), url: .Some("http://$id:7878"), protocol: .None, version: if version.is_empty() { .None } else { .Some(version.clone()) },
-        routing: .None, login_problems: .None, login_checked: .None, t3: .None,
+        id: id.clone(), url: .Some("http://$id:7878"), version: if version.is_empty() { .None } else { .Some(version.clone()) },
     }
 }
 
@@ -41,11 +40,10 @@ priv fn words() needs { ag.All, All } fails { kit.Error } {
     }
     assert cli.answered("relay key", "{\"key\":\"\"}")?.starts_with("400 key") && cli.answered("pair", "{\"method\":\"post\"}")?.starts_with("400 method")
     assert cli.typed("relay key k")? == "ok" && relay.service_key()? == .Some("k")
+    // Leaving it out is a mistake, which must not clear the key.
     assert cli.answered("relay key", "{}")?.starts_with("400 key") && relay.service_key()? == .Some("k")
     assert cli.answered("relay key", "{\"key\":null}")? == "{\"ok\":true}" && relay.service_key()? is .None
     assert cli.typed("relay key k")? == "ok" && cli.typed("relay key --clear")? == "ok" && relay.service_key()? is .None
-    // Leaving it out is a mistake, which must not clear the key.
-    assert cli.typed("relay key k")? == "ok" && cli.answered("relay key", "{}")?.starts_with("400 key") && relay.service_key()? == .Some("k")
     assert cli.typed("relay rotate")? == "failed: This machine does not use a relay"
     assert cli.typed("relay cleanup --abandon")? == "No cleanup pending."
     assert cli.typed("relay leave")? == "This machine no longer uses the relay."

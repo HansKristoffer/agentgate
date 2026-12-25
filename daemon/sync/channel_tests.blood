@@ -63,26 +63,26 @@ priv fn answers() needs { ag.All, std.sys.Clock.TestControl } fails { kit.Error 
 test "a call is answered once, and anything else gets an empty answer" { provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_machine("answers")? } }
 
 priv fn calls() needs { ag.All, http.ClientStubCtrl } fails { kit.Error } {
-    let refusals: [(u16, str, str); 5] = [
+    let refusals: [(u16, str, str); 4] = [
         (503, "{\"code\":\"offline\"}", "srv is not reachable through the relay (offline, or T3 Code is not connected there)"),
         (504, "{\"code\":\"timeout\"}", "srv did not answer through the relay in time"), (429, "", "the relay is rate limiting handoffs; try again in a minute"),
-        (404, "", "the relay does not support handoffs yet; update it"), (500, "Bearer x", "the relay answered 500"),
+        (500, "Bearer x", "the relay answered 500"),
     ]
     for r in refusals {
         http.ClientStubCtrl.clear_routes()
         http.ClientStubCtrl.on(.Post, .Any, r.0, r.1)
-        assert (try call("srv", "GET", "/x", [], 1000)) is .Err(e) && e.shown() == .Some(r.2.clone())
+        assert (try call("srv", "GET", "/x", "", [], 1000)) is .Err(e) && e.shown() == .Some(r.2.clone())
     }
     // What this machine cannot open is no answer.
     http.ClientStubCtrl.clear_routes()
     http.ClientStubCtrl.on(.Post, .Any, 200, "")
-    assert (try call("srv", "GET", "/x", [], 1000)) is .Err(e) && e.shown() == .Some("srv refused the call; are both machines in the same relay group?")
+    assert (try call("srv", "GET", "/x", "", [], 1000)) is .Err(e) && e.shown() == .Some("srv refused the call; are both machines in the same relay group?")
     // Too large never leaves.
     let sent = http.ClientStubCtrl.request_count()
     let big: Vec<u8> = std.bytes.of_str(std.text.repeat("x", MAX_PLAIN))
-    assert (try call("srv", "PUT", "/x", big, 1000)) == .Err(too_large()) && http.ClientStubCtrl.request_count() == sent
+    assert (try call("srv", "PUT", "/x", "application/json", big, 1000)) == .Err(too_large()) && http.ClientStubCtrl.request_count() == sent
     relay.Target.Active.clear()?
-    assert (try call("srv", "GET", "/x", [], 1000)) is .Err(.User(_))
+    assert (try call("srv", "GET", "/x", "", [], 1000)) is .Err(.User(_))
 }
 test "a call that fails says why, in words of ours" { provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_machine("calls")? } }
 

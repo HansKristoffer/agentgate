@@ -59,6 +59,7 @@ priv fn Client.follow(c: Client, mut body: http.BodyHandle, mut events: wire.Eve
 }
 /// Opens the server's notification stream, or resumes the one `events` was reading. False when it has none.
 priv fn Client.stream(c: Client, h: Hosted, mut events: wire.Events, id: u64) -> bool needs { All } fails { Failure } {
+    events.restart()
     // No deadline for the head: some servers send it with the first event, which may come hours later.
     let (status, _headers, body) = http.OpenedResponse.into_parts(c.send(h, .Get, "", 0, events.last_id)?)
     defer http.Client.close_body_quiet(move body)

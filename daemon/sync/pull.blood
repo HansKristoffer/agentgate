@@ -41,22 +41,19 @@ priv fn read_page(p: Peer, within_ms: u64) -> Feed needs { http.Client } fails {
         if at <= last || at > page.seq { fail failed(p, OUT_OF_ORDER) }
         last = at
         // Only the envelope here: `merge` reads a record's data once it knows the record wins.
-        if !store.is_retired(rec.kind) { let _ = store.check_envelope(rec) catch { _ => fail failed(p, UNREADABLE) } }
+        let _ = store.check_envelope(rec) catch { _ => fail failed(p, UNREADABLE) }
     }
     if page.more && (page.records.is_empty() || page.seq != last) { fail failed(p, OUT_OF_ORDER) }
     page
 }
 
-/// Stores a page and its cursor together, or neither. None when the peer changed since the page was asked for.
-priv fn take_page(p: Peer, page: Feed) -> Option<u64> needs { store.Writes, work.Queue, Memory, std.sys.Stdio } fails { kit.Error } {
+/// Stores a page and its cursor together, or neither. False when the peer changed since the page was asked for.
+priv fn take_page(p: Peer, page: Feed) -> bool needs { store.Writes, work.Queue, Memory, std.sys.Stdio } fails { kit.Error } {
     db.tx({ =>
-        if !(peer(p.node)? is .Some(now) && now.token == p.token && now.url == p.url && now.cursor == p.cursor) { .None } else {
-            let taken: u64 = 0
+        if !(peer(p.node)? is .Some(now) && now.token == p.token && now.url == p.url && now.cursor == p.cursor) { false } else {
             for rec in page.records {
-                // Older nodes still send retired kinds. Their sequence numbers count towards the page's cursor.
-                if store.is_retired(rec.kind) { continue }
                 match (try store.merge(rec)) {
-                    .Ok(took) => if took { taken += 1 }
+                    .Ok(_) => ()
                     // Data this version refuses, such as a newer version's larger skill. Stopping here would hold back
                     // every later record from this peer, credentials included.
                     .Err(.Unreadable) => { kit.log("pull ${p.node}: skipped ${rec.kind} ${rec.id}, which this version cannot read") }
@@ -71,14 +68,13 @@ priv fn take_page(p: Peer, page: Feed) -> Option<u64> needs { store.Writes, work
                 note_failure(p.node, .None)?
                 note_round()?
             }
-            .Some(taken)
+            true
         }
     })?
 }
 
-/// Reads pages until caught up, for a bounded time and number of them.
-priv fn read_pages(asked: Peer) -> Pulled needs { store.Writes, work.Queue, http.Client, Memory, std.sys.Stdio } fails { kit.Error } {
-    let out = Pulled { total: 0, complete: false }
+/// Reads pages until caught up, for a bounded time and number of them. Whether it caught up.
+priv fn read_pages(asked: Peer) -> bool needs { store.Writes, work.Queue, http.Client, Memory, std.sys.Stdio } fails { kit.Error } {
     let until = std.sys.Clock.now() + PULL_NS
     for _ in 0..PAGES {
         let .Some(p) = peer(asked.node)? else { break }
@@ -86,43 +82,37 @@ priv fn read_pages(asked: Peer) -> Pulled needs { store.Writes, work.Queue, http
         let now = std.sys.Clock.now()
         if now >= until { fail failed(p, "timed out") }
         let page = read_page(p, std.num.max((until - now) / 1_000_000, 1))?
-        if take_page(p, page)? is .Some(taken) {
-            out.total += taken
-            if page.completes(p) { out.complete = true; break }
-        }
+        if take_page(p, page)? && page.completes(p) { return true }
     }
-    out
+    false
 }
 
 /// Pulls from a peer now. A call while that peer's pull runs asks for one more after it, since the poke that caused it
-/// may announce a change the running pull read past, and returns once that one is done too.
-pub fn pull(node: str) -> Pulled needs { store.Writes, work.Queue, http.Client, Memory, std.sys.Stdio } fails { kit.Error } {
+/// may announce a change the running pull read past, and returns once that one is done too. Whether it caught up with the
+/// peer.
+pub fn pull(node: str) -> bool needs { store.Writes, work.Queue, http.Client, Memory, std.sys.Stdio } fails { kit.Error } {
     if Memory.begin(node) is .Some(serial) {
         loop {
-            if Memory.outcome(node, serial) is .Some(r) { return match r { .Ok(p) => p, .Err(e) => fail e } }
+            if Memory.outcome(node, serial) is .Some(r) { return match r { .Ok(caught_up) => caught_up, .Err(e) => fail e } }
             if std.tasks.scope_cancelled() { fail kit.Error.Cancelled }
             std.sys.Clock.sleep(std.time.millis(10))
         }
     }
-    let out = Pulled { total: 0, complete: false }
+    let caught_up = false
     loop {
         // The row as it is now: the peer may have been re-paired or removed meanwhile.
-        match (try { if peer(node)? is .Some(p) { read_pages(p)? } else { Pulled { total: 0, complete: out.complete } } }) {
-            .Ok(r) => { out = Pulled { total: out.total + r.total, complete: r.complete } }
+        match (try { if peer(node)? is .Some(p) { read_pages(p)? } else { caught_up } }) {
+            .Ok(r) => { caught_up = r }
             .Err(e) => { Memory.end(node, .Err(e.clone())); fail e.clone() }
         }
-        if !Memory.again(node, out) { return out }
+        if !Memory.again(node, caught_up) { return caught_up }
     }
 }
-/// `pull`, with a failure kept for status.
-priv fn pull_recorded(node: str) -> Pulled needs { store.Writes, work.Queue, http.Client, Memory, std.sys.Stdio } fails { kit.Error } {
-    pull(node) catch { e => {
-        if !(e is .Cancelled) { note_failure(node, .Some(e.logged()))? }
-        fail e
-    } }
-}
+/// `pull`, with a failure kept for status. Returns what went wrong.
 pub fn pull_outcome(node: str) -> Option<str> needs { store.Writes, work.Queue, http.Client, Memory, std.sys.Stdio } {
-    match (try pull_recorded(node)) { .Ok(p) => if p.complete { .None } else { .Some("Peer pull incomplete") }, .Err(e) => .Some(e.logged()) }
+    let r = try pull(node)
+    if r is .Err(e) && !(e is .Cancelled) { note_failure(node, .Some(e.logged())) ?? () }
+    match r { .Ok(caught_up) => if caught_up { .None } else { .Some("Peer pull incomplete") }, .Err(e) => .Some(e.logged()) }
 }
 /// Pulls from every peer at once and returns what went wrong. A partial pull is normal for large stores, but it cannot
 /// clear a waking holder to refresh a token.

@@ -158,7 +158,7 @@ pub fn Discovery.register(x: Discovery, redirect_uri: str, d: Deadline) -> std.j
 }
 /// A credential with the issuer it is for, which only we write (never the server).
 fn bound(v: std.json.Value, issuer: str) -> std.json.Value {
-    std.json.Value.parse(rpc.with_members(v.encode(), ["issuer"], [("issuer", rpc.quote(issuer))])) ?? .Null
+    foreign.with(v, "issuer", .Some(.Str(issuer.clone())))
 }
 /// A stored credential, unless it is for another issuer.
 fn of_issuer(v: Option<std.json.Value>, issuer: str) -> Option<std.json.Value> {
@@ -193,16 +193,8 @@ pub fn Discovery.start(x: Discovery, client: std.json.Value, server_url: str, re
         let (key, _value) = kit.split_once(each, "=") ?? (each.clone(), "")
         if !each.is_empty() && !params.any({ p => p.0 == web.decode(key) }) { query.push(each.clone()) }
     }
-    query.push(form(params))
+    query.push(web.query(params))
     Page { url: "${at_origin(page, page.path)}?${std.text.join(query, "&")}", verifier }
-}
-fn form(params: Vec<(str, str)>) -> str {
-    let out = ""
-    for (key, value) in params {
-        if !out.is_empty() { out.push("&") }
-        std.url.push_query(mut out, key, value)
-    }
-    out
 }
 
 /// How the client proves itself at the token endpoint.
@@ -243,7 +235,7 @@ fn Discovery.ask(x: Discovery, client: std.json.Value, server_url: str, params: 
     }
     req.headers.set("Content-Type", "application/x-www-form-urlencoded") ?? ()
     req.headers.set("Accept", "application/json") ?? ()
-    req.body = .Text(form(all))
+    req.body = .Text(web.query(all))
     let a = wire.fetch(req, d.left()?)?
     let v = std.json.Value.parse(a.body) ?? .Null
     if a.is_ok() && store.str_in(v, "access_token") is .Some(_) && store.str_in(v, "token_type") is .Some(_) { return issued(v) }
@@ -289,8 +281,6 @@ pub fn renew(server_url: str, client: Option<std.json.Value>, tokens: std.json.V
     if of_issuer(.Some(tokens.clone()), x.issuer()) is .None { fail broken("the login is for another authorization server") }
     let refresh = store.str_in(tokens, "refresh_token") ?? ""
     let got = x.ask(ours, server_url, [("grant_type", "refresh_token"), ("refresh_token", refresh.clone())], d)?
-    let kept = if store.str_in(got, "refresh_token") is .Some(_) { got } else {
-        std.json.Value.parse(rpc.with_members(got.encode(), [], [("refresh_token", rpc.quote(refresh))])) ?? got
-    }
+    let kept = if store.str_in(got, "refresh_token") is .Some(_) { got } else { foreign.with(got, "refresh_token", .Some(.Str(refresh))) }
     bound(kept, x.issuer())
 }

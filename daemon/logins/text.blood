@@ -8,16 +8,7 @@ pub fn first(pattern: str, text: str) -> Option<str> {
 }
 priv fn matcher(pattern: str) -> regex.Matcher { regex.Matcher.compile(pattern, regex.CompileOptions {}) catch { _ => assert false } }
 
-/// Terminal colors taken out.
-pub fn without_colors(s: str) -> str {
-    let out: str = ""
-    let at: u64 = 0
-    for c in matcher("\\x1b\\[[0-9;]*m").captures_all(s) { if c.group(0) is .Some(g) { out.push(s[at..g.0]); at = g.1 } }
-    out.push(s[at..])
-    out
-}
-
-/// Zod's idea of an email address, which the TypeScript daemon checks with.
+/// Whether `s` is an email address.
 pub fn is_email(s: str) -> bool {
     !s.starts_with(".") && !s.contains("..")
         && first("^(([A-Za-z0-9_'+.-]*)[A-Za-z0-9_+-]@([A-Za-z0-9][A-Za-z0-9-]*\\.)+[A-Za-z]{2,})$", s).is_some()
@@ -30,7 +21,7 @@ pub fn origin(url: str) -> Option<str> {
     .Some(whole[0..whole.find_from("/", 8) ?? whole.len()].clone())
 }
 
-/// How JavaScript's `localeCompare` orders text, so lists and files keep the order the TypeScript daemon gave them:
+/// The order JavaScript's `localeCompare` gives, which lists and files keep:
 /// punctuation, digits, then letters whatever their case, and only between equals the lower case first.
 pub fn by_locale(a: str, b: str) -> Ordering {
     let x: Vec<std.text.Char> = [c for c in a.chars()]

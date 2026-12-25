@@ -1,7 +1,5 @@
 namespace t3
 
-fn why(r: Result<(), kit.Error>) -> str { if r is .Err(e) { e.logged() } else { "" } }
-
 test "a pairing link gives its server and token, and only this machine's T3 Code is used" {
     assert parse_pairing("http://127.0.0.1:3773/pair#token=ab%2Bc")? == Pairing { url: "http://127.0.0.1:3773", token: "ab+c" }
     assert parse_pairing("http://127.0.0.1:3773/pair?token=x")?.token == "x"
@@ -50,7 +48,7 @@ fn answers(token_status: u16) needs { http.ClientStubCtrl } {
 fn fake(dir: str, body: str) needs { std.sys.Fs, std.sys.Random } fails { kit.Error } { files.write("$dir/.t3/runtime/versions/1/t3", "#!/bin/sh\necho \"$$@\" > $dir/args\n$body", 0x1ed)? }
 
 fn connects(dir: str) needs { ag.All, http.ClientStubCtrl, std.sys.Clock.TestControl } fails { kit.Error } {
-    let _ = store.put(protocol.Node { id: "a", url: .None, protocol: .None, version: .None, routing: .None, login_problems: .None, login_checked: .None, t3: .None })?
+    let _ = store.put(protocol.Node { id: "a" })?
     assert state()? == NodeState { connected: false } && (try client()) is .Err(.User(m)) && m.contains("not connected on a")
     publish()?
     // The machine's own `t3`, when it has one, is not this test's: only what follows depends on ours.
@@ -109,14 +107,16 @@ fn refused() needs { ag.All, http.ClientStubCtrl } fails { kit.Error } {
 /// The CLI's words and the app's calls, for a node that has no T3 Code yet.
 fn asked() needs { ag.All, control.All } fails { kit.Error } {
     assert cli.typed("t3")? == "T3 Code is not connected. With T3 Code running, run: agentgate t3 connect" && cli.typed("t3 status")? == cli.typed("t3")?
-    assert cli.typed("t3 history off")?.starts_with("Copying a returning thread's messages into T3 Code is off on every machine.") && !store.settings()?.t3_handoff_history
-    assert cli.typed("t3 sync on")? == "T3 project sync is on on every machine" && cli.typed("t3 sync")? == cli.typed("t3 sync on")?
+    // A machine on 0.58 turned its copying of messages off: a change here must not turn it on there.
+    assert store.merge(store.Rec { kind: "setting", id: "settings", rev: 5, node: "b", updated_at: 1, deleted: 0, data: "{\"aliases\":[],\"t3HandoffHistory\":false}", seq: .None })?
+    assert cli.typed("t3 sync on")? == "T3 project sync is on on every machine" && store.rec(.Setting, "settings")? is .Some(r) && r.rev == 6 && r.data.contains("\"t3HandoffHistory\":false")
+    assert cli.typed("t3 sync")? == cli.typed("t3 sync on")?
     assert cli.typed("t3 sync maybe")? == "failed: t3 sync [on|off]" && cli.typed("t3 connect --url http://127.0.0.1:1")? == "failed: --token is required"
     assert cli.typed("t3 disconnect")? == "disconnected"
     // Only the running daemon moves threads.
     assert cli.typed("handoff t")? == "failed: agentgate is not running (agentgate serve or service start)" && cli.typed("handoffs cancel")? == "failed: handoffs cancel <id> [--node <node>]"
 
-    assert cli.answered("t3 history", "{\"on\":true}")? == "{\"on\":true}" && cli.answered("t3 disconnect", "{}")? == "null"
+    assert cli.answered("t3 disconnect", "{}")? == "null"
     assert cli.answered("t3 disconnect", "{\"node\":\"b\"}")? == "400 b is not paired with a over Tailscale or a relay"
     assert cli.answered("handoff", "{\"threadId\":\"\"}")? == "400 threadId: must have 1 to 512 characters"
     assert cli.answered("handoff", "{\"threadId\":\"t\",\"from\":\"b\"}")?.starts_with("400 ") && cli.answered("t3 connect", "{\"connect\":{}}")?.starts_with("400 connect: expected a pairing link")

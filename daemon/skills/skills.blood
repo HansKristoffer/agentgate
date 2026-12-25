@@ -67,8 +67,8 @@ pub shareable service Skills {
 pub layer Skills.Live: Skills needs { skills.All, work.Queue, flights.Flights, std.tasks.Tasks } {
     fn preview(source: str, skill: Option<str>) -> skills.Preview fails { kit.Error } {
         let from = source.trim()
-        skills.need_length(from, 1, 2048, "source")?
-        if skill is .Some(s) { skills.need_length(s, 1, 256, "skill")? }
+        protocol.len(from, 1, 2048, "source")?
+        if skill is .Some(s) { protocol.len(s, 1, 256, "skill")? }
         skills.previewed(skill_import.preview(from, skill ?? "*")?)?
     }
     fn add(token: str, ids: Vec<str>, projects: Option<Vec<str>>) -> skills.Installed fails { kit.Error } {
@@ -81,7 +81,7 @@ pub layer Skills.Live: Skills needs { skills.All, work.Queue, flights.Flights, s
     }
     fn new(input: skills.NewSkill) fails { kit.Error } {
         skills.need_id(input.id)?
-        skills.need_length(input.skill_md, 0, skills.MAX_SKILL_MD, "skillMd")?
+        protocol.len(input.skill_md, 0, skills.MAX_SKILL_MD, "skillMd")?
         db.tx({ =>
             if store.has(.Skill, input.id)? { fail kit.user("${input.id} already exists; use skills edit") }
             skills.write_md(input.id, input.skill_md, .New)?
@@ -90,25 +90,25 @@ pub layer Skills.Live: Skills needs { skills.All, work.Queue, flights.Flights, s
     }
     fn edit(input: skills.SkillEdit) fails { kit.Error } {
         skills.need_id(input.id)?
-        skills.need_length(input.skill_md, 0, skills.MAX_SKILL_MD, "skillMd")?
+        protocol.len(input.skill_md, 0, skills.MAX_SKILL_MD, "skillMd")?
         db.tx({ =>
             let now = skills.revision(input.id)? ?? fail kit.user("No skill ${input.id}; use skills new")
             skills.write_md(input.id, input.skill_md, .On(input.revision.clone() ?? now))?
         })?
     }
     fn remove(id: str) fails { kit.Error } {
-        skills.need_length(id, 1, 256, "id")?
+        protocol.len(id, 1, 256, "id")?
         if !store.has(.Skill, id)? { fail kit.user("No skill $id") }
         skills.delete(id)?
     }
     fn assign(id: str, change: ops.ProjectChange) -> skills.UsedIn fails { kit.Error } {
-        skills.need_length(id, 1, 256, "id")?
+        protocol.len(id, 1, 256, "id")?
         skills.change_projects(id, change)?
         skills.UsedIn { projects: skills.used_in(id)? }
     }
     fn update(id: Option<str>) -> Vec<skills.Outcome> fails { kit.Error } {
         if id is .Some(one) {
-            skills.need_length(one, 1, 256, "id")?
+            protocol.len(one, 1, 256, "id")?
             return [skills.Outcome { name: one.clone(), outcome: skills.outcome(skills.update(one)?) }]
         }
         let all = skills.update_all(false)?
@@ -130,12 +130,12 @@ pub layer Skills.Live: Skills needs { skills.All, work.Queue, flights.Flights, s
         skills.take_from_repo(skills.repo_url(url)?, id)?
     }
     fn resolve(path: str, r#use: skill_links.Winner) -> skills.Backup fails { kit.Error } {
-        skills.need_length(path, 1, 4096, "path")?
+        protocol.len(path, 1, 4096, "path")?
         skills.Backup { backup: skill_links.resolve(path, r#use)? }
     }
     fn agents_md() -> skills.AgentsMd fails { kit.Error } { skills.AgentsMd { text: skills.agents_md()?, path: skills.agents_md_path() } }
     fn set_agents_md(text: str, revision: Option<str>) fails { kit.Error } {
-        skills.need_length(text, 0, protocol.MAX_AGENTS_MD, "text")?
+        protocol.len(text, 0, protocol.MAX_AGENTS_MD, "text")?
         // The app shows this one beside the editor, as it does any refused input.
         skills.set_agents_md(text, revision) catch { kit.Error.Conflict(m) => fail kit.user(m), e => fail e }
     }
@@ -169,7 +169,6 @@ pub struct Found {
     pub description: str
     pub files: u64
     pub size: u64
-    @std.Json(omit_empty: true) pub hash: Option<str>
     @std.Json(omit_empty: true) pub security: Option<Map<str, str>>
     pub installed: bool
     /// Why it would not install: another source has the name.
@@ -190,19 +189,15 @@ fn previewed(p: skill_import.Preview) -> Preview needs { db.Db } fails { kit.Err
             conflict = .Some(if x.source is .Some(s) { "Already exists from $s" } else { "Already exists as a handwritten skill" })
         }
         out.push(Found {
-            id: k.id.clone(), description: k.description.clone(), files: k.files.len(), size, hash: k.hash.clone(),
+            id: k.id.clone(), description: k.description.clone(), files: k.files.len(), size,
             security: k.security.clone(), installed: was is .Some(_), conflict,
         })
     }
     Preview { token: p.token.clone(), skills: out }
 }
 
-fn need_length(s: str, min: u64, max: u64, path: str) fails { kit.Error } {
-    let n = protocol.units(s)
-    protocol.need(n >= min && n <= max, path, "must have $min to $max characters")?
-}
 fn need_id(id: str) fails { kit.Error } { protocol.need(protocol.is_skill_id(id), "id", "is not a skill id: lowercase letters, digits, dots, dashes and underscores")? }
-fn repo_url(url: str) -> str fails { kit.Error } { need_length(url.trim(), 1, 512, "url")?; skill_import.repo_url(url)? }
+fn repo_url(url: str) -> str fails { kit.Error } { protocol.len(url.trim(), 1, 512, "url")?; skill_import.repo_url(url)? }
 
 // At the terminal
 

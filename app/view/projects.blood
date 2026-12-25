@@ -83,20 +83,14 @@ pub fn left(mut m: app.Model) {
     view.endpoint.forget(mut m)
 }
 
-fn found(m: app.Model, id: str) -> Option<data.Project> {
-    if m.status is .Some(d) { for p in d.projects { if p.id == id { return .Some(p.clone()) } } }
-    .None
-}
+fn found(m: app.Model, id: str) -> Option<data.Project> { if m.status is .Some(d) { d.projects.find({ p => p.id == id }) } else { .None } }
 /// The Infisical profile a repository's checkouts use on every machine; empty for the default one.
 fn profile_of(d: data.Status, id: str) -> str {
     let out = ""
     for l in d.logins { if l.id == "infisical" { l.repos.for_each { repo, name => if std.text.lower(repo) == std.text.lower(id) { out = name.clone() } } } }
     out
 }
-fn profiles(d: data.Status) -> Vec<data.LoginProfile> {
-    for l in d.logins { if l.id == "infisical" { return l.profiles.clone() ?? [] } }
-    []
-}
+fn profiles(d: data.Status) -> Vec<data.LoginProfile> { if d.logins.find({ l => l.id == "infisical" }) is .Some(l) { l.profiles.clone() ?? [] } else { [] } }
 fn kind_of(id: str) -> view.project_form.Kind { if id == "*" { .Defaults } else if assign.is_group(id) { .Group } else if assign.is_virtual(id) { .Virtual } else { .Repository } }
 
 pub fn update(mut m: app.Model, move msg: Msg) {
@@ -117,7 +111,7 @@ pub fn update(mut m: app.Model, move msg: Msg) {
         }
         .Scan => m.act(app.Act { job: work.op("project scan", [work.s("dir", m.val(DIR).trim())]), then: [.Projects(.Scanned)] })
         .Scanned => {
-            if (try std.json.decode<Scan>(m.reply)) is .Ok(s) { m.projects.found = .Some(s.repos.clone()) } else { m.wrong("The daemon answered with something this version of the app can't read.") }
+            if (try std.json.decode<Scan>(m.reply)) is .Ok(s) { m.projects.found = .Some(s.repos.clone()) } else { m.wrong(app.UNREADABLE) }
             m.set(FOUND, "")
         }
         .PickFolder => m.asks.push(.Pick { kind: .Folder, name: "", then: [.Projects(.Folder)] })
@@ -127,7 +121,7 @@ pub fn update(mut m: app.Model, move msg: Msg) {
             view.project_form.open(mut m, .Repository, view.project_form.blank(""), repo)
         }
         .Tools(id) => m.act(app.Act { job: work.op("project tools", [work.s("id", id)]), then: [.Projects(.ToolsRead)] })
-        .ToolsRead => if (try std.json.decode<Vec<Preview>>(m.reply)) is .Ok(t) { m.projects.tools = t.clone(); m.open("tools") } else { m.wrong("The daemon answered with something this version of the app can't read.") }
+        .ToolsRead => if (try std.json.decode<Vec<Preview>>(m.reply)) is .Ok(t) { m.projects.tools = t.clone(); m.open("tools") } else { m.wrong(app.UNREADABLE) }
         .Profile(id) => {
             let now = if m.status is .Some(d) { profile_of(d, id) } else { "" }
             m.set(PROFILE, now)
@@ -168,13 +162,12 @@ pub fn page(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
 
 fn groups(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
     let all = [p.clone() for p in d.projects if assign.is_group(p.id)]
-    let can = assign.supports_groups(d)
     v.col("groups", ui.Box { gap: 8.0 }) { mut v =>
-        part.panel_with(m, mut v, "panel", "Project groups", "", { mut v => if can { part.button(m, mut v, "new", "New group", part.Button { icon: .Some(.Plus) }, send(.New(.Group))) } }) { mut v =>
+        part.panel_with(m, mut v, "panel", "Project groups", "", { mut v => part.button(m, mut v, "new", "New group", part.Button { icon: .Some(.Plus) }, send(.New(.Group))) }) { mut v =>
             if all.is_empty() {
                 part.item(m, mut v, "none") { mut v =>
                     part.machine_tile(m, mut v, .Layers)
-                    part.label(m, mut v, "Share MCP servers and skills across repositories", if can { "Repositories you add later get the same tools and skills automatically." } else { "Update Agentgate on ${d.node} to use project groups." })
+                    part.label(m, mut v, "Share MCP servers and skills across repositories", "Repositories you add later get the same tools and skills automatically.")
                 }
             }
             for g in all {
@@ -191,7 +184,6 @@ fn groups(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
                 }
             }
         }
-        if !all.is_empty() && !fixes.group_notice(d).is_empty() { part.foot(m, mut v, "foot", fixes.group_notice(d)) }
     }
 }
 
@@ -215,7 +207,7 @@ fn repositories(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
         }
         for r in shown { if found(m, r.id) is .Some(p) { repository(m, d, r, p, mut v) } }
         if searching && shown.is_empty() { part.no_match(m, mut v, SEARCH) }
-        if all.is_empty() { part.nothing(m, mut v, "none", .FolderGit2, "Give your repositories their own tools", "Add owner/repo identifiers, or scan a local folder. Sessions also discover repositories automatically.") }
+        if all.is_empty() { part.empty(m, mut v, "none", "Give your repositories their own tools", "Add owner/repo identifiers, or scan a local folder. Sessions also discover repositories automatically.", .Some(.FolderGit2)) }
     }
 }
 fn repository(m: app.Model, d: data.Status, r: Repo, p: data.Project, mut v: ui.View<app.Msg>) {
@@ -264,7 +256,7 @@ fn virtuals(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
     let about = "Expose a set of MCP servers and skills at a secret URL for remote clients like Grok"
     v.col("virtual", ui.Box { gap: 8.0 }) { mut v =>
         part.panel_with(m, mut v, "first", "Virtual projects", about, { mut v => part.button(m, mut v, "new", "New virtual project", part.Button { icon: .Some(.Plus) }, send(.New(.Virtual))) }) { mut v =>
-            if all.is_empty() { part.nothing(m, mut v, "none", .Bot, "Use your MCP servers and skills in Grok", "Create a virtual project, pick its servers and skills, then paste its URL and secret into Grok.") }
+            if all.is_empty() { part.empty(m, mut v, "none", "Use your MCP servers and skills in Grok", "Create a virtual project, pick its servers and skills, then paste its URL and secret into Grok.", .Some(.Bot)) }
             else { virtual_project(m, d, all[0], mut v) }
         }
         // Each has a card of its own, or its endpoint's rows would read as the next one's.

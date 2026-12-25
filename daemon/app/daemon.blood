@@ -22,19 +22,6 @@ fn is_under(path: str, root: str) -> bool { path == root || (path.starts_with(ro
 /// Browsers send these on every request a page makes; the CLI, the desktop app and MCP clients never do.
 fn is_from_browser(r: web.Request) -> bool { !(r.header("Origin") ?? "").is_empty() || !(r.header("Sec-Fetch-Site") ?? "").is_empty() }
 
-/// Whether a page or an extension in a browser sent this. Narrower than `is_from_browser`: a desktop app built on
-/// Chromium, which a coding tool may be, sends `Sec-Fetch-Site: none` or an origin with its own scheme, and no page can
-/// send either.
-fn is_from_web_page(r: web.Request) -> bool {
-    let origin = std.text.lower(r.header("Origin") ?? "")
-    if origin.is_empty() {
-        let site = r.header("Sec-Fetch-Site") ?? ""
-        return !site.is_empty() && site != "none"
-    }
-    let scheme = origin[0..origin.skip_bytes(0, { b => protocol.is_lower(b) || b == '-' })].clone()
-    origin == "null" || ((scheme == "http" || scheme == "https" || scheme.ends_with("-extension")) && scheme != "-extension" && origin.matches_at(scheme.len(), ":"))
-}
-
 /// Loopback needs no token, so a web page must not reach it under a name of its own (DNS rebinding).
 fn is_our_host(host: str) -> bool {
     let end = host.rskip_bytes(host.len(), { b => protocol.is_digit(b) })
@@ -48,11 +35,11 @@ fn has_admin_token(r: web.Request) -> bool needs { db.Db } fails { kit.Error } {
     !token.is_empty() && std.crypto.ct_eq(r.header("Authorization") ?? "", "Bearer $token")
 }
 fn takes_gzip(r: web.Request) -> bool {
-    for each in std.text.lower(r.header("Accept-Encoding") ?? "").split(",") { if each.split(";")[0].trim() == "gzip" { return true } }
-    false
+    std.text.lower(r.header("Accept-Encoding") ?? "").split(",").any({ each => each.split(";")[0].trim() == "gzip" })
 }
 
-/// Every check a request passes before an area sees it. False: no such path here.
+/// The checks a request passes before an area sees it; the proxy and /mcp check their own callers. False: no such path
+/// here.
 fn answer(mut x: web.Exchange) -> bool needs { ag.All, control.All } fails { kit.Error } {
     let path = x.req.path.clone()
     let local = x.req.listener == .Loopback
@@ -62,19 +49,8 @@ fn answer(mut x: web.Exchange) -> bool needs { ag.All, control.All } fails { kit
         if is_from_browser(x.req) { x.error(403, "Use the Agentgate app or CLI"); return true }
         if !local && !has_admin_token(x.req)? { x.error(401, "unauthorized"); return true }
         x.gzip = x.req.method == "GET" && path != "/api/changes" && takes_gzip(x.req)
-        // How a session starts, and what programs from before 0.58 still ask for one that runs.
-        if !local && (path == "/api/session" || path == "/api/shim" || path == "/api/checkout") { return false }
-    }
-    // The provider's own CORS answers pass through the proxy, so without this a web page could use the accounts and read
-    // the replies. Each node serves its own clients: the proxy and the MCP endpoint never go out on the tailnet.
-    if is_under(path, "/anthropic") || is_under(path, "/codex") || is_under(path, "/cursor") {
-        if !local { return false }
-        if is_from_web_page(x.req) { x.error(403, "Use a coding tool, not a web page"); return true }
-    }
-    // MCP clients are programs, never web pages: a page could otherwise record projects or run tools here.
-    if path == "/mcp" {
-        if !local { return false }
-        if is_from_browser(x.req) { x.error(403, "Use an MCP client"); return true }
+        // How a session starts, and how `skills prepare` reports a checkout.
+        if !local && (path == "/api/session" || path == "/api/checkout") { return false }
     }
     api.route(mut x)? || areas.route(mut x)?
 }
@@ -125,13 +101,20 @@ fn serve_tailnet(stopping: Atomic<bool>, stop_ch: std.sync.Channel<()>) needs { 
         wait(30_000, stopping, stop_ch)
     }
 }
+/// A daemon that cannot serve this machine ends, so launchd or systemd starts it again.
+fn serve_loopback(fd: std.os.Fd, stopping: Atomic<bool>) needs { web.Sockets, web.App, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    if (try web.serve(fd, .Loopback, stopping)) is .Err(e) {
+        kit.log("server: ${kit.io(e).logged()}")
+        std.sys.Process.exit(1)
+    }
+}
 /// Waits up to `ms`, ending immediately when `stop_ch` closes on daemon shutdown.
 fn wait(ms: u64, stopping: Atomic<bool>, stop_ch: std.sync.Channel<()>) {
     if stopping.load(.Acquire) { return }
     let _ = stop_ch.recv_timeout(ms * 1_000_000)
 }
 fn serve_address(a: tailnet.Address, stopping: Atomic<bool>, stop_ch: std.sync.Channel<()>)
-    needs { kit.Machine, store.Writes, web.Sockets, web.App, std.tasks.Tasks } fails { kit.Error }
+    needs { kit.Machine, store.Writes, web.Sockets, web.App, std.sys.Stdio, std.tasks.Tasks } fails { kit.Error }
 {
     let ip = std.sys.Ipv4Addr.parse(a.ip) catch { _ => fail kit.Error.Internal("Tailscale's address is not one") }
     let fd = web.listen(ip, home.port()) catch { e => fail kit.io(e) }
@@ -139,7 +122,7 @@ fn serve_address(a: tailnet.Address, stopping: Atomic<bool>, stop_ch: std.sync.C
     store.edit_me({ mut me => me.url = .Some(a.url.clone()) })?
     let moved: Atomic<bool> = Atomic.new(false)
     scope {
-        let server = fork { web.serve(fd, .Tailnet, moved) ?? () }
+        let server = fork { if (try web.serve(fd, .Tailnet, moved)) is .Err(e) { kit.log("tailnet: ${kit.io(e).logged()}") } }
         while !stopping.load(.Acquire) {
             wait(30_000, stopping, stop_ch)
             if !(tailnet.find() is .Some(now) && now.ip == a.ip) { break }
@@ -216,7 +199,7 @@ fn run(signals: std.sys.SignalWatcher, loopback: std.os.Fd) needs { ag.All, web.
     let _ = store.Changes.tick()
     lag.Lag.note(0)
     scope {
-        let server = fork { web.serve(loopback, .Loopback, stopping) ?? () }
+        let server = fork { serve_loopback(loopback, stopping) }
         let tail = fork { serve_tailnet(stopping, stop_ch) }
         let others = fork { run_cut(cut) }
         let dispatcher = fork { dispatch_work(given, cut, ended) }
@@ -280,7 +263,6 @@ pub fn serve(signals: std.sys.SignalWatcher) needs { ag.All, control.All, std.sy
     let fd = web.listen(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), port) catch { _ => fail kit.user("Failed to start server. Is port $port in use?") }
     defer std.sys.Net.close_quiet(move fd)
     areas.started()?
-    telemetry.enable_batching()
     announce()?
     if !home.is_dev() && update.is_app_owned()? { work.soon(.RefreshCopies(0)) }
     std.sys.Stdio.write_out("${kit.iso(kit.now())} agentgate ${update.VERSION} ${store.node_id()?}: http://127.0.0.1:$port\n") ?? ()

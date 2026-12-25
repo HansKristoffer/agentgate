@@ -16,7 +16,6 @@ pub fn root() -> str needs { home.Home } {
     if home.is_dev() { "${home.dir()}/home/.buncargo/files" } else { home.under(".buncargo/files") }
 }
 
-/// The folder of the store with this key.
 fn store_dir(key: str) -> str needs { home.Home } { "${root()}/$key" }
 
 /// `host/path` as a store key names it. A `.` or `..` part would lead out of the root.
@@ -91,13 +90,12 @@ fn read_store(dir: str) -> Shelf needs { std.sys.Fs } fails { kit.Error } {
         if !e.machine {
             data = disk.file("$dir/data/$path")?
             // A data file that does not match its entry yet is being written.
-            if !(data is .Some(bytes) && digest(bytes) == e.sha256) { out.state = .Pending; continue }
+            if !(data is .Some(bytes) && kit.sha256_hex(bytes) == e.sha256) { out.state = .Pending; continue }
         }
         out.files.insert(path.clone(), Stored { sha256: e.sha256, updated_at: e.updated_at, data })
     }
     out
 }
-fn digest(bytes: [u8]) -> str { std.enc.hex_32(kit.sha256(bytes)) }
 
 /// Someone else is writing the store. The sync tries again; a person is told.
 fn busy(message: str) -> kit.Error { kit.Error.Status { status: 400, message: message.clone() } }
@@ -145,7 +143,7 @@ fn Put.now(path: str, data: [u8]) -> Put
 /// A file's entry in the manifest, the last one when it is given twice.
 fn entry_of(put: Vec<Put>, path: str) -> std.json.Value {
     let out: std.json.Value = .Null
-    for f in put { if f.path == path { out = js.of(Entry { sha256: digest(f.data), updated_at: f.updated_at.clone() }) } }
+    for f in put { if f.path == path { out = js.of(Entry { sha256: kit.sha256_hex(f.data), updated_at: f.updated_at.clone() }) } }
     out
 }
 

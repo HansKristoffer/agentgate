@@ -3,9 +3,7 @@ namespace provider
 priv fn json(text: str) -> std.json.Value { std.json.Value.parse(text) ?? .Null }
 priv fn seen(o: Option<llm.Observation>) -> str {
     let .Some(u) = o else { return "none" }
-    let parts: Vec<str> = [std.json.encode(u.status)]
-    for w in u.windows { parts.push("${w.name}=${js.number(w.used_pct)}@${w.resets_at ?? 0}") }
-    std.text.join(parts, " ")
+    std.text.join(["${w.name}=${js.number(w.used_pct)}@${w.resets_at ?? 0}" for w in u.windows], " ")
 }
 
 test "Claude's quota headers and usage answer become the same windows" {
@@ -15,12 +13,12 @@ test "Claude's quota headers and usage answer become the same windows" {
         ("anthropic-ratelimit-unified-7d_-utilization", "0.5"), ("anthropic-ratelimit-unified-1h-utilization", "0.5"),
         ("anthropic-ratelimit-unified-status", "allowed_warning"),
     ])
-    assert seen(claude.usage(h)) == "\"limited\" 5h=42@1000000 7d:opus=100@0"
+    assert seen(claude.usage(h)) == "5h=42@1000000 7d:opus=100@0"
     assert seen(claude.usage(web.headers([("anthropic-ratelimit-unified-5h-utilization", "NaN")]))) == "none"
-    assert seen(claude.usage(web.headers([("anthropic-ratelimit-unified-status", "rejected")]))) == "\"exhausted\""
+    assert seen(claude.usage(web.headers([("anthropic-ratelimit-unified-status", "rejected")]))) == ""
     let u = claude.parse_usage(json("{\"five_hour\":{\"utilization\":18,\"resets_at\":\"2026-10-02T12:30:00Z\"},\"seven_day\":{\"utilization\":100,\"resets_at\":null},\"seven_day_cowork\":{\"utilization\":50},\"seven_day_opus\":null}"))
-    assert seen(u) == "\"exhausted\" 5h=18@1790944200000 7d=100@0"
-    assert seen(claude.parse_usage(json("{\"five_hour\":{\"utilization\":1,\"locked_reason\":\"x\"}}"))) == "\"exhausted\" 5h=100@0"
+    assert seen(u) == "5h=18@1790944200000 7d=100@0"
+    assert seen(claude.parse_usage(json("{\"five_hour\":{\"utilization\":1,\"locked_reason\":\"x\"}}"))) == "5h=100@0"
     assert claude.parse_usage(json("{}")) is .None
 }
 test "Codex windows are named by length and family" {
@@ -29,15 +27,15 @@ test "Codex windows are named by length and family" {
         ("x-codex-primary-window-minutes", "10080"), ("x-codex-mini-primary-used-percent", "80"), ("x-codex-mini-primary-window-minutes", "60"),
         ("x-codex-mini-primary-reset-after-seconds", "5"), ("x-broken-primary-used-percent", "NaN"), ("x-broken-primary-window-minutes", "300"),
     ])
-    assert seen(codex.usage(h, 1000)) == "\"limited\" 5h=99@0 7d=25@0 60m:mini=80@6000"
+    assert seen(codex.usage(h, 1000)) == "5h=99@0 7d=25@0 60m:mini=80@6000"
     let q = codex.parse_quota(json("{\"rate_limit\":{\"primary_window\":{\"used_percent\":42,\"limit_window_seconds\":18000,\"reset_at\":2000000000}},\"additional_rate_limits\":[{\"limit_name\":\"gpt-5-codex\",\"rate_limit\":{\"secondary_window\":{\"used_percent\":100,\"limit_window_seconds\":604800}}},{\"limit_name\":\"not a name\",\"rate_limit\":{\"primary_window\":{\"used_percent\":1,\"limit_window_seconds\":60}}}]}"), 0)
-    assert seen(q) == "\"exhausted\" 5h=42@2000000000000 7d:gpt-5-codex=100@0"
+    assert seen(q) == "5h=42@2000000000000 7d:gpt-5-codex=100@0"
     assert q is .Some(u) && u.windows[0].duration_ms == .Some(18_000_000) && u.windows[1].scope == .Some(.Model { model: "gpt-5-codex" })
     assert codex.parse_quota(json("{\"rate_limit\":{\"primary_window\":{\"used_percent\":\"42\",\"limit_window_seconds\":-1}}}"), 0) is .None
     assert codex.is_quota(web.headers([]), "{\"type\":\"usage_limit_reached\"}", 0) && !codex.is_quota(web.headers([]), "", 0)
 }
 test "Cursor's plan, models, sessions and pooled paths" {
-    assert seen(cursor.parse_quota(json("{\"billingCycleEnd\":\"1790000000000\",\"planUsage\":{\"totalPercentUsed\":104}}"))) == "\"exhausted\" month=100@1790000000000"
+    assert seen(cursor.parse_quota(json("{\"billingCycleEnd\":\"1790000000000\",\"planUsage\":{\"totalPercentUsed\":104}}"))) == "month=100@1790000000000"
     assert cursor.parse_quota(json("{\"planUsage\":{}}")) is .None && cursor.parse_quota(.Null) is .None
     assert cursor.parse_models(json("{\"models\":[{\"modelId\":\"gpt-5\"},{\"modelId\":\"\"},{}]}"))? == ["gpt-5"]
     assert (try cursor.parse_models(json("{\"models\":\"no\"}"))) is .Err(_)
@@ -68,11 +66,11 @@ test "why a provider refused is read from its status and words" {
 
 test "absurd numbers from outside are cut, and never end the daemon" {
     let far = llm.FAR
-    assert seen(claude.usage(web.headers([("anthropic-ratelimit-unified-5h-utilization", "1e300"), ("anthropic-ratelimit-unified-5h-reset", "1e300")]))) == "\"ok\" 5h=100@$far"
+    assert seen(claude.usage(web.headers([("anthropic-ratelimit-unified-5h-utilization", "1e300"), ("anthropic-ratelimit-unified-5h-reset", "1e300")]))) == "5h=100@$far"
     let h = web.headers([("x-codex-primary-used-percent", "1"), ("x-codex-primary-window-minutes", "1e18"), ("x-codex-primary-reset-after-seconds", "9e18")])
     assert codex.usage(h, 5) is .Some(u) && u.windows[0].resets_at == .Some(far + 5)
-    assert seen(cursor.parse_quota(json("{\"billingCycleEnd\":\"99999999999999999999\",\"planUsage\":{\"totalPercentUsed\":1}}"))) == "\"ok\" month=1@$far"
+    assert seen(cursor.parse_quota(json("{\"billingCycleEnd\":\"99999999999999999999\",\"planUsage\":{\"totalPercentUsed\":1}}"))) == "month=1@$far"
     let w = protocol.QuotaWindow { name: "999999999999m", used_pct: 1.0, resets_at: .Some(std.i64.MAX), duration_ms: .Some(std.i64.MAX) }
     assert quota.normalized(w).resets_at == .Some(far) && quota.normalized(w).duration_ms == .Some(far)
-    for t in ["9999-12-31T23:59:59Z", "0001-01-01T00:00:00Z", "2026-13-01T00:00:00Z", "x", ""] { let _ = llm.millis(t) }
+    for t in ["9999-12-31T23:59:59Z", "0001-01-01T00:00:00Z", "2026-13-01T00:00:00Z", "x", ""] { let _ = kit.millis(t) }
 }

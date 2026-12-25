@@ -14,7 +14,7 @@ pub struct Nodes.Pairing {
     @std.Json(omit_empty: true) pub relay_url: Option<str>
 }@derive(std.Json)
 @std.Json(rename_all: "camelCase")
-pub struct Nodes.Paired { pub method: Nodes.Method, pub command: str, pub args: str, @std.Json(omit_empty: true) pub expires_in: Option<u64>, pub notes: Vec<str> }
+pub struct Nodes.Paired { pub method: Nodes.Method, pub command: str, pub args: str, pub notes: Vec<str> }
 @derive(std.Json)
 pub struct Nodes.Joined { @std.Json(omit_empty: true) pub peer: Option<str>, pub accounts: u64, pub servers: u64, pub projects: u64 }
 @derive(std.Json)
@@ -92,16 +92,16 @@ pub shareable service Nodes {
     fn folders(worktrees: Option<str>, clones: Option<str>) -> Nodes.Folders fails { kit.Error }
 }
 
-pub layer Nodes.Live: Nodes needs { kit.Machine, relay.Round, health.Sampler, logins.Machine, remote.Endpoints } {
+pub layer Nodes.Live: Nodes needs { kit.Machine, relay.Round, health.Sampler, lag.Lag, logins.Machine, remote.Endpoints } {
     fn always_on(node: str, on: bool) -> protocol.Node fails { kit.Error } {
         // Together: this node keeps its own record too, while the operation runs.
         db.tx({ => store.put(protocol.Node { always_on: on, ..machine(node)? })? })?
     }
-    fn pair(input: Nodes.Pairing) -> Nodes.Paired fails { kit.Error } { pair_command(input) catch { e => fail relayed(e) } }
+    fn pair(input: Nodes.Pairing) -> Nodes.Paired fails { kit.Error } { pair_command(input)? }
     fn join(command: str) -> Nodes.Joined fails { kit.Error } {
         protocol.need(!command.is_empty() && command.len() <= 4096, "command", "must have 1 to 4096 characters")?
         let peer: Option<str> = match relay.parse_join(command)? {
-            .Relay { invite, force } => { relay.join(invite, force) catch { e => fail relayed(e) }; .None }
+            .Relay { invite, force } => { relay.join(invite, force)?; .None }
             .Tailnet { url, code } => .Some(join_peer(url, code)?)
         }
         let projects = store.list<protocol.Project>()?.count({ p => !protocol.is_group(p.id) })
@@ -112,7 +112,7 @@ pub layer Nodes.Live: Nodes needs { kit.Machine, relay.Round, health.Sampler, lo
         if !store.has(.Node, node)? && !paths.contains(.Tailnet) { fail kit.user("No machine named $node") }
         // Only a new relay secret shuts a relay machine out, and every remote endpoint then gets a URL it has never seen.
         // The rotation goes first, so a failed one changes nothing and can be retried.
-        let rotated: Option<relay.Rotated> = if relay.invite()?.is_some() && paths.contains(.Relay) { .Some(relay.rotate() catch { e => fail relayed(e) }) } else { .None }
+        let rotated: Option<relay.Rotated> = if relay.invite()?.is_some() && paths.contains(.Relay) { .Some(relay.rotate()?) } else { .None }
         let endpoints = remote.regenerate_after_unpair(node)?
         sync.unpair(node)?
         if !endpoints.is_empty() && work.Queue.is_daemon() { remote.reconcile()? }
@@ -141,13 +141,13 @@ pub layer Nodes.Live: Nodes needs { kit.Machine, relay.Round, health.Sampler, lo
             fail kit.user(if status > 0 && status != 409 { "$node answered $status" } else { e.shown() ?? "$node is not reachable" })
         } }
     }
-    fn relay_reconcile() -> Nodes.Done fails { kit.Error } { relay.reconcile_now() catch { e => fail relayed(e) }; Nodes.Done {} }
-    fn relay_rotate() -> relay.Rotated fails { kit.Error } { relay.rotate() catch { e => fail relayed(e) } }
+    fn relay_reconcile() -> Nodes.Done fails { kit.Error } { relay.reconcile_now()?; Nodes.Done {} }
+    fn relay_rotate() -> relay.Rotated fails { kit.Error } { relay.rotate()? }
     fn relay_leave(wipe: Option<bool>) -> Nodes.Left fails { kit.Error } {
-        Nodes.Left { cleanup_pending: relay.leave(wipe == .Some(true)) catch { e => fail relayed(e) } }
+        Nodes.Left { cleanup_pending: relay.leave(wipe == .Some(true))? }
     }
     fn relay_cleanup(abandon: Option<bool>) -> Nodes.Left fails { kit.Error } {
-        Nodes.Left { cleanup_pending: relay.cleanup(abandon == .Some(true)) catch { e => fail relayed(e) } }
+        Nodes.Left { cleanup_pending: relay.cleanup(abandon == .Some(true))? }
     }
     fn relay_key(input: Nodes.ServiceKey) -> Nodes.Done fails { kit.Error } {
         if input.key.text is .Some(k) { protocol.need(!k.is_empty() && k.len() <= 512, "key", "must have 1 to 512 characters")? }
@@ -159,7 +159,7 @@ pub layer Nodes.Live: Nodes needs { kit.Machine, relay.Round, health.Sampler, lo
         let (trees, repos) = (whole_folder(worktrees)?, whole_folder(clones)?)
         if trees is .Some(dir) { handoff.kept_worktrees_dir().put(dir)? }
         if repos is .Some(dir) { handoff.kept_clone_dir().put(dir)? }
-        Nodes.Folders { worktrees_dir: handoff.worktrees_dir()? ?? "", clone_dir: handoff.clone_dir()? }
+        Nodes.Folders { worktrees_dir: handoff.worktrees_dir()?, clone_dir: handoff.clone_dir()? }
     }
 }
 
@@ -167,8 +167,6 @@ priv fn machine(id: str) -> protocol.Node needs { db.Db } fails { kit.Error } {
     protocol.need(!id.is_empty() && id.len() <= 512, "node", "must have 1 to 512 characters")?
     store.get<protocol.Node>(id)? ?? fail kit.user("No machine named $id")
 }
-/// The relay's refusals are worded for the user; the caller did nothing wrong, but there is nothing else to tell it.
-priv fn relayed(e: kit.Error) -> kit.Error { if e is .Call { reason, .. } { kit.user(reason) } else { e.clone() } }
 
 /// Where other machines reach this one.
 priv fn self_url() -> Option<str> needs { kit.Machine, db.Db } fails { kit.Error } {
@@ -185,14 +183,14 @@ priv fn pair_command(i: Nodes.Pairing) -> Nodes.Paired needs { kit.Machine, rela
         .Tailnet => {
             let url = self_url()? ?? fail kit.user("Start Tailscale before pairing, or pair over the relay (agentgate pair --relay)")
             let args = "$url ${sync.pair_code()?}"
-            Nodes.Paired { method, command: relay.install_and_join(args, named), args, expires_in: .Some(600), notes: [] }
+            Nodes.Paired { method, command: relay.install_and_join(args, named), args, notes: [] }
         }
         .Relay => {
             let args = relay.create_invite(i.relay_url)?
             let notes: Vec<str> = []
             if relay.service_key()? is .Some(_) { notes.push("This relay needs a service key: set AGENTGATE_RELAY_KEY on the other machine before joining.") }
             if relay.status()? is .Some(s) && s.push_error is .Some(e) { notes.push("Upload not finished yet: $e. The daemon keeps retrying.") }
-            Nodes.Paired { method, command: relay.install_and_join(args, named), args, expires_in: .None, notes }
+            Nodes.Paired { method, command: relay.install_and_join(args, named), args, notes }
         }
     }
 }
@@ -229,7 +227,7 @@ priv fn only_flags(name: str, args: Vec<str>, flags: Vec<ops.Flag>) -> ops.Words
 }
 
 /// `agentgate nodes always-on`, `pair`, `join`, `relay ...` and the rest: the words after the operation's name.
-pub fn nodes(name: str, args: Vec<str>) -> u8 needs { control.Nodes, std.sys.Fs, std.sys.Stdio } fails { kit.Error } {
+pub fn nodes(name: str, args: Vec<str>) -> u8 needs { home.Home, control.Nodes, std.sys.Fs, std.sys.Stdio } fails { kit.Error } {
     match name {
         "nodes always-on" => {
             if args.is_empty() || args.len() > 2 { fail ops.usage() }
@@ -252,8 +250,7 @@ pub fn nodes(name: str, args: Vec<str>) -> u8 needs { control.Nodes, std.sys.Fs,
         "health" => {
             let w = only_flags(name, args, [ops.Flag { name: "node" }, switch("json")])?
             let h = control.Nodes.health(w.value("node"))?
-            let text = std.json.encode(h)
-            print(if w.has("json") { [std.json.format_pretty(text) ?? text] } else { h.page() })
+            print(if w.has("json") { [js.pretty(js.of(h))] } else { h.page() })
         }
         "relay reconcile" => { none(args)?; let _ = control.Nodes.relay_reconcile()?; say("reconciled") }
         "relay rotate" => {
@@ -287,10 +284,10 @@ pub fn nodes(name: str, args: Vec<str>) -> u8 needs { control.Nodes, std.sys.Fs,
     0
 }
 /// A folder as given, with `~` for the daemon's home; a relative one names a folder under the CLI's directory.
-priv fn folder_here(given: Option<str>) -> Option<str> needs { std.sys.Fs } {
+priv fn folder_here(given: Option<str>) -> Option<str> needs { home.Home, std.sys.Fs } {
     let dir = given.clone() ?? return .None
     if dir.is_empty() { return .None }
-    .Some(if control.is_home(dir) || dir.starts_with("/") { dir } else { std.path.normalize(std.path.join(std.sys.Fs.resolve(".") ?? "/", dir)) })
+    .Some(if control.is_home(dir) { dir } else { disk.absolute(dir) })
 }
 
 const LATER: str = "Deleting the old relay group failed; it will be retried (agentgate relay cleanup)."

@@ -20,9 +20,9 @@ pub struct ThreadView {
     pub last_activity: str
     /// Set while it works: when the current work started, for "Working 12m".
     @std.Json(omit_empty: true) pub working_since: Option<str>
-    /// Set while it sits on T3's Snoozed shelf: when it wakes. Absent from older nodes.
+    /// Set while it sits on T3's Snoozed shelf: when it wakes.
     @std.Json(omit_empty: true) pub snoozed_until: Option<str>
-    /// Opens the thread in T3 Code from any machine; absent when T3 did not name its environment, or from older nodes.
+    /// Opens the thread in T3 Code from any machine; absent when T3 did not name its environment.
     @std.Json(omit_empty: true) pub link: Option<str>
 }
 /// One node's view for listings: its T3 connection, active threads and recent handoffs it drove.
@@ -98,7 +98,9 @@ fn has(s: Option<str>) -> bool { s is .Some(v) && !v.is_empty() }
 /// input since; those stay on the shelf here.
 fn snoozed_until(t: t3.Thread, now: i64) -> Option<str> {
     let asks = t.pending_runtime_request is .Some(v) && !v.is_null()
-    if (millis_of(t.snoozed_until) ?? 0) > now && !asks { t.snoozed_until.clone() } else { .None }
+    let until = t.snoozed_until.clone() ?? return .None
+    // T3 writes the year 9999 for "indefinitely", which is past what `millis` can hold.
+    if !asks && (until.starts_with("9999-") || (kit.millis(until) ?? 0) > now) { .Some(until) } else { .None }
 }
 
 /// T3's project label (client-runtime projectGrouping.ts deriveProjectGroupLabel) over the projects of the same
@@ -123,14 +125,14 @@ pub fn project_label(p: t3.Project, all: Vec<t3.Project>) -> str {
 fn key_of(p: t3.Project) -> str { if p.repository_identity is .Some(i) { i.canonical_key.clone() ?? "" } else { "" } }
 fn said(all: Vec<str>) -> Vec<str> { protocol.unique(all.filter({ s => !s.is_empty() })) }
 
-fn time_of(at: Option<str>) -> i64 { millis_of(at) ?? 0 }
+fn time_of(at: Option<str>) -> i64 { kit.millis(at ?? "") ?? 0 }
 /// Threads the user dragged into place, in key order.
 fn keyed(all: Vec<t3.Thread>, pinned: bool) -> Vec<t3.Thread> {
     let out = all.filter({ t => key_in(t, pinned).is_some() })
     // Order keys are fractional indexes compared code unit by code unit, as T3 does.
     out.sort_by { a, b =>
         let (x, y) = (key_in(a, pinned) ?? "", key_in(b, pinned) ?? "")
-        if x == y { by_name(a.id, b.id) } else { x.cmp(y) }
+        if x == y { logins.by_locale(a.id, b.id) } else { x.cmp(y) }
     }
     out
 }
@@ -139,7 +141,7 @@ fn loose(all: Vec<t3.Thread>, pinned: bool) -> Vec<t3.Thread> {
     let out = all.filter({ t => key_in(t, pinned).is_none() })
     out.sort_by { a, b =>
         let (x, y) = (anchor(a, pinned), anchor(b, pinned))
-        if x == y { by_name(a.id, b.id) } else { y.cmp(x) }
+        if x == y { logins.by_locale(a.id, b.id) } else { y.cmp(x) }
     }
     out
 }
@@ -171,9 +173,6 @@ pub fn local_view() -> Told needs { store.Writes, t3.Reach, Memory } fails { kit
         .Err(e) => Told { t3: .Some(t3.NodeState { error: .Some(e.logged()), ..s.clone() }), threads: [], jobs }
     }
 }
-
-/// A paired machine's threads changed: forget what is remembered of them.
-pub fn forget_view(node: str) needs { Memory } { Memory.forget_told(node) }
 
 /// One node's view, local or through its peer route, or why it cannot be read: one odd machine is never the reason the
 /// others go missing.
@@ -225,7 +224,7 @@ pub fn targets(views: Vec<NodeThreads>, from: str) -> Vec<Target> {
             else { .Some("T3 Code not connected") }
         out.push(Target { node: v.node.clone(), server: v.server, available: reason.is_none(), reason })
     }
-    out.sort_by { a, b => by_name(a.node, b.node) }
+    out.sort_by { a, b => logins.by_locale(a.node, b.node) }
     out
 }
 /// The node `to` names. "server": the first available always-on node by node id.

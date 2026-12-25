@@ -87,7 +87,6 @@ pub fn Client.receive(c: Client, message: str) needs { All } {
     }
 }
 
-/// The tools on one page of a listing.
 priv fn page_tools(page: str) -> Vec<Listed> fails { std.json.Bad } {
     let out: Vec<Listed> = []
     let list = std.json.Cursor.new(page).field("tools")?

@@ -1,8 +1,8 @@
 node_modules
 dist
 *.db
-target
 .DS_Store
+.astro
 .wrangler
 .agentgate
 .blood

@@ -14,11 +14,7 @@ The workflows name every action by commit hash, because the release job holds th
 
 See [running agentgate](running.md#distribution-checks) for the live checks CI cannot do.
 
-## What a release builds
-
-`scripts/build.sh` builds the static musl Linux binaries (`dist/agentgate-linux-{x64,arm64}`) on Linux and the macOS binaries (`dist/agentgate-darwin-{arm64,x64}`) on Apple silicon. Each binary carries the daemon, CLI and `agentgate mcp` in one executable, and `scripts/build.sh` runs `scripts/check.ts` on each one (static ELF check + smoke test under QEMU `qemu64` / `cortex-a53`, or Rosetta on macOS) before writing its `.checked` receipt. `scripts/pack.ts` refuses any binary whose SHA-256 does not match its `.checked` receipt.
-
-On macOS, `app/package-mac.sh` builds the universal Blood desktop app (`dist/mac/Agentgate.app`, bundling the universal `agentgate` binary and `THIRD-PARTY-NOTICES.txt`), and `app/release-mac.sh` signs the standalone macOS CLI binaries, signs and notarizes the app and DMG, and signs the updater archive via `scripts/sign-update.sh` (using `@tauri-apps/cli signer sign` with the existing updater key so installed apps can update seamlessly) to produce `latest.json`. Installed apps check `latest.json` on launch and every four hours and offer a restart to update; on launch, an updated app replaces the daemon copy the service runs when it differs from the bundled one, then restarts the service.
+Installed apps check `latest.json` on launch and every four hours and offer a restart to update; on launch, an updated app replaces the daemon copy the service runs when it differs from the bundled one, and restarts a running daemon that is on another version. A stopped service stays stopped, and runs the new copy when it starts.
 
 To bump the Blood toolchain, Clang, musl or QEMU versions, update the pinned versions and SHA-256 hashes at the top of `scripts/env.sh` (and `toolchain` in `workspace.blood` / `package.lock` via `blood pkg update`).
 
@@ -39,15 +35,15 @@ The public key in `app/updater.blood` (matching earlier Tauri releases) rejects 
 
 ## Going back
 
-The Blood daemon opens the same store and speaks the same sync, relay and handoff protocols as `0.57.2`, so machines can roll back without recreating their store:
+Machines can go back to `0.58.x` with the store they have: it opens the same one and speaks the same sync, relay and handoff protocols. Do not go back further. [0.58.0 is the oldest version](../internals/overview.md#versions-and-old-nodes) that still works with machines on this one.
 
-- **Quick rollback for CLI installs:** move the latest pointers back so `install.sh`, `agentgate update` and `npm install -g @hanskristoffer/agentpool` serve `0.57.2` again:
+- **CLI installs:** move the latest pointers back so `install.sh`, `agentgate update` and `npm install -g @hanskristoffer/agentpool` serve `0.58.1` again:
   ```sh
-  gh release edit v0.57.2 --latest
-  npm dist-tag add @hanskristoffer/agentpool@0.57.2 latest
+  gh release edit v0.58.1 --latest
+  npm dist-tag add @hanskristoffer/agentpool@0.58.1 latest
   ```
-- **Mac app rollback:** the app's updater (`app/updater.blood`) only offers versions higher than the installed one, so Macs that already updated cannot downgrade through the updater. Install the `0.57.2` DMG by hand, or revert the Blood cutover on `main` and cut a higher release version.
-- **Full rollback:** revert the squash commit on `main` and merge the resulting Release Please PR so every machine updates forward to the TypeScript build.
+- **Mac app:** its updater (`app/updater.blood`) only offers versions higher than the installed one. Install the `0.58.1` DMG by hand, or release forward.
+- **Release forward:** revert the change on `main` and merge the resulting Release Please PR, so every machine updates to a higher version.
 
 ## Landing page
 

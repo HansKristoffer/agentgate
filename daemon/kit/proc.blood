@@ -52,6 +52,17 @@ pub fn command(argv: Vec<str>, o: Options) -> std.sys.Command needs { home.Home,
     c
 }
 
+/// Reads what a child's pipe has now onto `buf`. False when there is nothing, and for good once `eof` is set.
+priv fn pull(mut child: std.sys.IoChild, from_err: bool, mut buf: std.bytes.Bytes, mut eof: bool) -> bool needs { std.sys.Process } {
+    if eof { return false }
+    match (if from_err { try child.read_stderr_within(mut buf, 0) } else { try child.read_stdout_within(mut buf, 0) }) {
+        .Ok(n) => eof = n == 0
+        .Err(std.sys.IoError { kind: .TimedOut | .WouldBlock, .. }) => return false
+        .Err(_) => eof = true
+    }
+    !eof
+}
+
 /// Runs a command to its end. Its errors never hold arguments, input or output. Past the deadline, the whole process group is killed.
 pub fn run(argv: Vec<str>, o: Options) -> Result needs { kit.Machine } fails { kit.Error } {
     try {
@@ -80,35 +91,15 @@ pub fn run(argv: Vec<str>, o: Options) -> Result needs { kit.Machine } fails { k
         while exited is .None && !late && !over {
             let spent = std.num.max(std.sys.Clock.now() - started, waited_ns)
             if spent >= limit || std.tasks.scope_cancelled() { late = true; break }
-            let got_data = false
-            if !stdout_eof {
-                match (try child.read_stdout_within(mut out_buf, 0)) {
-                    .Ok(0) => { stdout_eof = true }
-                    .Ok(_) => {
-                        got_data = true
-                        if o.max_output > 0 && out_buf.len() > o.max_output { over = true; break }
-                    }
-                    .Err(std.sys.IoError { kind: .TimedOut | .WouldBlock, .. }) => ()
-                    .Err(_) => { stdout_eof = true }
-                }
-            }
-            if !stderr_eof {
-                match (try child.read_stderr_within(mut err_buf, 0)) {
-                    .Ok(0) => { stderr_eof = true }
-                    .Ok(_) => {
-                        got_data = true
-                        if o.max_output > 0 && err_buf.len() > o.max_output { over = true; break }
-                    }
-                    .Err(std.sys.IoError { kind: .TimedOut | .WouldBlock, .. }) => ()
-                    .Err(_) => { stderr_eof = true }
-                }
-            }
+            let got_out = pull(mut child, false, mut out_buf, mut stdout_eof)
+            let got_err = pull(mut child, true, mut err_buf, mut stderr_eof)
+            if o.max_output > 0 && (out_buf.len() > o.max_output || err_buf.len() > o.max_output) { over = true; break }
             match (try child.try_wait()) {
                 .Ok(.Some(e)) => { exited = .Some(e); break }
                 .Ok(.None) => ()
                 .Err(_) => { late = true; break }
             }
-            if got_data {
+            if got_out || got_err {
                 backoff_ns = 1_000_000
             } else {
                 let left = limit - spent
@@ -119,21 +110,11 @@ pub fn run(argv: Vec<str>, o: Options) -> Result needs { kit.Machine } fails { k
             }
         }
         // Drain any remaining pipe bytes before `IoChild.close` decodes UTF-8, so a multi-byte character cannot split across the boundary.
-        if !late && !over {
-            while !stdout_eof {
-                match (try child.read_stdout_within(mut out_buf, 0)) {
-                    .Ok(0) => { stdout_eof = true }
-                    .Ok(_) => if o.max_output > 0 && out_buf.len() > o.max_output { over = true; break }
-                    .Err(_) => { stdout_eof = true }
-                }
-            }
-            while !over && !stderr_eof {
-                match (try child.read_stderr_within(mut err_buf, 0)) {
-                    .Ok(0) => { stderr_eof = true }
-                    .Ok(_) => if o.max_output > 0 && err_buf.len() > o.max_output { over = true; break }
-                    .Err(_) => { stderr_eof = true }
-                }
-            }
+        while !late && !over {
+            let got_out = pull(mut child, false, mut out_buf, mut stdout_eof)
+            let got_err = pull(mut child, true, mut err_buf, mut stderr_eof)
+            if !got_out && !got_err { break }
+            over = o.max_output > 0 && (out_buf.len() > o.max_output || err_buf.len() > o.max_output)
         }
         if over {
             std.sys.IoChild.abort(move child)
@@ -163,20 +144,21 @@ pub fn run(argv: Vec<str>, o: Options) -> Result needs { kit.Machine } fails { k
 }
 
 /// Runs a command on our own terminal and returns its exit status, or none when it was stopped, for a CLI command that
-/// hands over to another program. `timeout_ms` 0 waits for as long as it runs. `input` false gives it no stdin.
-pub fn hand_over(argv: Vec<str>, timeout_ms: u64, input: bool = true) -> Option<u8>
+/// hands over to another program. `timeout_ms` 0 waits for as long as it runs. `input` false gives it no stdin. `env` goes
+/// on top of this process's environment.
+pub fn hand_over(argv: Vec<str>, timeout_ms: u64, input: bool = true, env: Vec<(str, str)> = []) -> Option<u8>
     needs { home.Home, std.sys.Fs, std.sys.Process } fails { kit.Error }
 {
     let options = std.sys.SpawnOptions {
         stdin: if input { .Inherit } else { .Null }, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true,
     }
     try {
-        let c = command(argv, Options { timeout_ms })
+        let c = command(argv, Options { timeout_ms, env: env.clone() })
         c.timeout_ns = timeout_ms * 1_000_000
         if std.sys.IoChild.close_exit(std.sys.spawn_io(c, options)?)? is .Code(code) { .Some(code) } else { .None }
     } catch {
         std.sys.IoError { kind, .. } if kind is .TimedOut => .None
-        _ => fail kit.user("${argv[0]} could not be started")
+        _ => fail kit.user("${argv[0]} could not be started; is it installed?")
     }
 }
 
@@ -193,7 +175,8 @@ pub fn output_line(text: str, cap: u64 = 300, lines: u64 = 1) -> str {
     if joined.len() <= cap { joined } else { joined[0..joined.floor_char_boundary(cap)].clone() }
 }
 
-fn ansi_free(text: str) -> str {
+/// Terminal colors and cursor moves taken out.
+pub fn ansi_free(text: str) -> str {
     let out = std.bytes.Bytes.new()
     let b = std.bytes.of_str(text)
     let i: u64 = 0

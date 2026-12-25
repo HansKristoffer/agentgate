@@ -98,21 +98,10 @@ pub fn tall_card(m: app.Model, mut v: ui.View<app.Msg>, key: str, most: f32, row
 pub fn section(m: app.Model, mut v: ui.View<app.Msg>, key: str, words: str) {
     v.col(key, ui.Box { style: v.style(ui.Style { bg: .Some(m.look.fill), pad: ui.Insets.xy(13.0, 6.0) }) }) { mut v => text(mut v, "text", words, style(m.look.muted, 12.0, ui.FACE_MEDIUM)) }
 }
-/// What a group says before it has anything, with a picture.
-pub fn nothing(m: app.Model, mut v: ui.View<app.Msg>, key: str, which: look.Icon, title: str, about: str) {
-    v.col(key, ui.Box { gap: 6.0, align: .Center, style: v.style(ui.Style { bg: .Some(m.look.surface), pad: ui.Insets.xy(24.0, 28.0) }) }) { mut v =>
-        icon(mut v, "icon", which, 22.0, m.look.faint)
-        v.spacer("gap", .Fixed(1.0), .Fixed(2.0))
-        centered(mut v, "title", title, style(m.look.ink, 14.0, ui.FACE_SEMIBOLD), 480.0)
-        centered(mut v, "about", about, style(m.look.muted, 13.0), 380.0)
-    }
-}
 /// What a filtered list says when nothing is left of it.
 pub fn no_match(m: app.Model, mut v: ui.View<app.Msg>, name: str) { empty(m, mut v, "no-match", "", "Nothing matches \"${m.val(name)}\".") }
 /// A search box as a card's first row.
 pub fn search_row(m: app.Model, mut v: ui.View<app.Msg>, name: str, title: str, hint: str) { item(m, mut v, "search") { mut v => search(m, mut v, name, title, hint) } }
-/// A search box inside a dialog.
-pub fn form_search(m: app.Model, mut v: ui.View<app.Msg>, name: str, title: str, hint: str) { search(m, mut v, name, title, hint) }
 /// Copies `words`: a small button that shows while the pointer is in the row around it.
 pub fn copy_word(m: app.Model, mut v: ui.View<app.Msg>, key: str, name: str, words: str, done: str) {
     let s = v.style(ui.Style { radius: 6.0, hover_bg: .Some(m.look.fill), opacity: 0.0, hover_opacity: .Some(1.0), inherit_hover: true })

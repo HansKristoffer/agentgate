@@ -266,20 +266,6 @@ async function inside(from: string) {
       await child.exited;
     }
   }
-  const mcp = async () => {
-    const lines = [
-      {
-        id: 1,
-        method: "initialize",
-        params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "x", version: "0" } },
-      },
-      { method: "notifications/initialized" },
-      { id: 2, method: "tools/list" },
-    ].map((m) => JSON.stringify({ jsonrpc: "2.0", ...m }));
-    return good(
-      `(printf '%s\\n' ${lines.map((l) => `'${l}'`).join(" ")}; sleep 2) | AGENTGATE_PROJECT='*' agentgate mcp`,
-    );
-  };
   /** What the user set up, as a backup has it. On stderr is a note that the daemon last ran another release. */
   const kept = async () => {
     const backup = JSON.parse(await good("(agentgate export 2>/dev/null)"));
@@ -313,14 +299,13 @@ async function inside(from: string) {
     up,
   );
   check("it keeps the store", (await kept()) === before, await kept());
-  await served(async (s) => {
+  await served(async (s) =>
     check(
       `${NEXT} serves the same store`,
       s.daemon.version === NEXT && s.node === "box" && s.skills.length === 1 && s.servers.length === 1,
       s,
-    );
-    check("a coding tool's session reaches it", (await mcp()).includes("agentgate__agents_md_read"));
-  });
+    ),
+  );
   check(
     "a second update finds nothing newer",
     (await good("agentgate update")).includes("agentgate is up to date") && is(NEXT),

@@ -49,14 +49,14 @@ priv fn names() -> str needs { ag.All } fails { kit.Error } {
 priv fn events() -> str needs { ag.All } { let e = logins.get_file("events"); files.remove(home.under("events")) ?? (); e }
 priv fn uuids() -> Vec<str> needs { ag.All } fails { kit.Error } { own_status()?.logins.map({ l => l.account_uuid.clone() }) }
 priv fn fresh() needs { ag.All } fails { kit.Error } {
-    logins.boot(16)?
+    logins.boot()?
     files.write(home.under("up"), "")?
     files.write(gateway_file(), "{\"enterpriseConfig\":{},\"other\":1}")?
 }
 
 priv fn switches() needs { ag.All, control.All } fails { kit.Error } {
     fresh()?
-    assert logins.why(try capture()).contains("has no cookie store yet") == false
+    assert logins.why(try capture()).starts_with("Claude Desktop is not signed in")
     signs_in("aaaa", "extraA")?
     assert capture()? == "aaaa"
     add(.None)?
@@ -89,6 +89,15 @@ priv fn switches() needs { ag.All, control.All } fails { kit.Error } {
     assert cli.typed("desktop")?.contains("|mode: signed in as cccc (not saved: agentgate desktop capture)|    aaaa ")
     assert cli.answered("desktop capture", "{}")? == "{\"accountUuid\":\"cccc\"}" && cli.typed("desktop capture")? == "saved cccc"
     assert cli.typed("desktop forget cccc")? == "ok" && uuids()? == ["aaaa", "bbbb"]
+    // Cancelling puts Desktop back on the account it had; with nothing waiting it leaves Desktop alone.
+    use("aaaa")?
+    add(.Some("work@example.com"))?
+    let _ = events()
+    assert cli.typed("desktop add cancel")? == "cancelled the sign-in" && !is_adding()? && in_config("lastKnownAccountUuid") == "aaaa"
+    let _ = events()
+    assert cli.typed("desktop add cancel")? == "no sign-in was waiting" && events().is_empty()
+    for word in ["", " status", " Off"] { assert cli.typed("desktop gateway$word")? == "failed: desktop gateway on|off" }
+    assert events().is_empty() && own_status()?.mode == .SignedIn
     assert cli.typed("desktop gateway on")?.starts_with("Claude Desktop's Code tab now uses the pool") && own_status()?.mode == .Pool
 }
 priv fn refuses() needs { ag.All } fails { kit.Error } {
@@ -118,8 +127,26 @@ priv fn refuses() needs { ag.All } fails { kit.Error } {
     assert logins.why(try use("aaaa")).contains("can't read yet") && logins.why(try add(.None)).contains("can't read yet")
     assert names()?.contains("sessionKey") && in_config("oauth:tokenCacheV2") == "token:bbbb" && events().ends_with("open ")
 
-    // A failed config write puts the old cookies back, so Desktop never mixes two accounts.
+    // A config.json that writing back as text would change is refused.
+    let latin = b"{\"name\":\"Jos\xe9\",\"lastKnownAccountUuid\":\"bbbb\"}"
+    files.write(config_file(), latin)?
+    assert logins.why(try use("aaaa")).contains("is not UTF-8 text")
+    assert std.bytes.eq(std.sys.Fs.read(config_file()) ?? [], latin)
+
+    // So is such a gateway file, before the login is touched.
     signs_in("bbbb", "extraB")?
+    for path in gateway_paths() {
+        files.write(path, latin)?
+        for why in [logins.why(try use("aaaa")), logins.why(try add(.None)), logins.why(try gateway(true))] { assert why == "$path is not UTF-8 text" }
+        assert std.bytes.eq(std.sys.Fs.read(path) ?? [], latin) && gateway_before().get()? is .None
+        assert in_config("lastKnownAccountUuid") == "bbbb" && names()?.contains("extraB") && !is_adding()?
+        files.remove(path)?
+    }
+    files.write(gateway_file(), "{ half-written")?
+    assert logins.why(try use("aaaa")).contains("is not valid JSON") && in_config("lastKnownAccountUuid") == "bbbb"
+    files.remove(gateway_file())?
+
+    // A failed config write puts the old cookies back, so Desktop never mixes two accounts.
     logins.put_file("full", "config.json")?
     assert logins.why(try use("aaaa")) == "disk full" && in_config("lastKnownAccountUuid") == "bbbb" && names()?.contains("extraB")
     assert switching().get()? is .None
@@ -147,7 +174,7 @@ priv fn recovers() needs { ag.All } fails { kit.Error } {
     // A recovery that cannot finish keeps the record, so a mixed login is never saved.
     let config = files.text(config_file()) ?? ""
     has_config("{ half-written")?
-    assert logins.why(try use("bbbb")).contains("config.json is not valid JSON; fix or remove it") && switching().get()? is .Some(_)
+    assert logins.why(try use("bbbb")).contains("config.json is not valid JSON") && switching().get()? is .Some(_)
     has_config(config)?
     use("bbbb")?
     assert switching().get()? is .None && in_config("oauth:tokenCacheV2") == "token:bbbb" && names()?.contains("extraB")
@@ -245,7 +272,7 @@ priv fn in_a_checkout() needs { ag.All } fails { kit.Error } {
     assert logins.why(try gateway(true)).starts_with("Changing Claude Desktop would change this machine's real setup") && events().is_empty()
 }
 priv fn elsewhere() needs { ag.All } fails { kit.Error } {
-    logins.boot(16)?
+    logins.boot()?
     assert std.json.encode(own_status()?) == "{\"available\":false,\"running\":false,\"mode\":\"signed-in\",\"logins\":[],\"signedOut\":false}"
     let x = web.call("GET", "/api/desktop", "")
     assert (try route(mut x)) is .Ok(true)
@@ -266,30 +293,20 @@ test "a checkout's daemon never changes Desktop" { provide { std.sys.Host, std.o
 
 priv fn runs(which: u64) needs { kit.Sys, std.sys.Env } fails { kit.Error, std.sys.IoError } {
     let t = std.r#test.TempDir.with_prefix("ag")?
-    let r = try {
-        let a = logins.Box { dir: t.path(), name: "a" }
-        let d = a.store()?
-        provide { home.Home.Of(if which == 5 { a.dev() } else { a.config() }), db.Db.Live(move d), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } {
-            provide { App.Fake, logins.Machine.Mac, control.Live } {
+    defer std.r#test.TempDir.close_quiet(move t)
+    let a = logins.Box { dir: t.path(), name: "a" }
+    let d = a.store()?
+    provide { home.Home.Of(if which == 5 { a.dev() } else { a.config() }), db.Db.Live(move d), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } {
+        match which {
+            6 => elsewhere()?
+            7 => stopping()?
+            _ => provide { App.Fake, logins.Machine.Mac, control.Live } {
                 match which { 0 => switches()?, 1 => refuses()?, 2 => recovers()?, 3 => adds()?, 4 => gateways()?, _ => in_a_checkout()? }
             }
         }
     }
-    std.r#test.TempDir.close(move t)?
-    if r is .Err(e) { fail e }
 }
-test "without Claude Desktop its status says so, and only this machine may ask" {
-    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
-        let t = std.r#test.TempDir.with_prefix("ag")?
-        let r = try {
-            let a = logins.Box { dir: t.path(), name: "a" }
-            let d = a.store()?
-            provide { home.Home.Of(a.config()), db.Db.Live(move d), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } { elsewhere()? }
-        }
-        std.r#test.TempDir.close(move t)?
-        if r is .Err(e) { fail e }
-    }
-}
+test "without Claude Desktop its status says so, and only this machine may ask" { provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } { runs(6)? } }
 /// The daemon stops while a switch looks whether Desktop has quit.
 priv fn asked_while_stopping() -> bool needs { ag.All } {
     let up = false
@@ -314,15 +331,4 @@ priv fn stopping() needs { ag.All } fails { kit.Error } {
     files.write(home.under(".local/bin/vercel"), "#!/bin/sh\nsleep 0.2\necho me\n", 0o755)?
     assert vercel_while_stopping()
 }
-test "a daemon that stops neither takes Desktop for closed nor cuts off the Vercel CLI" {
-    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
-        let t = std.r#test.TempDir.with_prefix("ag")?
-        let r = try {
-            let a = logins.Box { dir: t.path(), name: "a" }
-            let d = a.store()?
-            provide { home.Home.Of(a.config()), db.Db.Live(move d), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } { stopping()? }
-        }
-        std.r#test.TempDir.close(move t)?
-        if r is .Err(e) { fail e }
-    }
-}
+test "a daemon that stops neither takes Desktop for closed nor cuts off the Vercel CLI" { provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } { runs(7)? } }

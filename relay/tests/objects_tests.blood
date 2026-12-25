@@ -16,7 +16,7 @@ fn admissions() needs { core.Sql } {
     assert o.go("$reserve,\"id\":\"c\",\"ip\":\"x\"", "") == ok
     assert has(o.go("$reserve,\"id\":\"d\",\"ip\":\"x\"", ""), ["\"status\":507", "\"code\":\"full\""])
     assert o.go("\"kind\":\"release\",\"id\":\"a\"", "") == ok
-    assert o.go("\"kind\":\"count\"", "").contains("\"value\":2}")
+    assert stored("count(*) from groups") == 3
     o.settings = "{\"RELAY_DISABLE_NEW_GROUPS\":\"1\"}"
     assert has(o.go("$reserve,\"id\":\"d\",\"ip\":\"z\"", ""), ["\"status\":503", "\"code\":\"disabled\""])
     assert o.go("$reserve,\"id\":\"b\",\"ip\":\"z\"", "") == ok
@@ -62,8 +62,7 @@ fn creates() needs { core.Sql } {
 fn entry(key: str, seq: u64, blob: str) -> str { "{\"key\":\"$key${std.text.repeat("k", 43 - key.len())}\",\"pusherSeq\":$seq,\"blob\":\"$blob\"}" }
 fn blob(c: str, n: u64) -> str { std.text.repeat(c, n) }
 fn push(mut o: Object, entries: str) -> str needs { core.Sql } {
-    let m = core.query("select v from meta where k = 'generation'", core.args())
-    o.go(request("push", "h", ""), "{\"protocol\":1,\"generation\":\"${m.text()}\",\"node\":\"a\",\"entries\":[$entries]}")
+    o.go(request("push", "h", ""), "{\"protocol\":1,\"generation\":\"${generation()}\",\"node\":\"a\",\"entries\":[$entries]}")
 }
 fn stored(what: str) -> i64 needs { core.Sql } {
     let r = core.query("select $what", core.args())
@@ -79,6 +78,8 @@ fn pushes() needs { core.Sql } {
     assert before == (1 + 32) + (1 + 43 + 40 + 64)
     assert has(push(mut o, "${entry("2", 1, blob("b", 40))},${entry("1", 5, blob("b", 40))}"), ["\"status\":409", "counter"])
     assert has(push(mut o, "${entry("2", 1, blob("b", 40))},${entry("2", 2, blob("b", 40))}"), ["\"status\":400", "duplicate"])
+    assert has(o.go(request("push", "x", ""), "{"), ["\"status\":401"]) // the token is checked before the body
+    assert has(o.go(request("push", "h", ""), "{"), ["\"status\":400", "invalid push"])
     o.settings = "{\"RELAY_GROUP_MAX_BYTES\":\"300\"}"
     assert has(push(mut o, "${entry("2", 1, blob("b", 40))},${entry("3", 1, blob("b", 40))}"), ["\"status\":507", "quota"])
     assert stored("count(*) from entries") == 1 && stored("v from meta where k = 'bytes'") == before && stored("v from meta where k = 'head'") == 1
@@ -100,7 +101,7 @@ fn pages() needs { core.Sql } {
     let since = "0"
     let seen: Vec<str> = []
     for _ in 0..5 {
-        let (out, raw) = o.raw(request("changes", "h", "since=$since&node=b&blobBytes=5242880&generation=${generation()}"), "")
+        let (out, raw) = o.raw(request("changes", "h", "since=$since&node=b&generation=${generation()}"), "")
         assert has(out, ["\"status\":200", "\"raw\":true"]) && raw.len() <= 8 * core.MIB
         let page = std.json.Value.parse_bytes(raw) ?? .Null
         let entries = page.get_view("entries") ?? return
@@ -109,7 +110,7 @@ fn pages() needs { core.Sql } {
         if page.get_view("more") is .Some(.Bool(false)) { break }
     }
     assert seen == ["a", "b", "c"] && since == "3"
-    for (query, status) in [("since=4&node=b", 409u64), ("since=0", 400), ("since=1&node=b", 409), ("since=0&node=b&blobBytes=1", 400)] {
+    for (query, status) in [("since=4&node=b", 409u64), ("since=0", 400), ("since=1&node=b", 409)] {
         assert has(o.go(request("changes", "h", query), ""), ["\"status\":$status"])
     }
 }
@@ -200,7 +201,7 @@ test "channel: the group vouches once, and a node's newest socket gets its calls
 fn channels() needs { core.Sql } {
     let o = object("channel")
     let sockets = "\"sockets\":[{\"id\":1,\"node\":\"b\",\"since\":5},{\"id\":2,\"node\":\"b\",\"since\":9},{\"id\":3,\"node\":\"c\",\"since\":99}]"
-    assert has(o.go(member("call", "b"), ""), ["\"object\":\"GROUPS\"", "\"op\":\"handle\"", "\"op\":\"nodes\"", "\"hold\":false"])
+    assert has(o.go(member("call", "b"), ""), ["\"object\":\"GROUPS\"", "\"op\":\"serve\"", "\"op\":\"nodes\"", "\"hold\":false"])
     assert has(o.go("${member("call", "b")},\"then\":\"asked\",\"answer\":{\"status\":401}", ""), ["\"status\":401"])
     assert has(o.go("${member("call", "b")},\"then\":\"asked\",\"answer\":{\"status\":200},$sockets", ""), ["\"kind\":\"read\""])
     assert has(o.go("${member("call", "d")},$sockets", ""), ["\"status\":503", "offline"])

@@ -38,7 +38,6 @@ pub fn is_used_by(m: protocol.Mcp) -> bool {
     let r = templates.resolve(m)
     signs_in(r.url, r.headers)
 }
-/// The command that signs a server in.
 pub fn login_command(m: protocol.Mcp) -> str { if is_used_by(m) { SIGN_IN } else { "agentgate mcp login ${m.id}" } }
 
 /// A shared sign-in can be replaced while Google is answering. The pending call belongs to the old login.

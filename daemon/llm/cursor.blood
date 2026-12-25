@@ -52,11 +52,8 @@ pub fn discover_models(c: protocol.Credential) -> Vec<str> needs { http.Client }
 }
 
 pub fn refresh(token: str) -> llm.Tokens needs { http.Client, std.sys.Clock } fails { kit.Error } {
-    let o = std.json.object()
-    o.push("grant_type", .Str("refresh_token"))
-    o.push("client_id", .Str(CLIENT_ID))
-    o.push("refresh_token", .Str(token.clone()))
-    let r = web.fetch(credentials.token_call("$API/oauth/token", o.finish().encode()))?
+    let ask = credentials.as_json([("grant_type", "refresh_token"), ("client_id", CLIENT_ID), ("refresh_token", token.clone())])
+    let r = web.fetch(credentials.token_call("$API/oauth/token", ask))?
     let said = std.json.Value.parse_bytes(r.body) ?? .Null
     if said.get_view("shouldLogout") is .Some(.Bool(true)) { fail credentials.invalid_grant() }
     let access = llm.text_in(said, "access_token") ?? ""
@@ -85,7 +82,7 @@ pub fn finish(uuid: str, verifier: str, label: Option<str>, ms: i64 = 90_000) ->
         let r = web.fetch(ask)?
         if r.is_ok() {
             let said = std.json.Value.parse_bytes(r.body) ?? .Null
-            return .Some(save(llm.text_in(said, "accessToken") ?? fail unread(), llm.text_in(said, "refreshToken") ?? fail unread(), label)?)
+            return .Some(save(llm.text_in(said, "accessToken") ?? fail llm.unreadable(), llm.text_in(said, "refreshToken") ?? fail llm.unreadable(), label)?)
         }
         // 404 means not signed in yet; Cursor's CLI retries server errors the same way.
         if r.status != 404 && r.status < 500 { fail kit.user("Cursor sign-in failed (${r.status})") }
@@ -94,7 +91,6 @@ pub fn finish(uuid: str, verifier: str, label: Option<str>, ms: i64 = 90_000) ->
     }
     .None
 }
-priv fn unread() -> kit.Error { kit.Error.Call { reason: "unreadable response", status: 0 } }
 
 priv fn save(access: str, refresh: str, label: Option<str>) -> str
     needs { store.Writes, http.Client, cooldown.Timers, routing.Sessions } fails { kit.Error }

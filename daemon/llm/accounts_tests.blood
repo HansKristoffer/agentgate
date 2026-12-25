@@ -36,7 +36,8 @@ priv fn edits() needs { Lab } fails { kit.Error } {
 /// A policy is read from a file.
 priv fn policy_file() needs { Lab } fails { kit.Error } {
     llm.fake.add("work", .Claude)?
-    let dir = "/tmp/agentgate-policy-${kit.uuid()}"
+    let dir = disk.scratch("agentgate-policy-")?
+    defer { std.sys.Fs.remove_tree(dir) ?? () }
     files.write("$dir/p.json", "{\"excludeModels\":[\"opus\"]}")?
     files.write("$dir/odd.json", "{\"excludeModels\":\"opus\"}")?
     assert cli.typed("accounts policy work --file $dir/p.json")? == "Policy saved; synchronizes to paired machines"
@@ -44,7 +45,6 @@ priv fn policy_file() needs { Lab } fails { kit.Error } {
     assert cli.typed("accounts policy work --file=$dir/none.json")?.starts_with("2 Couldn't read $dir/none.json as JSON|usage: ")
     assert cli.typed("accounts policy work --file $dir/odd.json")?.starts_with("failed: policy.excludeModels: expected ")
     assert cli.typed("accounts policy work")? == "2 usage: agentgate accounts policy <id> --file policy.json"
-    std.sys.Fs.remove_tree(dir) ?? ()
 }
 
 /// An account can be benched for a while, and keeps the windows it last saw.
@@ -106,14 +106,14 @@ priv fn signed_in() needs { Lab } fails { kit.Error } {
     llm.fake.add("a", .Codex)?
     cooldown.start("a", .Login, kit.now() + 3_600_000)?
     assert cli.answered("accounts signed-in", "{\"id\":\"a\"}")? == "null" && cooldown.list("a").is_empty()
-    let dir = "/tmp/agentgate-import-${kit.uuid()}"
+    let dir = disk.scratch("agentgate-import-")?
+    defer { std.sys.Fs.remove_tree(dir) ?? () }
     files.write("$dir/auth.json", "{\"tokens\":{\"access_token\":\"a\",\"refresh_token\":\"r\",\"account_id\":\"abcd1234\"}}")?
     assert cli.typed("import codex --from $dir/./ --label Work")?.starts_with("imported codex-abcd1234||WARNING: agentgate now owns this login. Stop using $dir directly")
     assert get("codex-abcd1234")?.label == "Work"
     let usage = "usage: agentgate import claude|codex|cursor --from <dir> [--label work]"
     assert cli.typed("import codex")? == "2 --from <dir> is required|$usage" && cli.typed("import gemini --from x")? == "2 $usage"
     assert cli.typed("import claude --from $dir")? == "failed: no Claude login found in $dir"
-    std.sys.Fs.remove_tree(dir) ?? ()
 }
 
 priv fn call(method: str, target: str, body: str = "") -> str needs { Lab } fails { kit.Error } {
@@ -126,7 +126,7 @@ priv fn call(method: str, target: str, body: str = "") -> str needs { Lab } fail
 /// The control API answers with diagnostics and checks.
 priv fn api() needs { Lab } fails { kit.Error } {
     llm.fake.add("a", .Claude)?
-    let t = telemetry.begin(.Claude, [])
+    let t = telemetry.start(.Claude, [])
     t.finish(.Success, .None, .Eof)
     assert call("GET", "/api/requests?limit=1&provider=claude&outcome=success")?.starts_with("200 {\"requests\":[{\"id\":\"${t.request.id}\"")
     assert call("GET", "/api/requests?limit=0")? == "400 {\"error\":\"limit: must be 1 to 100\"}" && call("GET", "/api/requests?outcome=odd")?.starts_with("400") && call("GET", "/api/requests?nope=1")?.starts_with("400")
@@ -144,7 +144,7 @@ priv fn api() needs { Lab } fails { kit.Error } {
     assert routing.models("a").get()? is .Some(m) && m.models == ["opus"]
     assert call("POST", "/api/accounts/a/verify", "{\"probe\":true}")? == "400 {\"error\":\"Choose a model for the quota-consuming probe\"}"
     assert call("POST", "/api/accounts/b/verify")? == "404 {\"error\":\"No such account\"}"
-    assert call("POST", "/api/accounts/batch", "{\"ids\":[\"a\",\"b\",\"a\"],\"action\":\"reset-cooldown\"}")? == "200 [{\"id\":\"a\",\"ok\":true,\"result\":{\"reset\":true}},{\"id\":\"b\",\"ok\":false,\"error\":\"Operation failed: unexpected error\"}]"
+    assert call("POST", "/api/accounts/batch", "{\"ids\":[\"a\",\"b\",\"a\"],\"action\":\"reset-cooldown\"}")? == "200 [{\"id\":\"a\",\"ok\":true,\"result\":{\"reset\":true}},{\"id\":\"b\",\"ok\":false,\"error\":\"Operation failed: No such account\"}]"
     assert call("POST", "/api/accounts/batch", "{\"ids\":[\"a\"],\"action\":\"models\"}")? == "200 [{\"id\":\"a\",\"ok\":true,\"result\":[\"opus\"]}]"
     assert call("POST", "/api/accounts/batch", "{\"ids\":[\"a\"],\"action\":\"verify\"}")?.contains("\"ok\":false,\"result\":{\"accountId\":\"a\"")
     assert call("POST", "/api/accounts/batch", "{\"ids\":[],\"action\":\"models\"}")?.starts_with("400") && call("POST", "/api/accounts/batch", "{\"ids\":[\"a\"],\"action\":\"dance\"}")?.starts_with("400")
@@ -163,6 +163,18 @@ priv fn no_token() needs { Lab } fails { kit.Error } {
     http.ClientStubCtrl.on_post("/v1/oauth/token", 500, "{}")
     assert call("POST", "/api/accounts/batch", "{\"ids\":[\"a\"],\"action\":\"models\"}")?.contains("\"ok\":false")
     assert credentials.refresh_failure(.Credential, "a")? is .Some(_) && checks.model_error("a").get()? is .None
+    // The checks that need the login say they were not made, not that the provider lacks them.
+    let v = call("POST", "/api/accounts/a/verify", "{\"probe\":true,\"model\":\"opus\"}")?
+    for name in ["quota", "models", "probe"] { assert v.contains("\"$name\":{\"status\":\"failed\",\"message\":\"Not checked: the login is not usable\"}") }
+}
+
+/// A token refused before its expiry is renewed for model discovery too.
+priv fn refused_token() needs { Lab } fails { kit.Error } {
+    llm.fake.add("a", .Claude)?
+    llm.fake.on("tok-a", "/v1/models", 401, [], "")
+    llm.fake.on("tok-new", "/v1/models", 200, [], "{\"data\":[{\"id\":\"opus\"}]}")
+    http.ClientStubCtrl.on_post("/v1/oauth/token", 200, "{\"access_token\":\"tok-new\",\"refresh_token\":\"rt-new\",\"expires_in\":28800}")
+    assert checks.discover("a")? == ["opus"] && llm.fake.seen() == ["tok-a", "tok-new"]
 }
 
 /// The CLI's own commands ask the daemon.
@@ -199,11 +211,11 @@ priv fn scenario(n: u64) -> bool needs { Lab } fails { kit.Error } {
         6 => api()?
         7 => commands_run()?
         8 => no_token()?
+        9 => refused_token()?
         _ => return false
     }
     true
 }
-// Every scenario has a daemon of its own. They share one test because each test compiles all it reaches again.
 test "accounts are managed" {
     let n: u64 = 0
     let more = true

@@ -21,59 +21,24 @@ fn public_mcp(m: protocol.Mcp) -> protocol.Mcp {
         url: if http { .Some(PLACEHOLDER_URL) } else { .None }, headers: if http { .Some(Map.new()) } else { .None },
         command: if http { .None } else { .Some(PLACEHOLDER_COMMAND) }, args: if http { .None } else { .Some([]) },
         env: if http { .None } else { .Some(Map.new()) },
-        tools: .None, instructions: .None, max_result_chars: .None, tool_options: .None, oauth: .None,
     }
 }
 
 pub fn export_backup(secrets: bool) -> Backup needs { db.Db, std.sys.Clock } fails { kit.Error } {
-    let raw = std.text.from_utf8_lossy(export_backup_json(secrets)?)
-    std.json.decode<Backup>(raw) catch { _ => fail kit.Error.Internal("exported backup could not be decoded") }
-}
-
-/// Streams the backup JSON by splicing stored JSON objects directly instead of parsing megabytes of skills/tokens into a DOM.
-pub fn export_backup_json(secrets: bool) -> std.bytes.Bytes needs { db.Db, std.sys.Clock } fails { kit.Error } {
     let r = db.Db.query("select kind, id, data from records where deleted = 0 order by kind, id", [])?
-    let out = std.bytes.Bytes.with_capacity(if r.len() > 64 { 262_144 } else { 4096 })
-    out.push_str("{\"agentgate\":4,\"secrets\":")
-    out.push_str(if secrets { "true" } else { "false" })
-    out.push_str(",\"exportedAt\":")
-    out.push_str(std.json.encode<str>(kit.iso(kit.now())))
-    out.push_str(",\"from\":")
-    out.push_str(std.json.encode<str>(node_id()?))
-    out.push_str(",\"records\":[")
-    let first = true
+    let records: Vec<BackupRecord> = []
     for i in 0..r.len() {
-        let kind_str = str_at(r, i, 0)
-        let .Some(kind) = Kind.from_id(kind_str) else { continue }
+        let .Some(kind) = Kind.from_id(str_at(r, i, 0)) else { continue }
         if !secrets && kind.is_secret() { continue }
         let id = str_at(r, i, 1)
         let raw = str_at(r, i, 2)
-        let data_json: str = if kind == .Project && (protocol.is_group(id) || !secrets) {
-            let v = std.json.Value.parse(raw) ?? continue
-            if protocol.is_group(id) { v = without(v, ["id"]) }
-            if !secrets { v = without(v, ["remote", "files"]) }
-            v.encode()
-        } else if !secrets && kind == .Mcp {
-            let m = decoded<protocol.Mcp>(raw) ?? continue
-            std.json.encode(public_mcp(m))
-        } else if raw.starts_with("{") && raw.ends_with("}") {
-            raw
-        } else {
-            let v = std.json.Value.parse(raw) ?? continue
-            v.encode()
-        }
-        if !first { out.push_str(",") }
-        first = false
-        out.push_str("{\"kind\":")
-        out.push_str(std.json.encode<str>(kind_str))
-        out.push_str(",\"id\":")
-        out.push_str(std.json.encode<str>(id))
-        out.push_str(",\"data\":")
-        out.push_str(data_json)
-        out.push_str("}")
+        let data = js.parse(raw) catch { _ => fail kit.Error.Unreadable }
+        if !secrets && kind == .Mcp { data = js.of(public_mcp(decoded<protocol.Mcp>(raw) ?? continue)) }
+        if kind == .Project && protocol.is_group(id) { data = without(data, ["id"]) }
+        if kind == .Project && !secrets { data = without(data, ["remote", "files"]) }
+        records.push(BackupRecord { kind: kind.id(), id, data })
     }
-    out.push_str("]}")
-    out
+    Backup { agentgate: 4, secrets, exported_at: kit.iso(kit.now()), from: node_id()?, records }
 }
 
 /// Whether a restore leaves the record here as it is. Kinds a running setup keeps current by itself are only filled in
@@ -95,7 +60,7 @@ struct Checked { kind: Kind, id: str, data: str }
 
 /// Restores a backup over what is here: configuration comes from the backup, working logins stay. All or nothing.
 pub fn import_backup(b: Backup) -> Restored needs { Writes } fails { kit.Error } {
-    if b.agentgate < 1 || b.agentgate > 4 { fail protocol.bad("agentgate", "is not a backup this version reads") }
+    if b.agentgate < 2 || b.agentgate > 4 { fail protocol.bad("agentgate", "is not a backup this version reads") }
     if b.records.len() > 100_000 { fail protocol.bad("records", "at most 100000 records") }
     let checked: Vec<Checked> = []
     for r in b.records {
@@ -111,15 +76,6 @@ pub fn import_backup(b: Backup) -> Restored needs { Writes } fails { kit.Error }
         for Checked { kind, id, data } in checked {
             if keeps(kind, id, data)? { kept += 1; continue }
             let next = data.clone()
-            if kind == .Mcp && decoded<protocol.Mcp>(data) is .Some(m) {
-                next = std.json.encode(protocol.Mcp { oauth: .None, ..m.clone() })
-                if m.oauth is .Some(o) && !has(.McpCredential, id)? {
-                    let _ = put(protocol.McpCredential {
-                        redirect_uri: o.redirect_uri.clone(), client: o.client.clone(), tokens: o.tokens.clone(), instance_id: id.clone(),
-                        holder: node_id()?, expires_at: .None, needs_login: .None, login_id: .None,
-                    })?
-                }
-            }
             // The endpoint's keys and the env files are secrets an inventory leaves out, and newer here in any other.
             if kind == .Project && parse<protocol.Project>(id, data) is .Some(p) && get<protocol.Project>(id)? is .Some(here) {
                 next = std.json.encode(protocol.Project {

@@ -50,10 +50,9 @@ test "an update replaces the binary only when its checksum matches" {
         let d = db.open(":memory:")?
         provide { db.Db.Live(move d) } {
             let t = std.r#test.TempDir.with_prefix("ag")?
+            defer std.r#test.TempDir.close_quiet(move t)
             let c = kit.test_home(t.path())
-            let r = provide { home.Home.Of(move c), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh } { try over_socket(t.path()) }
-            std.r#test.TempDir.close(move t)?
-            if r is .Err(e) { fail e }
+            provide { home.Home.Of(move c), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh } { over_socket(t.path())? }
         }
     }
 }
@@ -160,11 +159,10 @@ test "global copies follow the app's release, and an update is followed until th
         let d = db.open(":memory:")?
         provide { db.Db.Live(move d), std.sys.Clock.Test } {
             let t = std.r#test.TempDir.with_prefix("ag")?
+            defer std.r#test.TempDir.close_quiet(move t)
             let c = kit.test_home(t.path())
             c.env.insert("PATH", "${t.path()}/tools:/usr/bin:/bin")
-            let r = provide { home.Home.Of(move c), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh } { try all(t.path()) }
-            std.r#test.TempDir.close(move t)?
-            if r is .Err(e) { fail e }
+            provide { home.Home.Of(move c), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh } { all(t.path())? }
         }
     }
 }

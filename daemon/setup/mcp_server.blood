@@ -35,14 +35,14 @@ fn is_stale(e: std.json.Value, ours: Server) -> bool {
 fn mcp_config(file: str) -> std.json.Value needs { std.sys.Fs } fails { kit.Error } {
     if files.to_edit(file)?.trim().is_empty() { std.json.object().finish() } else { config(file)? }
 }
-fn has_server(file: str) -> bool needs { std.sys.Fs } { is_set(part(mcp_config(file) ?? .Null, "mcpServers"), "agentgate") }
+fn has_server(file: str) -> bool needs { std.sys.Fs } { foreign.is_truthy(part(mcp_config(file) ?? .Null, "mcpServers"), "agentgate") }
 /// Puts agentgate's MCP server into a config, or takes it out; the other servers stay. False when there was none to take out.
 fn write_server(file: str, on: bool, is_claude: bool) -> bool needs { home.Home, db.Db, std.sys.Fs, std.sys.Random } fails { kit.Error } {
     let ours = if on { js.of(server(is_claude)?) } else { std.json.Value.Null }
     db.tx({ =>
         let root = mcp_config(file)?
         let servers = part(root, "mcpServers")
-        let changes = on || is_set(servers, "agentgate")
+        let changes = on || foreign.is_truthy(servers, "agentgate")
         if changes {
             files.backup_original(file)?
             files.write_json(file, with(root, "mcpServers", if on { with(servers, "agentgate", ours) } else { store.without(servers, ["agentgate"]) }))?

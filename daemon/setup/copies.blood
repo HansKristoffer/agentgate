@@ -34,9 +34,8 @@ fn global_path() -> str needs { home.Home } {
     std.text.join(dirs, ":")
 }
 
-/// The app keeps its own copy current, and `agentgate update` refuses to touch it, so nothing updated a global npm or
-/// bun install of agentgate on PATH: it stayed on an old CLI. The app's daemon brings every such copy to its own
-/// release when it starts. Every PATH folder is looked at, as the service's PATH puts the app's own bin folder first.
+/// Brings every global npm or bun install of agentgate on PATH to this release, when the app's daemon starts: nothing
+/// else updates those. Every PATH folder is looked at, as the service's PATH puts the app's own bin folder first.
 /// Returns whether every copy is now on this release.
 fn refresh_copies(path: str) -> bool needs { kit.Machine, std.sys.Stdio } {
     let own = std.path.join(home.dir(), "bin")

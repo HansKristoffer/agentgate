@@ -83,14 +83,26 @@ pub struct Sent { pub event: str = "", pub data: str = "" }
 /// Reads server-sent events as they arrive, and remembers what a resumed stream needs.
 pub struct Events {
     priv rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Of `rx`: no line ends before this.
+    priv seen: u64 = 0
     priv next: Sent = Sent {}
     priv has_data: bool = false
+    /// The id as of the event under way, which counts once that is all here.
+    priv next_id: str = ""
     /// The id of the last event that had one, and how long the server wants us to wait before we come back.
     pub last_id: str = ""
     pub retry_ms: Option<u64> = .None
 }
 pub fn Events.new() -> Events { Events {} }
 pub fn Events.feed(mut e: Events, bytes: [u8]) { e.rx.push_bytes(bytes) }
+/// Forgets what a broken stream left of an event: the one that resumes it sends that event from its start.
+pub fn Events.restart(mut e: Events) {
+    e.rx = std.bytes.Bytes.new()
+    e.seen = 0
+    e.next = Sent {}
+    e.has_data = false
+    e.next_id = e.last_id.clone()
+}
 /// Whether the event under way is larger than an answer may be.
 pub fn Events.is_too_large(e: Events) -> bool { e.rx.len() + e.next.data.len() > MAX_ANSWER }
 /// The next event that is all here. One without data counts only for its id.
@@ -98,12 +110,15 @@ pub fn Events.pop(mut e: Events) -> Option<Sent> {
     let from: u64 = 0
     let found: Option<Sent> = .None
     while found is .None {
-        let end = std.bytes.find_byte2(e.rx, from, e.rx.len(), '\n', '\r')
+        let end = std.bytes.find_byte2(e.rx, e.seen, e.rx.len(), '\n', '\r')
+        e.seen = end
         // A `\r` at the very end may still get its `\n`.
         if end == e.rx.len() || (e.rx.byte(end) == '\r' && end + 1 == e.rx.len()) { break }
         let line = std.text.from_utf8_lossy(e.rx.view_range(from, end))
         from = if e.rx.byte(end) == '\r' && e.rx.byte(end + 1) == '\n' { end + 2 } else { end + 1 }
+        e.seen = from
         if line.is_empty() {
+            e.last_id = e.next_id.clone()
             let done = std.mem.replace(mut e.next, Sent {})
             if e.has_data { found = .Some(done) }
             e.has_data = false
@@ -118,11 +133,13 @@ pub fn Events.pop(mut e: Events) -> Option<Sent> {
                 e.next.data.push(value)
                 e.has_data = true
             },
-            "id" => if !value.contains("\0") { e.last_id = value },
+            "id" => if !value.contains("\0") { e.next_id = value },
             "retry" => { let ms: Option<u64> = try std.num.parse_u64(value); if ms is .Some(v) { e.retry_ms = .Some(std.num.min(v, 300_000)) } },
             _ => (),
         }
     }
-    e.rx.consume(from)
+    // An answer can be large, and a stream stays open for hours.
+    if from == e.rx.len() { e.rx = std.bytes.Bytes.new() } else { e.rx.consume(from) }
+    e.seen -= from
     found
 }

@@ -45,16 +45,13 @@ priv fn is_rejection(status: u16) -> bool { (status >= 400 && status <= 404) || 
 /// The start of a reply.
 priv struct Head { status: u16, headers: http.ClientHeaders }
 priv fn Head.is_ok(h: Head) -> bool { h.status >= 200 && h.status < 300 }
-/// Why it is no success, as far as its start says.
-priv fn Head.failure(h: Head, by: protocol.Provider) -> Option<llm.Failure> needs { std.sys.Clock } {
-    if h.is_ok() { .None } else { .Some(provider.classify(by, h.status, h.headers, "", kit.now())) }
-}
 
 priv fn receive(mut r: Run, mut x: web.Exchange, parts: std.sync.Channel<upstream.Part>, h: Head, mut trial: telemetry.Attempt, from: Option<str>,
     refused: Vec<str>) -> Answer needs { store.Writes, web.Sockets, work.Queue, cooldown.Timers, routing.Sessions, telemetry.Meter, std.sys.Stdio }
 {
+    // As far as the reply's start says. A rejection is classified again with its body.
+    trial.failure = if h.is_ok() { .None } else { .Some(provider.classify(r.by, h.status, h.headers, "", kit.now())) }
     let .Some(account) = from else {
-        trial.failure = h.failure(r.by)
         deliver(mut r, mut x, parts, h, .None, trial)
         return .Delivered
     }
@@ -66,7 +63,6 @@ priv fn receive(mut r: Run, mut x: web.Exchange, parts: std.sync.Channel<upstrea
         let .Some(text) = upstream.rest(mut x, parts, until, REJECTION_BYTES) else { return .Unreadable }
         return .Rejected(Rejection { status: h.status, headers: h.headers.clone(), text })
     }
-    trial.failure = h.failure(r.by)
     if trial.failure == .Some(.Transient) { strike(r, account) catch { e => telemetry.missed("local state", e) } } else { cooldown.answered(account) }
     if seen is .Some(o) { observe(account, o, .None) }
     // Another account took what these refused, so the refusal was theirs: skip them for this model for a while.
@@ -116,7 +112,7 @@ priv fn deliver(mut r: Run, mut x: web.Exchange, parts: std.sync.Channel<upstrea
         else { stream(mut r, mut x, parts, events, mut o, account) }
     if end == .Eof { x.finish() }
     let broke = o.ended == .Some(.ProviderError)
-    let failure: Option<llm.Failure> = if end == .Cancelled { .Some(.Cancelled) } else if !h.is_ok() { h.failure(r.by) }
+    let failure: Option<llm.Failure> = if end == .Cancelled { .Some(.Cancelled) } else if !h.is_ok() { trial.failure }
         else if broke || end != .Eof { .Some(.Transient) } else { .None }
     let outcome: llm.Outcome = if end == .Cancelled { .Cancelled } else if end != .Eof { .Interrupted }
         else if !h.is_ok() || broke { .Failed } else { .Success }

@@ -7,9 +7,8 @@ pub bundle Round = { store.Writes, home.Home, work.Queue, http.Client, Turns, sy
 
 const PUSH_ENTRIES: u64 = 500
 const PULL_ENTRIES: u64 = 1000
-/// Decoded sealed blob. Older relays say nothing about their limit and take the smaller one.
+/// Decoded sealed blob. Also sent with each pull: a 0.58 relay leaves entries over 1 MiB out for one that does not say.
 const BLOB_BYTES: u64 = 5 * MIB
-const OLD_BLOB_BYTES: u64 = MIB
 const MAX_SEQ: i64 = 9_007_199_254_740_991
 
 // Reading
@@ -33,7 +32,7 @@ priv fn problem(p: Page, generation: str, since: i64) -> Option<str> {
     if p.next_cursor < since || p.next_cursor > p.head_seq { return .Some(" (cursor out of range)") }
     let last = since
     for e in p.entries {
-        if !is_node(e.node) || !is_b64url(e.key, 43, 43) || e.pusher_seq < 1 || e.pusher_seq > MAX_SEQ || !is_b64url(e.blob, 38, 6_990_507) { return .Some("") }
+        if !is_node(e.node) || !protocol.is_b64url(e.key, 43, 43) || e.pusher_seq < 1 || e.pusher_seq > MAX_SEQ || !protocol.is_b64url(e.blob, 38, 6_990_507) { return .Some("") }
         if e.seq <= last || e.seq > p.next_cursor { return .Some(" (entries out of order)") }
         last = e.seq
     }
@@ -42,7 +41,7 @@ priv fn problem(p: Page, generation: str, since: i64) -> Option<str> {
     .None
 }
 
-/// A record out of its entry. None for a retired kind, which an older node may still push: not a failure, just nothing
+/// A record out of its entry. None for a retired kind, which the relay may still hold: not a failure, just nothing
 /// to merge. Fails `Unreadable` for what this group did not seal for that place, or in a form this version cannot read.
 priv fn unsealed(g: Group, at: Place, blob: str) -> Option<store.Rec> fails { kit.Error } {
     let plain = g.keys.open(at.aad(), blob)?
@@ -191,7 +190,7 @@ priv fn push_all(t: Target, g: Group) -> bool needs { store.Writes, work.Queue, 
     // Stop at what exists now, so constant local writes cannot keep this loop from reaching the pull.
     let target = store.seq()?
     loop {
-        if ended() { fail kit.Error.Cancelled }
+        if work.is_over() { fail kit.Error.Cancelled }
         let m = t.get()? ?? fail moved()
         let left = pending(group)?
         if left is .Some(c) && c.generation != (m.generation ?? "") { drop_pending(group)?; left = .None }
@@ -235,7 +234,7 @@ priv fn reconcile(t: Target, g: Group) -> bool
         let there = create(g)?
         db.tx({ =>
             let m = t.get()? ?? fail moved()
-            m.blob_bytes = there.blob_bytes
+            m.blob_bytes = .Some(there.blob_bytes)
             if m.generation != .Some(there.generation.clone()) {
                 m = Membership { generation: .Some(there.generation.clone()), pushed: 0, cursor: 0, read_cursor: 0, ..m }
                 drop_pending(g.keys.group)?
@@ -277,7 +276,7 @@ priv fn rotation_blocks(t: Target) -> Option<str> needs { db.Db } fails { kit.Er
 priv fn failed(t: Target, g: Group, step: Step, e: kit.Error)
     needs { store.Writes, work.Queue, Turns, std.sys.Random, std.sys.Stdio } fails { kit.Error }
 {
-    if ended() { fail e.clone() }
+    if work.is_over() { fail e.clone() }
     if e.shown() is .None { kit.log("relay: ${e.logged()}") }
     Turns.failed(g.keys.group, step, kit.now(), sync.random_below(500).to_i64())
     db.tx({ =>
@@ -338,8 +337,8 @@ pub fn sync(want: Want) needs { Round } {
         return
     }
     while Turns.take() is .Some(w) {
-        if ended() { continue }
-        if (try run_turn(w)) is .Err(e) && e != busy() && !ended() { kit.log("relay: ${message(e)}") }
+        if work.is_over() { continue }
+        if (try run_turn(w)) is .Err(e) && e != busy() && !work.is_over() { kit.log("relay: ${message(e)}") }
     }
 }
 priv fn run_turn(want: Want) needs { Round } fails { kit.Error } {
@@ -352,7 +351,7 @@ priv fn run_turn(want: Want) needs { Round } fails { kit.Error } {
                 tell_if(ROTATED_AT.put(kit.now())?)
                 kit.log("relay: finished an interrupted rotation; run `agentgate pair --relay` here for the command the other relay machines need to join again")
             }
-            .Err(e) => if ended() { fail e }
+            .Err(e) => if work.is_over() { fail e }
         }
         sync_target(.Active, want)?
         run_cleanups(false)?

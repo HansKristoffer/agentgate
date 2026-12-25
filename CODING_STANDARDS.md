@@ -14,10 +14,5 @@ Apply every rule below to the whole diff before calling a change done. These are
 
 ## Nothing hangs, nothing outlives the daemon
 
-- Every network call and every child process has a deadline.
 - A process that can start children of its own, such as a user's setup script or git over ssh, starts detached and is stopped with its whole group (`daemon/kit/proc.blood`) when it runs past its deadline or its job or the daemon stops.
 - A step that a daemon restart can interrupt either runs again safely or records that it finished. Check what the other machine sees while it is interrupted.
-
-## One way to do a thing
-
-- When the CLI and the API do the same thing, both go through one control operation (`control.*` service with `@derive(ops.Family)`). Two copies drift, and the order of steps in a removal or rotation matters.
