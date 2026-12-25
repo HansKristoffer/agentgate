@@ -19,7 +19,7 @@ pub struct Facts {
 pub shareable service Machine { fn facts() -> Facts }
 pub layer Machine.Of(move f: Facts): Machine { fn facts() -> Facts { f.clone() } }
 
-pub const VERSION: str = "0.58.1" // x-release-please-version
+pub const VERSION: str = "0.59.0" // x-release-please-version
 const APP_ID: str = "dev.agentgate.desktop"
 
 /// The checkout this program was built in. Its daemon keeps its state and port to itself (`home.blood` in the daemon),
