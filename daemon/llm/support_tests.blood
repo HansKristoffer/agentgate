@@ -50,10 +50,11 @@ pub fn add(id: str, by: protocol.Provider, priority: f64 = 0.0) needs { store.Wr
 pub fn pass(ms: i64) needs { std.sys.Clock.TestControl } { std.sys.Clock.Test.advance(std.time.millis(ms)) }
 
 pub fn windows(all: Vec<(str, f64, i64)>) -> llm.Observation {
-    llm.Observation { status: .Ok, windows: [protocol.QuotaWindow { name: w.0.clone(), used_pct: w.1, resets_at: if w.2 > 0 { .Some(w.2) } else { .None } } for w in all] }
+    llm.Observation { windows: [protocol.QuotaWindow { name: w.0.clone(), used_pct: w.1, resets_at: if w.2 > 0 { .Some(w.2) } else { .None } } for w in all] }
 }
 
-/// Everything a test here may use.
+/// Everything a test here may use. Every scenario has a daemon of its own. A file's scenarios share one test because each
+/// test compiles all it reaches again.
 pub bundle Lab = { ag.All, http.ClientStubCtrl, std.sys.Clock.TestControl }
 /// A new store for the node `n1`, at noon on 1 October 2026.
 pub fn begin() needs { Lab } fails { kit.Error } {

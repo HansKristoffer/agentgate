@@ -30,7 +30,7 @@ pub shareable service Wire { fn call(name: str, input: std.json.Value) -> std.js
     outputs: ["fn {T}.operations", "fn {T}.answer", "layer {T}.Remote"],
     uses: [
         op, Operation, Wire, kit.Error, std.json.Value, std.Option, std.Vec,
-        ops.internal.add, ops.internal.none, ops.internal.only, ops.internal.field, ops.internal.whole, ops.internal.answered,
+        ops.internal.add, ops.internal.none, ops.internal.only, ops.internal.field, js.input, ops.internal.answered,
         ops.internal.nothing, ops.internal.unasked, std.json.object, std.json.ObjectBuilder, ops.internal.put, ops.internal.put_whole, ops.internal.called, ops.internal.sent,
     ],
 )
@@ -52,14 +52,11 @@ pub fn ops.internal.only(input: std.json.Value, names: str) fails { kit.Error } 
 }
 priv fn misfit(at: str, b: std.json.Bad) -> kit.Error {
     let inner = b.path() ?? ""
-    kit.Error.Invalid { path: if inner.is_empty() { at.clone() } else if at.is_empty() { inner } else { "$at.$inner" }, message: "expected ${b.expected}" }
+    kit.Error.Invalid { path: if inner.is_empty() { at.clone() } else { "$at.$inner" }, message: "expected ${b.expected}" }
 }
 pub fn ops.internal.field<T: std.Json>(input: std.json.Value, name: str) -> T fails { kit.Error } {
     let text = if input.get_view(name) is .Some(v) { v.encode() } else { "null" }
     std.json.decode<T>(text) catch { b => fail misfit(name, b) }
-}
-pub fn ops.internal.whole<T: std.Json>(input: std.json.Value) -> T fails { kit.Error } {
-    std.json.decode<T>(input.encode()) catch { b => fail misfit("", b) }
 }
 pub fn ops.internal.answered<T: std.Json>(result: T) -> Option<std.json.Value> { .Some(std.json.Value.parse(std.json.encode<T>(result)) ?? .Null) }
 /// The answer of an operation that has none.

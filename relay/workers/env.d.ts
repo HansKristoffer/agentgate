@@ -1,12 +1,8 @@
-import type { DurableObject } from "cloudflare:workers";
-
-declare class AdmissionObject extends DurableObject {
-  count(): Promise<number>;
-}
+export {};
 
 interface RelayEnv {
   GROUPS: DurableObjectNamespace;
-  ADMISSION: DurableObjectNamespace<AdmissionObject>;
+  ADMISSION: DurableObjectNamespace;
   ENDPOINTS: DurableObjectNamespace;
   CHANNELS: DurableObjectNamespace;
 }

@@ -1,15 +1,13 @@
 /// A relay group: an upsert-only mailbox of sealed entries. The relay never decrypts anything.
 namespace group
 
-const PROTOCOL: i64 = 1
 /// Machines per group.
 const NODES: i64 = 64
 /// Entries per page.
 const PULL_ENTRIES: u64 = 1000
 /// A blob is stored in rows of at most this many characters: its first part in `entries`, the rest in `parts`. Durable
-/// Object SQLite refuses a value much over 2 MB (workerd 2026-10). One part is exactly a blob of the legacy limit, so an
-/// entry with parts is one an older daemon cannot take.
-const PART: u64 = (core.LEGACY_BLOB_BYTES * 4 + 2) / 3
+/// Object SQLite refuses a value much over 2 MB (workerd 2026-10).
+const PART: u64 = (core.MIB * 4 + 2) / 3
 /// Room left for the response envelope and the seen map (64 nodes of at most 512 escaped characters).
 const PAGE_BUDGET: u64 = core.MESSAGE_BYTES - 512 * 1024
 /// Entries of at most this size come with the page's first query. A page's larger ones are read one at a time, so a page
@@ -69,12 +67,8 @@ pub fn step(mut x: core.Step, body: [u8]) -> core.Next needs { core.Sql } {
     let .Some(r) = x.e.request.clone() else { return no_group() }
     let fixed = core.repaired(body)
     let text = core.either(fixed, body)
-    // What is not JSON at all is refused before it counts as a request.
     let create: Option<()> = if r.op == "create" { try core.check_create(text) } else { .None }
     let push: Option<core.Push> = if r.op == "push" { try core.parse_push(text) } else { .None }
-    if (r.op == "create" && create is .None || r.op == "push" && push is .None) && !core.is_json(text) {
-        return .Reply(core.fault(400, "invalid JSON", "shape").plain())
-    }
 
     let now = x.e.now
     if x.e.then.is_empty() && x.state.requests.hit(x.e.settings.group_requests(), now, 1) is .Some(s) {
@@ -99,7 +93,7 @@ pub fn step(mut x: core.Step, body: [u8]) -> core.Next needs { core.Sql } {
     if r.op == "create" { return create_group(mut x, r, m, create is .Some(_)) }
     let .Some(m) = m else { return no_group() }
     if !m.admitted { return no_group() }
-    if !core.is_same(m.auth, r.auth_hash) { return unauthorized(mut x) }
+    if !core.is_same(m.auth, r.auth_hash) { return x.unauthorized(core.fault(401, "unauthorized", "")) }
     if r.op == "delete" { return destroy(mut x, m.group, "deleted") }
     let reply = match r.op {
         "push" => push_entries(x, m, push, text)
@@ -110,14 +104,10 @@ pub fn step(mut x: core.Step, body: [u8]) -> core.Next needs { core.Sql } {
     .Reply(reply)
 }
 fn no_group() -> core.Next { .Reply(core.fault(404, "no such group", "missing")) }
-fn unauthorized(mut x: core.Step) -> core.Next {
-    let limited = x.state.failures.hit(x.e.settings.failed_auth(), x.e.now, 1)
-    .Reply(if limited is .Some(s) { core.fault(429, "too many failed attempts", "").retry(s) } else { core.fault(401, "unauthorized", "") })
-}
 
 fn create_group(mut x: core.Step, r: core.GroupRequest, m: Option<Meta>, valid: bool) -> core.Next needs { core.Sql } {
     if !valid { return .Reply(core.fault(400, "unsupported relay protocol", "protocol")) }
-    if m is .Some(v) && !core.is_same(v.auth, r.auth_hash) { return unauthorized(mut x) }
+    if m is .Some(v) && !core.is_same(v.auth, r.auth_hash) { return x.unauthorized(core.fault(401, "unauthorized", "")) }
     let now = x.e.now
     if x.then("reserved") {
         if x.e.answer is .Some(a) && !a.is_null() {
@@ -287,7 +277,7 @@ fn is_stored(node: str, key: str, blob: [u8]) -> bool needs { core.Sql } {
 
 /// The entries after `since`, as far as one page goes.
 fn changes(mut x: core.Step, m: Meta, given: str) -> core.Reply needs { core.Sql } {
-    let (since, node, generation, blob_bytes, include_self): (Option<str>, Option<str>, Option<str>, Option<str>, Option<str>) = (.None, .None, .None, .None, .None)
+    let (since, node, generation, include_self): (Option<str>, Option<str>, Option<str>, Option<str>) = (.None, .None, .None, .None)
     for pair in given.split("&") {
         let (k, v) = core.cut(pair, "=")
         let name: str = ""
@@ -298,7 +288,6 @@ fn changes(mut x: core.Step, m: Meta, given: str) -> core.Reply needs { core.Sql
             "since" => since = .Some(value)
             "node" => node = .Some(value)
             "generation" => generation = .Some(value)
-            "blobBytes" => blob_bytes = .Some(value)
             "includeSelf" => include_self = .Some(value)
             _ => ()
         }
@@ -306,10 +295,7 @@ fn changes(mut x: core.Step, m: Meta, given: str) -> core.Reply needs { core.Sql
     let invalid = core.fault(400, "invalid query", "shape")
     let node = node ?? ""
     let from = core.number(since ?? "0") ?? -1.0
-    // A daemon that does not name the blob size it takes is older, and rejects a page holding a larger blob, so it gets
-    // only entries that fit one part. So does one that names less than the whole limit.
-    let accepts = if blob_bytes is .Some(b) { core.number(b) ?? 0.0 } else { core.LEGACY_BLOB_BYTES.to_f64() }
-    if from < 0.0 || from > 9_007_199_254_740_991.0 || from.floor() != from || !core.is_node(node) || accepts < core.LEGACY_BLOB_BYTES.to_f64() { return invalid }
+    if from < 0.0 || from > 9_007_199_254_740_991.0 || from.floor() != from || !core.is_node(node) { return invalid }
     let since = from.to_i64()
     if generation is .Some(g) {
         if !core.is_hex_id(g, 32) { return invalid }
@@ -321,11 +307,10 @@ fn changes(mut x: core.Step, m: Meta, given: str) -> core.Reply needs { core.Sql
     see(node, x.e.now)
     if added > 0 { set("bytes", m.bytes + added) }
 
-    let one_part = if accepts < core.BLOB_BYTES.to_f64() { "and not exists (select 1 from parts p where p.node = entries.node and p.key = entries.key)" } else { "" }
     let others = if include_self == .Some("1") { "" } else { "and node != ?" }
     let a = core.args().num(since)
     let a = if others.is_empty() { a } else { a.text(node) }
-    let rows = core.query("select node, key, seq, pusher_seq, case when size <= $INLINE then blob end from entries where seq > ? $others $one_part order by seq limit ?",
+    let rows = core.query("select node, key, seq, pusher_seq, case when size <= $INLINE then blob end from entries where seq > ? $others order by seq limit ?",
         a.num(PULL_ENTRIES.to_i64() + 1))
     x.raw.push_str("{\"protocol\":1,\"generation\":\"${m.generation}\",\"entries\":[")
     let start = x.raw.len()

@@ -22,7 +22,6 @@ Every session of every coding tool keeps an `agentgate mcp` process running, so 
 - A session starts with `POST /api/session`: the tool's `initialize`, the folder and the environment. Per-session servers run with those, not the daemon's. A daemon that restarted starts them again, so they lose what they held in memory.
 - A call is sent once. Only a 404 for a session the daemon no longer knows, which it answers before running anything, lets it be sent once more.
 - An open notification stream is how the daemon knows that the tool is still there. A session without one loses its own servers after 30 s.
-- `/api/shim` and `/api/checkout` serve sessions that an `agentgate mcp` up to 0.57 started before an update.
 
 ## Runtime and crypto tradeoffs
 
@@ -36,7 +35,7 @@ The entire program ships on Blood's standard library, `bsqlite`, `http` and `htt
 
 Everything a user configures is a record in `records`, typed by [`protocol/records.blood`](../../daemon/protocol/records.blood) and validated by [`protocol/check.blood`](../../daemon/protocol/check.blood). There is no leader and no consensus: every node accepts writes and records converge by last-writer-wins ([`merge.blood`](../../daemon/store/merge.blood)).
 
-- `newer` compares `rev` first, then `updated_at`, then node name. The replica with more edits beats a later single edit, so do not "fix" it to compare time first.
+- `Version` compares `rev` first, then `updated_at`, then node name. The replica with more edits beats a later single edit, so do not "fix" it to compare time first.
 - Merging is idempotent. Receiving a record twice or out of order is harmless, which is what lets both Tailscale sync and the relay stay simple.
 - Every local write or merge gets a new local `seq`. A node's change feed therefore also carries what it learned from others, and peers pull everything after their cursor.
 - Deletions are tombstones and are never purged. An offline node can return after any amount of time without resurrecting deleted configuration.
@@ -50,10 +49,12 @@ Records sync, including secrets, to every paired node. The `local` table and the
 
 Nodes upgrade independently, so a new field or kind must not break a node on the previous version.
 
+**0.58.0 is the oldest version this one works with**, whether paired machine, managed daemon, app, CLI, `agentgate mcp` process or relay. Code for older ones goes. Upgrading has no such floor: any older store, file or setting on this machine still opens and is brought up to date, so the code that reads or repairs those stays.
+
 - An unknown record kind fails decoding, and a Tailscale pull parses a whole page before it commits its cursor. One such record stalls sync on old nodes. Prefer new fields on an existing kind.
-- A known kind whose data a node refuses, such as a skill over its older size limit, is skipped and not read again until it changes. Relay pulls always did this; Tailscale pulls before skill limits grew to 3.75 MiB stall on it instead. Loosening a limit therefore stalls old nodes paired over Tailscale.
-- Old nodes drop fields they do not know when they edit a record, and when they merge one, so they also pass the stripped copy on to other nodes. If losing a field matters, gate the feature: each daemon writes `protocol: store.NODE_PROTOCOL` into its own `node` record ([`store.blood`](../../daemon/store/store.blood)), and the feature refuses to enable until every node has it ([`t3_scripts.blood`](../../daemon/handoff/t3_scripts.blood) is the example). Once every supported node has a protocol, its gate goes.
-- `SYNC_PROTOCOL` ([`peers.blood`](../../daemon/sync/peers.blood)) rejects incompatible Tailscale peers, `API_VERSION` ([`ids.blood`](../../daemon/protocol/ids.blood)) incompatible app and daemon pairs, and `RELAY_PROTOCOL` ([`relay/group.blood`](../../daemon/sync/relay/group.blood)) incompatible relay payloads. The sync version also travels inside the encrypted relay payload, so older nodes skip newer entries instead of stripping their fields.
+- A known kind whose data a node refuses, such as a skill over its older size limit, is skipped and not read again until it changes. Loosening a limit therefore keeps such a record from old nodes.
+- Old nodes drop fields they do not know when they edit a record, and when they merge one, so they also pass the stripped copy on to other nodes. If losing a field matters, gate the feature: each daemon writes `protocol: store.NODE_PROTOCOL` into its own `node` record ([`store.blood`](../../daemon/store/store.blood)), and the feature refuses to enable until every node has it ([`antigravity.blood`](../../daemon/logins/tools/antigravity.blood) is the example: it holds the field back). Once every supported node has a protocol, its gate goes, unless what an older node stripped would stay stripped after it updates.
+- `SYNC_PROTOCOL` ([`peers.blood`](../../daemon/sync/peers.blood)) rejects incompatible Tailscale peers, `API_VERSION` ([`ids.blood`](../../daemon/protocol/ids.blood)) incompatible app and daemon pairs, and `PROTOCOL` ([`relay/calls.blood`](../../daemon/sync/relay/calls.blood)) incompatible relay payloads. The sync version also travels inside the encrypted relay payload, so older nodes skip newer entries instead of stripping their fields.
 - A change to the record payload format must clear the `relay:pushed` and `relay:rot:pushed` keys and `relay_pending` when the store opens, so each node republishes its relay copy.
 
 ## Credential refresh

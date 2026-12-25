@@ -1,12 +1,8 @@
 /// What this process knows of its peers: whose pull runs, who was online, and whose threads are followed.
 namespace sync
 
-/// What a pull brought: how many records were taken, and whether it caught up with the peer.
-@derive(Copy, Eq, Show)
-pub struct Pulled { pub total: u64, pub complete: bool }
-
-/// A peer's pull. `serial` tells those who wait for it when it ended.
-priv struct Running { serial: u64, busy: bool, again: bool, last: Result<Pulled, kit.Error> }
+/// A peer's pull. `serial` tells those who wait for it when it ended, and `last` whether it caught up with the peer.
+priv struct Running { serial: u64, busy: bool, again: bool, last: Result<bool, kit.Error> }
 
 priv struct Remembered {
     pulls: Map<str, Running>
@@ -28,12 +24,12 @@ priv struct Remembered {
 pub shareable service Memory {
     /// Takes the peer's pull, or, while one runs, asks for one more after it and returns that pull's serial.
     fn begin(node: str) -> Option<u64>
-    /// After a round. True when another was asked for meanwhile; otherwise the pull has ended with `out`.
-    fn again(node: str, out: Pulled) -> bool
-    fn end(node: str, out: Result<Pulled, kit.Error>)
+    /// After a round. True when another was asked for meanwhile; otherwise the pull has ended with `caught_up`.
+    fn again(node: str, caught_up: bool) -> bool
+    fn end(node: str, out: Result<bool, kit.Error>)
     fn is_pulling(node: str) -> bool
     /// How the pull with this serial ended, or none while it runs.
-    fn outcome(node: str, serial: u64) -> Option<Result<Pulled, kit.Error>>
+    fn outcome(node: str, serial: u64) -> Option<Result<bool, kit.Error>>
     /// Whether other machines are online than at the last call. The first call only learns who is.
     fn moved(online: Vec<str>) -> bool
     /// Numbers an ask for a round of pulls. `begin_round` returns the last ask the round will answer.
@@ -65,17 +61,17 @@ pub layer Memory.Live: Memory {
             ahead
         }
     }
-    fn again(node: str, out: Pulled) -> bool {
+    fn again(node: str, caught_up: bool) -> bool {
         m.with { mut s =>
             let was = s.pulls.lookup(node) ?? return false
             let more = was.again
             was.again = false
-            if !more { was.busy = false; was.last = .Ok(out) }
+            if !more { was.busy = false; was.last = .Ok(caught_up) }
             s.pulls.insert(node.clone(), was)
             more
         }
     }
-    fn end(node: str, out: Result<Pulled, kit.Error>) {
+    fn end(node: str, out: Result<bool, kit.Error>) {
         m.with { mut s =>
             if s.pulls.lookup(node) is .Some(was) {
                 s.pulls.insert(node.clone(), Running { serial: was.serial, busy: false, again: false, last: out.clone() })
@@ -83,7 +79,7 @@ pub layer Memory.Live: Memory {
         }
     }
     fn is_pulling(node: str) -> bool { m.with { mut s => if s.pulls.get_view_str(node) is .Some(r) { r.busy } else { false } } }
-    fn outcome(node: str, serial: u64) -> Option<Result<Pulled, kit.Error>> {
+    fn outcome(node: str, serial: u64) -> Option<Result<bool, kit.Error>> {
         m.with { mut s =>
             if s.pulls.get_view_str(node) is .Some(r) { if r.busy && r.serial == serial { .None } else { .Some(r.last.clone()) } } else { .None }
         }

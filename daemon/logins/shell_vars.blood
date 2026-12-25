@@ -3,8 +3,6 @@
 /// afterwards reads the file fresh (`shell_hooks.blood`), so a change needs no restart.
 namespace shell_vars
 
-/// The node protocol that understands `shellVar` records.
-const PROTOCOL: u64 = 14
 /// Names the system, the shells or agentgate set: sharing one would break the machines that read it.
 const RESERVED: [str; 17] = [
     "PATH", "HOME", "USER", "LOGNAME", "SHELL", "PWD", "OLDPWD", "IFS", "PS1", "PS2", "PS4", "ENV", "BASH_ENV", "ZDOTDIR", "TERM", "SHLVL", "TMPDIR",
@@ -43,18 +41,15 @@ pub fn set(vars: Map<str, Option<str>>) -> Vec<str> needs { store.Writes } fails
     let names = vars.keys()
     names.sort()
     if names.is_empty() { fail kit.user("Name a variable") }
-    let sets = false
     for name in names {
         if !protocol.is_shell_var(name) { fail kit.user("$name is not a variable name: use letters, digits and underscores, not starting with a digit") }
         if is_reserved(name) { fail kit.user("$name is set by your system or by agentgate, so it can't be shared") }
         if vars.lookup(name) is .Some(.Some(v)) {
-            sets = true
             if v.contains("\0") { fail kit.user("$name holds a NUL byte, which shells cannot carry") }
             if v.len() > 32 * 1024 { fail kit.user("$name is longer than 32 KB") }
         }
     }
     db.tx({ =>
-        if sets { store.require_protocol(PROTOCOL, "can't keep shell variables")? }
         for name in names {
             let here = store.get<protocol.ShellVar>(name)?
             if vars.lookup(name) is .Some(.Some(v)) {

@@ -3,8 +3,8 @@
 /// of them (`stdio.pump`). Both hear from the rest of the daemon only through this service.
 namespace link
 
-/// A connection in use, with the calls it has under way.
-pub struct Brief { pub n: u64, pub owner: Owner, pub config: str, pub calls: u64 }
+/// A connection in use.
+pub struct Brief { pub n: u64, pub owner: Owner, pub config: str }
 
 /// What comes back for one request.
 pub enum Event { Progress(str), Answer(str), Failed(Failure) }
@@ -195,12 +195,6 @@ priv fn release_waiters(mut b: Board, n: u64, id: Option<u64>) {
         if b.waiters[i].n == n && (id is .None || id == .Some(b.waiters[i].id)) { drop_waiter(move (b.waiters.swap_remove(i) ?? { assert false })) } else { i += 1 }
     }
 }
-/// Doubles from `base_ms` to 5 minutes.
-pub fn retry_delay(failures: u64, base_ms: i64) -> i64 {
-    let wait = base_ms
-    for _ in 1..failures { if wait < 300_000 { wait *= 2 } }
-    std.num.min(wait, 300_000)
-}
 
 pub layer Links.Live: Links needs { std.sys.Net } {
     let m: Mutex<Board> = board()
@@ -252,9 +246,10 @@ pub layer Links.Live: Links needs { std.sys.Net } {
         }
     }
     fn seat(n: u64, move sink: std.sync.Sink<Command>) -> bool {
-        // First the desk, so that whoever closes the connection from here on tells it.
-        m.with { mut b => b.desks.push_linear(Desk { n, sink: move sink }) }
-        m.with { mut b => if at(b, n) is .Some(i) { !b.links[i].closing } else { false } }
+        m.with { mut b =>
+            b.desks.push_linear(Desk { n, sink: move sink })
+            if at(b, n) is .Some(i) { !b.links[i].closing } else { false }
+        }
     }
     fn hang(n: u64, move waker: std.sys.Waker) { m.with { mut b => b.bells.push_linear(Bell { n, waker: move waker }) } }
     fn unhang(n: u64) { m.with { mut b => drop_bells(mut b, n) } }
@@ -280,7 +275,7 @@ pub layer Links.Live: Links needs { std.sys.Net } {
             let failures: u64 = 1
             for r in b.rests { if r.owner == owner && r.config == config { failures = r.failures + 1 } }
             b.rests.retain({ r => r.owner != owner })
-            b.rests.push(Rest { owner, config, n, failures, retry_at: now + retry_delay(failures, base_ms), failure: f.clone() })
+            b.rests.push(Rest { owner, config, n, failures, retry_at: now + relay.backoff(failures, base_ms, 300_000), failure: f.clone() })
             b.links[i].retired = true
         }
     }
@@ -305,16 +300,13 @@ pub layer Links.Live: Links needs { std.sys.Net } {
     }
 
     fn expect(n: u64, move sink: std.sync.Sink<Event>) -> Option<u64> {
-        let id = m.with { mut b =>
-            let .Some(i) = at(b, n) else { return 0 }
-            b.links[i].next_id += 1
-            b.links[i].next_id
-        }
-        m.with { mut b => b.waiters.push_linear(Waiter { n, id, sink: move sink }) }
-        // A connection that ended before the line above told nobody of this one.
         m.with { mut b =>
-            if at(b, n) is .Some(i) { if !b.links[i].closing { return Option.Some(id) } }
-            release_waiters(mut b, n, .Some(id))
+            // Real ids start at 2.
+            let id: u64 = 0
+            if at(b, n) is .Some(i) && !b.links[i].closing { b.links[i].next_id += 1; id = b.links[i].next_id }
+            b.waiters.push_linear(Waiter { n, id, sink: move sink })
+            if id != 0 { return Option.Some(id) }
+            release_waiters(mut b, n, .Some(0))
             Option.None
         }
     }
@@ -390,7 +382,7 @@ pub layer Links.Live: Links needs { std.sys.Net } {
     }
 
     fn all() -> Vec<Brief> {
-        m.with { mut b => [Brief { n: l.n, owner: l.spec.owner.clone(), config: l.spec.config.clone(), calls: l.calls }
+        m.with { mut b => [Brief { n: l.n, owner: l.spec.owner.clone(), config: l.spec.config.clone() }
             for l in b.links if !l.retired && !l.closing] }
     }
     fn retire(n: u64) { m.with { mut b => if at(b, n) is .Some(i) { retire_at(mut b, i) } } }

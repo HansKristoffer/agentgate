@@ -21,8 +21,14 @@ priv fn tools_in(root: str, name: str, i: Installed) -> Dirs needs { ag.All } fa
 priv fn write(path: str, text: str) needs { ag.All } fails { kit.Error } { files.write(path, text)? }
 priv fn read(path: str) -> std.json.Value needs { ag.All } { js.parse(files.text(path) ?? "{}") ?? .Null }
 priv fn env_of(d: Dirs) -> std.json.Value needs { ag.All } { part(read(settings_file(d.claude)), "env") }
-priv fn claude_entry(d: Dirs) -> bool needs { ag.All } { is_set(part(read("${d.claude}/.claude.json"), "mcpServers"), "agentgate") }
+priv fn claude_entry(d: Dirs) -> bool needs { ag.All } { foreign.is_truthy(part(read("${d.claude}/.claude.json"), "mcpServers"), "agentgate") }
 priv fn codex_of(d: Dirs) -> toml.Value needs { ag.All } fails { kit.Error } { toml_of(files.text("${d.codex}/config.toml") ?? "")? }
+/// What `keep` changed, where nothing went wrong.
+priv fn kept(d: Dirs) -> Vec<str> needs { ag.All } fails { kit.Error } {
+    let k = keep(d)?
+    if !k.failed.is_empty() { fail kit.user(std.text.join(k.failed, "; ")) }
+    k.changed
+}
 /// Takes agentgate's server out as Claude Code does when it writes back a stale copy.
 priv fn drop_entry(d: Dirs) needs { ag.All } fails { kit.Error } {
     let file = "${d.claude}/.claude.json"
@@ -111,12 +117,12 @@ priv fn ended_login(root: str) needs { ag.All } fails { kit.Error } {
     assert store.str_in(env_of(d), "ANTHROPIC_AUTH_TOKEN") == .Some("agentgate")
     // A fresh login restores native auth, including the user's Claude connectors.
     write(credentials, "{\"claudeAiOauth\":{\"expiresAt\":0,\"refreshTokenExpiresAt\":${kit.now() + 3_600_000}}}")?
-    let _ = keep(d)?
+    let _ = kept(d)?
     assert store.str_in(env_of(d), "ANTHROPIC_AUTH_TOKEN") is .None
     // Maintenance also catches a refresh expiry that Claude Code wrote no marker for.
     let expired = "{\"claudeAiOauth\":{\"refreshTokenExpiresAt\":${kit.now() - 1}}}"
     write(credentials, expired)?
-    let _ = keep(d)?
+    let _ = kept(d)?
     assert store.str_in(env_of(d), "ANTHROPIC_AUTH_TOKEN") == .Some("agentgate") && files.text(credentials) == .Some(expired)
 }
 
@@ -146,7 +152,7 @@ priv fn mcp_only(root: str) needs { ag.All } fails { kit.Error } {
     assert !tools(d).mcp && !tools(d).claude
     let _ = claude_mcp(true, d.claude)?
     let cfg = read("${d.claude}/.claude.json")
-    assert part(cfg, "mcpServers") is .Object { keys, .. } && keys.get(0) == "other" && keys.get(1) == "agentgate" && is_set(cfg, "keep")
+    assert part(cfg, "mcpServers") is .Object { keys, .. } && keys.get(0) == "other" && keys.get(1) == "agentgate" && foreign.is_truthy(cfg, "keep")
     assert tools(d).mcp && !tools(d).claude
     let _ = primary(true, d.claude)?
     let _ = claude_mcp(false, d.claude)?
@@ -160,7 +166,7 @@ priv fn mcp_only(root: str) needs { ag.All } fails { kit.Error } {
     assert on.get_view("type") is .None && part(on, "args").encode() == "[\"mcp\"]" && store.str_in(part(on, "env"), "AGENTGATE_HOME") == .Some(home.dir())
     assert tools(d).cursor_mcp == .Some(true)
     assert cursor_mcp(false, d)?.starts_with("Removed") && cursor_mcp(false, d)?.starts_with("No agentgate MCP server")
-    assert read(d.cursor).encode() == "{\"mcpServers\":{\"grafana\":{\"command\":\"grafana\"}},\"keep\":true}"
+    assert read(d.cursor).encode() == "{\"keep\":true,\"mcpServers\":{\"grafana\":{\"command\":\"grafana\"}}}"
     assert tools(Dirs { cursor: "$root/no-cursor/mcp.json", ..d.clone() }).cursor_mcp is .None
     write(d.cursor, "{\"mcpServers\":[]}\n")?
     assert (try cursor_mcp(true, d)) == .Err(kit.user("${d.cursor}: mcpServers must be an object"))
@@ -197,25 +203,25 @@ priv fn puts_back(root: str) needs { ag.All } fails { kit.Error } {
     let d = tools_in(root, "back", Installed { cursor: true })?
     let file = "${d.claude}/.claude.json"
     let _ = route(true, d)?
-    assert keep(d)?.is_empty()
+    assert kept(d)?.is_empty()
     drop_entry(d)?
-    assert keep(d)? == ["Put back agentgate's MCP server in $file"]
+    assert kept(d)? == ["Put back agentgate's MCP server in $file"]
     assert claude_entry(d) && part(read(file), "projects").get_view("/code").is_some() && restored_at().get()?.is_some()
     let _ = add_mcp(false, d)?
     assert restored_at().get()? is .None && tools(d).cursor_mcp == .Some(false)
-    assert keep(d)?.is_empty() && !claude_entry(d)
+    assert kept(d)?.is_empty() && !claude_entry(d)
     // Before the choice was recorded, routing being on is what counts.
     let _ = add_mcp(true, d)?
     drop_entry(d)?
     mcp_choice().clear()?
-    assert keep(d)?.len() == 1
+    assert kept(d)?.len() == 1
     let _ = primary(false, d.claude)?
     mcp_choice().clear()?
     let _ = cursor_mcp(false, d)?
-    assert keep(d)?.is_empty()
+    assert kept(d)?.is_empty()
     std.sys.Fs.remove(file) ?? ()
     choose(mcp_choice(), .On)?
-    let _ = keep(d)?
+    let _ = kept(d)?
     assert !files.exists(file)
 }
 
@@ -223,14 +229,14 @@ priv fn keeps_auth(root: str) needs { ag.All } fails { kit.Error } {
     let d = tools_in(root, "keeps", Installed {})?
     let _ = route(true, d)?
     let _ = add_mcp(false, d)?
-    assert store.str_in(env_of(d), "ANTHROPIC_AUTH_TOKEN") == .Some("agentgate") && keep(d)?.is_empty()
+    assert store.str_in(env_of(d), "ANTHROPIC_AUTH_TOKEN") == .Some("agentgate") && kept(d)?.is_empty()
     write("${d.claude}/.credentials.json", "{}")?
-    assert keep(d)? == ["Updated agentgate's Claude proxy authentication in ${settings_file(d.claude)}"]
-    assert env_of(d).encode() == "{\"ANTHROPIC_BASE_URL\":\"${claude_url()}\"}" && !claude_entry(d) && keep(d)?.is_empty()
+    assert kept(d)? == ["Updated agentgate's Claude proxy authentication in ${settings_file(d.claude)}"]
+    assert env_of(d).encode() == "{\"ANTHROPIC_BASE_URL\":\"${claude_url()}\"}" && !claude_entry(d) && kept(d)?.is_empty()
     let _ = primary(false, d.claude)?
-    assert keep(d)?.is_empty() && read(settings_file(d.claude)).get_view("env") is .None
+    assert kept(d)?.is_empty() && read(settings_file(d.claude)).get_view("env") is .None
     write(settings_file(d.claude), "{\"env\":{\"ANTHROPIC_BASE_URL\":\"https://other.example\"}}")?
-    assert keep(d)?.is_empty() && store.str_in(env_of(d), "ANTHROPIC_AUTH_TOKEN") is .None
+    assert kept(d)?.is_empty() && store.str_in(env_of(d), "ANTHROPIC_AUTH_TOKEN") is .None
 }
 
 priv fn moved(root: str) needs { ag.All } fails { kit.Error } {
@@ -240,15 +246,28 @@ priv fn moved(root: str) needs { ag.All } fails { kit.Error } {
     for file in ["${d.claude}/.claude.json", "${d.codex}/config.toml"] { write(file, std.text.replace(files.text(file) ?? "", exe, "/old/agentgate"))? }
     let cursor = std.text.replace(files.text(d.cursor) ?? "", "\"AGENTGATE_PORT\": \"1\"", "\"AGENTGATE_PORT\": \"2\"")
     write(d.cursor, std.text.replace(cursor, "\"mcpServers\": {", "\"mcpServers\": {\"other\":{\"command\":\"/other\",\"args\":[\"mcp\"],\"env\":{\"AGENTGATE_HOME\":\"/elsewhere\"}},"))?
-    assert keep(d)?.len() == 3
+    assert kept(d)?.len() == 3
     for file in ["${d.claude}/.claude.json", "${d.codex}/config.toml", d.cursor.clone()] { assert !(files.text(file) ?? "").contains("/old/agentgate") }
     assert (files.text("${d.codex}/config.toml") ?? "").contains("requires_openai_auth = true")
     assert (files.text(d.cursor) ?? "").contains("\"AGENTGATE_PORT\": \"1\"") && (files.text(d.cursor) ?? "").contains("\"/other\"")
-    assert restored_at().get()? is .None && keep(d)?.is_empty()
+    assert restored_at().get()? is .None && kept(d)?.is_empty()
     // Codex switched to another provider by hand is not taken back, even with an outdated entry.
     let by_hand = std.text.replace(files.text("${d.codex}/config.toml") ?? "", "model_provider = \"agentgate\"", "model_provider = \"openai\"")
     write("${d.codex}/config.toml", std.text.replace(by_hand, exe, "/old/agentgate"))?
-    assert keep(d)?.is_empty()
+    assert kept(d)?.is_empty()
+}
+
+/// A config that does not read keeps no other from being looked after.
+priv fn one_unreadable(root: str) needs { ag.All } fails { kit.Error } {
+    let d = tools_in(root, "broken", Installed { codex: true, cursor: true })?
+    let _ = route(true, d)?
+    write("${d.claude}/.claude.json", "{ half-written")?
+    write("${d.codex}/config.toml", "a = [")?
+    write(d.cursor, "{}")?
+    let k = keep(d)?
+    assert k.changed == ["Added agentgate's MCP server in ${d.cursor}"] && tools(d).cursor_mcp == .Some(true)
+    assert k.failed == ["${d.claude}/.claude.json is not valid JSON", "config.toml is not valid TOML (line 1)"]
+    assert files.text("${d.claude}/.claude.json") == .Some("{ half-written") && files.text("${d.codex}/config.toml") == .Some("a = [")
 }
 
 priv fn antigravity(root: str) needs { ag.All } fails { kit.Error } {
@@ -263,7 +282,7 @@ priv fn antigravity(root: str) needs { ag.All } fails { kit.Error } {
     assert is_routed_by_us(d.antigravity) && is_routed_by_us(one) && tools(d).antigravity_mcp == .Some(true)
     write(two, "{\"mcpServers\":{\"other\":{\"command\":\"other\"}}}\n")?
     assert tools(d).antigravity_mcp == .Some(false)
-    assert keep(d)? == ["Added agentgate's MCP server in $two"] && tools(d).antigravity_mcp == .Some(true)
+    assert kept(d)? == ["Added agentgate's MCP server in $two"] && tools(d).antigravity_mcp == .Some(true)
     let _ = add_mcp(false, d)?
     assert !is_routed_by_us(d.antigravity) && !is_routed_by_us(one) && (files.text(two) ?? "").contains("\"command\": \"other\"")
     // Another install's entry is not ours.
@@ -271,7 +290,7 @@ priv fn antigravity(root: str) needs { ag.All } fails { kit.Error } {
     assert !is_routed_by_us(d.antigravity)
     let old = tools_in(root, "agy-old", Installed { antigravity: true })?
     let _ = primary(true, old.claude)?
-    assert keep(old)? == ["Added agentgate's MCP server in ${old.antigravity}"]
+    assert kept(old)? == ["Added agentgate's MCP server in ${old.antigravity}"]
 }
 
 priv fn refuses_checkout() needs { ag.All } fails { kit.Error } {
@@ -281,6 +300,15 @@ priv fn refuses_checkout() needs { ag.All } fails { kit.Error } {
     }
     assert (try keep_current()) is .Err(_) && (try service.Action.Install.take()) is .Err(_) && (try update.update_self()) is .Err(_)
     assert !files.exists(primary_claude_dir())
+}
+
+/// A word that is neither on nor off changes nothing. Each of these would otherwise reach a real config, which a
+/// checkout refuses in other words.
+priv fn setup_words() needs { ag.All, control.All } fails { kit.Error } {
+    for typed in ["setup --primary Off", "setup --mcp of", "setup --primary status --node b", "setup off"] {
+        assert cli.typed(typed)? == "failed: setup --primary|--mcp [off]"
+    }
+    assert cli.typed("setup --mcp off")?.contains("real setup") && cli.typed("service instal")? == "failed: service install|start|restart|stop|logs"
 }
 
 priv fn stable(root: str) needs { ag.All } fails { kit.Error } {
@@ -304,8 +332,10 @@ priv fn all(root: str) needs { ag.All } fails { kit.Error } {
     puts_back(root)?
     keeps_auth(root)?
     moved(root)?
+    one_unreadable(root)?
     antigravity(root)?
     refuses_checkout()?
+    provide { control.Live } { setup_words()? }
     stable(root)?
 }
 test "setup writes, keeps and undoes the tools' configs" {
@@ -313,12 +343,11 @@ test "setup writes, keeps and undoes the tools' configs" {
         let d = db.open(":memory:")?
         provide { db.Db.Live(move d) } {
             let t = std.r#test.TempDir.with_prefix("ag")?
+            defer std.r#test.TempDir.close_quiet(move t)
             let c = kit.test_home(t.path())
             c.env.insert("PATH", "${t.path()}/bin:/usr/bin:/bin")
             c.exe = "/opt/agentgate"
-            let r = provide { home.Home.Of(move c), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh } { try all(t.path()) }
-            std.r#test.TempDir.close(move t)?
-            if r is .Err(e) { fail e }
+            provide { home.Home.Of(move c), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh } { all(t.path())? }
         }
     }
 }
@@ -331,4 +360,13 @@ test "TOML outside our tables stays: multiline values, quoted and array tables, 
     assert without_agentgate(sources[0])? == "description = \"\"\"\n[mcp_servers.agentgate]\nordinary text\n\"\"\"\n[[plugins]]\nname = \"keep me\""
     assert without_agentgate(sources[1])? == "# A comment mentioning \"\"\"\nexample = '\"\"\"'"
     assert (try without_agentgate("a = [")) is .Err(_)
+    // Ours in another form, and comments that belong to the user's own lines.
+    assert without_agentgate("model_provider = 'agentgate'\nmcp_servers.agentgate.command = \"old\"\nmcp_servers.mine.command = \"x\"\n")? == "mcp_servers.mine.command = \"x\""
+    assert without_agentgate("[mcp_servers]\nagentgate = { command = \"old\" }\nmine = { command = \"x\" } # keep\n")? == "[mcp_servers]\nmine = { command = \"x\" } # keep"
+    let theirs = "\u{feff}# first\nmodel = \"m\"\n# last of the top\n\n[mcp_servers.agentgate]\ncommand = \"old\"\n[mcp_servers.agentgate.env]\nA = \"b\"\n\n# about mine\n[mcp_servers.mine]\ncommand = \"x\"\n# the end\n\n[model_providers.agentgate]\nname = \"old\"\n"
+    assert without_agentgate(theirs)? == "# first\nmodel = \"m\"\n# last of the top\n\n# about mine\n[mcp_servers.mine]\ncommand = \"x\"\n# the end"
+    // Comments that touch what is taken out stay too.
+    let parked = "# my provider\nmodel_provider = \"agentgate\"\n[mcp_servers.mine]\ncommand = \"m\"\n# [mcp_servers.off]\n# command = \"off\"\n[mcp_servers.agentgate]\ncommand = \"o\"\n[model_providers.agentgate]\nname = \"o\"\n[plugins]\na = \"\"\"\n# text\n[mcp_servers.agentgate]\n\"\"\"\n"
+    let left = "# my provider\n[mcp_servers.mine]\ncommand = \"m\"\n# [mcp_servers.off]\n# command = \"off\"\n\n[plugins]\na = \"\"\"\n# text\n[mcp_servers.agentgate]\n\"\"\""
+    assert without_agentgate(parked)? == left && without_agentgate(left)? == left
 }

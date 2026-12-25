@@ -173,17 +173,17 @@ priv fn scans(dir: str) needs { ag.All, control.All } fails { kit.Error } {
     assert fixtures.asked("GET", url).1.contains("\"content\":\"SECRET=2\\n\"") && fixtures.asked("GET", url, "", .Tailnet).0 == 403
     assert cli.answered("project files add", "{\"project\":\"test/repo\",\"paths\":[\"app/.env\"]}")? == "400 Name each file by its full path"
     assert cli.answered("project files add", "{\"project\":\"other/repo\",\"paths\":[\"$at/a/app/.env\"]}")?.contains("in a checkout of test/repo, not other/repo")
+    assert fixtures.typed_in("$at/a/app", "project files set .env --if-sah x", "S\n")?.contains("--if-sah")
     assert fixtures.typed_in("$at/a/app", "project files rm .env")? == "removed from test/repo on every machine"
     assert fixtures.read("$at/a/app/.env") == "SECRET=2\n" && checkout.listing("$at/a")?.files.is_empty()
 
-    // A session or `skills prepare` reports a checkout.
+    // `skills prepare` reports a checkout.
     disk.make("$dir/plain")?
     assert fixtures.asked("POST", "/api/checkout", "{\"path\":\"$dir/plain\"}") == (200, "{\"checkout\":null,\"errors\":[]}")
     assert fixtures.asked("POST", "/api/checkout", "{\"path\":\"$at/a-tree\",\"project\":\"test/repo\"}") == (200, "{\"checkout\":\"$at/a\",\"errors\":[]}")
     assert fixtures.asked("POST", "/api/checkout", "{\"path\":\"x\",\"more\":1}").0 == 400
 }
 
-/// Runs one of the above on a machine of its own.
 priv enum Case { Assigns, Joins, Maps, Prints, Scans }
 priv fn on_a_machine(c: Case) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Error } {
     let dir = fixtures.temp()?

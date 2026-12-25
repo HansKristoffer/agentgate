@@ -64,7 +64,7 @@ pub struct Workload {
 /// Docker only when it is installed, T3 Code only while agentgate is connected to it.
 @derive(Copy, Eq, std.Json)
 pub struct Services { pub tailscale: bool, @std.Json(omit_empty: true) pub docker: Option<bool>, @std.Json(omit_empty: true) pub t3_code: Option<bool> }
-/// How late a TypeScript machine's event loop ran in the last minute. This version has none, and says null.
+/// How late the daemon's own loop ran in the last minute. None before its first turn.
 @derive(Copy, Eq, std.Json)
 @std.Json(rename_all: "camelCase")
 pub struct Lag { pub worst_ms: f64, pub p99_ms: f64 }
@@ -182,7 +182,7 @@ pub layer Sampler.Live: Sampler {
 // Sampling
 
 /// One tick: the baseline after a start, then a sample against the one before it.
-priv fn sample() needs { kit.Machine, db.Db, http.Client, Sampler } fails { kit.Error } {
+priv fn sample() needs { kit.Machine, db.Db, http.Client, Sampler, lag.Lag } fails { kit.Error } {
     let .Some(serial) = Sampler.current(kit.now()) else { return }
     let now = counters()
     if Sampler.before() is .Some(before) {
@@ -191,7 +191,7 @@ priv fn sample() needs { kit.Machine, db.Db, http.Client, Sampler } fails { kit.
     } else { Sampler.count(serial, now) }
 }
 /// This and `measure_docker` go on asking for themselves while someone watches.
-pub fn take_sample() needs { kit.Machine, db.Db, work.Queue, http.Client, Sampler, std.sys.Stdio } {
+pub fn take_sample() needs { kit.Machine, db.Db, work.Queue, http.Client, Sampler, lag.Lag, std.sys.Stdio } {
     if (try sample()) is .Err(e) { kit.log("health sample failed: ${e.logged()}") }
     if Sampler.current(kit.now()) is .Some(_) { work.Queue.later(.HealthSample, SAMPLE_MS) }
 }
@@ -202,7 +202,7 @@ pub fn measure_docker() needs { kit.Machine, work.Queue, Sampler } {
 
 /// The latest sample and the hour before it. The first read starts sampling and waits for its first sample, which lands
 /// one interval later; a read meanwhile keeps sampling going.
-pub fn read() -> Machine needs { kit.Machine, db.Db, work.Queue, http.Client, Sampler, std.sys.Stdio } fails { kit.Error } {
+pub fn read() -> Machine needs { kit.Machine, db.Db, work.Queue, http.Client, Sampler, lag.Lag, std.sys.Stdio } fails { kit.Error } {
     let me = store.node_id()?
     if !(std.os.target() is .Linux) { fail kit.user("$me is not a Linux machine: its health is read from Linux's /proc.") }
     if Sampler.watch(kit.now()) {
@@ -212,14 +212,14 @@ pub fn read() -> Machine needs { kit.Machine, db.Db, work.Queue, http.Client, Sa
     let until = std.sys.Clock.now() + 3 * SAMPLE_MS * 1_000_000
     loop {
         if Sampler.latest() is .Some(m) { return m }
-        if std.sys.Clock.now() >= until || relay.ended() { fail kit.user("$me has not measured its health yet; try again in a few seconds.") }
+        if std.sys.Clock.now() >= until || work.is_over() { fail kit.user("$me has not measured its health yet; try again in a few seconds.") }
         std.sys.Clock.sleep(std.time.millis(50))
     }
 }
 
 /// `GET /peer/health`, over Tailscale and through the relay: what the health operation asks of another machine.
 pub fn route(mut x: web.Exchange) -> bool
-    needs { kit.Machine, web.Sockets, db.Db, work.Queue, http.Client, Sampler, std.sys.Stdio } fails { kit.Error }
+    needs { kit.Machine, web.Sockets, db.Db, work.Queue, http.Client, Sampler, lag.Lag, std.sys.Stdio } fails { kit.Error }
 {
     if x.req.method != "GET" || x.req.path != "/peer/health" { return false }
     match (try read()) {

@@ -14,7 +14,11 @@ test "headers parse from lines or pairs, and URLs, names and placeholders are ch
     let headers: Map<str, str> = Map.new()
     headers.insert("Authorization", "Bearer {{secret.none}}")
     headers.insert("X-Key", "{{secret.key}}")
+    headers.insert("X-Format", "{{title}}")
     m.headers = .Some(headers)
+    m.args = .Some(["--format", "{{title}}", "{{secret.none}}"])
     let r = resolve(m)
-    assert r.url == "https://x.dev/eu//{{a b}}" && r.headers.len() == 1 && r.headers.lookup("X-Key") == .Some("k")
+    assert r.url == "https://x.dev/eu/{{nope}}/{{a b}}" && r.args == ["--format", "{{title}}", ""]
+    // A header whose secret the server does not have is dropped.
+    assert r.headers.len() == 2 && r.headers.lookup("X-Key") == .Some("k") && r.headers.lookup("X-Format") == .Some("{{title}}")
 }

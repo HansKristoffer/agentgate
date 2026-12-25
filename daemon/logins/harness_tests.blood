@@ -20,14 +20,14 @@ pub fn Box.store(b: Box) -> bsqlite.Database needs { std.sys.Fs, std.sys.Random 
     db.open("${b.home()}/agentgate/test.db")?
 }
 
-/// Opens the store as this machine's, with every node of `nodes` on `protocol`.
-pub fn boot(protocol: u64) needs { ag.All } fails { kit.Error } {
+/// Opens the store as this machine's, paired with `b`.
+pub fn boot() needs { ag.All } fails { kit.Error } {
     store.prepare()?
     store.set_local("node", home.Home.config().hostname)?
-    for id in ["a", "b"] { node(id, protocol)? }
+    for id in ["a", "b"] { node(id, store.NODE_PROTOCOL)? }
 }
 pub fn node(id: str, protocol: u64) needs { ag.All } fails { kit.Error } {
-    let n = protocol.Node { id: id.clone(), url: .None, protocol: .Some(protocol), version: .None, routing: .None, login_problems: .None, login_checked: .None, t3: .None }
+    let n = protocol.Node { id: id.clone(), protocol: .Some(protocol) }
     if store.get<protocol.Node>(id)? is .Some(here) { n = here.clone(); n.protocol = .Some(protocol) }
     let _ = store.put(n)?
 }
@@ -52,6 +52,8 @@ pub fn run_jobs() needs { ag.All } fails { kit.Error } {
         work.Queue.done(j)
     }
 }
+/// The daemon's loop, until it stops.
+pub fn drain() needs { ag.All } { while !work.Queue.is_stopping() { run_jobs() ?? (); std.sys.Clock.sleep(std.time.millis(5)) } }
 
 const GH: str = r#"case "$1 $2" in
 "auth token") cat "$HOME/gh.token" 2>/dev/null || exit 1 ;;

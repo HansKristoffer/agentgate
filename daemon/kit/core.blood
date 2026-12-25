@@ -89,19 +89,11 @@ pub fn random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } {
 
 /// A random (version 4) UUID.
 pub fn uuid() -> str needs { std.sys.Random } {
-    let b = random_bytes(16)
-    b[6] = (b[6] & 0x0f) | 0x40
-    b[8] = (b[8] & 0x3f) | 0x80
-    let h = std.enc.hex_str(b)
-    "${h[0..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..32]}"
+    (std.Uuid.v4() catch { _ => assert false }).text()
 }
 
-pub fn sha256(data: [u8]) -> [u8; 32] {
-    let h = std.crypto.Sha256.new()
-    h.update(data)
-    h.finish()
-}
-pub fn sha256_hex(data: str) -> str { std.enc.hex_32(sha256(data)) }
+pub fn sha256(data: [u8]) -> [u8; 32] { std.crypto.sha256(data) }
+pub fn sha256_hex(data: [u8]) -> str { std.enc.hex_32(sha256(data)) }
 
 /// The text before and after the first `sep`.
 pub fn split_once(s: str, sep: str) -> Option<(str, str)> {
@@ -118,6 +110,9 @@ pub fn iso(ms: i64) -> str {
     let pad = if part < 10 { "00" } else if part < 100 { "0" } else { "" }
     "${at[0..at.len() - 1]}.$pad${part}Z"
 }
+
+/// An RFC 3339 time as Unix milliseconds; none when it is not one, or not in those years.
+pub fn millis(at: str) -> Option<i64> { if (try std.time.parse_rfc3339(at)) is .Ok(t) { .Some(t.ns / 1_000_000) } else { .None } }
 
 /// Runs `body` to its end even when the daemon stops meanwhile: `kit.to_the_end({ => try exchange(token) })?`. For a
 /// token refresh, whose answer is the only copy of the next refresh token. Its calls keep their own deadlines, which

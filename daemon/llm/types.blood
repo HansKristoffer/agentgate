@@ -28,11 +28,10 @@ pub fn Counts.plus(c: Counts, more: Counts) -> Counts {
 
 /// What a provider said about an account's quota.
 @derive(Eq)
-pub struct Observation { pub windows: Vec<protocol.QuotaWindow>, pub status: protocol.UsageStatus }
+pub struct Observation { pub windows: Vec<protocol.QuotaWindow> }
 /// From windows alone, where a provider says no more than that. None without any.
 pub fn Observation.of(move windows: Vec<protocol.QuotaWindow>) -> Option<Observation> {
-    if windows.is_empty() { return .None }
-    .Some(Observation { status: if windows.any({ w => w.used_pct >= 100.0 }) { .Exhausted } else { .Ok }, windows })
+    if windows.is_empty() { .None } else { .Some(Observation { windows }) }
 }
 /// A login's tokens, as a provider issued them.
 @derive(Eq)

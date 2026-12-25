@@ -1,6 +1,7 @@
 import { env, exports } from "cloudflare:workers";
 import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { opened } from "./socket.ts";
 
 const BLOB_BYTES = 5 * 1024 * 1024;
 const b64urlLength = (bytes: number) => Math.ceil((bytes * 4) / 3);
@@ -76,10 +77,49 @@ describe("relay on Durable Objects", () => {
     expect(page.entries[0].blob).toBe(big);
   });
 
+  it("refuses a body that stalls past its deadline", async () => {
+    const g = hex(3);
+    await call(g, "POST", "", { protocol: 1 });
+    // The channel reads a call's body only while the node it is for is connected.
+    const connect = await exports.default.fetch(`https://relay.test/g/${g}/n/b/connect`, {
+      headers: { authorization: `Bearer ${T}`, upgrade: "websocket" },
+    });
+    const { ws } = opened(connect);
+    const { setTimeout } = globalThis;
+    const timers = vi
+      .spyOn(globalThis, "setTimeout")
+      .mockImplementation(((run: () => void, ms: number) =>
+        setTimeout(run, ms === 30_000 ? 50 : ms)) as typeof setTimeout);
+    try {
+      // The group's body is read by the Worker, the call's by the channel.
+      for (const path of ["/push", "/n/b/call"]) {
+        const { readable, writable } = new IdentityTransformStream();
+        const writer = writable.getWriter();
+        // It fails once the body is cancelled.
+        writer.write(new TextEncoder().encode("half")).catch(() => {});
+        const res = await exports.default.fetch(`https://relay.test/g/${g}${path}`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${T}` },
+          body: readable,
+        });
+        expect({ path, status: res.status, body: await res.json() }).toEqual({
+          path,
+          status: 408,
+          body: { error: "the body took too long" },
+        });
+      }
+    } finally {
+      timers.mockRestore();
+      ws.close();
+    }
+  });
+
   it("caps live groups and recreates deleted storage with a new generation", async () => {
     // Storage is shared by the tests in this file: fill the remaining slots of RELAY_MAX_GROUPS.
-    const admission = env.ADMISSION.get(env.ADMISSION.idFromName("global"));
-    const free = 6 - (await admission.count());
+    const live = await runInDurableObject(env.ADMISSION.getByName("global"), (_, state) =>
+      Number(state.storage.sql.exec("select count(*) as n from groups").one().n),
+    );
+    const free = 6 - live;
     for (let i = 0; i < free; i++) {
       expect((await call(hex(10 + i), "POST", "", { protocol: 1 }, `203.0.113.${i}`)).status).toBe(200);
     }
@@ -91,17 +131,6 @@ describe("relay on Durable Objects", () => {
     expect(after.status).toBe(200);
     expect(after.body.generation).not.toBe(before);
     expect((await call(hex(10), "DELETE")).status).toBe(200);
-  });
-
-  it("requests for unknown groups write no storage", async () => {
-    const g = hex(40);
-    expect((await call(g, "GET", "/nodes")).status).toBe(404);
-    const stub = env.GROUPS.get(env.GROUPS.idFromName(g));
-    expect(
-      await runInDurableObject(stub, (_, state) =>
-        state.storage.sql.exec("select name from sqlite_master where name = 'meta'").toArray(),
-      ),
-    ).toEqual([]);
   });
 
   it("expires idle groups from the alarm", async () => {

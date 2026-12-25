@@ -2,7 +2,7 @@
 //   bun test --preload ./relay/worker/preload.ts ./relay/worker/shell.test.ts
 import { readFileSync } from "node:fs";
 import { expect, spyOn, test } from "bun:test";
-import { FakeSocket, memoryRelay } from "./memory.ts";
+import { memoryRelay } from "./memory.ts";
 // @ts-ignore plain JavaScript
 import { load } from "./wasm.js";
 
@@ -34,7 +34,8 @@ test("a trap undoes its step, answers 500, and the next request works", async ()
   const c = group();
   const generation = await c.create();
   await c.push(generation, [{ key: key(1), pusherSeq: 1, blob: blob(1) }]);
-  const { sql } = c.relay.groups.get(G)!.core.ctx.storage;
+  const { db, storage } = c.relay.group(G).ctx;
+  const { sql } = storage;
   const { exec } = sql;
   let writes = 0;
   sql.exec = (q: string, ...args: any[]) => {
@@ -48,7 +49,6 @@ test("a trap undoes its step, answers 500, and the next request works", async ()
   expect((await c.push(generation, two)).status).toBe(500);
   expect(String(errors.mock.calls.at(-1))).toMatch(/RuntimeError|unreachable/i);
   sql.exec = exec;
-  const db = c.relay.groups.get(G)!.sql.db;
   expect(db.query("select count(*) as n from entries").get()).toEqual({ n: 1 });
   expect(db.query("select v from meta where k = 'head'").get()).toEqual({ v: 1 });
   expect((await c.push(generation, two)).body.headSeq).toBe(3);
@@ -57,20 +57,22 @@ test("a trap undoes its step, answers 500, and the next request works", async ()
 test("a trap in one object leaves another's calls alone; one in a frame closes its socket", async () => {
   const c = group();
   await c.create();
-  const { core, sockets } = c.relay.channelOf(G);
+  const core = c.relay.channel(G);
   const sent: string[] = [];
   const closed: number[] = [];
-  const socket = new FakeSocket(
-    { send: (t) => void sent.push(t), close: (code) => void closed.push(code) },
-    { node: "b", since: 1 },
-  );
-  sockets.add(socket);
+  const socket = {
+    readyState: WebSocket.OPEN,
+    deserializeAttachment: () => ({ node: "b", since: 1 }),
+    send: (t: string) => void sent.push(t),
+    close: (code: number) => void closed.push(code),
+  };
+  core.ctx.sockets.add(socket);
   const pending = c.relay.fetch(`https://relay.test/g/${G}/n/b/call`, { method: "POST", headers, body: "sealed" });
   while (!sent.length) await Bun.sleep(1);
 
   const other = "f".repeat(32);
   await c.create(other);
-  c.relay.groups.get(other)!.core.ctx.storage.sql.exec = () => lie;
+  c.relay.group(other).ctx.storage.sql.exec = () => lie;
   expect((await c.send("GET", "/nodes", undefined, other)).status).toBe(500);
 
   // The object's state is as it was, though the instance it was made by is gone.
@@ -85,9 +87,9 @@ test("a trap in one object leaves another's calls alone; one in a frame closes i
 
 test("while a group waits for its slot, its other requests wait too, and a failure lets them go on", async () => {
   const c = group();
-  const { reserve } = c.relay.admission;
+  const reserve = c.relay.admission.reserve.bind(c.relay.admission);
   let release = () => {};
-  c.relay.admission.reserve = async (id, ip) => {
+  c.relay.admission.reserve = async (id: string, ip: string) => {
     await new Promise<void>((r) => (release = r));
     return reserve(id, ip);
   };
@@ -111,25 +113,14 @@ test("while a group waits for its slot, its other requests wait too, and a failu
   expect(failed.map((a) => a.status)).toEqual([500, 404]);
 });
 
-test("a group answers a Worker and a channel of the version before this one", async () => {
+test("a channel object of relay 0.58 still learns whether a token is a member's", async () => {
   const c = group();
-  const auth = new Bun.CryptoHasher("sha256").update(T).digest("hex");
   await c.create();
-  const { core } = c.relay.groups.get(G)!;
-  const request = { groupId: G, authHash: auth, ipHash: "x" };
-  const made = await core.handle({ ...request, op: "create", body: { protocol: 1 }, query: {} });
-  expect(made).toMatchObject({ status: 200, body: { protocol: 1, headSeq: 0 } });
-  const page = await core.handle({
-    ...request,
-    op: "changes",
-    body: undefined,
-    query: { since: "0", node: "a & b", generation: made.body.generation },
-  });
-  expect(page).toMatchObject({ status: 200, body: { entries: [], seen: { "a & b": expect.any(Number) } } });
-  expect(await core.handle({ ...request, op: "nodes", authHash: "x" })).toEqual({
-    status: 401,
-    body: { error: "unauthorized" },
-  });
+  const g = c.relay.group(G);
+  const { v } = g.ctx.db.query("select v from meta where k = 'authHash'").get() as { v: string };
+  const ask = (authHash: string) => g.handle({ op: "nodes", groupId: G, authHash, ipHash: "" });
+  expect((await ask(v)).status).toBe(200);
+  expect((await ask("x")).status).toBe(401);
 });
 
 test("nothing a caller sends traps the module", () => {
@@ -221,7 +212,7 @@ test("nothing a caller sends traps the module", () => {
   };
   // A database with one group or endpoint in it: enough for every branch to be reached.
   const hash = (s: string) => new Bun.CryptoHasher("sha256").update(s).digest("hex");
-  const exec = (q: string, args: any[]) => {
+  const exec = (q: string) => {
     if (q.includes("sqlite_master")) return [[1]];
     if (q === "select k, v from meta")
       return Object.entries({
@@ -249,7 +240,6 @@ test("nothing a caller sends traps the module", () => {
     if (q.startsWith("select node, last_seen")) return [['a"b', 5]];
     if (q.startsWith("select blob")) return [[blob(1)]];
     if (q.startsWith("select 1 from nodes")) return pick([[], [[1]]]);
-    void args;
     return [];
   };
   const base = () => ({
@@ -331,7 +321,7 @@ test("nothing a caller sends traps the module", () => {
     ],
   ];
   const seen: Record<string, number> = {};
-  for (let i = 0; i < Number(process.env.ROUNDS ?? 60_000); i++) {
+  for (let i = 0; i < 60_000; i++) {
     const [event, body] = pick(kinds)();
     try {
       const { next } = step({ ...base(), ...event }, body, exec);
@@ -344,7 +334,6 @@ test("nothing a caller sends traps the module", () => {
     }
   }
   // It got past the first checks too.
-  if (process.env.SEEN) console.log(seen);
   for (const what of ["pass ", "reply 200", "reply 400", "reply 401", "reply 409", "done ", "wait ", "accept "])
     expect(seen[what] ?? 0).toBeGreaterThan(10);
 });

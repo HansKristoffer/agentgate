@@ -91,45 +91,37 @@ pub fn scratch(prefix: str) -> str needs { home.Home, std.sys.Fs, std.sys.Random
 pub fn here() -> str needs { std.sys.Fs } { std.sys.Fs.resolve(".") ?? "/" }
 /// `path` as the shell here would read it.
 pub fn absolute(path: str) -> str needs { home.Home, std.sys.Fs } { std.path.normalize(std.path.join(here(), home.expand(path))) }
-/// The last part of a path.
 pub fn name(path: str) -> str { std.path.file_name(path) ?? path.clone() }
-/// The folder a path is in.
 pub fn parent(path: str) -> str { std.path.parent(path) ?? "/" }
 
 test "a link is told from what it leads to" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("ag")?
+        defer std.r#test.TempDir.close_quiet(move t)
         let dir = t.path().clone()
-        let r = try {
-            put("$dir/a", b"one")?
-            link("a", "$dir/b")?
-            link("gone", "$dir/c")?
-            assert is_link("$dir/b") && leads("$dir/b") && is_link("$dir/c") && !leads("$dir/c")
-            assert file("$dir/b")? is .None && file("$dir/a")? is .Some(_) && file("$dir/none")? is .None
-            assert (try put_new("$dir/a", b"x", 0x180)) is .Err(_)
-            assert (try real("$dir/c")) is .Err(_)
-            make("$dir/d/e")?
-            copy("$dir/d", "$dir/f")?
-            assert is_own_dir("$dir/f/e") && text("$dir/none")? is .None && text("$dir/b")? == .Some("one")
-            remove_all("$dir/d")?
-            remove_all("$dir/f")?
-            assert names(dir) == .Some(["a", "b", "c"]) && names("$dir/none") is .None
-            assert target("$dir/b") == .Some("a") && target("$dir/a") is .None
-            // A name `copy` cannot carry over fails it, as what it copies is removed after. APFS forbids non-UTF-8 names.
-            if !(std.os.target() is .MacOs) {
-                make("$dir/g/h")?
-                let odd = std.path.OsPath.from_bytes(std.bytes.of_str("$dir/g/h/x"))
-                let raw = std.bytes.Bytes.new()
-                raw.push_bytes(odd.view_of())
-                raw.push_byte(0xe9)
-                std.sys.Fs.write_os(std.path.OsPath.from_bytes(raw), [1u8]) catch { e => fail kit.io(e) }
-                assert (try copy("$dir/g", "$dir/i")) is .Err(_)
-            }
+        put("$dir/a", b"one")?
+        link("a", "$dir/b")?
+        link("gone", "$dir/c")?
+        assert is_link("$dir/b") && leads("$dir/b") && is_link("$dir/c") && !leads("$dir/c")
+        assert file("$dir/b")? is .None && file("$dir/a")? is .Some(_) && file("$dir/none")? is .None
+        assert (try put_new("$dir/a", b"x", 0x180)) is .Err(_)
+        assert (try real("$dir/c")) is .Err(_)
+        make("$dir/d/e")?
+        copy("$dir/d", "$dir/f")?
+        assert is_own_dir("$dir/f/e") && text("$dir/none")? is .None && text("$dir/b")? == .Some("one")
+        remove_all("$dir/d")?
+        remove_all("$dir/f")?
+        assert names(dir) == .Some(["a", "b", "c"]) && names("$dir/none") is .None
+        assert target("$dir/b") == .Some("a") && target("$dir/a") is .None
+        // A name `copy` cannot carry over fails it, as what it copies is removed after. APFS forbids non-UTF-8 names.
+        if !(std.os.target() is .MacOs) {
+            make("$dir/g/h")?
+            let odd = std.path.OsPath.from_bytes(std.bytes.of_str("$dir/g/h/x"))
+            let raw = std.bytes.Bytes.new()
+            raw.push_bytes(odd.view_of())
+            raw.push_byte(0xe9)
+            std.sys.Fs.write_os(std.path.OsPath.from_bytes(raw), [1u8]) catch { e => fail kit.io(e) }
+            assert (try copy("$dir/g", "$dir/i")) is .Err(_)
         }
-        std.r#test.TempDir.close(move t)?
-        if r is .Err(e) { fail e }
     }
-    assert std.path.normalize(std.path.join("/a/b", "../c")) == "/a/c"
-    assert std.path.normalize(std.path.join("/a/b", "/c/")) == "/c"
-    assert std.path.relative("/a", "/a/b/.env") == "b/.env" && std.path.relative("/a", "/c") == "../c"
 }

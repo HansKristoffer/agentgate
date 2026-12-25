@@ -9,17 +9,6 @@ pub struct Settings {
     /// Where we run, for the daemon: the members `"cwd":…,"env":{…}` of a JSON object. It starts the session's own
     /// servers there, as if we had, and finds the project.
     pub place: std.bytes.Bytes,
-    /// Making the link fails after this, so a hung daemon costs the session its tools and not its start.
-    pub handshake_ns: u64,
-    /// How often a lost daemon is looked for.
-    pub reconnect_ns: u64,
-}
-
-/// A timing only tests set, which run with `AGENTGATE_DEV=1`.
-fn timing(name: str, other: u64) -> u64 needs { std.sys.Env } {
-    if std.sys.Env.var("AGENTGATE_DEV") != Option.Some("1") { return other }
-    let ms = std.num.parse_u64(std.sys.Env.var(name) ?? "") ?? 0
-    if ms == 0 || ms > 3600000 { other } else { ms * MILLI }
 }
 
 /// `cwd` and the variables that are text, which is all JSON can hold.
@@ -46,8 +35,6 @@ pub fn read_settings(port: u16) -> Settings needs { std.sys.FsSys, std.sys.Env }
     Settings {
         port,
         place: describe(std.sys.cwd() ?? "/", std.sys.Env.vars_bytes()),
-        handshake_ns: timing("AGENTGATE_MCP_HANDSHAKE_MS", 5 * SECOND),
-        reconnect_ns: timing("AGENTGATE_MCP_RECONNECT_MS", 5 * SECOND),
     }
 }
 
@@ -64,6 +51,5 @@ pub fn main_loop(port: u16) -> u8
             std.sys.Stdio.eprintln("agentgate: mcp stopped: ${kind.message()} ${path}")
             1
         },
-        std.NotFound { .. } => 1,
     }
 }

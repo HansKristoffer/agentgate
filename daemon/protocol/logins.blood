@@ -27,12 +27,8 @@ pub fn LoginId.name(l: LoginId) -> str {
 }
 /// Read from this machine's own tool by `logins share`; otherwise entered, as the Infisical machine identity is.
 pub fn LoginId.is_shared(l: LoginId) -> bool { l != .InfisicalIdentity }
-/// The node protocol every node must run before the record syncs, since older nodes reject it.
-pub fn LoginId.since(l: LoginId) -> u64 { match l { .Vercel => 16, .Gcloud => 15, _ => 0 } }
 /// Signing in again in a browser on the daemon's own machine fixes it once it stops working.
 pub fn LoginId.signs_in(l: LoginId) -> bool { l is .Infisical | .Gcloud }
-/// Its refresh token rotates, so one node, the record's `holder`, refreshes it for every machine.
-pub fn LoginId.is_held(l: LoginId) -> bool { l == .Vercel }
 
 @derive(Eq, std.Json)
 @std.Json(rename_all: "camelCase")
@@ -54,7 +50,7 @@ pub enum Login {
         /// The default profile's email, which names its keyring file in a config from before profiles.
         account: str,
         config: str,
-        /// The default profile's session, all an older node reads.
+        /// The default profile's session, also in `sessions`.
         keyring: str,
         /// Every shared profile's session by profile name, the name of its keyring file.
         @std.Json(omit_empty: true) sessions: Option<Map<str, str>>,

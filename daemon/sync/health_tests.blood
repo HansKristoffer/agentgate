@@ -46,9 +46,8 @@ priv fn trees(dir: str) needs { kit.Sys } fails { kit.Error } {
 test "worktrees are counted by repository, and a direct one counts too" {
     provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
         let t = std.r#test.TempDir.with_prefix("ag")?
-        let r = try trees(t.path())
-        std.r#test.TempDir.close(move t)?
-        if r is .Err(e) { fail e }
+        defer std.r#test.TempDir.close_quiet(move t)
+        trees(t.path())?
     }
 }
 
@@ -71,9 +70,11 @@ priv fn samples_while_watched() needs { ag.All, std.sys.Clock.TestControl } fail
     // Another machine on another version reads this.
     let text = std.json.encode(m)
     assert text.contains("\"daemon_lag\":null") && text.contains("\"disk\":null") && text.contains("\"per_cpu_1m\":")
+    lag.Lag.note(12)
     std.sys.Clock.Test.advance(std.time.millis(5000))
     run_due()
-    assert read()?.history.len() == 2
+    let next = read()?
+    assert next.history.len() == 2 && next.daemon_lag is .Some(l) && l.worst_ms == 12.0 && l.p99_ms == 12.0
 
     // A minute without a read: the next tick stops sampling and drops what it had.
     std.sys.Clock.Test.advance(std.time.millis(60_000))

@@ -20,7 +20,6 @@ pub enum Msg {
     Choose { id: str, on: bool }
     Install
     Write
-    Written(str)
     ConnectRepo
     Edit(str)
     Opened(str)
@@ -35,7 +34,7 @@ const TEMPLATE: str = "---\nname: my-skill\ndescription: What this skill does, a
 fn size(bytes: i64) -> str { if bytes < 1024 { "$bytes B" } else { "${words.round(bytes.to_f64() / 1024.0)} KB" } }
 fn places(ids: Vec<str>) -> Vec<str> { [if id == "*" { "Every session" } else { assign.project_label(id) } for id in ids] }
 /// A clash at a coding tool's own instructions file rather than at a skill folder.
-fn is_instructions(path: str) -> bool { path.ends_with("/CLAUDE.md") || path.ends_with("/AGENTS.md") || path.ends_with("\\CLAUDE.md") || path.ends_with("\\AGENTS.md") }
+fn is_instructions(path: str) -> bool { path.ends_with("/CLAUDE.md") || path.ends_with("/AGENTS.md") }
 fn is_name(s: str) -> bool { !s.is_empty() && std.text.skip_bytes(s, 0, { b => std.text.is_ascii_alnum(b) || b == '_' || b == '.' || b == '-' }) == s.len() }
 /// Where a skill came from: skills.sh installs are recorded as owner/repo, everything else by its repository or folder.
 fn origin(source: Option<str>, bytes: i64) -> str {
@@ -70,7 +69,7 @@ pub fn typed(mut m: app.Model, key: str) {
 pub fn update(mut m: app.Model, move msg: Msg) {
     let d = m.status.clone() ?? return
     // An answer that comes after the user went to another page opens nothing there.
-    if !(m.page is .Skills) && msg is .Previewed { .. } | .Opened(_) | .Written(_) { return }
+    if !(m.page is .Skills) && msg is .Previewed { .. } | .Opened(_) { return }
     match msg {
         .Add => {
             for (k, x) in [("skill.add", "browse"), ("skill.q", ""), ("skill.source", ""), ("skill.url", ""), ("skill.name", "")] { m.set(k, x) }
@@ -83,7 +82,7 @@ pub fn update(mut m: app.Model, move msg: Msg) {
             if edit.letters(q, 0, q.len()) < 2 { m.wrong("Search for at least 2 characters"); return }
             m.act(app.Act { job: .Get("/skills/search?q=${words.encoded(q)}"), then: [.Skills(.Hits)] })
         }
-        .Hits => match try std.json.decode<Vec<data.SkillHit>>(m.reply) { .Ok(hits) => m.skills.hits = .Some(hits.clone()), .Err(_) => unreadable(mut m) }
+        .Hits => match try std.json.decode<Vec<data.SkillHit>>(m.reply) { .Ok(hits) => m.skills.hits = .Some(hits.clone()), .Err(_) => m.wrong(app.UNREADABLE) }
         .Preview { source, skill } => m.act(preview(source, skill))
         .Previewed { source } => match try std.json.decode<data.SkillPreviews>(m.reply) {
             .Ok(found) => {
@@ -93,13 +92,9 @@ pub fn update(mut m: app.Model, move msg: Msg) {
                 assign.start(mut m, [])
                 m.open("preview")
             }
-            .Err(_) => unreadable(mut m)
+            .Err(_) => m.wrong(app.UNREADABLE)
         }
-        .Choose { id, on } => if m.skills.preview is .Some(p) {
-            let chosen = [x.clone() for x in p.chosen if x != id]
-            if on { chosen.push(id) }
-            m.skills.preview = .Some(Preview { chosen, ..p.clone() })
-        }
+        .Choose { id, on } => if m.skills.preview is .Some(p) { m.skills.preview = .Some(Preview { chosen: assign.ticked(p.chosen, id, on), ..p.clone() }) }
         .Install => if m.skills.preview is .Some(p) {
             let chosen = p.chosen.clone()
             if chosen.is_empty() { m.wrong("Choose at least one skill"); return }
@@ -113,14 +108,10 @@ pub fn update(mut m: app.Model, move msg: Msg) {
             if id.is_empty() { m.wrong("Use at least one letter or digit in the name"); return }
             if d.skills.any({ k => k.id == id }) { m.wrong("$id already exists"); return }
             let fields: Vec<(str, std.json.Value)> = [work.s("id", id), work.s("skillMd", renamed(m.val("skill.md"), id))]
-            if d.daemon.project_assignments {
-                let projects = assign.picked(mut m, writes(m)) ?? return
-                if !projects.is_empty() { fields.push(work.v("projects", assign.ids(projects))) }
-            }
-            m.act(app.Act { job: work.op("skills new", fields), say: "Skill saved", then: [.Skills(.Written(id))] })
+            let projects = assign.picked(mut m, writes(m)) ?? return
+            if !projects.is_empty() { fields.push(work.v("projects", assign.ids(projects))) }
+            m.act(app.Act { job: work.op("skills new", fields), say: "Skill saved", then: [.CloseDialog] })
         }
-        // An older daemon takes no projects with a new skill.
-        .Written(id) => { m.close(); if !d.daemon.project_assignments { assign.open_for(mut m, .Skill(id)) } }
         .ConnectRepo => {
             let projects = assign.picked(mut m, assign.Item { repo: true }) ?? return
             if projects.is_empty() { m.wrong("Choose Every session, a group or a project"); return }
@@ -157,7 +148,6 @@ pub fn update(mut m: app.Model, move msg: Msg) {
         .Backup => { let to = work.text_of(m.reply, "backup"); m.say("Agentgate's copy is linked. The old one is in $to") }
     }
 }
-fn unreadable(mut m: app.Model) { m.wrong("The daemon answered with something this version of the app can't read.") }
 /// The global AGENTS.md and the revision of the record it is on.
 fn instructions(d: data.Status) -> (str, Option<str>) {
     for p in d.projects { if p.id == "*" { return (p.agents_md.clone() ?? "", p.revision.clone()) } }
@@ -172,10 +162,9 @@ const SEARCH: str = "skills.search"
 pub fn page(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
     attention(m, d, mut v)
     if d.agents_md_path is .Some(path) { agents_md(m, d, path, mut v) }
-    let n = d.checkouts.len()
     v.col("skills", ui.Box { gap: 8.0 }) { mut v =>
         part.card(m, mut v, "list") { mut v => list(m, d, mut v) }
-        part.foot(m, mut v, "foot", "Project skills are linked into $n local ${if n == 1 { "checkout" } else { "checkouts" }} on this machine. A repository is added when a session starts in it, or when you scan a folder in Projects.")
+        part.foot(m, mut v, "foot", "Project skills are linked into ${words.count(d.checkouts.len(), "local checkout", "local checkouts")} on this machine. A repository is added when a session starts in it, or when you scan a folder in Projects.")
     }
     if !d.skill_repos.is_empty() {
         part.panel(m, mut v, "repos", "GitHub repositories", "Checked every 10 minutes across machines; added and removed skills sync automatically") { mut v => for r in d.skill_repos { repo(m, d, r, mut v) } }
@@ -235,7 +224,7 @@ fn named(m: app.Model, mut v: ui.View<app.Msg>, name: str, copy: str, done: str,
     }
 }
 fn list(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
-    if d.skills.is_empty() { part.nothing(m, mut v, "none", .Sparkles, "Install your first skill", "Browse skills.sh, add one from a GitHub repository or folder, or write your own. Choose which groups and projects use it before you save."); return }
+    if d.skills.is_empty() { part.empty(m, mut v, "none", "Install your first skill", "Browse skills.sh, add one from a GitHub repository or folder, or write your own. Choose which groups and projects use it before you save.", .Some(.Sparkles)); return }
     if d.skills.len() > 6 || !m.val(SEARCH).is_empty() { part.search_row(m, mut v, SEARCH, "Search skills", "Search skills, sources, groups or repositories") }
     let any = false
     for k in d.skills {
@@ -327,8 +316,8 @@ pub fn dialog(m: app.Model, d: data.Status, name: str, mut v: ui.View<app.Msg>) 
 }
 fn add(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
     let way = m.val("skill.add")
-    let picks = way == "repo" || (way == "write" && d.daemon.project_assignments)
-    shell.modal(m, mut v, "Add skills", if picks { part.dialog_width(v, part.PAIR) } else if way == "write" { part.dialog_width(v, 640.0) } else { WIDTH }) { mut v =>
+    let picks = way == "repo" || way == "write"
+    shell.modal(m, mut v, "Add skills", if picks { part.dialog_width(v, part.PAIR) } else { WIDTH }) { mut v =>
         part.segmented(m, mut v, "skill.add", "Where the skills come from", [("browse", "skills.sh"), ("source", "Source"), ("repo", "Synced repo"), ("write", "Write")])
         match way {
             "source" => {
@@ -343,7 +332,7 @@ fn add(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
                 shell.submit(m, mut v, "Connect", ["skill.url"], [.Skills(.ConnectRepo)])
             }
             "write" => {
-                if picks { part.pair(mut v, { mut v => write(m, part.half(v), mut v) }, { mut v => assign.picker(m, d, writes(m), part.half(v), mut v) }) } else { write(m, part.dialog_width(v, 640.0) - 40.0, mut v) }
+                part.pair(mut v, { mut v => write(m, part.half(v), mut v) }, { mut v => assign.picker(m, d, writes(m), part.half(v), mut v) })
                 shell.submit(m, mut v, "Save skill", ["skill.name", "skill.md"], [.Skills(.Write)])
             }
             _ => browse(m, d, mut v)

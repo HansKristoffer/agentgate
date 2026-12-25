@@ -106,7 +106,7 @@ fn take_all(verb: str, steps: Vec<Step>, on: bool, dirs: Dirs) -> str
     for s in steps {
         done.push(s.take(on, dirs) catch { e => {
             let rest = [r.name() for r in steps.view_of()[done.len() + 1..]]
-            let lines: Vec<str> = ["Could not $verb ${s.name()}: ${e.shown() ?? e.logged()}"]
+            let lines: Vec<str> = ["Could not $verb ${s.name()}: ${e.logged()}"]
             if !done.is_empty() { lines.push("Done before that:"); lines.append_cloned(done) }
             if !rest.is_empty() { lines.push("Left ${std.text.join(rest, " and ")} unchanged.") }
             fail kit.user(std.text.join(lines, "\n"))
@@ -154,7 +154,7 @@ fn first_route(on: bool, dirs: Dirs) -> Option<str>
         return .Some("Left Claude Code, Codex, Cursor and Antigravity as they were. Route them later with agentgate setup --primary.")
     }
     // `route` records the choice even when it fails, so this runs once.
-    .Some(route(true, dirs) catch { e => "${e.shown() ?? e.logged()}\nFix that, then run agentgate setup --primary." })
+    .Some(route(true, dirs) catch { e => "${e.logged()}\nFix that, then run agentgate setup --primary." })
 }
 
 /// `agentgate setup`: Claude and Codex folders that use agentgate, for T3 Code.
@@ -174,12 +174,7 @@ fn separate(claude: str, codex: str) -> str needs { kit.Machine, db.Db, std.sys.
         cfg = with(cfg, "mcpServers", with(part(cfg, "mcpServers"), "agentgate", ours))
         cfg = with(cfg, "hasCompletedOnboarding", .Bool(true))
         let env = part(settings, "env")
-        if has_limit {
-            let limited = std.json.object()
-            limited.push(MCP_TEXT_LIMIT, if env.get_view(MCP_TEXT_LIMIT) is .Some(v) { v.to_owned() } else { .Str(RAISED_TEXT_LIMIT) })
-            if store.without(env, [MCP_TEXT_LIMIT]) is .Object { keys, values } { for i in 0..keys.len() { limited.push(keys.get(i), values.get(i)) } }
-            env = limited.finish()
-        }
+        if has_limit && env.get_view(MCP_TEXT_LIMIT) is .None | .Some(.Null) { env = with(env, MCP_TEXT_LIMIT, .Str(RAISED_TEXT_LIMIT)) }
         env = with(with(env, "ANTHROPIC_BASE_URL", .Str(claude_url())), "ANTHROPIC_AUTH_TOKEN", .Str(PLACEHOLDER_TOKEN))
         files.backup_original(codex_file)?
         files.backup_original(claude_file)?
@@ -205,29 +200,34 @@ fn separate(claude: str, codex: str) -> str needs { kit.Machine, db.Db, std.sys.
 pub fn keep_current() needs { kit.Machine, store.Writes, work.Queue, logins.Machine, std.sys.Random, std.sys.Stdio } fails { kit.Error } {
     publish_routing()?
     home.live_only("Keeping agentgate's MCP server in your own coding tools")?
-    let changes = keep(own())?
-    for line in changes { kit.log(line) }
+    let k = keep(own())?
+    for line in k.changed { kit.log(line) }
     // The tools the global skills go to may have changed, and the app shows the MCP state with Claude Desktop's.
-    if !changes.is_empty() { work.soon(.LinkSkills(0)); store.Watcher.changed(.Desktop) }
+    if !k.changed.is_empty() { work.soon(.LinkSkills(0)); store.Watcher.changed(.Desktop) }
+    if !k.failed.is_empty() { fail kit.user(std.text.join(k.failed, "; ")) }
+}
+/// What `keep` changed, and what went wrong with the configs it could not look after.
+priv struct Kept { changed: Vec<str> = [], failed: Vec<str> = [] }
+fn Kept.add(mut k: Kept, did: Result<Option<str>, kit.Error>) {
+    match did { .Ok(.Some(line)) => k.changed.push(line.clone()), .Ok(.None) => (), .Err(e) => k.failed.push(e.logged()) }
 }
 /// Keeps this install's entries working. Claude Code can write ~/.claude.json back from a stale copy and drop agentgate's
 /// server: this puts it back while the user wants it (they turned it on, or, on stores from before the choice was
 /// recorded, routing is on). After the binary or port moved, it points this install's entries at the current ones.
-/// Returns what changed.
-fn keep(dirs: Dirs) -> Vec<str> needs { kit.Machine, db.Db, logins.Machine, std.sys.Random } fails { kit.Error } {
-    let changed: Vec<str> = []
+/// A config it cannot read or write does not hold up the others.
+fn keep(dirs: Dirs) -> Kept needs { kit.Machine, db.Db, logins.Machine, std.sys.Random } fails { kit.Error } {
+    let k = Kept {}
     let routed = is_claude_routed(dirs.claude)
-    if keep_claude_auth(dirs.claude)? { changed.push("Updated agentgate's Claude proxy authentication in ${settings_file(dirs.claude)}") }
+    k.add(try { if keep_claude_auth(dirs.claude)? { .Some("Updated agentgate's Claude proxy authentication in ${settings_file(dirs.claude)}") } else { .None } })
     let ours = server(false)?
     let claude_json = claude_local.json_in(dirs.claude)
     // A missing file is Claude Code mid-rewrite or not set up at all; writing one from scratch would lose its state.
-    if files.exists(claude_json) { if keep_server(claude_json, true, ours, routed)? is .Some(line) { changed.push(line) } }
+    if files.exists(claude_json) { k.add(try keep_server(claude_json, true, ours, routed)) }
     let codex_file = std.path.join(dirs.codex, "config.toml")
-    if files.exists(codex_file) && keep_codex(codex_file, ours)? { changed.push("Updated agentgate's MCP server in $codex_file") }
-    let others = [dirs.cursor.clone()].to_vec()
-    others.append_move(antigravity_files(dirs))
-    for file in others { if keep_server(file, false, ours, routed)? is .Some(line) { changed.push(line) } }
-    changed
+    if files.exists(codex_file) { k.add(try { if keep_codex(codex_file, ours)? { .Some("Updated agentgate's MCP server in $codex_file") } else { .None } }) }
+    k.add(try keep_server(dirs.cursor, false, ours, routed))
+    for file in antigravity_files(dirs) { k.add(try keep_server(file, false, ours, routed)) }
+    k
 }
 
 /// Whether this node's own ~/.claude and ~/.codex use agentgate.
@@ -249,7 +249,7 @@ fn tools(dirs: Dirs) -> Tools needs { home.Home, std.sys.Fs } {
     let r = routing(dirs)
     let agy = antigravity_files(dirs)
     Tools {
-        claude: r.claude, codex: r.codex, mcp: is_set(part(read_config(claude_local.json_in(dirs.claude)), "mcpServers"), "agentgate"),
+        claude: r.claude, codex: r.codex, mcp: foreign.is_truthy(part(read_config(claude_local.json_in(dirs.claude)), "mcpServers"), "agentgate"),
         cursor_mcp: if files.exists(folder(dirs.cursor)) { .Some(has_server(dirs.cursor)) } else { .None },
         antigravity_mcp: if agy.is_empty() { .None } else { .Some(for file in agy { if !has_server(file) { break false } } else { true }) },
     }
@@ -257,7 +257,6 @@ fn tools(dirs: Dirs) -> Tools needs { home.Home, std.sys.Fs } {
 
 /// Whether agy's config has this install's MCP server, so it also gets the global skills and AGENTS.md. Another
 /// install's entry, such as the live one seen from a checkout's daemon, does not count.
-pub fn is_antigravity_routed() -> bool needs { home.Home, std.sys.Fs } { is_routed_by_us(own().antigravity) }
 fn is_routed_by_us(file: str) -> bool needs { home.Home, std.sys.Fs } {
     let .Some(e) = entry(mcp_config(file) ?? .Null) else { return false }
     store.str_in(part(e, "env"), "AGENTGATE_HOME") == .Some(home.dir())

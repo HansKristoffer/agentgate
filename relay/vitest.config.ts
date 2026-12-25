@@ -6,9 +6,7 @@ export default defineConfig({
   plugins: [
     cloudflareTest({
       wrangler: { configPath: "./wrangler.toml" },
-      miniflare: {
-        bindings: { RELAY_GROUPS_PER_IP_PER_DAY: "3", RELAY_MAX_GROUPS: "6", RELAY_GROUP_MAX_BYTES: "20000000" },
-      },
+      miniflare: { bindings: { RELAY_MAX_GROUPS: "6" } },
     }),
   ],
   test: { include: ["workers/**/*.worker.ts"] },

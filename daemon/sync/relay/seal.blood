@@ -55,4 +55,4 @@ pub struct Place { pub group: str, pub generation: str, pub node: str, pub key: 
 pub fn Place.aad(p: Place) -> str {
     "[1,${quoted(p.group)},${quoted(p.generation)},${quoted(p.node)},${quoted(p.key)},${p.pusher_seq}]"
 }
-priv fn quoted(s: str) -> str { std.json.encode<str>(s) }
+pub fn quoted(s: str) -> str { std.json.encode<str>(s) }

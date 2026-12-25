@@ -84,7 +84,7 @@ fn fill_checkouts() needs { home.Home, work.Queue } {
 struct Reported { path: str, @std.Json(omit_empty: true) project: Option<str> }
 @derive(std.Json)
 struct Taken { checkout: Option<str>, @std.Json(default: true) errors: Vec<skill_links.Trouble> }
-/// `POST /api/checkout`: an `agentgate mcp` up to 0.57 and `skills prepare` report a checkout.
+/// `POST /api/checkout`: `skills prepare` reports a checkout.
 fn take_report(r: Reported) -> Taken needs { All, work.Queue } fails { kit.Error } {
     protocol.need(!r.path.is_empty() && r.path.len() <= 4096, "path", "must have 1 to 4096 characters")?
     if r.project is .Some(p) { protocol.need(protocol.is_project_id(p), "project", "$p is not a project")? }

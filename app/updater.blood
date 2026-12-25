@@ -44,18 +44,12 @@ pub fn check() -> Option<Offer> needs { http.Client } fails { work.Failed } {
     if !(std.os.target() is .MacOs) { return .None }
     let m = std.json.decode_bytes<Manifest>(download(MANIFEST, 1024 * 1024, 30_000)?) catch { _ => fail work.failed("The release list could not be read") }
     if !is_newer(m.version, local.VERSION) { return .None }
-    for name in ["darwin-universal", "darwin-aarch64", "darwin-x86_64"] {
-        if m.platforms.get_view_str(name) is .Some(p) { return .Some(Offer { version: m.version.clone(), url: p.url.clone(), signature: p.signature.clone() }) }
-    }
-    .None
+    // The archive is universal; every platform names the same one.
+    let p = m.platforms.lookup("darwin-aarch64") ?? return .None
+    .Some(Offer { version: m.version.clone(), url: p.url.clone(), signature: p.signature.clone() })
 }
 
 fn base64(text: str) -> Option<Vec<u8>> { (try std.enc.base64_decode_vec(text.trim(), .Standard)).ok() }
-fn blake2b(data: [u8]) -> [u8; 64] {
-    let h = std.crypto.Blake2b.new()
-    h.update(data)
-    h.finish()
-}
 fn holds(key: [u8], message: [u8], signature: [u8]) -> bool {
     let k: [u8; 32] = [0; 32]
     for i in 0..32u64 { k[i] = key[i] }
@@ -74,7 +68,7 @@ pub fn is_signed(data: [u8], signature: str, key: str) -> bool {
     if s[0] != 'E' || s[1] != 'D' { return false }
     for i in 0..8u64 { if s[2 + i] != public[2 + i] { return false } }
     let ed = public.view_of()[10..]
-    if !holds(ed, blake2b(data), s.view_of()[10..]) { return false }
+    if !holds(ed, std.crypto.blake2b_512(data), s.view_of()[10..]) { return false }
     // The second signature covers the first and the comment, which names the file.
     let comment = lines[2].strip_prefix("trusted comment: ") ?? return false
     let signed = s.slice(10, 74)

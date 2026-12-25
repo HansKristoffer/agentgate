@@ -29,7 +29,6 @@ priv struct Auth {
     @std.Json(omit_empty: true) refresh_token: Option<str>
     @std.Json(omit_empty: true) cached_user: Option<User>
 }
-/// The refresh token, when there is one.
 fn Auth.refresh(a: Auth) -> Option<str> { if a.refresh_token is .Some(t) && !t.is_empty() { .Some(t.clone()) } else { .None } }
 fn Auth.name(a: Auth) -> str { if a.cached_user is .Some(u) { u.username.clone() ?? "" } else { "" } }
 
@@ -122,10 +121,10 @@ pub fn check(from: str, expires_at: Option<i64>, holder: Option<str>, needs_logi
 pub fn exchange(l: protocol.Login) -> protocol.Login needs { http.Client, std.sys.Clock } fails { kit.Error } {
     let .Vercel { from, account, holder, refresh_token: .Some(old), .. } = l else { fail credentials.needs_login("${l.id().id()}: needs a login") }
     let t = credentials.token_request(TOKEN_ENDPOINT, [("client_id", CLIENT_ID), ("grant_type", "refresh_token"), ("refresh_token", old.clone())], true)?
-    let .Some(token) = foreign.text(t, "access_token") else { fail kit.Error.Call { reason: "unreadable response", status: 0 } }
+    let .Some(token) = llm.text_in(t, "access_token") else { fail kit.Error.Call { reason: "unreadable response", status: 0 } }
     .Vercel {
-        from: from.clone(), account: account.clone(), token, refresh_token: .Some(foreign.text(t, "refresh_token") ?? old.clone()),
-        expires_at: if llm.seconds(foreign.number(t, "expires_in") ?? 0.0) is .Some(ms) { .Some(kit.now() + ms) } else { .None },
+        from: from.clone(), account: account.clone(), token, refresh_token: .Some(llm.text_in(t, "refresh_token") ?? old.clone()),
+        expires_at: if llm.seconds(llm.number_in(t, "expires_in") ?? 0.0) is .Some(ms) { .Some(kit.now() + ms) } else { .None },
         holder: holder.clone(), needs_login: .None,
     }
 }

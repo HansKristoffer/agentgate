@@ -1,27 +1,18 @@
 /// Records: what a machine keeps and every paired machine has too. `local` has what it keeps for itself.
 namespace store
 
-/// Sync features this daemon understands. Every supported node runs 12 or later, so only the later ones are gated: 13
-/// every Infisical profile, 14 `shellVar` records, 15 the `vercel` and `gcloud` logins and `setupScript`, 16 held
-/// logins and `login` refresh requests, 17 Codex sessions in handoffs, 18 the rest of agy's saved login, 19 project
-/// group membership. Never reuse a number.
+/// Sync features this daemon understands. Every supported node (0.58.0 or later) has 19; `logins/tools/antigravity.blood`
+/// says why 18 is still gated. A new record kind or field that older nodes drop takes the next number.
 pub const NODE_PROTOCOL: u64 = 19
 
-@derive(Copy, Eq, Show, Ord, Hash, std.Json)
+@derive(Copy, Eq, Show, Ord, Hash, std.Json, std.Name, std.FromName)
 @std.Json(rename_all: "camelCase")
-pub enum Kind { Account, Credential, McpCredential, RefreshRequest, Usage, Mcp, Skill, Project, Node, Setting, Login, Tokens, ShellVar }
-pub const KINDS: [Kind; 13] = [
-    Kind.Account, Kind.Credential, Kind.McpCredential, Kind.RefreshRequest, Kind.Usage, Kind.Mcp, Kind.Skill, Kind.Project,
-    Kind.Node, Kind.Setting, Kind.Login, Kind.Tokens, Kind.ShellVar,
-]
-pub fn Kind.id(k: Kind) -> str {
-    match k {
-        .Account => "account", .Credential => "credential", .McpCredential => "mcpCredential", .RefreshRequest => "refreshRequest",
-        .Usage => "usage", .Mcp => "mcp", .Skill => "skill", .Project => "project", .Node => "node", .Setting => "setting",
-        .Login => "login", .Tokens => "tokens", .ShellVar => "shellVar",
-    }
+pub enum Kind {
+    Account, Credential, @std.Name(text: "mcpCredential") McpCredential, @std.Name(text: "refreshRequest") RefreshRequest, Usage, Mcp,
+    Skill, Project, Node, Setting, Login, Tokens, @std.Name(text: "shellVar") ShellVar,
 }
-pub fn Kind.from_id(s: str) -> Option<Kind> { for k in KINDS { if k.id() == s { return .Some(k) } }; .None }
+pub fn Kind.id(k: Kind) -> str { std.Name.name(k) }
+pub fn Kind.from_id(s: str) -> Option<Kind> { std.FromName.from_name<Kind>(s) }
 /// Kinds whose data is a credential through and through: `export --no-secrets` leaves them out.
 pub fn Kind.is_secret(k: Kind) -> bool { k is .Credential | .McpCredential | .RefreshRequest | .Login | .ShellVar }
 /// The topic whose views show records of this kind.
@@ -47,7 +38,7 @@ impl Record for protocol.Credential {
 impl Record for protocol.McpCredential {
     fn kind() -> Kind { .McpCredential }
     fn key(x: Self) -> str { x.instance_id.clone() }
-    fn checked(x: Self) -> Self fails { kit.Error } { x.check()? }
+    fn checked(x: Self) -> Self fails { kit.Error } { x.check()?; x.clone() }
 }
 impl Record for protocol.RefreshRequest {
     fn kind() -> Kind { .RefreshRequest }
@@ -174,10 +165,8 @@ pub fn list<T: Record + std.Json>() -> Vec<T> needs { db.Db } fails { kit.Error 
     }
     [v for row in db.Db.rec_list(kind.id())? if parse<T>(row.id, row.data) is .Some(v)]
 }
-pub fn settings() -> protocol.Settings needs { db.Db } fails { kit.Error } { get<protocol.Settings>("settings")? ?? default_settings() }
-pub fn default_settings() -> protocol.Settings { protocol.Settings { aliases: [] } }
+pub fn settings() -> protocol.Settings needs { db.Db } fails { kit.Error } { get<protocol.Settings>("settings")? ?? protocol.Settings { aliases: [] } }
 
-/// What a write needs.
 pub bundle Writes = { db.Db, Watcher, std.sys.Clock }
 
 /// Writes a record and returns it as kept.

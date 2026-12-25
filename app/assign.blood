@@ -13,8 +13,6 @@ pub fn project_label(id: str) -> str { if is_group(id) { "Group · ${group_name(
 pub fn members_label(members: Vec<str>) -> str {
     if members.is_empty() { "No repositories yet" } else if members.len() > 3 { "${members.len()} repositories · ${words.joined(members)}" } else { words.joined(members) }
 }
-/// Some remote daemons can edit groups but still need a separate assignment after creating something.
-pub fn supports_groups(d: data.Status) -> bool { d.daemon.project_assignments || d.nodes.any({ n => n.id == d.node && (n.protocol ?? 0) >= 19 }) }
 
 /// Which server each tool prefix of a project means.
 pub struct Mapping { pub id: str, pub mcp: Map<str, str> }
@@ -184,7 +182,7 @@ pub fn skill_choices(d: data.Status, project: str, opened: Vec<str>, groups: Vec
 }
 
 /// Any name a person types as an id: "PostHog Work" becomes "posthog-work", "Café" "cafe". Empty when nothing usable is
-/// left. The daemon makes the real one the same way.
+/// left. The daemon makes the real one, and this is a copy of how (`slugify` in daemon/protocol/ids.blood): change both.
 pub fn slug(name: str) -> str {
     let out: str = ""
     let gap = false
@@ -265,14 +263,8 @@ pub fn open_for(mut m: app.Model, t: Target) {
     m.assign.target = .Some(t.clone())
     m.open(DIALOG)
 }
-fn repo_of(d: data.Status, url: str) -> Option<data.SkillRepo> {
-    for r in d.skill_repos { if r.url == url { return .Some(r.clone()) } }
-    .None
-}
-fn server_of(d: data.Status, id: str) -> Option<data.Server> {
-    for s in d.servers { if s.id == id { return .Some(s.clone()) } }
-    .None
-}
+fn repo_of(d: data.Status, url: str) -> Option<data.SkillRepo> { d.skill_repos.find({ r => r.url == url }) }
+fn server_of(d: data.Status, id: str) -> Option<data.Server> { d.servers.find({ s => s.id == id }) }
 fn item_of(d: data.Status, t: Target) -> Item {
     match t {
         .Server(id) => Item { server: .Some(id.clone()), per_session: server_of(d, id) is .Some(s) && s.mode == "perSession" }
@@ -321,7 +313,7 @@ fn save(mut m: app.Model) {
     m.act(app.Act { job, say: if t is .Server(_) { "Saved. Start a new Codex session to see the change." } else { "Saved. New sessions pick it up." }, then: [.CloseDialog] })
 }
 
-fn ticked(list: Vec<str>, id: str, on: bool) -> Vec<str> {
+pub fn ticked(list: Vec<str>, id: str, on: bool) -> Vec<str> {
     let out = [x.clone() for x in list if x != id]
     if on { out.push(id.clone()) }
     out
@@ -376,15 +368,14 @@ pub fn picker(m: app.Model, d: data.Status, it: Item, width: f32, mut v: ui.View
     let a = m.assign
     let all = targets(d.projects, a.opened, it.per_session)
     let groups = [p.clone() for p in all if is_group(p.id)]
-    let can_group = supports_groups(d)
     let now = picks(a, d, it)
     v.col("assign", ui.Box { gap: 8.0 }) { mut v =>
         v.row("legend", ui.Box { gap: 8.0, align: .Center, min_h: 32.0 }) { mut v =>
             part.strong(m, mut v, "title", "Use in${if now.ids.is_empty() { "" } else { " · ${now.ids.len()} selected" }}")
-            if can_group { part.button(m, mut v, "group", "New group", part.Button { kind: .Ghost, icon: .Some(.Plus) }, .Assign(.NewGroup)) }
+            part.button(m, mut v, "group", "New group", part.Button { kind: .Ghost, icon: .Some(.Plus) }, .Assign(.NewGroup))
         }
         let finds = !m.val(SEARCH).trim().is_empty()
-        if all.len() > 6 || !m.val(SEARCH).is_empty() { part.form_search(m, mut v, SEARCH, "Search groups and projects", "Search groups and projects") }
+        if all.len() > 6 || !m.val(SEARCH).is_empty() { part.search(m, mut v, SEARCH, "Search groups and projects", "Search groups and projects") }
         let shown = if finds { [p.clone() for p in all if part.matches(m, SEARCH, "${p.id} ${std.text.join(p.members.clone() ?? [], " ")}")] } else { all.clone() }
         part.tall_card(m, mut v, "rows", std.num.min(300.0, v.vp().h * 0.34)) { mut v =>
             if !finds { everywhere(m, d, it, mut v) }
@@ -396,7 +387,7 @@ pub fn picker(m: app.Model, d: data.Status, it: Item, width: f32, mut v: ui.View
             }
             if finds && shown.is_empty() { part.no_match(m, mut v, SEARCH) }
         }
-        foot(m, d, it, now, !groups.is_empty(), can_group, mut v)
+        foot(m, d, it, now, !groups.is_empty(), mut v)
     }
 }
 fn tick(m: app.Model, id: str) -> app.Msg { .Assign(.Tick { id: id.clone(), on: !m.assign.chosen.contains(id) }) }
@@ -463,7 +454,7 @@ fn row(m: app.Model, d: data.Status, it: Item, groups: Vec<data.Project>, p: dat
         }
     }
 }
-fn foot(m: app.Model, d: data.Status, it: Item, now: Picked, has_groups: bool, can_group: bool, mut v: ui.View<app.Msg>) {
+fn foot(m: app.Model, d: data.Status, it: Item, now: Picked, has_groups: bool, mut v: ui.View<app.Msg>) {
     // A group that was just created is in the next status, which the dialog waits for.
     if !now.missing.is_empty() && !m.is_busy() {
         v.row("missing", ui.Box { gap: 8.0, align: .Center }) { mut v =>
@@ -479,11 +470,9 @@ fn foot(m: app.Model, d: data.Status, it: Item, now: Picked, has_groups: bool, c
             part.button(m, mut v, "clear", "Clear duplicates", part.Button {}, .Assign(.Untick(twice.clone())))
         }
     } else {
-        part.small(m, mut v, "hint", if !can_group { "Update Agentgate on ${d.node} to use project groups." } else if has_groups { "Group members inherit this automatically. Check a repository to keep a direct assignment too." } else { "Create a group to share this with current and future members." })
+        part.small(m, mut v, "hint", if has_groups { "Group members inherit this automatically. Check a repository to keep a direct assignment too." } else { "Create a group to share this with current and future members." })
     }
     if it.per_session && m.assign.chosen.any({ id => is_virtual(id) }) { part.small(m, mut v, "virtual", "Virtual projects have no worktree and won’t be assigned.") }
-    let notice = if now.ids.any({ id => is_group(id) }) { fixes.group_notice(d) } else { "" }
-    if !notice.is_empty() { part.small(m, mut v, "notice", "$notice Keep direct assignments until then.") }
 }
 
 // A new group
@@ -509,7 +498,7 @@ fn new_group(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
         part.field(m, mut v, NAME, "Group name", "Lowercase letters, digits and dashes.", "team")
         part.small(m, mut v, "note", "This saves the group in Projects and selects it here. Your direct assignments stay selected.")
         v.col("members", ui.Box { gap: 8.0 }) { mut v =>
-            if all.len() > 6 || !m.val(FIND).is_empty() { part.form_search(m, mut v, FIND, "Search repositories", "Search ${all.len()} repositories") }
+            if all.len() > 6 || !m.val(FIND).is_empty() { part.search(m, mut v, FIND, "Search repositories", "Search ${all.len()} repositories") }
             let shown = [id.clone() for id in all if part.matches(m, FIND, id)]
             part.tall_card(m, mut v, "rows", 320.0) { mut v =>
                 for id in shown {
@@ -525,7 +514,6 @@ fn new_group(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
             }
         }
         part.wrong(m, mut v, "problem", problem)
-        part.small(m, mut v, "notice", fixes.group_notice(d))
         shell.submit(m, mut v, "Create group", [NAME], [.Assign(.CreateGroup)])
     }
 }

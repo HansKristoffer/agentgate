@@ -4,8 +4,6 @@ namespace view.project_form
 
 @derive(Copy, Eq, Show)
 pub enum Kind { Defaults, Repository, Virtual, Group }
-@derive(Copy, Eq, Show)
-enum Tab { Members, Groups, Servers, Skills }
 
 pub struct State {
     pub kind: Kind = .Repository
@@ -30,8 +28,8 @@ const FIND: str = "project.find"
 
 pub fn blank(id: str) -> data.Project {
     data.Project {
-        id: id.clone(), mcp: Map.new(), members: .None, skills: [], skill_repos: [], inherit_defaults: true, remote: .None, seen_at: .None, seen_on: .None
-        t3_title: .None, files: .None, file_list: .None, agents_md: .None, setup_script: .None, revision: .None
+        id: id.clone(), mcp: Map.new(), members: .None, skills: [], inherit_defaults: true, remote: .None
+        files: .None, agents_md: .None, setup_script: .None, revision: .None
     }
 }
 fn base(m: app.Model) -> data.Project { m.projects.form.base.clone() ?? blank("") }
@@ -44,10 +42,9 @@ fn id_of(m: app.Model) -> str {
     if !id.is_empty() { id } else { match m.projects.form.kind { .Group => "group:$name", .Virtual => "@$name", _ => name.clone() } }
 }
 fn groups_in(d: data.Status) -> Vec<data.Project> { [p.clone() for p in d.projects if assign.is_group(p.id)] }
-/// Groups are chosen in the form only by a daemon that saves them together with the project.
 fn offers_groups(m: app.Model, d: data.Status) -> bool {
     let f = m.projects.form
-    f.kind is .Repository && d.daemon.project_assignments && (d.projects.any({ p => assign.is_group(p.id) }) || !f.groups.is_empty() || !f.opened.is_empty())
+    f.kind is .Repository && (d.projects.any({ p => assign.is_group(p.id) }) || !f.groups.is_empty() || !f.opened.is_empty())
 }
 
 /// Fills the choices from a saved project, or from nothing for a new one of this kind, whose name may be known already.
@@ -70,23 +67,11 @@ pub fn typed(mut m: app.Model, key: str) {
     if key == NAME { m.projects.form.wrong = "" }
 }
 
-fn ticked(list: Vec<str>, id: str, on: bool) -> Vec<str> {
-    let out = [x.clone() for x in list if x != id]
-    if on { out.push(id.clone()) }
-    out
-}
 /// The two hold the same ids, whatever their order.
 fn alike(a: Vec<str>, b: Vec<str>) -> bool { a.len() == b.len() && a.all({ x => b.contains(x) }) }
-pub fn ids(list: Vec<str>) -> std.json.Value { std.json.Value.parse(std.json.encode<Vec<str>>(list)) ?? .Null }
-fn found(d: data.Status, id: str) -> Option<data.Project> {
-    for p in d.projects { if p.id == id { return .Some(p.clone()) } }
-    .None
-}
+fn found(d: data.Status, id: str) -> Option<data.Project> { d.projects.find({ p => p.id == id }) }
 fn has_server(d: data.Status, id: str) -> bool { d.servers.any({ s => s.id == id }) }
-pub fn server_name(d: data.Status, id: str) -> str {
-    for s in d.servers { if s.id == id { return s.name() } }
-    id.clone()
-}
+pub fn server_name(d: data.Status, id: str) -> str { if d.servers.find({ s => s.id == id }) is .Some(s) { s.name() } else { id.clone() } }
 fn is_known(d: data.Status, id: str) -> bool { d.projects.any({ p => std.text.lower(p.id) == std.text.lower(id) }) }
 
 /// Why the form can't be saved yet; empty when it can.
@@ -136,14 +121,14 @@ fn save(mut m: app.Model) {
         if !why.is_empty() { m.projects.form.wrong = why; return }
     }
     let fields: Vec<(str, std.json.Value)> = [work.s("id", id_of(m))]
-    if f.kind is .Group && (is_new || !alike(f.members, from.members.clone() ?? [])) { fields.push(work.v("members", ids(f.members))) }
+    if f.kind is .Group && (is_new || !alike(f.members, from.members.clone() ?? [])) { fields.push(work.v("members", assign.ids(f.members))) }
     // Compared with what the form opened with, never with a later status.
     let add = [g.clone() for g in f.groups if !f.opened.contains(g)]
     let remove = [g.clone() for g in f.opened if !f.groups.contains(g)]
-    if !add.is_empty() || !remove.is_empty() { fields.push(work.v("groups", work.object([work.v("add", ids(add)), work.v("remove", ids(remove))]))) }
+    if !add.is_empty() || !remove.is_empty() { fields.push(work.v("groups", work.object([work.v("add", assign.ids(add)), work.v("remove", assign.ids(remove))]))) }
     let e = assign.server_edits(from.mcp, f.servers)
     if !e.changes.is_empty() { fields.push(work.v("mcp", work.object(e.changes.clone()))) }
-    if !alike(f.skills, from.skills) { fields.push(work.v("skills", ids(f.skills))) }
+    if !alike(f.skills, from.skills) { fields.push(work.v("skills", assign.ids(f.skills))) }
     fields.push(work.b("inheritDefaults", f.kind is .Defaults || (f.kind is .Repository && f.inherit)))
     if from.revision is .Some(r) { fields.push(work.s("revision", r)) }
     m.act(app.Act { job: work.op("project set", fields), say: if f.kind is .Group { "Group saved" } else { "Project saved" }, then: [.CloseDialog] })
@@ -152,10 +137,10 @@ fn save(mut m: app.Model) {
 pub fn update(mut m: app.Model, move msg: Msg) {
     match msg {
         .Tick { tab, id, on } => match tab {
-            "members" => m.projects.form.members = ticked(m.projects.form.members, id, on)
-            "groups" => m.projects.form.groups = ticked(m.projects.form.groups, id, on)
-            "skills" => m.projects.form.skills = ticked(m.projects.form.skills, id, on)
-            _ => m.projects.form.servers = ticked(m.projects.form.servers, id, on)
+            "members" => m.projects.form.members = assign.ticked(m.projects.form.members, id, on)
+            "groups" => m.projects.form.groups = assign.ticked(m.projects.form.groups, id, on)
+            "skills" => m.projects.form.skills = assign.ticked(m.projects.form.skills, id, on)
+            _ => m.projects.form.servers = assign.ticked(m.projects.form.servers, id, on)
         }
         .Inherit => m.projects.form.inherit = !m.projects.form.inherit
         .Reload => {
@@ -254,7 +239,6 @@ pub fn draw(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
     choices(m, d, tab, mut v)
     let why = warning(m, d)
     part.wrong(m, mut v, "warning", why)
-    if is_group || !f.groups.is_empty() { part.small(m, mut v, "notice", fixes.group_notice(d)) }
     let title = if is_group { "Save group" } else { "Save project" }
     if why.is_empty() && !changed { shell.submit(m, mut v, title, if is_new(m) { [NAME] } else { [] }, [send(.Save)]) }
     else { v.row("submit", ui.Box { justify: .End }) { mut v => part.button(m, mut v, "button", title, part.Button { kind: .Primary, off: true }, .All([])) } }
@@ -282,7 +266,7 @@ fn choices(m: app.Model, d: data.Status, tab: str, mut v: ui.View<app.Msg>) {
         _ => "Connect a server first."
     }
     if tab == "groups" { part.small(m, mut v, "groups-note", "Joining a group adds its servers and skills. Leaving keeps your direct assignments.") }
-    if rows.len() > 6 || !m.val(FIND).is_empty() { part.form_search(m, mut v, FIND, "Search", "Search ${rows.len()} ${if tab == "members" { "repositories" } else { tab }}") }
+    if rows.len() > 6 || !m.val(FIND).is_empty() { part.search(m, mut v, FIND, "Search", "Search ${rows.len()} ${if tab == "members" { "repositories" } else { tab }}") }
     let shown = [r.clone() for r in rows if part.matches(m, FIND, "${r.label} ${r.id} ${r.detail}")]
     // The button stays in view in a low window.
     let used: f32 = if f.kind is .Group { 460.0 } else if f.kind is .Repository { if is_new(m) { 560.0 } else { 440.0 } } else { 400.0 }

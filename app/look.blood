@@ -1,4 +1,4 @@
-/// The app's colours and text styles, in light and dark: the macOS palette the React app took from taurio's theme.css.
+/// The app's colours and text styles, in light and dark: the macOS palette.
 namespace look
 
 @derive(Copy)

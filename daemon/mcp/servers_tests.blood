@@ -14,6 +14,9 @@ priv fn words() needs { ag.All, control.All } fails { kit.Error } {
     assert cli.typed("mcp projects my-files --add * --remove O/R")? == "my-files is used in *"
     assert cli.typed("mcp projects my-files @grok")? == "failed: my-files starts in each session's worktree, which @grok does not have"
     assert cli.typed("mcp rename my-files files")? == "renamed my-files to files" && cli.typed("mcp label files F")? == "files is shown as F"
+    // A CLI of 0.58 reads these answers.
+    assert cli.answered("mcp label", "{\"id\":\"files\",\"label\":\"F\"}")? == "{\"id\":\"files\"}"
+    assert cli.answered("mcp rename", "{\"id\":\"files\",\"to\":\"docs\"}")? == "{\"id\":\"docs\"}" && cli.typed("mcp rename docs files")? == "renamed docs to files"
     assert cli.typed("mcp tools files a b")? == "files offers agents a, b" && cli.typed("mcp instructions files --hide")? == "files's instructions are hidden"
     assert cli.typed("mcp limit files many")? == "2 limit: a number of characters, off, or default|usage: agentgate mcp limit <name> <chars|off|default> [--tool <tool>]"
     // A record nested as deep as the parser goes would be saved and never read again.

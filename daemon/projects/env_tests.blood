@@ -130,6 +130,7 @@ priv fn too_large(dir: str) needs { ag.All } fails { kit.Error } {
     assert record()?.len() == 1 && errors()?.is_empty()
 }
 
+priv fn filled() -> str needs { ag.All } fails { kit.Error } { store.local("checkoutFiles:filled")? ?? "" }
 priv fn fills(dir: str) needs { ag.All } fails { kit.Error } {
     fixtures.prepare(dir)?
     let s = store_dir(KEY)
@@ -156,6 +157,27 @@ priv fn fills(dir: str) needs { ag.All } fails { kit.Error } {
     fixtures.work()?
     assert !disk.leads("$tree/.env") && fixtures.read("$tree/core/.env") == "PORT=8085\n" && fixtures.read("$main/core/.env") == "PORT=8085\n"
     assert store.local("checkoutFiles:filled")? == .Some("{\"$main\":[\".env\",\"core/.env\"],\"$tree\":[\".env\",\"core/.env\"]}")
+
+    // A file that failed is not noted as there: it is tried again, after a wait. One placed before it is.
+    let (late, cargo) = ("$dir/trees/late", "$dir/trees/cargo")
+    for at in [late.clone(), cargo.clone()] { let _ = fixtures.sh(main, ["worktree", "add", "-q", at.clone()])? }
+    disk.put("$late/core", "in the way")?
+    buncargo_in(cargo)?
+    disk.put("$cargo/broken", "")?
+    sync()?
+    fixtures.work()?
+    assert fixtures.read("$cargo/calls.log") == "$dir files pull\n" && filled()?.contains("\"$late\":[\".env\"]") && !filled()?.contains(cargo)
+    disk.unlink("$late/.env")?
+    disk.unlink("$late/core")?
+    disk.unlink("$cargo/broken")?
+    sync()?
+    fixtures.work()?
+    assert !disk.leads("$late/core/.env")
+    skills.memory { mut k => k.failures = Map.new() }
+    sync()?
+    assert fixtures.read("$late/core/.env") == "PORT=8085\n" && !disk.leads("$late/.env") && filled()?.contains("\"$late\":[\".env\",\"core/.env\"]") && !filled()?.contains(cargo)
+    fixtures.work()?
+    assert filled()?.contains(cargo)
 
     // A checkout agentgate made gets every later change to the store, but only what it lacks.
     disk.make("$dir/made")?
@@ -239,7 +261,6 @@ priv fn edits(dir: str) needs { ag.All } fails { kit.Error } {
     assert shown.contains("\"path\":\".env.local\"") && !shown.contains(fixtures.b64("TOKEN=1\n")) && shown.contains("\"revision\":")
 }
 
-/// Runs one of the above on a machine of its own.
 priv enum Case { Locks, ReadsAndWrites, Syncs, TooLarge, Fills, HandsOver, Edits }
 priv fn on_a_machine(c: Case) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Error } {
     let dir = fixtures.temp()?

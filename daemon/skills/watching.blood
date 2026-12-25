@@ -30,15 +30,13 @@ pub fn run() needs { home.Home, db.Db, work.Queue, skills.Memory, std.sys.Fs, st
     }
 }
 
-fn is_over() -> bool needs { work.Queue } { work.Queue.is_stopping() || std.tasks.scope_cancelled() }
-
 /// What to watch now. A checkout's dev daemon leaves the real worktrees alone.
 fn roots(of: Of) -> Vec<str> needs { home.Home, db.Db, skills.Memory, std.sys.Fs } {
     let out: Vec<str> = []
     match of {
         .Links => { out.push(home.dir()); out.append_cloned(skills.memory({ mut k => k.watched.clone() })) }
         .Stores => out.push(checkout.root())
-        .Worktrees => if !home.is_dev() && (try handoff.worktrees_dir()) is .Ok(.Some(dir)) { out.push(dir.clone()) }
+        .Worktrees => if !home.is_dev() && (try handoff.worktrees_dir()) is .Ok(dir) { out.push(dir.clone()) }
     }
     out.filter { dir => files.is_dir(dir) }
 }
@@ -65,7 +63,7 @@ fn marks(roots: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
 }
 
 fn follow(of: Of) needs { home.Home, db.Db, work.Queue, skills.Memory, std.sys.Fs, std.sys.Clock, std.os.Libc } {
-    while !is_over() {
+    while !work.is_over() {
         let now = roots(of)
         if now.is_empty() { std.sys.Clock.sleep(std.time.millis(LOOK_MS.to_i64())); continue }
         let opened = try watch.Watch.open(watch.Config { ignore: ignored(of), coalesce_ms: 50, gitignore: false })
@@ -97,7 +95,7 @@ fn watch_these(mut w: watch.Watch, of: Of, now: Vec<str>)
     let was = marks(now)
     let batch: Vec<watch.Event> = []
     let lost: Vec<watch.Overflow> = []
-    while !is_over() && marks(roots(of)) == was {
+    while !work.is_over() && marks(roots(of)) == was {
         if (try w.next_batch(mut batch, LOOK_MS)) is .Err(_) { return }
         if w.take_overflow(mut lost) > 0 { for dir in now { noticed(of, now, dir) } }
         for e in batch { noticed(of, now, e.path) }
@@ -130,5 +128,5 @@ pub fn look(tree: str) needs { skills.All, work.Queue } {
     if !disk.leads("$tree/.git") || !skills.memory({ mut k => k.reported.insert(tree.clone()) }) { return }
     let r = try skills.register(tree, .None)
     skills.fill_checkouts()
-    if r is .Err(e) && !(e is .Cancelled) { kit.log("worktrees: $tree: ${skills.why(e)}") }
+    if r is .Err(e) && !(e is .Cancelled) { kit.log("worktrees: $tree: ${e.logged()}") }
 }

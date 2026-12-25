@@ -166,10 +166,9 @@ pub fn page(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
         if m.t3.nodes is .Some(_) && !views.any({ x => x.server }) { part.foot(m, mut v, "foot", "Mark a machine as always on (in its ⋯ menu on Machines) to use To server.") }
     }
     part.panel(m, mut v, "options", "Options", "") { mut v =>
-        let (sync, history) = (d.settings.t3_project_sync, d.settings.t3_handoff_history)
+        let sync = d.settings.t3_project_sync
         part.toggle(m, mut v, "sync", "Keep projects in sync", "Every machine with T3 Code connected adds the GitHub projects your other machines have, cloning them into its clone folder. Removing a project stays on that machine.", sync, "t3-sync", .Act(app.Act { job: work.op("t3 sync", [work.b("on", !sync)]), key: "t3-sync" }))
         for x in views { if x.t3 is .Some(t) && t.project_sync_error is .Some(why) { part.item(m, mut v, "sync:${x.node}") { mut v => part.wrong(m, mut v, "why", "${x.node}: $why") } } }
-        part.toggle(m, mut v, "history", "Show messages from other machines", "A thread that comes back shows the messages it got on your other machines. agentgate writes them into T3 Code's own database, which T3 Code does not support; turn this off if T3 Code misbehaves after a handoff.", history, "t3-history", .Act(app.Act { job: work.op("t3 history", [work.b("on", !history)]), key: "t3-history" }))
     }
 }
 
@@ -203,7 +202,7 @@ fn threads(m: app.Model, d: data.Status, views: Vec<data.NodeThreads>, jobs: Vec
     if !views.any({ x => !x.threads.is_empty() }) {
         let at = views.find_index({ x => x.node == d.node })
         let connected = at is .Some(i) && views[i].t3 is .Some(t) && t.connected
-        part.nothing(m, mut v, "none", .SquareTerminal, if connected { "No active threads" } else { "Connect T3 Code on this machine to see its threads" }, "")
+        part.empty(m, mut v, "none", if connected { "No active threads" } else { "Connect T3 Code on this machine to see its threads" }, "", .Some(.SquareTerminal))
         if at is .Some(i) && view.t3_machines.cannot(views[i], m.is_local()).is_empty() && view.t3_machines.needs(views[i]) {
             part.item_stack(m, mut v, "connect") { mut v => v.row("way", ui.Box { justify: .Center }) { mut v => part.button(m, mut v, "button", "Connect T3 Code", part.Button {}, open_machines()) } }
         }

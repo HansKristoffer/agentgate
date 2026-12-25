@@ -38,7 +38,6 @@ pub enum Msg {
 }
 
 fn quiet(m: app.Model, move job: work.Job) -> app.Act { app.Act { job, quiet: true, or: [.All([])], key: "quiet:${m.accounts.attempt}" } }
-/// Gives up the sign-in under way.
 fn give_up(mut m: app.Model) {
     m.accounts.attempt += 1
     let old = std.mem.replace(mut m.accounts.login, .None)
@@ -49,7 +48,7 @@ fn give_up_claude(mut m: app.Model) {
     m.accounts.claude_url = ""
     m.act(quiet(m, work.op("accounts claude-code cancel", [])))
 }
-pub fn left(mut m: app.Model) { give_up(mut m); give_up_claude(mut m); if m.dialog is .Some(.View(_)) { m.close() } }
+pub fn left(mut m: app.Model) { give_up(mut m); give_up_claude(mut m) }
 pub fn closed(mut m: app.Model, name: str) { match name { "login" => give_up(mut m), "claude" => give_up_claude(mut m), _ => () } }
 pub fn status(mut m: app.Model) {
     // Claude Code signed in, here or in a terminal.
@@ -62,7 +61,6 @@ fn models(text: str) -> Vec<str> {
     for l in std.text.replace(text, ",", "\n").split("\n") { let id = l.trim(); if !id.is_empty() { out.push(id.clone()) } }
     out
 }
-fn list(ids: Vec<str>) -> std.json.Value { std.json.Value.parse(std.json.encode<Vec<str>>(ids)) ?? .Null }
 
 /// Saves what the edit dialog changed: one operation per field, each passing the revision the one before saved.
 fn save(mut m: app.Model) {
@@ -83,7 +81,7 @@ fn save(mut m: app.Model) {
     if label != a.account.label { ops.push(work.input("accounts rename", [id.clone(), work.s("label", label)])) }
     if priority is .Some(p) && p != a.account.priority { ops.push(work.input("accounts priority", [id.clone(), work.v("priority", std.json.Value.from_f64(p))])) }
     if kept != old.retry_limit || allow != (old.allow_models.clone() ?? []) || exclude != (old.exclude_models.clone() ?? []) {
-        let fields: Vec<(str, std.json.Value)> = [work.v("allowModels", list(allow)), work.v("excludeModels", list(exclude))]
+        let fields: Vec<(str, std.json.Value)> = [work.v("allowModels", assign.ids(allow)), work.v("excludeModels", assign.ids(exclude))]
         if kept is .Some(n) { fields.push(work.v("retryLimit", std.json.Value.from_i64(n))) }
         ops.push(work.input("accounts policy", [id.clone(), work.v("policy", work.object(fields))]))
     }
@@ -148,7 +146,7 @@ pub fn update(mut m: app.Model, move msg: Msg) {
             let send = claude_desktop.use_login(m, l)
             app.update(mut m, move send)
         }
-        .Refresh(id) => m.act(app.Act { job: .Send { method: "POST", path: "/accounts/batch", body: work.object([work.v("ids", list([id.clone()])), work.s("action", "quota")]).encode() }, key: "quota:$id", then: [.Accounts(.Refreshed)] })
+        .Refresh(id) => m.act(app.Act { job: .Send { method: "POST", path: "/accounts/batch", body: work.object([work.v("ids", assign.ids([id.clone()])), work.s("action", "quota")]).encode() }, key: "quota:$id", then: [.Accounts(.Refreshed)] })
         .Refreshed => {
             let results = std.json.decode<Vec<data.BatchResult>>(m.reply) ?? []
             if results.is_empty() || !results[0].ok { m.wrong(if results.is_empty() { "Couldn't refresh usage" } else { results[0].error.clone() ?? "Couldn't refresh usage" }) } else { m.say("Usage refreshed") }
@@ -295,7 +293,7 @@ fn account(m: app.Model, d: data.Status, a: data.AccountStatus, desktop: Option<
     let not_saved = unsaved is .Some(u) && u.account_id == .Some(id.clone())
     let current = desktop is .Some(x) && x.signed_in() is .Some(c) && c.account_id == .Some(id.clone())
     let email = a.account.email.clone() ?? ""
-    let refresh: Option<app.Msg> = if d.daemon.providers.of(p).quota { .Some(.Accounts(.Refresh(id.clone()))) } else { .None }
+    let refresh: app.Msg = .Accounts(.Refresh(id.clone()))
     let local = d.local_claude_login.clone()
     let about = words.dotted([
         if email == a.account.label { "" } else { email.clone() }, if a.account.plan is .Some(x) { words.plan(x) } else { "" }
@@ -311,14 +309,14 @@ fn account(m: app.Model, d: data.Status, a: data.AccountStatus, desktop: Option<
             // A missing login shows its button instead.
             if !needs_login && !problem.is_empty() { view.quota.problem_badge(m, mut v, problem) }
             if not_saved { part.button(m, mut v, "save", "Save login", part.Button {}, claude_desktop.save([])) }
-            view.quota.bars(m, mut v, a, refresh)
+            view.quota.bars(m, mut v, a, .Some(refresh.clone()))
             if here && local is .Some(l) { claude_sign_in(m, l, mut v) }
             if needs_login { part.button(m, mut v, "sign-in", if here { "Sign in to pool" } else { "Sign in again" }, part.Button {}, start(p, a.account.label, email)) }
             pin(m, d, a, needs_login, mut v)
             part.menu(m, mut v, "More for ${a.account.label}") { =>
                 let items: Vec<app.Item> = [app.Item { label: "Edit", send: [.Accounts(.Edit(id.clone()))] }]
                 // Verify, model discovery, login refresh, backoff reset and probes live in `agentgate accounts`.
-                if refresh is .Some(send) { items.push(app.Item { label: "Refresh usage", send: [send.clone()] }) }
+                items.push(app.Item { label: "Refresh usage", send: [refresh.clone()] })
                 if desktop is .Some(_) && !(login is .Some(l) && l.usable()) { items.push(app.Item { label: if login is .Some(_) { "Connect Claude Desktop again" } else { "Connect to Claude Desktop" }, send: [claude_desktop.connect(m, email)] }) }
                 items.push(app.Item { label: if a.account.enabled { "Disable" } else { "Enable" }, send: [.Act(app.Act { job: work.op(if a.account.enabled { "accounts disable" } else { "accounts enable" }, [work.s("id", id)]) })] })
                 if login is .Some(l) && !current { items.push(app.Item { label: "Forget Claude Desktop login", send: [claude_desktop.forget(l)] }) }

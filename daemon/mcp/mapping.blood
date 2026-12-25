@@ -37,17 +37,11 @@ const NO_LOGIN: str = "false"
 /// it goes into the health record and what it is made from can hold secrets.
 priv fn connection_key(m: protocol.Mcp, login: str) -> str {
     let r = templates.resolve(m)
-    let out = std.bytes.Bytes.from_vec(b"{")
-    rpc.push_member(mut out, "template", rpc.quote(m.template))
-    rpc.push_member(mut out, "transport", std.json.encode(m.transport))
-    if m.url is .Some(_) { rpc.push_member(mut out, "url", rpc.quote(r.url)) }
-    rpc.push_member(mut out, "headers", std.json.encode(r.headers))
-    if m.command is .Some(c) { rpc.push_member(mut out, "command", rpc.quote(c)) }
-    rpc.push_member(mut out, "args", std.json.encode(r.args))
-    rpc.push_member(mut out, "env", std.json.encode(r.env))
-    rpc.push_member(mut out, "login", login)
-    out.push_byte('}')
-    std.enc.hex_32(kit.sha256(out))
+    kit.sha256_hex(rpc.with_members("", [], [
+        ("template", rpc.quote(m.template)), ("transport", std.json.encode(m.transport)), ("url", if m.url is .Some(_) { rpc.quote(r.url) } else { "" }),
+        ("headers", std.json.encode(r.headers)), ("command", if m.command is .Some(c) { rpc.quote(c) } else { "" }),
+        ("args", std.json.encode(r.args)), ("env", std.json.encode(r.env)), ("login", login.clone()),
+    ]))
 }
 /// A stored server's connection key as of now, or none when it is gone.
 pub fn binding(id: str) -> Option<str> needs { db.Db } fails { kit.Error } {

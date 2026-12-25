@@ -3,13 +3,10 @@ namespace checkout
 
 // One repository
 
-fn time_of(f: protocol.CheckoutFile) -> Option<i64> {
-    let t = std.time.parse_rfc3339(f.updated_at) catch { _ => return .None }
-    .Some(t.ns / 1_000_000)
-}
+fn time_of(f: protocol.CheckoutFile) -> Option<i64> { kit.millis(f.updated_at) }
 fn bytes_of(f: protocol.CheckoutFile) -> Vec<u8> { std.enc.base64_decode_vec(f.data ?? "", .Standard) ?? [] }
 fn is_deleted(f: protocol.CheckoutFile) -> bool { f.deleted ?? false }
-fn digest_of(f: protocol.CheckoutFile) -> str { if is_deleted(f) { "" } else { digest(bytes_of(f)) } }
+fn digest_of(f: protocol.CheckoutFile) -> str { if is_deleted(f) { "" } else { kit.sha256_hex(bytes_of(f)) } }
 
 /// Per file, the newer one. A file missing on one side is unknown there, not deleted: deletions are entries.
 fn merged_files(a: Vec<protocol.CheckoutFile>, b: Vec<protocol.CheckoutFile>) -> Vec<protocol.CheckoutFile> {
@@ -25,17 +22,15 @@ fn merged_files(a: Vec<protocol.CheckoutFile>, b: Vec<protocol.CheckoutFile>) ->
 }
 fn by_path(xs: Vec<protocol.CheckoutFile>) -> Vec<protocol.CheckoutFile> { let out = xs.clone(); out.sort_by { a, b => a.path.cmp(b.path) }; out }
 
-/// The relays before 0.40 take entries up to this size.
-const LEGACY_BLOB_BYTES: u64 = 1024 * 1024
-/// Whether a project record, where the files make it largest, still fits one relay entry of the size older relays take,
-/// so the files reach every machine.
-fn fits_relay(p: protocol.Project) -> bool needs { db.Db } fails { kit.Error } {
+/// The most a project record may take, sealed for the relay: every change to one of its files sends all of it again.
+const MAX_SEALED: u64 = 1024 * 1024
+fn fits(p: protocol.Project) -> bool needs { db.Db } fails { kit.Error } {
     let r = store.Rec {
         kind: "project", id: p.id.clone(), rev: 9_007_199_254_740_991, node: store.node_id()?, updated_at: 9_007_199_254_740_991,
         deleted: 0, data: std.json.encode(p), seq: .None,
     }
     let nonce_and_tag: u64 = 28
-    "{\"protocol\":999,\"record\":${std.json.encode(r)}}".len() + nonce_and_tag <= LEGACY_BLOB_BYTES
+    "{\"protocol\":999,\"record\":${std.json.encode(r)}}".len() + nonce_and_tag <= MAX_SEALED
 }
 
 const ERRORS: store.Slot<Map<str, str>> = store.Slot.at("checkoutFiles:errors")
@@ -116,7 +111,7 @@ fn reconcile(k: str) -> bool needs { kit.Machine, store.Writes, std.sys.Random, 
             // A sync brought other files meanwhile, which asks for another pass.
             if (next.files ?? []) != remote { fail busy("$project's record changed") }
             next.files = .Some(merged.clone())
-            if fits_relay(next)? { let _ = store.put(next)? } else {
+            if fits(next)? { let _ = store.put(next)? } else {
                 error = .Some("the files are larger than one synced record can carry (about 700 KiB in all); they stay on this machine")
             }
         })?
@@ -154,7 +149,7 @@ pub fn sync() needs { skills.All, work.Queue } fails { kit.Error } {
             .Ok(changed) => if changed { fill_created(k)? },
             .Err(.Cancelled) => return,
             // A busy store is tried again by the event that ends the write, or the next pass.
-            .Err(e) => if !is_busy(e) { kit.log("checkout files: $k: ${skills.why(e)}") },
+            .Err(e) => if !is_busy(e) { kit.log("checkout files: $k: ${e.logged()}") },
         }
     }
     fill_trees()?

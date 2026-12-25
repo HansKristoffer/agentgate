@@ -2,7 +2,7 @@
 /// token both know.
 namespace sync
 
-/// 4: byte-bounded pages with explicit continuation, plus validated skill bundles.
+/// Machines pair and exchange records only when both have the same one; it also travels inside sealed relay entries.
 pub const SYNC_PROTOCOL: u64 = 5
 
 /// `cursor` is the sequence of its change feed that this node has read, `last_seen` when it last answered.
@@ -21,7 +21,6 @@ priv fn signed(req: http.ClientRequest, p: Peer) -> http.ClientRequest fails { k
     req.clone().with_bearer(p.token) catch { _ => fail kit.Error.Call { reason: "invalid token for ${p.node}", status: 0 } }
 }
 
-/// A random number below `n`.
 pub fn random_below(n: u64) -> u64 needs { std.sys.Random } { std.bytes.load_u32_le(kit.random_bytes(4), 0).to_u64() % n }
 
 // Pairing
@@ -68,7 +67,7 @@ priv fn save_peer(node: str, url: str, token: str) needs { store.Writes } fails 
 pub fn join(at: str, code: str, self_url: str) -> str
     needs { store.Writes, work.Queue, http.Client, Memory, std.sys.Stdio } fails { kit.Error }
 {
-    let url = at[0..std.text.rskip_bytes(at, at.len(), { b => b == '/' })].clone()
+    let url = relay.trimmed(at)
     if !is_origin(url) || !is_origin(self_url) { fail protocol.bad("", "peer URL must be an HTTP or HTTPS origin, without a path or query") }
     let ask = Joining { code: code.clone(), node: store.node_id()?, url: self_url.clone(), protocol: SYNC_PROTOCOL }
     let got: Joined = web.fetch_json(http.ClientRequest.post("$url/peer/join").with_json(ask).with_timeout(web.within(10_000)).with_max_response_bytes(1_048_576))?
@@ -78,14 +77,12 @@ pub fn join(at: str, code: str, self_url: str) -> str
     got.node
 }
 
-priv fn is_same(a: str, b: str) -> bool { std.crypto.ct_eq(a, b) }
 priv fn refusal(status: u16, why: str) -> kit.Error { kit.Error.Status { status, message: why.clone() } }
 const OTHER_PROTOCOL: str = "invalid pairing request; both nodes must use the current agentgate sync protocol"
 
 /// `POST /peer/join`, on the machine that shows the code: pairs one machine with it, once.
 priv fn accept(body: [u8]) -> Joined needs { store.Writes, std.sys.Random } fails { kit.Error } {
-    let given = std.json.Value.parse(std.text.from_utf8_lossy(body)) catch { _ => fail refusal(400, "invalid JSON") }
-    let j = store.decoded<Joining>(given.encode()) ?? fail refusal(400, OTHER_PROTOCOL)
+    let j = store.decoded<Joining>(std.text.from_utf8_lossy(body)) ?? fail refusal(400, OTHER_PROTOCOL)
     if j.protocol != SYNC_PROTOCOL || j.code.is_empty() || j.node.is_empty() || j.node.len() > 512 || !is_origin(j.url) { fail refusal(400, OTHER_PROTOCOL) }
     let me = store.node_id()?
     let token = db.tx({ =>
@@ -93,11 +90,11 @@ priv fn accept(body: [u8]) -> Joined needs { store.Writes, std.sys.Random } fail
         let known = peer(j.node)?
         let code = CODE.get()? ?? ""
         let expires = CODE_EXPIRES.get()? ?? 0
-        if CODE_USED.get()? is .Some(u) && is_same(u.code, j.code) && now <= u.expires {
+        if CODE_USED.get()? is .Some(u) && std.crypto.ct_eq(u.code, j.code) && now <= u.expires {
             // A joiner whose answer was lost retries with the same code. Until the code would have expired, the node
             // that used it, from the same URL, gets its token again; anyone else is refused as before.
             if known is .Some(p) && u.node == j.node && p.url == j.url { p.token.clone() } else { fail refusal(403, "bad or expired code") }
-        } else if code.is_empty() || !is_same(j.code, code) || now > expires {
+        } else if code.is_empty() || !std.crypto.ct_eq(j.code, code) || now > expires {
             fail refusal(403, "bad or expired code")
         } else if j.node == me {
             fail refusal(409, "node name clashes with this node; run init --name")

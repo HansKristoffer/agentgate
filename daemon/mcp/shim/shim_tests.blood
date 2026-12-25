@@ -23,8 +23,8 @@ test "a response, however it is cut up" {
         assert chunked.is_whole() && text(chunked.body) == "hello 123456789"
         let events = fed("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n: hi\n\nevent: message\ndata: {\"a\":1}\n\nid: 4\r\ndata:{\r\ndata: }\r\n\r\ndata: half", size)
         assert events.is_events
-        assert text(events.next_event() ?? std.bytes.Bytes.new()) == "{\"a\":1}"
-        assert text(events.next_event() ?? std.bytes.Bytes.new()) == "{ }"
+        assert events.next_event() == .Some("{\"a\":1}")
+        assert events.next_event() == .Some("{ }")
         assert events.next_event() is .None
         assert !events.is_whole()
     }
@@ -41,7 +41,7 @@ test "an event is found however it is cut up" {
             let to = std.num.min(at + size, whole.len())
             r.feed(whole[at..to])
             at = to
-            while r.next_event() is .Some(e) { got.push(text(e)) }
+            while r.next_event() is .Some(e) { got.push(e) }
         }
         assert got == ["one", "two"]
     }

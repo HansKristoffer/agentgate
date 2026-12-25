@@ -54,14 +54,14 @@ struct T3Json { scripts: Vec<t3.Script> }
 pub fn clone(remote: str) -> handoff.destination.Repo
     needs { t3.Reach, db.Db, work.Queue, std.sys.Process, std.tasks.Tasks } fails { kit.Error }
 {
-    let name = handoff.base_name(git.parse_remote(remote) ?? std.text.strip_suffix(remote, ".git") ?? remote)
+    let name = disk.name(git.parse_remote(remote) ?? std.text.strip_suffix(remote, ".git") ?? remote)
     let folder = handoff.clone_dir()?
     files.make_dirs(folder, 0x1ed)?
     let n: u64 = 1
     while files.exists(choice(folder, name, n)) && !is_clone_of(choice(folder, name, n), remote)? { n += 1 }
     let dir = choice(folder, name, n)
     if !files.exists(dir) {
-        let partial = "$folder/.${handoff.base_name(dir)}.cloning"
+        let partial = "$folder/.${disk.name(dir)}.cloning"
         std.sys.Fs.remove_tree(partial) catch { e => fail kit.io(e) }
         handoff.code.clone(folder, remote, partial)?
         std.sys.Fs.rename(partial, dir) catch { e => fail kit.io(e) }

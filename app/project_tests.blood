@@ -2,23 +2,13 @@
 namespace app_tests
 
 fn repo(id: str, more: str) -> str { "{\"id\":\"$id\",\"mcp\":{},\"skills\":[]$more}" }
-fn world(projects: str, more: str) -> str {
+fn world(projects: str) -> str {
     let servers = "{\"id\":\"docs\",\"label\":\"Docs\",\"template\":\"x\",\"transport\":\"http\",\"mode\":\"shared\",\"endpoint\":\"x\",\"loggedIn\":true,\"needsLogin\":false},{\"id\":\"files\",\"template\":\"x\",\"transport\":\"stdio\",\"mode\":\"perSession\",\"endpoint\":\"x\",\"loggedIn\":true,\"needsLogin\":false}"
-    let text = status(two(), more)
-    text = std.text.replace(text, "\"servers\":[]", "\"servers\":[$servers]")
-    text = std.text.replace(text, "\"skills\":[]", "\"skills\":[{\"id\":\"lint\",\"updatedAt\":1},{\"id\":\"plan\",\"updatedAt\":1}]")
-    text = std.text.replace(text, "\"projects\":[]", "\"projects\":[$projects]")
-    std.text.replace(text, "\"build\":\"x\"", "\"build\":\"x\",\"projectAssignments\":true")
+    with([("servers", servers), ("skills", "{\"id\":\"lint\",\"updatedAt\":1},{\"id\":\"plan\",\"updatedAt\":1}"), ("projects", projects.clone())])
 }
 /// The app on `page`, connected to a daemon with these projects.
-fn opened(page: app.Page, projects: str) -> Desk {
-    let d = desk()
-    assert answer(mut d, "status", world(projects, "")) == 1
-    send(mut d, .Go(page))
-    d
-}
-fn again(mut d: Desk, projects: str) { d.m.feed.reload("status"); assert answer(mut d, "status", world(projects, "")) == 1 }
-fn op_of(job: work.Job) -> str { if job is .Op(o) { "${o.name} ${o.input}" } else { "" } }
+fn opened(page: app.Page, projects: str) -> Desk { at(page, world(projects)) }
+fn again(mut d: Desk, projects: str) { d.m.feed.reload("status"); assert answer(mut d, "status", world(projects)) == 1 }
 fn tick(mut d: Desk, tab: str, id: str, on: bool) { send(mut d, .Projects(.Form(.Tick { tab: tab.clone(), id: id.clone(), on }))) }
 fn group() -> str { "{\"id\":\"group:web\",\"members\":[\"ORG/app\"],\"mcp\":{\"files\":\"files\"},\"skills\":[\"lint\"],\"revision\":\"g1\"}" }
 fn project_app(revision: str) -> str { "{\"id\":\"org/app\",\"mcp\":{\"d\":\"docs\"},\"skills\":[\"plan\"],\"revision\":\"$revision\"}" }
@@ -41,7 +31,7 @@ test "a project is saved with only what changed, its own prefixes and its revisi
     tick(mut d, "servers", "files", true)
     send(mut d, .Projects(.Form(.Inherit)))
     assert press(mut d, "Save project")
-    assert op_of(finish(mut d, .Ok("{}"))) == "project set {\"id\":\"org/app\",\"groups\":{\"add\":[],\"remove\":[\"group:web\"]},\"mcp\":{\"d\":null,\"files\":\"files\"},\"inheritDefaults\":false,\"revision\":\"p1\"}"
+    assert sent(finish(mut d, .Ok("{}"))) == "project set {\"id\":\"org/app\",\"groups\":{\"add\":[],\"remove\":[\"group:web\"]},\"mcp\":{\"d\":null,\"files\":\"files\"},\"inheritDefaults\":false,\"revision\":\"p1\"}"
     assert d.m.dialog is .None
 }
 test "a project changed elsewhere can't be saved over: reloading takes the new one, and a removed one says so" {
@@ -56,7 +46,7 @@ test "a project changed elsewhere can't be saved over: reloading takes the new o
     // The daemon has the last word: a refusal leaves the form as it is.
     tick(mut d, "skills", "lint", true)
     assert press(mut d, "Save project")
-    assert op_of(finish(mut d, .Err("Configuration changed."))).contains("\"revision\":\"p2\"") && says(d, "Configuration changed.") && says(d, "Skills · 1")
+    assert sent(finish(mut d, .Err("Configuration changed."))).contains("\"revision\":\"p2\"") && says(d, "Configuration changed.") && says(d, "Skills · 1")
     again(mut d, group())
     assert says(d, "This project was removed on another machine. Close this form and start again.")
 }
@@ -72,7 +62,7 @@ test "a new project needs a name that is one and not taken, and a new group send
     send(mut d, .Input { key: "project.name", value: "team" })
     tick(mut d, "members", "org/app", true)
     assert press(mut d, "Save group")
-    assert op_of(finish(mut d, .Ok("{}"))) == "project set {\"id\":\"group:team\",\"members\":[\"org/app\"],\"inheritDefaults\":false}"
+    assert sent(finish(mut d, .Ok("{}"))) == "project set {\"id\":\"group:team\",\"members\":[\"org/app\"],\"inheritDefaults\":false}"
 }
 test "a public endpoint is not offered a server that starts in a worktree, which it has none of" {
     let d = opened(.Projects, "")
@@ -118,7 +108,7 @@ test "an env file is edited as masked rows, or as text, and saved against the ve
     assert press(mut d, "Variables") && says(d, "KEY")
     assert press(mut d, "Save")
     // It stays open until the daemon took it.
-    assert op_of(finish(mut d, .Err("The file changed meanwhile."))) == "project files set {\"project\":\"org/app\",\"path\":\".env.local\",\"content\":\"# note\\nexport KEY = \\\"hunter2\\\"\\nB=3\\n\",\"sha256\":\"abc\"}"
+    assert sent(finish(mut d, .Err("The file changed meanwhile."))) == "project files set {\"project\":\"org/app\",\"path\":\".env.local\",\"content\":\"# note\\nexport KEY = \\\"hunter2\\\"\\nB=3\\n\",\"sha256\":\"abc\"}"
     assert says(d, "The file changed meanwhile.") && says(d, "KEY")
     assert press(mut d, "Save")
     let _ = finish(mut d, .Ok("{}"))
@@ -153,7 +143,7 @@ test "a new env file needs a path inside the repository that is not saved yet" {
     assert press(mut d, "Create file") && says(d, "Name the file by its path inside the repository, like .env.local")
     send(mut d, .Input { key: "file.path", value: "apps/web/.env" })
     assert press(mut d, "Create file")
-    assert op_of(finish(mut d, .Ok("{}"))).contains("\"sha256\":\"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\"")
+    assert sent(finish(mut d, .Ok("{}"))).contains("\"sha256\":\"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\"")
 }
 
 fn endpoint(by: str) -> str { repo("@grok", ",\"remote\":{\"enabled\":true,\"servedBy\":\"$by\",\"url\":\"https://relay/mcp/k\",\"connected\":true}") }
@@ -171,7 +161,7 @@ test "another machine serves an endpoint once the daemon agreed, else the choice
     send(mut d, .Input { key: "endpoint.by:@grok", value: "laptop" })
     assert d.m.tasks.all({ t => t.kind is .Read(_) })
     send(mut d, .Input { key: "endpoint.by:@grok", value: "server" })
-    assert op_of(finish(mut d, .Err("server can't"))) == "remote enable {\"id\":\"@grok\",\"servedBy\":\"server\"}"
+    assert sent(finish(mut d, .Err("server can't"))) == "remote enable {\"id\":\"@grok\",\"servedBy\":\"server\"}"
     assert d.m.val("endpoint.by:@grok") == "laptop" && says(d, "server can't")
 }
 
@@ -192,7 +182,7 @@ test "a thread moves to the server, and is followed until it runs there" {
     let d = t3_page(both())
     assert says(d, "To server") && says(d, "Snoozed 1") && !says(d, "To here") && press(mut d, "Snoozed 1") && says(d, "To here") && says(d, "Snoozed")
     assert press(mut d, "To server")
-    assert op_of(finish(mut d, .Ok("{\"handoffId\":\"h1\",\"node\":\"laptop\",\"to\":\"server\"}"))) == "handoff {\"threadId\":\"one\",\"node\":\"laptop\",\"to\":\"server\"}"
+    assert sent(finish(mut d, .Ok("{\"handoffId\":\"h1\",\"node\":\"laptop\",\"to\":\"server\"}"))) == "handoff {\"threadId\":\"one\",\"node\":\"laptop\",\"to\":\"server\"}"
     assert says(d, "Handing one to server")
     assert answer(mut d, "handoff:h1", job_of("running", "package", NOW)) == 1
     assert says(d, "laptop → server · Packing code and session · Preparing server") && says(d, "Moving")
@@ -200,7 +190,7 @@ test "a thread moves to the server, and is followed until it runs there" {
     send(mut d, .Connected(data.Connection { url: "http://server:7878", token: .None }))
     assert !says(d, "Moving") && !view.t3.reads(d.m).any({ r => r.key == "handoff:h1" })
     send(mut d, .Connected(data.Connection { url: "http://127.0.0.1:7878", token: .None }))
-    assert answer(mut d, "status", world("", "")) > 0 && answer(mut d, "threads", both()) > 0
+    assert answer(mut d, "status", world("")) > 0 && answer(mut d, "threads", both()) > 0
     assert answer(mut d, "handoff:h1", job_of("imported", "finish", NOW)) == 1
     assert says(d, "laptop → server · Running on server · just now") && says(d, "Send 1.3 s · Import on server 0.4 s") && says(d, "a file stayed")
     assert !view.t3.reads(d.m).any({ r => r.key == "handoff:h1" })
@@ -211,7 +201,7 @@ test "a thread moves to the server, and is followed until it runs there" {
 test "a handoff that waits for its destination can be given up" {
     let d = t3_page(std.text.replace(both(), "\"jobs\":[]", "\"jobs\":[${job_of("running", "await", NOW)}]"))
     assert says(d, "laptop → server · Importing on server") && press(mut d, "Cancel")
-    assert op_of(finish(mut d, .Ok("{\"aborted\":true,\"message\":\"Stopped; the thread stays here\"}"))) == "handoffs cancel {\"id\":\"h1\",\"node\":\"laptop\"}" && says(d, "Stopped; the thread stays here")
+    assert sent(finish(mut d, .Ok("{\"aborted\":true,\"message\":\"Stopped; the thread stays here\"}"))) == "handoffs cancel {\"id\":\"h1\",\"node\":\"laptop\"}" && says(d, "Stopped; the thread stays here")
 }
 test "a thread's button says why it can't move" {
     let d = t3_page(both())
@@ -236,20 +226,20 @@ test "a listing this app can't read is named, and keeps what was shown" {
 test "a T3 Code that can't make its own link is connected with a pasted one, and no link outlives the dialog" {
     let d = t3_page("[${node_of("laptop", false, "{\"connected\":false}", "")}]")
     assert says(d, "Connect T3 Code on this machine to see its threads") && press(mut d, "Connect T3 Code") && press(mut d, "Connect T3 Code")
-    assert op_of(finish(mut d, .Err("Too old"))) == "t3 connect {\"node\":\"laptop\",\"connect\":{\"create\":true}}"
+    assert sent(finish(mut d, .Err("Too old"))) == "t3 connect {\"node\":\"laptop\",\"connect\":{\"create\":true}}"
     assert says(d, "Too old") && says(d, "Paste it below within five minutes")
     send(mut d, .Input { key: "t3.link", value: "http://127.0.0.1:3773/pair#token=abc" })
     send(mut d, .T3(.Machines(.Pair { node: "laptop", tailscale: true })))
-    assert op_of(finish(mut d, .Ok("{\"url\":\"http://x/pair#token=def\",\"expiresAt\":\"2026-12-24T02:05:00.000Z\",\"notes\":[\"Only here.\"]}"))) == "t3 pair {\"node\":\"laptop\",\"tailscale\":true}"
+    assert sent(finish(mut d, .Ok("{\"url\":\"http://x/pair#token=def\",\"expiresAt\":\"2026-12-24T02:05:00.000Z\",\"notes\":[\"Only here.\"]}"))) == "t3 pair {\"node\":\"laptop\",\"tailscale\":true}"
     assert says(d, "Pairing link for laptop") && says(d, "Only here.")
     again(mut d, "")
     assert press(mut d, "Connect")
-    assert op_of(finish(mut d, .Ok("{\"connected\":true}"))) == "t3 connect {\"node\":\"laptop\",\"connect\":{\"pairingUrl\":\"http://127.0.0.1:3773/pair#token=abc\"}}"
+    assert sent(finish(mut d, .Ok("{\"connected\":true}"))) == "t3 connect {\"node\":\"laptop\",\"connect\":{\"pairingUrl\":\"http://127.0.0.1:3773/pair#token=abc\"}}"
     assert d.m.dialog is .None && !holds(d, "token=") && d.m.t3.machines.is_empty()
 }
 test "opening the page catches T3 Code up with other machines' projects, once" {
     let d = desk()
-    let text = std.text.replace(world("", ""), "\"settings\":{}", "\"settings\":{\"t3ProjectSync\":true}")
+    let text = std.text.replace(world(""), "\"settings\":{}", "\"settings\":{\"t3ProjectSync\":true}")
     assert answer(mut d, "status", text) == 1
     send(mut d, .Go(.T3))
     d.m.feed.reload("status")
@@ -259,7 +249,7 @@ test "opening the page catches T3 Code up with other machines' projects, once" {
 
 // The Factory
 
-fn node_at(id: str, url: Option<str>) -> data.Node { data.Node { id: id.clone(), url: url.clone(), protocol: .None, version: .None, routing: .None, t3: .None, online: true, sync_error: .None, via: [], update: .None } }
+fn node_at(id: str, url: Option<str>) -> data.Node { data.Node { id: id.clone(), url: url.clone(), version: .None, routing: .None, t3: .None, online: true, sync_error: .None, via: [], update: .None } }
 test "a machine's Factory is beside its daemon: at this address, or at its own on the tailnet" {
     let nodes: Vec<data.Node> = [node_at("mac", .Some("http://mac.tail123.ts.net:7878")), node_at("worker", .Some("http://worker.tail123.ts.net:7878")), node_at("relay-only", .None)]
     let here = "http://127.0.0.1:7878"
@@ -270,9 +260,6 @@ test "a machine's Factory is beside its daemon: at this address, or at its own o
     assert view.factory.origin("http://worker.tail123.ts.net:7878", "worker", nodes, "worker") == .Some("http://worker.tail123.ts.net:4440")
     assert view.factory.origin("http://worker.tail123.ts.net:7878", "worker", nodes, "mac") == .Some("http://mac.tail123.ts.net:4440")
     assert view.factory.origin("ftp://x:1", "mac", nodes, "mac") is .None && view.factory.origin("https://u:p@x/y?z#w", "mac", nodes, "mac") == .Some("http://x:4440")
-}
-test "a Factory page's address has its part after the hash" {
-    assert view.factory.page_url("http://127.0.0.1:4440", "#/dashboard") == "http://127.0.0.1:4440/#/dashboard" && view.factory.page_url("http://w:4440", "/done") == "http://w:4440/#/done"
 }
 test "the Factory shows what waits for the user, and how to set it up where there is none" {
     let d = opened(.Factory, "")

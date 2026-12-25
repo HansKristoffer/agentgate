@@ -1,7 +1,7 @@
 namespace logins
 
 priv fn environment() needs { ag.All, control.All } fails { kit.Error } {
-    boot(16)?
+    boot()?
     assert cli.typed("env ls")? == "No shell variables. Add one with: agentgate env set NAME||This machine's shells don't read them yet. Run: agentgate env setup"
     assert cli.typed("env")? == cli.typed("env ls")? && cli.typed("env ls x")? == "2 usage: agentgate env ls"
     assert cli.typed("env set A=1", "x")? == "2 Give the value on stdin, not the command line|usage: agentgate env set NAME < value"
@@ -51,18 +51,15 @@ priv fn claude_and_desktop() needs { ag.All, control.All } fails { kit.Error } {
 test "the shell variable, login, Claude Code and Desktop operations read their words, check their input and print" {
     provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
         let t = std.r#test.TempDir.with_prefix("ag")?
-        let r = try {
-            let a = Box { dir: t.path(), name: "a" }
-            let d = a.store()?
-            provide { home.Home.Of(a.config()), db.Db.Live(move d), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh, control.Live } {
-                environment()?
-                shared_logins()?
-                claude_and_desktop()?
-                cli.desktop_shows()?
-            }
+        defer std.r#test.TempDir.close_quiet(move t)
+        let a = Box { dir: t.path(), name: "a" }
+        let d = a.store()?
+        provide { home.Home.Of(a.config()), db.Db.Live(move d), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh, control.Live } {
+            environment()?
+            shared_logins()?
+            claude_and_desktop()?
+            cli.desktop_shows()?
         }
-        std.r#test.TempDir.close(move t)?
-        if r is .Err(e) { fail e }
     }
 }
 

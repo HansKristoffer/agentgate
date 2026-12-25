@@ -24,8 +24,7 @@ for cpu in arm64 x64; do
   bun scripts/check.ts "darwin-$cpu"
 done
 
-# The hardened runtime is what notarization asks for. Neither program needs an exception from it, as the compiled Bun
-# daemon did.
+# The hardened runtime is what notarization asks for. Neither program needs an exception from it.
 sign --options runtime --identifier agentgate "$app/Contents/MacOS/agentgate"
 sign --options runtime "$app"
 codesign --verify --strict --deep "$app"

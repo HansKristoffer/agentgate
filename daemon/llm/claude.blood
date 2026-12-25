@@ -77,9 +77,9 @@ pub fn usage(h: http.ClientHeaders) -> Option<llm.Observation> {
             resets_at: llm.seconds(llm.number(h.get("$QUOTA$w-reset")) ?? 0.0),
         })
     }
-    let status = h.get("${QUOTA}status") ?? ""
-    if windows.is_empty() && status.is_empty() { return .None }
-    .Some(llm.Observation { windows, status: if status == "rejected" { .Exhausted } else if status == "allowed_warning" { .Limited } else { .Ok } })
+    // Even without a window, the status says that the provider still reports quota.
+    if windows.is_empty() && (h.get("${QUOTA}status") ?? "").is_empty() { return .None }
+    .Some(llm.Observation { windows })
 }
 /// Whether a 429 is about the subscription's quota rather than a burst.
 pub fn is_quota(h: http.ClientHeaders) -> bool { h.get("${QUOTA}status") == .Some("rejected") }
@@ -108,7 +108,7 @@ pub fn parse_usage(answer: std.json.Value) -> Option<llm.Observation> {
         let .Some(w) = llm.object_in(answer, key) else { continue }
         let used = llm.number_in(w, "utilization") ?? continue
         // A locked window counts as full, so the pool skips the account (for that window's models) until it resets.
-        let locked = llm.is_truthy(w, "locked_reason")
+        let locked = foreign.is_truthy(w, "locked_reason")
         windows.push(protocol.QuotaWindow {
             name: name.clone(), used_pct: if locked { 100.0 } else { std.f64.clamp(used, 0.0, 100.0) },
             resets_at: llm.time_in(w, "resets_at"),
@@ -227,9 +227,7 @@ pub fn import_from(dir: str, label: Option<str>, forget_keychain: bool) -> str
     if raw is .None && std.os.target() is .MacOs {
         for name in claude_local.keychain_names(dir) {
             // Up to 10 s: the Keychain may ask the user to allow the read.
-            let ask: Vec<str> = ["security", "find-generic-password", "-s", name.clone(), "-a", user.clone(), "-w"]
-            let r = proc.run(ask, proc.Options { timeout_ms: 10_000 }) ?? continue
-            if r.ok { raw = .Some(r.out.trim()); entry = .Some(name.clone()); break }
+            if programs.keychain(name, user, 10_000) is .Some(found) { raw = .Some(found); entry = .Some(name.clone()); break }
         }
     }
     let saved = llm.object_in(std.json.Value.parse(raw ?? "") ?? .Null, "claudeAiOauth") ?? .Null

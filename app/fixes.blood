@@ -27,7 +27,6 @@ pub fn account_problem(a: data.AccountStatus) -> str {
         "waiting-for-holder" => "Waiting for ${if a.state is .Some(s) && s.holder is .Some(h) { h.clone() } else { a.waiting_for.clone() ?? "" }}"
         "needs-login" => "Needs sign-in"
         "refresh-failed" => "Refresh failed"
-        "disabled" => "Disabled"
         "exhausted" => "Limit reached"
         "cooling" => if a.state is .Some(s) && s.reason == .Some("rate") { "Rate limited" } else { "Backing off" }
         _ => ""
@@ -36,39 +35,19 @@ pub fn account_problem(a: data.AccountStatus) -> str {
 /// It has to be signed in to again, not only refreshed by the machine that holds it.
 pub fn needs_login(a: data.AccountStatus) -> bool { a.account.enabled && account_state(a) == "needs-login" }
 
-/// Negative, zero or positive as version `a` is before, equal to or after `b`, number by number.
-fn compare(a: str, b: str) -> i64 {
-    let x = [std.num.parse_u64(p) ?? 0 for p in a.split(".")]
-    let y = [std.num.parse_u64(p) ?? 0 for p in b.split(".")]
-    for i in 0..std.num.max(x.len(), y.len()) {
-        let l = if i < x.len() { x[i] } else { 0 }
-        let r = if i < y.len() { y[i] } else { 0 }
-        if l != r { return if l < r { -1 } else { 1 } }
-    }
-    0
-}
 /// Machines on an older release than the newest one here. One that reports none predates reporting, so it is older too.
 pub fn outdated(nodes: Vec<data.Node>) -> Vec<str> {
     let newest = ""
-    for n in nodes { if n.version is .Some(v) && (newest.is_empty() || compare(v, newest) > 0) { newest = v.clone() } }
+    for n in nodes { if n.version is .Some(v) && (newest.is_empty() || updater.is_newer(v, newest)) { newest = v.clone() } }
     if newest.is_empty() { return [] }
-    [n.id.clone() for n in nodes if (if n.version is .Some(v) { compare(v, newest) < 0 } else { true })]
-}
-
-/// The node protocol that knows project groups.
-const GROUPS: i64 = 19
-/// The machines where a group's assignments won't take effect until Agentgate is updated there.
-pub fn without_groups(d: data.Status) -> Vec<str> { [n.id.clone() for n in d.nodes if n.id != d.node && (n.protocol ?? 0) < GROUPS] }
-pub fn group_notice(d: data.Status) -> str {
-    let old = without_groups(d)
-    if old.is_empty() { "" } else { "Project groups will take effect on ${words.joined(old)} after you update Agentgate there." }
+    [n.id.clone() for n in nodes if (if n.version is .Some(v) { updater.is_newer(newest, v) } else { true })]
 }
 
 pub fn problems(d: data.Status) -> Vec<Problem> {
     let out: Vec<Problem> = []
     if d.local_claude_login is .Some(l) && l.state == "needs-login" {
         let who = if l.email is .Some(e) { "$e: " } else { "" }
-        out.push(Problem { key: "claude-code:login", page: .Accounts, title: "Sign in to Claude Code on this machine", detail: "${who}run agentgate accounts claude-code login, then start a new thread" })
+        out.push(Problem { key: "claude-code:login", page: .Accounts, title: "Sign in to Claude Code on ${d.node}", detail: "${who}run agentgate accounts claude-code login, then start a new thread" })
     }
     for a in d.accounts {
         if !a.account.enabled { continue }
@@ -121,13 +100,8 @@ pub fn problems(d: data.Status) -> Vec<Problem> {
 }
 
 fn versions(d: data.Status, mut out: Vec<Problem>) {
-    let old = if d.projects.any({ p => p.is_group() }) { without_groups(d) } else { [] }
     let behind = outdated(d.nodes)
-    if !old.is_empty() {
-        let others = [n.clone() for n in behind if !old.contains(n)]
-        let also = if others.is_empty() { "" } else { " Also on an older version · ${words.joined(others)}." }
-        out.push(Problem { key: "versions", page: .Machines, title: "Update Agentgate to use project groups on every machine", detail: "${group_notice(d)}$also" })
-    } else if !behind.is_empty() {
+    if !behind.is_empty() {
         out.push(Problem {
             key: "versions", page: .Machines, title: "${words.count(behind.len(), "machine", "machines")} on an older version",
             detail: "${words.joined(behind)}. Paired machines work best on the same release.",

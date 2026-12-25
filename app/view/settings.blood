@@ -86,21 +86,6 @@ fn problem(m: app.Model) -> str {
         let ok = typed_number(m, n.key) is .Some(x) && x >= n.least && x <= n.most && (n.json == "threshold" || x == std.f64.floor(x))
         if !ok { return "${n.title} must be ${words.plain(n.least)} to ${words.plain(n.most)}" }
     }
-    let rows = aliases(m)
-    for i in 0..rows.len() {
-        let r = rows[i]
-        if !words.is_model(r.alias) || !words.is_model(r.target) { return "Use a model identifier, not a URL or arbitrary text" }
-        for j in 0..i { if rows[j].provider == r.provider && rows[j].alias == r.alias { return "Duplicate alias" } }
-        // Following the names from here must not come back to one already seen.
-        let seen: Vec<str> = []
-        let at = r.alias.clone()
-        loop {
-            if seen.contains(at) { return "Alias cycle" }
-            seen.push(at.clone())
-            let next = rows.find_index({ x => x.provider == r.provider && x.alias == at }) ?? break
-            at = rows[next].target.clone()
-        }
-    }
     ""
 }
 
@@ -293,7 +278,7 @@ fn backup(m: app.Model, mut v: ui.View<app.Msg>) {
 }
 
 fn diagnostics(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
-    part.panel(m, mut v, "diagnostics", "Diagnostics", "Inspect routing decisions and daemon capabilities") { mut v =>
+    part.panel(m, mut v, "diagnostics", "Diagnostics", "Inspect routing decisions and the daemon's version") { mut v =>
         part.disclosure(m, mut v, "route.open", "Explain routing", "Test current selection on ${d.node} without sending inference") { mut v =>
             part.item(m, mut v, "provider") { mut v =>
                 part.label(m, mut v, "Provider", "")
@@ -325,16 +310,7 @@ fn diagnostics(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
                 }
             }
         }
-        part.disclosure(m, mut v, "daemon.open", "Daemon capabilities", "v${d.daemon.version} · ${d.daemon.build} · ${d.node}") { mut v =>
-            for p in data.PROVIDERS {
-                part.item(m, mut v, p.id()) { mut v =>
-                    part.provider(m, mut v, p)
-                    part.label(m, mut v, p.name(), "")
-                    let c = d.daemon.providers.of(p)
-                    for (name, on) in [("quota", c.quota), ("models", c.models), ("session", c.session), ("probe", c.probe)] { part.badge(m, mut v, name, if on { name.clone() } else { "$name unsupported" }, if on { .Good } else { .Plain }) }
-                }
-            }
-        }
+        part.item(m, mut v, "daemon") { mut v => part.label(m, mut v, "Daemon", "v${d.daemon.version} · ${d.daemon.build} · ${d.node}") }
     }
 }
 

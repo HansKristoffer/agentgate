@@ -8,8 +8,6 @@ pub const MESSAGE_BYTES: u64 = 8 * MIB
 pub const PUSH_ENTRIES: u64 = 500
 /// Decoded sealed blob: nonce, ciphertext and tag. Room for a 4 MiB store record once its JSON is escaped again.
 pub const BLOB_BYTES: u64 = 5 * MIB
-/// The blob limit of older relays and daemons.
-pub const LEGACY_BLOB_BYTES: u64 = MIB
 const MAX_SAFE: f64 = 9_007_199_254_740_991.0
 
 pub fn b64_length(bytes: u64) -> u64 { (bytes * 4 + 2) / 3 }
@@ -80,10 +78,6 @@ pub fn either(fixed: Option<str>, body: [u8]) -> [u8] from { fixed, body } { if 
 @derive(Copy)
 pub struct Shape {}
 
-pub fn is_json(text: [u8]) -> bool {
-    let p = std.json.Pull.new(text)
-    (try p.skip_value()) is .Ok(_) && p.at_end()
-}
 priv fn whole(mut p: std.json.Pull) -> u64 fails { std.json.Bad, Shape } {
     let n = p.read_f64()?
     if n < 0.0 || n > MAX_SAFE || n.floor() != n { fail Shape {} }

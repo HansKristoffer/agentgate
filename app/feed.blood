@@ -6,8 +6,6 @@
 /// after it. An answer that failed keeps the data shown and counts the failure.
 namespace feed
 
-/// How often a read asks again when nothing told it to.
-pub const SAFETY: i64 = 30_000
 /// The window coming back asks again only for answers older than this, such as after a native dialog.
 const FOCUS_COOLDOWN: i64 = 5_000
 
@@ -15,6 +13,7 @@ pub struct Read {
     pub key: str
     pub job: work.Job
     pub topics: Vec<data.Topic> = []
+    /// How often it asks again when nothing told it to.
     pub every: i64 = 30_000
     /// The interval while the window cannot be seen. 0 stops the read then.
     pub hidden: i64 = 0
@@ -42,7 +41,7 @@ pub struct Slot {
     seen: [u64; 4] = [0; 4]
     asked: i64 = 0
 }
-pub fn Slot.is_stale(s: Slot, now: i64, every: i64 = 30_000) -> bool { s.at > 0 && now - s.at > 2 * every }
+pub fn Slot.is_stale(s: Slot, now: i64) -> bool { s.at > 0 && now - s.at > 60_000 }
 
 pub struct Feed {
     slots: Vec<Slot> = []

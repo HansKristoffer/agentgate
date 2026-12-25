@@ -66,7 +66,7 @@ pub layer Servers.Live: Servers needs { link.All, web.Sockets, stdio.Spawner } {
         servers.Named { id: id.clone() }
     }
     fn rename(id: str, to: str) -> servers.Named fails { kit.Error } {
-        servers.sized(to, 1, 200, "to")?
+        protocol.len(to, 1, 200, "to")?
         servers.rename(id, to)?
         servers.Named { id: to.clone() }
     }
@@ -77,21 +77,21 @@ pub layer Servers.Live: Servers needs { link.All, web.Sockets, stdio.Spawner } {
     fn tools(id: str, tools: Option<Vec<str>>) -> servers.Tuning fails { kit.Error } {
         if tools is .Some(names) {
             protocol.need(names.len() >= 1 && names.len() <= 1000, "tools", "must have 1 to 1000 tools")?
-            for name in names { servers.sized(name, 1, 200, "tools")? }
+            for name in names { protocol.len(name, 1, 200, "tools")? }
         }
         servers.tune(id) { mut m => m.tools = tools.clone() }?
     }
     fn instructions(id: str, instructions: Option<str>) -> servers.Tuning fails { kit.Error } {
-        servers.sized(instructions ?? "", 0, 4000, "instructions")?
+        protocol.len(instructions ?? "", 0, 4000, "instructions")?
         servers.tune(id) { mut m => m.instructions = instructions.clone() }?
     }
     fn limit(id: str, tool: Option<str>, chars: Option<u64>) -> servers.Tuning fails { kit.Error } {
         let .Some(name) = tool else { return servers.tune(id) { mut m => m.max_result_chars = chars }? }
-        servers.sized(name, 1, 200, "tool")?
+        protocol.len(name, 1, 200, "tool")?
         servers.tune_tool(id, name) { mut o => o.max_result_chars = chars }?
     }
     fn defaults(id: str, tool: str, defaults: Option<Map<str, std.json.Value>>) -> servers.Tuning fails { kit.Error } {
-        servers.sized(tool, 1, 200, "tool")?
+        protocol.len(tool, 1, 200, "tool")?
         for v in (defaults ?? Map.new()).values() { protocol.need(servers.is_shallow(v, 32), "defaults", "nested too deeply")? }
         servers.tune_tool(id, tool) { mut o => o.defaults = defaults.clone() }?
     }
@@ -180,10 +180,6 @@ pub fn tuning_of(m: protocol.Mcp) -> Tuning {
     Tuning { id: m.id.clone(), tools: m.tools.clone(), instructions: m.instructions.clone(), max_result_chars: m.max_result_chars, tool_options: m.tool_options.clone() }
 }
 
-pub fn sized(s: str, min: u64, max: u64, path: str) fails { kit.Error } {
-    let n = protocol.units(s)
-    protocol.need(n >= min && n <= max, path, "must have $min to $max characters")?
-}
 pub fn named(id: str) -> protocol.Mcp
     needs { db.Db } fails { kit.Error } { store.get<protocol.Mcp>(id)? ?? fail kit.user("No MCP server $id") }
 pub fn uses(p: protocol.Project, id: str) -> bool { p.mcp.values().contains(id) }
@@ -204,10 +200,10 @@ pub fn forget(id: str) needs { store.Writes } fails { kit.Error } {
 }
 
 pub fn add(n: New) -> Added needs { link.All, web.Sockets, stdio.Spawner } fails { kit.Error } {
-    sized(n.name, 1, 200, "name")?
-    sized(n.target ?? "", 0, 4096, "target")?
-    sized(n.command ?? "", 0, 16_384, "command")?
-    sized(n.headers ?? "", 0, 16_384, "headers")?
+    protocol.len(n.name, 1, 200, "name")?
+    protocol.len(n.target ?? "", 0, 4096, "target")?
+    protocol.len(n.command ?? "", 0, 16_384, "command")?
+    protocol.len(n.headers ?? "", 0, 16_384, "headers")?
     if (n.target ?? "").is_empty() && (n.command ?? "").is_empty() { fail kit.user("Give a URL, a preset or a command") }
     let m = db.tx({ =>
         let m = store.put(record_of(n)?)?
@@ -361,7 +357,6 @@ priv fn server_words(args: Vec<str>, name: str, min: u64, max: u64, flags: Vec<o
     if w.args.len() < min || w.args.len() > max || w.args[0].is_empty() { fail ops.usage() }
     w
 }
-priv fn some_of(list: Vec<str>) -> Option<Vec<str>> { if list.is_empty() { .None } else { .Some(list.clone()) } }
 
 /// `agentgate mcp ...`: the words after the operation's name.
 pub fn servers(name: str, args: Vec<str>) -> u8 needs { control.Servers, std.sys.Stdio } fails { kit.Error } {
@@ -372,7 +367,7 @@ pub fn servers(name: str, args: Vec<str>) -> u8 needs { control.Servers, std.sys
             let (projects, headers) = (w.values("project"), w.values("header"))
             let r = control.Servers.add(servers.New {
                 name: w.args[0].clone(), target: w.args.get_cloned(1), command: w.value("command"), per_session: if w.has("per-session") { .Some(true) } else { .None },
-                projects: some_of(projects), headers: if headers.is_empty() { .None } else { .Some(std.text.join(headers, "\n")) },
+                projects: skills.some(projects), headers: if headers.is_empty() { .None } else { .Some(std.text.join(headers, "\n")) },
             })?
             say("added ${r.id}")
             if r.needs_login { say("${r.id} needs a login: ${if r.gcloud == .Some(true) { google.SIGN_IN } else { "agentgate mcp login ${r.id}" }}") }
@@ -401,7 +396,7 @@ pub fn servers(name: str, args: Vec<str>) -> u8 needs { control.Servers, std.sys
         "mcp tools" => {
             let w = server_words(args, name, 1, std.u64.MAX)?
             let id = w.args[0].clone()
-            let t = control.Servers.tools(id, some_of(w.args.slice(1, w.args.len())))?
+            let t = control.Servers.tools(id, skills.some(w.args.slice(1, w.args.len())))?
             say("$id offers agents ${if t.tools is .Some(l) { std.text.join(l, ", ") } else { "every tool" }}")
         }
         "mcp instructions" => {
@@ -458,7 +453,6 @@ priv fn tools_listing(r: servers.Tested) -> Vec<str> {
     out.append_move(lines)
     out
 }
-/// How a server is offered to agents, where it differs from the default.
 priv fn tuning_notes(t: servers.Tuning) -> str {
     let notes: Vec<str> = []
     if t.tools is .Some(l) { notes.push("${l.len()} tools offered") }
@@ -470,7 +464,7 @@ priv fn tuning_notes(t: servers.Tuning) -> str {
 priv fn or_off(chars: u64) -> str { if chars == 0 { "off" } else { "$chars" } }
 priv fn in_brackets(notes: Vec<str>) -> str { if notes.is_empty() { "" } else { "  (${std.text.join(notes, ", ")})" } }
 /// A definition's size for people: 1.2 KB, 42 KB.
-priv fn kilobytes(chars: u64) -> str { if chars < 10_000 { "${std.text.fmt_f64_fixed(chars.to_f64() / 1000.0, 1)} KB" } else { "${(chars + 500) / 1000} KB" } }
+fn kilobytes(chars: u64) -> str { if chars < 10_000 { "${std.text.fmt_f64_fixed(chars.to_f64() / 1000.0, 1)} KB" } else { "${(chars + 500) / 1000} KB" } }
 
 /// `mcp presets|ls|login`, which are no operations. `mcp` alone is `shim.main_loop`, which `main` starts before anything
 /// else.

@@ -7,8 +7,8 @@ fn domain() -> Option<str> needs { home.Home, std.sys.Fs } {
     let c = local()?
     let chosen = profiles(c).get_cloned(0)
     if store.str_in(c, "activeProfile") is .Some(name) && named(c, name) is .Some(p) { chosen = .Some(p) }
-    if chosen is .Some(p) && foreign.text(p, "domain") is .Some(d) { return .Some(d) }
-    foreign.text(c, "LoggedInUserDomain")
+    if chosen is .Some(p) && llm.text_in(p, "domain") is .Some(d) { return .Some(d) }
+    llm.text_in(c, "LoggedInUserDomain")
 }
 /// The Infisical instance this machine's CLI is signed in to, else Infisical Cloud (US).
 pub fn site() -> str needs { home.Home, std.sys.Fs } { logins.origin(domain() ?? "") ?? "https://app.infisical.com" }
@@ -78,7 +78,7 @@ pub fn sign_in(which: logins.Which, screen: programs.Screen) -> str
 /// A browser already signed in to Infisical finishes the login at once as that account, which the CLI will not store
 /// under another account's profile.
 fn other_account(printed: str, profile: str) -> Option<str> {
-    let said = logins.first("but you signed in as (\\S+)", logins.without_colors(printed))?
+    let said = logins.first("but you signed in as (\\S+)", proc.ansi_free(printed))?
     let other = if said.len() > 1 { (try std.text.strip_suffix(said, ".")).ok() ?? said } else { said }
     .Some("the browser is signed in to Infisical as $other, not the account of profile $profile; sign out of Infisical in the browser and try again, or use Add sign-in to keep $other as a new profile")
 }

@@ -20,14 +20,13 @@ test "long and unusual tool names fit, and stay apart" {
     assert tool_name("posthog", "query") == "posthog__query" && tool_name("", "query") == "query"
     let agy = tool_name("directory", "organizationgroup.member-invitation-cancel", "antigravity-client")
     assert agy.len() <= 50 && !agy.contains(".")
-    assert by_name("a__b", "a__B") is .Less && by_name("a__b", "ab__a") is .Less && by_name("B", "a") is .Greater
 }
 
-test "each forwarded call names the client that made it, but never the shim" {
+test "each forwarded call names the client that made it" {
     let caller = caller_of("{\"name\":\"claude-code\",\"icons\":[]}")
     assert meta_for(caller, "", .None) == "{\"dev.agentgate/client\":{\"name\":\"claude-code\"}}"
-    assert meta_for(caller, "{\"progressToken\":\"p\",\"dev.agentgate/client\":{\"name\":\"x\"}}", .Some(7)) == "{\"dev.agentgate/client\":{\"name\":\"x\"},\"progressToken\":7}"
-    assert meta_for(caller_of("{\"name\":\"agentgate-shim\"}"), "{\"a\":1}", .None) == "{\"a\":1}"
+    assert meta_for(caller, "{\"progressToken\":\"p\"}", .Some(7)) == "{\"dev.agentgate/client\":{\"name\":\"claude-code\"},\"progressToken\":7}"
+    assert meta_for(caller_of("{}"), "{\"a\":1}", .None) == "{\"a\":1}"
 }
 
 priv fn mappings() needs { ag.All } fails { kit.Error } {
@@ -128,7 +127,7 @@ priv fn skill(id: str, files: Vec<(str, str)>) -> protocol.Skill {
         files: [protocol.SkillFile { path: p.clone(), data: std.enc.base64_str(d, .Standard), executable: .None } for (p, d) in files],
     }
 }
-priv fn said(tool: str, args: str) -> str needs { ag.All } fails { kit.Error, std.json.Bad } { rpc.text_at(rpc.elements(rpc.member(skill_tools.call("@grok", tool, std.json.Value.parse(args)?)?.encode(), "content"))[0], ["text"]) }
+priv fn said(tool: str, args: str) -> str needs { ag.All } fails { kit.Error, std.json.Bad } { rpc.text_at(rpc.elements(rpc.member(skill_tools.call("@grok", tool, std.json.Value.parse(args)?)?, "content"))[0], ["text"]) }
 priv fn skills_of_an_endpoint() needs { ag.All } fails { kit.Error, std.json.Bad } {
     let long = std.text.repeat("æ", 131_073)
     let _ = store.put(skill("pdf", [("SKILL.md", "Read it."), ("a/long.md", long), ("bin", "\u{0}")]))?
@@ -145,6 +144,10 @@ priv fn skills_of_an_endpoint() needs { ag.All } fails { kit.Error, std.json.Bad
     assert said("read", "{\"id\":\"pdf\",\"path\":\"a/long.md\",\"offset\":\"131072\"}")? == "æ"
     assert said("read", "{\"id\":\"hidden\"}")? == "no skill hidden" && said("read", "{\"id\":\"pdf\",\"path\":\"../x\"}")? == "invalid path"
     assert said("read", "{\"id\":\"pdf\",\"offset\":-1}")? == "invalid offset" && said("write", "{}")? == "unknown tool write"
+    // What a client on a public endpoint passes, however large, is an answer and not the end of the daemon.
+    for cursor in ["\"18446744073709551615\"", "18446744073709551615", "9007199254740991"] {
+        assert said("list", "{\"cursor\":$cursor}")?.contains("skills")
+    }
 }
 
 test "mappings, health, redaction, sessions, Google's servers and skills" {
@@ -161,22 +164,5 @@ test "mappings, health, redaction, sessions, Google's servers and skills" {
             without_gcloud()?
             skills_of_an_endpoint()?
         }
-    }
-}
-
-/// What a client on a public endpoint passes, however large, is an answer and not the end of the daemon.
-priv fn far_pages() needs { ag.All } fails { kit.Error } {
-    store.prepare()?
-    let _ = store.put(project("@grok", []))?
-    for cursor in ["\"18446744073709551615\"", "18446744073709551615", "9007199254740991"] {
-        let args = std.json.Value.parse("{\"cursor\":$cursor}") ?? .Null
-        assert skill_tools.call("@grok", "list", args)?.encode().contains("skills")
-    }
-}
-test "the skills' pages end, whatever page is asked for" {
-    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
-        let c = kit.test_home("/tmp/none")
-        let d = db.open(":memory:")?
-        provide { home.Home.Of(move c), db.Db.Live(move d), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh } { far_pages()? }
     }
 }

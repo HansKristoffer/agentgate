@@ -7,22 +7,28 @@ pub fn update_all(background: bool) -> Vec<Outcome> needs { All, work.Queue, fli
     let connected = repo_urls()?
     let out: Vec<Outcome> = []
     for k in summaries()? {
-        if is_over() { break }
+        if work.is_over() { break }
         let source = k.source ?? continue
         if connected.contains(source) || (background && !is_due(k.id)) { continue }
         let r = try update(k.id)
         if r is .Err(.Cancelled) { break }
-        let said = match r { .Ok(b) => outcome(b), .Err(e) => "failed: ${why(e)}" }
+        let said = match r { .Ok(b) => outcome(b), .Err(e) => if background { "failed: ${e.logged()}" } else { failed(k.id, e) } }
         if background { note(k.id, if r is .Err(_) { .Some(said.clone()) } else { .None }) }
         out.push(Outcome { name: k.id.clone(), outcome: said })
     }
     out
 }
+/// The outcome of one that failed, for whoever asked. A reason they may not see goes to the log.
+fn failed(name: str, e: kit.Error) -> str needs { std.sys.Stdio } {
+    if e.shown() is .Some(m) { return "failed: $m" }
+    kit.log("skills: $name: ${e.logged()}")
+    "failed: agentgate's log says why"
+}
 /// Syncs every connected repository, one after another, and says how each went.
-fn sync_each() -> Vec<Outcome> needs { kit.Machine, store.Writes, flights.Flights, std.sys.Random, std.tasks.Tasks } fails { kit.Error } {
+fn sync_each() -> Vec<Outcome> needs { kit.Machine, store.Writes, flights.Flights, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { kit.Error } {
     [Outcome {
         name: url.clone(),
-        outcome: match (try sync_repo(url)) { .Ok(b) => outcome(b), .Err(e) => "failed: ${e.shown() ?? "the sync failed"}" },
+        outcome: match (try sync_repo(url)) { .Ok(b) => outcome(b), .Err(e) => failed(url, e) },
     } for url in repo_urls()?]
 }
 
@@ -34,26 +40,25 @@ pub fn update_quietly() needs { All, work.Queue, flights.Flights, std.tasks.Task
 /// repo` show it.
 pub fn sync_repos() needs { All, work.Queue, flights.Flights, std.tasks.Tasks } fails { kit.Error } {
     for url in repo_urls()? {
-        if is_over() { return }
+        if work.is_over() { return }
         if !is_due(url) { continue }
         let r = try sync_repo(url)
         if r is .Err(.Cancelled) { return }
-        note(url, if r is .Err(e) { .Some(why(e)) } else { .None })
+        note(url, if r is .Err(e) { .Some(e.logged()) } else { .None })
     }
 }
-fn is_over() -> bool needs { work.Queue } { std.tasks.scope_cancelled() || work.Queue.is_stopping() }
 
 const FIRST_WAIT_MS: i64 = 600_000
 const LONGEST_WAIT_MS: i64 = 21_600_000
 
 /// Background syncs of failing sources wait longer after each failure, 10 minutes doubling up to 6 hours, so a missing
 /// repository or a slow network does not fill the log. In memory: a restart logs it once more.
-fn is_due(source: str) -> bool needs { Memory, std.sys.Clock } {
+pub fn is_due(source: str) -> bool needs { Memory, std.sys.Clock } {
     let failed = memory { mut k => k.failures.lookup(source) } ?? return true
     failed.retry_at <= kit.now()
 }
 /// Remembers a failure, or with none a success. A failure is logged once until it changes or clears.
-fn note(source: str, error: Option<str>) needs { Memory, std.sys.Clock, std.sys.Stdio } {
+pub fn note(source: str, error: Option<str>) needs { Memory, std.sys.Clock, std.sys.Stdio } {
     let was = memory { mut k => k.failures.lookup(source) }
     let .Some(message) = error else {
         if was is .Some(_) {

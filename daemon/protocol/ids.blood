@@ -8,8 +8,6 @@ pub const MAX_SKILL: u64 = 3_932_160
 pub const MAX_SKILL_FILES: u64 = 5000
 pub const MAX_AGENTS_MD: u64 = 256 * 1024
 pub const SKILL_MARKER: str = ".agentgate-rev"
-/// Earlier machines skip group records and catch up after upgrading.
-pub const PROJECT_GROUP_PROTOCOL: u64 = 19
 
 pub fn is_lower(b: u8) -> bool { b >= 'a' && b <= 'z' }
 pub fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
@@ -66,41 +64,27 @@ pub fn is_safe_path(path: str) -> bool {
 pub fn slugify(name: str) -> str {
     let out: str = ""
     let gap = false
-    for c in unaccent(name).chars() {
-        let ch: u32 = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
-        if (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') {
-            if gap && !out.is_empty() { out.push("-") }
-            gap = false
-            std.text.push_scalar(mut out, ch)
-        } else { gap = true }
+    for c in name.chars() {
+        let plain = letter(c)
+        // A mark that hangs on the letter before it, as in a decomposed é, is no gap.
+        if plain.is_empty() { if c < 0x300 || c > 0x36f { gap = true }; continue }
+        if gap && !out.is_empty() { out.push("-") }
+        gap = false
+        out.push(plain)
         if out.len() >= 64 { break }
     }
+    while out.len() > 64 || out.ends_with("-") { out = out[0..out.len() - 1].clone() }
     out
 }
-
-/// Latin letters without their accents, as Unicode decomposition would split them off. Other letters stay.
-fn unaccent(s: str) -> str {
-    let out: str = ""
-    for c in s.chars() {
-        let plain: str = if c < 0xc0 { "" }
-            else if c <= 0xc5 || (c >= 0xe0 && c <= 0xe5) || (c >= 0x100 && c <= 0x105) { "a" }
-            else if c == 0xc7 || c == 0xe7 || (c >= 0x106 && c <= 0x10d) { "c" }
-            else if c >= 0x10e && c <= 0x10f { "d" }
-            else if (c >= 0xc8 && c <= 0xcb) || (c >= 0xe8 && c <= 0xeb) || (c >= 0x112 && c <= 0x11b) { "e" }
-            else if c >= 0x11c && c <= 0x123 { "g" }
-            else if (c >= 0xcc && c <= 0xcf) || (c >= 0xec && c <= 0xef) || (c >= 0x128 && c <= 0x130) { "i" }
-            else if c == 0xd1 || c == 0xf1 || (c >= 0x143 && c <= 0x148) { "n" }
-            else if (c >= 0xd2 && c <= 0xd6) || (c >= 0xf2 && c <= 0xf6) || (c >= 0x14c && c <= 0x151) { "o" }
-            else if c >= 0x154 && c <= 0x159 { "r" }
-            else if c >= 0x15a && c <= 0x161 { "s" }
-            else if c >= 0x162 && c <= 0x165 { "t" }
-            else if (c >= 0xd9 && c <= 0xdc) || (c >= 0xf9 && c <= 0xfc) || (c >= 0x168 && c <= 0x173) { "u" }
-            else if c == 0xdd || c == 0xfd || c == 0xff || (c >= 0x176 && c <= 0x178) { "y" }
-            else if c >= 0x179 && c <= 0x17e { "z" }
-            else { "" }
-        if plain.is_empty() { std.text.push_scalar(mut out, c) } else { out.push(plain) }
-    }
-    out
+/// A letter or digit in lower case without its accent; empty for anything else.
+fn letter(c: u32) -> str {
+    if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') { return std.text.from_scalar(c) }
+    if c >= 'A' && c <= 'Z' { return std.text.from_scalar(c + 32) }
+    // The accented letters of Latin-1 and Latin Extended-A by code point, `-` where there is no plain one.
+    let latin = "aaaaaa-ceeeeiiii-nooooo--uuuuy--aaaaaa-ceeeeiiii-nooooo--uuuuy-y"
+    let extended = "aaaaaaccccccccdd--eeeeeeeeeegggggggghh--iiiiiiiii---jjkk-llllll----nnnnnn---oooooo--rrrrrrsssssssstttt--uuuuuuuuuuuuwwyyyzzzzzzs"
+    let found = if c >= 0xc0 && c <= 0xff { latin.byte((c - 0xc0).to_u64()) } else if c >= 0x100 && c <= 0x17f { extended.byte((c - 0x100).to_u64()) } else { '-' }
+    if found == '-' { "" } else { std.text.from_scalar(found.to_u32()) }
 }
 
 /// Standard base64 with its padding, and no stray bits.
@@ -133,9 +117,9 @@ pub fn is_shell_var(s: str) -> bool {
 pub fn is_opencode_id(s: str) -> bool {
     all(s, 256, { b => is_alnum(b) || b == '_' || b == '.' || b == ':' || b == '@' || b == '-' }) && (is_alnum(s.byte(0)) || s.byte(0) == '_')
 }
-/// An unpadded base64url string of `len` characters.
-pub fn is_b64url(s: str, len: u64) -> bool {
-    s.len() == len && all(s, len, { b => is_alnum(b) || b == '_' || b == '-' })
+/// An unpadded base64url string of `min` to `max` characters.
+pub fn is_b64url(s: str, min: u64, max: u64) -> bool {
+    s.len() >= min && all(s, max, { b => is_alnum(b) || b == '_' || b == '-' })
 }
 
 /// Each value once, in order.

@@ -49,7 +49,6 @@ priv fn previews(dir: str) needs { ag.All, control.All } fails { kit.Error } {
     assert cli.answered("skills add", "{\"token\":\"$other\",\"ids\":[\"x\"]}")?.starts_with("409 ") && cli.answered("skills add", "{\"token\":\"gone\",\"ids\":[\"x\"]}")?.starts_with("409 ")
 }
 
-/// Runs one of the above on a machine of its own.
 priv enum SkillCase { SkillWords, Previews }
 priv fn on_a_skills_machine(c: SkillCase) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Error } {
     let dir = fixtures.temp()?

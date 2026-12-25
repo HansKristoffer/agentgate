@@ -100,15 +100,13 @@ fn set_repo_projects(url: str, used: Vec<str>) needs { store.Writes } fails { ki
         }
     })?
 }
-pub fn disconnect_repo(input: str) needs { store.Writes } fails { kit.Error } {
-    let url = skill_import.repo_url(input)?
+pub fn disconnect_repo(url: str) needs { store.Writes } fails { kit.Error } {
     db.tx({ => let _ = connected_to(url)?; set_repo_projects(url, [])? })?
 }
 
 /// Moves a connected repository's skills to other projects. Never disconnects it, which deletes its skills on every
 /// machine and is asked for on its own.
-pub fn change_repo_projects(input: str, change: ops.ProjectChange) -> Vec<str> needs { store.Writes } fails { kit.Error } {
-    let url = skill_import.repo_url(input)?
+pub fn change_repo_projects(url: str, change: ops.ProjectChange) -> Vec<str> needs { store.Writes } fails { kit.Error } {
     db.tx({ =>
         let next = changed(connected_to(url)?, change)?
         if next.is_empty() { fail kit.user("Choose at least one project, or disconnect the repository") }
@@ -137,10 +135,9 @@ fn Sync.since(s: Sync) -> Option<str> needs { db.Db } fails { kit.Error } {
 
 /// Connects a repository to projects, replacing the ones it had. Fetches first, so a missing or empty one is never
 /// connected.
-pub fn connect_repo(input: str, used: Vec<str>) -> RepoSummary
+pub fn connect_repo(url: str, used: Vec<str>) -> RepoSummary
     needs { kit.Machine, store.Writes, Memory, std.sys.Random } fails { kit.Error }
 {
-    let url = skill_import.repo_url(input)?
     if used.is_empty() { fail kit.user("Choose every session or at least one project") }
     let s = begin_sync(url)?
     finish_connect(s, used, skill_import.fetch_repo(url)?)?
@@ -160,8 +157,6 @@ fn finish_connect(s: Sync, used: Vec<str>, fetched: skill_import.RepoFetch) need
 fn apply_repo(url: str, fetched: skill_import.RepoFetch, take: Option<str>) -> bool needs { store.Writes } fails { kit.Error } {
     db.tx({ =>
         let targets = repo_projects(url)?
-        // Disconnected while fetching.
-        if targets.is_empty() { return false }
         let before = store.seq()?
         let skipped = fetched.skipped.clone()
         let conflicts: Vec<str> = []
@@ -191,8 +186,7 @@ fn apply_repo(url: str, fetched: skill_import.RepoFetch, take: Option<str>) -> b
 }
 
 /// Replaces the skill another source installed under `id` with the connected repository's copy, on every machine.
-pub fn take_from_repo(input: str, id: str) -> RepoSummary needs { kit.Machine, store.Writes, Memory, std.sys.Random } fails { kit.Error } {
-    let url = skill_import.repo_url(input)?
+pub fn take_from_repo(url: str, id: str) -> RepoSummary needs { kit.Machine, store.Writes, Memory, std.sys.Random } fails { kit.Error } {
     let _ = connected_to(url)?
     let s = begin_sync(url)?
     let was = revision(id)?
@@ -209,10 +203,9 @@ fn finish_take(s: Sync, id: str, was: Option<str>, fetched: skill_import.RepoFet
 
 /// Fetches a connected repository again when HEAD moved, installed skills changed or a skipped name is free. Says whether
 /// anything changed.
-pub fn sync_repo(input: str) -> bool
+pub fn sync_repo(url: str) -> bool
     needs { kit.Machine, store.Writes, flights.Flights, std.sys.Random, std.tasks.Tasks } fails { kit.Error }
 {
-    let url = skill_import.repo_url(input)?
     flights.once(.SyncSkillRepo(url.clone()), { => try { flights.Landing.Did(sync_alone(url)?) } })?.did()
 }
 /// The same, while no other caller does.
@@ -229,7 +222,7 @@ fn finish_sync(s: Sync, fetched: Result<Option<skill_import.RepoFetch>, kit.Erro
         match fetched {
             .Ok(.Some(f)) => apply_repo(s.url, f, .None)?
             .Ok(.None) => { keep(last_sync(s.url), .Some(RepoState { synced_at: .Some(kit.now()), error: .None, ..s.state.clone() }))?; false }
-            .Err(e) => { keep(last_sync(s.url), .Some(RepoState { error: .Some(why(e)), ..s.state.clone() }))?; false }
+            .Err(e) => { keep(last_sync(s.url), .Some(RepoState { error: .Some(e.logged()), ..s.state.clone() }))?; false }
         }
     })?
     if fetched is .Err(e) { fail e.clone() }

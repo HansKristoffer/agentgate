@@ -101,22 +101,22 @@ fn ready() -> u8 needs { home.Home, http.Client, std.sys.Clock, std.sys.Stdio } 
 }
 
 /// What `agentgate service <word>` does.
-@derive(Copy, Eq)
+@derive(Copy, Eq, std.Name, std.FromName)
 pub enum Action { Install, Start, Restart, Stop, Logs }
-pub fn Action.from(word: str) -> Option<Action> {
-    match word { "install" => .Some(.Install), "start" => .Some(.Start), "restart" => .Some(.Restart), "stop" => .Some(.Stop), "logs" => .Some(.Logs), _ => .None }
-}
-fn Action.word(a: Action) -> str { match a { .Install => "install", .Start => "start", .Restart => "restart", .Stop => "stop", .Logs => "logs" } }
 
 /// Returns the exit status.
 pub fn Action.take(a: Action) -> u8 needs { kit.Machine, http.Client, std.sys.Random, std.sys.Stdio } fails { kit.Error } {
-    if a != .Logs { home.live_only("agentgate service ${a.word()}")? }
+    if a != .Logs { home.live_only("agentgate service ${a.name()}")? }
     files.make_dirs(logs(), 0o777)?
     let mac = std.os.macos()
     match a {
         .Install => { if mac { install_agent()? } else { install_unit()? }; ready()? }
         .Start => { if mac { bootstrap()? } else { let _ = systemctl("start")? }; ready()? }
-        .Restart => { let _ = if mac { run(["launchctl", "kickstart", "-k", job()])? } else { systemctl("restart")? }; ready()? }
+        .Restart => {
+            // When it is refused, the daemon that answers is still the old one.
+            let code = (if mac { run(["launchctl", "kickstart", "-k", job()])? } else { systemctl("restart")? }) ?? 1
+            if code == 0 { ready()? } else { code }
+        }
         .Stop => (if mac { run(["launchctl", "bootout", job()])? } else { systemctl("stop")? }) ?? 1
         // Follows the log until the user stops it, so it has no deadline.
         .Logs => proc.hand_over(if mac { ["tail", "-n", "200", "-f", std.path.join(logs(), "agentgate.log")] } else { ["journalctl", "--user", "-u", "agentgate", "-f"] }, 0)? ?? 1

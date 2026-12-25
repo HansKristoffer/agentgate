@@ -63,21 +63,18 @@ pub fn refresh(id: str, force: bool, background: bool = false) -> protocol.McpCr
     let requested = asked is .Some(r) && r.token_hash == kit.sha256_hex(access_token(before))
     let is_valid = (before.expires_at ?? std.i64.MAX) > kit.now()
     if !force && is_valid && !(requested && before.holder == store.node_id()?) && !credentials.may_refresh(.Mcp(before.clone()))? { return before }
-    let h = credentials.refresh_with(.McpCredential, id, credentials.Options { force: force || requested, background }, { h => try exchange_held(h) })?
+    let h = credentials.refresh_with(.McpCredential, id, credentials.Options { force: force || requested, background }, { h => try exchange(h) })?
     let .Mcp(after) = h else { fail needs_login(id) }
     if after.needs_login == .Some(true) { fail needs_login(id) }
     // Only a committed renewal can fix a failed sign-in. A healthy connection stays healthy across renewals.
     if after.login_id == before.login_id && access_token(after) != access_token(before) { mcp.forget_needed_login(id)? }
     after
 }
-fn exchange_held(h: credentials.Held) -> credentials.Held needs { db.Db, http.Client, std.sys.Clock } fails { kit.Error } {
-    let .Mcp(c) = h else { fail kit.Error.Internal("not a server's login") }
-    .Mcp(exchange(c)?)
-}
 /// Renews a login at its server, under the lease `credentials.refresh_with` holds. It saves what this returns.
 /// Fails with `credentials.invalid_grant` when the server refuses the login for good, and with
 /// `credentials.needs_login` when there is nothing to renew it with.
-pub fn exchange(c: protocol.McpCredential) -> protocol.McpCredential needs { db.Db, http.Client, std.sys.Clock } fails { kit.Error } {
+fn exchange(h: credentials.Held) -> credentials.Held needs { db.Db, http.Client, std.sys.Clock } fails { kit.Error } {
+    let .Mcp(c) = h else { fail kit.Error.Internal("not a server's login") }
     let .Some(m) = store.get<protocol.Mcp>(c.instance_id)? else { fail needs_login(c.instance_id) }
     let url = templates.resolve(m).url
     let tokens = c.tokens.clone() ?? .Null
@@ -87,7 +84,7 @@ pub fn exchange(c: protocol.McpCredential) -> protocol.McpCredential needs { db.
     out.expires_at = expiry(next)
     out.tokens = .Some(next)
     out.needs_login = .Some(false)
-    out
+    .Mcp(out)
 }
 fn expiry(tokens: std.json.Value) -> Option<i64> needs { std.sys.Clock } {
     if authorize.lifetime(tokens) is .Some(s) { .Some(kit.now() + s * 1000) } else { .None }

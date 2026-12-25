@@ -104,7 +104,7 @@ priv fn affinity() needs { llm.fake.Lab } fails { kit.Error } {
     llm.fake.pass(s.affinity_ttl_ms + 1)
     assert route(.Claude, .None, at)?.reason != "session affinity"
     begin(.Claude, "b", .Some("s1"), s)
-    reset("b")
+    Sessions.drop_account("b")
     assert route(.Claude, .None, at)?.reason != "session affinity"
     // The oldest sessions make room.
     for i in 0..2001 { begin(.Claude, "b", .Some("n$i"), s) }
@@ -147,7 +147,6 @@ priv fn scenario(n: u64) -> bool needs { llm.fake.Lab } fails { kit.Error } {
     }
     true
 }
-// Every scenario has a daemon of its own. They share one test because each test compiles all it reaches again.
 test "accounts are chosen and passed over" {
     let n: u64 = 0
     let more = true

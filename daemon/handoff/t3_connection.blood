@@ -157,7 +157,7 @@ pub fn connect(p: Pairing, minted_by: str = "") -> NodeState
 {
     let url = loopback(p.url)?
     let node = store.node_id()?
-    let form = handoff.form([
+    let form = web.query([
         ("grant_type", "urn:ietf:params:oauth:grant-type:token-exchange"), ("subject_token", p.token.clone()),
         ("subject_token_type", "urn:t3:params:oauth:token-type:environment-bootstrap"),
         ("requested_token_type", "urn:ietf:params:oauth:token-type:access_token"), ("client_label", "agentgate $node"),
@@ -200,11 +200,7 @@ pub fn disconnect() needs { store.Writes, home.Home, std.sys.Fs } fails { kit.Er
 /// not. A node without T3 Code says nothing, so a headless server is never flagged.
 pub fn publish() needs { store.Writes, home.Home, std.sys.Fs } fails { kit.Error } {
     let t3 = is_connected()?
-    db.tx({ =>
-        if store.get<protocol.Node>(store.node_id()?)? is .Some(me) {
-            if me.t3 != t3 { let _ = store.put(protocol.Node { t3, ..me.clone() })? }
-        }
-    })?
+    store.edit_me({ mut me => me.t3 = t3 })?
 }
 pub fn is_connected() -> Option<bool> needs { home.Home, db.Db, std.sys.Fs, std.sys.Clock } fails { kit.Error } {
     let s = state()?

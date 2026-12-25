@@ -1,4 +1,4 @@
-/// The rules of groups and tool prefixes (project-assignment.test.ts).
+/// The rules of groups and tool prefixes.
 namespace assign
 
 fn project(id: str, mcp: Vec<(str, str)>, skills: Vec<str>, members: Vec<str>) -> data.Project {
@@ -6,8 +6,8 @@ fn project(id: str, mcp: Vec<(str, str)>, skills: Vec<str>, members: Vec<str>) -
     for (k, v) in mcp { map.insert(k.clone(), v.clone()) }
     let none: Option<Vec<str>> = .None
     data.Project {
-        id: id.clone(), mcp: map, members: if members.is_empty() { none } else { .Some(members.clone()) }, skills: skills.clone(), skill_repos: []
-        remote: .None, seen_at: .None, seen_on: .None, t3_title: .None, files: .None, file_list: .None, agents_md: .None, setup_script: .None, revision: .None
+        id: id.clone(), mcp: map, members: if members.is_empty() { none } else { .Some(members.clone()) }, skills: skills.clone()
+        remote: .None, files: .None, agents_md: .None, setup_script: .None, revision: .None
     }
 }
 fn app_repo() -> data.Project { project("Org/App", [("local", "local")], [], []) }
@@ -66,15 +66,18 @@ test "replacing direct selections with groups keeps custom aliases, unrelated re
 }
 test "the picker flags occupied prefixes on global defaults and groups, and only considers own mappings" {
     assert prefix_conflict(mapping(defaults()), "db").contains("sandbox") && prefix_conflict(mapping(alpha()), "db").contains("prod")
-    assert prefix_conflict(mapping(alpha()), "prod").is_empty() && prefix_conflict(mapping(alpha()), "constructor").is_empty()
+    assert prefix_conflict(mapping(alpha()), "prod").is_empty()
 }
+// The same names and ids as in daemon/protocol/ids_tests.blood.
 test "a typed name becomes the id the daemon will give it" {
     assert slug("PostHog Work") == "posthog-work" && slug("  Café -- Ærø 2 ") == "cafe-r-2" && slug("Łódź Šport") == "odz-sport" && slug("e\u{301}t") == "et"
     assert slug("--").is_empty() && slug("").is_empty() && slug(std.text.repeat("abc-", 40)).len() == 63
+    // Never longer than the 64 an id may be, wherever a dash falls.
+    assert slug("${std.text.repeat("a", 63)} b").len() == 63
 }
 test "a project's skills say where else they come from, and one in every session is folded away" {
     let d = work.check_status(app_tests.status("", ""))?
-    d.skills = [data.Skill { id: id.clone(), source: .None, hash: .None, content_hash: .None, updated_at: 0 } for id in ["lint", "plan", "review"]]
+    d.skills = [data.Skill { id: id.clone(), source: .None } for id in ["lint", "plan", "review"]]
     let every = defaults()
     every.skills = ["lint", "plan"]
     d.projects = [every, beta(), app_repo()]

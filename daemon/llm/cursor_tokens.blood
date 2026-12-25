@@ -77,7 +77,7 @@ priv fn usage_history(access: str, since: i64, until: i64, page_size: i64) -> to
             body: .Text("{\"startDate\":\"$since\",\"endDate\":\"$until\",\"page\":$page,\"pageSize\":$page_size}"),
         })?
         if !r.is_ok() { fail kit.Error.Call { reason: "Cursor usage history returned ${r.status}", status: r.status } }
-        let answer = std.json.Value.parse_bytes(r.body) catch { _ => fail unread() }
+        let answer = std.json.Value.parse_bytes(r.body) catch { _ => fail llm.unreadable() }
         let incomplete = kit.user("Incomplete Cursor usage history")
         let rows: Vec<std.json.Value> = if is_absent(answer, "usageEventsDisplay") { [] } else { llm.list_in(answer, "usageEventsDisplay") ?? fail incomplete }
         let total = count(answer.get_view("totalUsageEventsCount"))?
@@ -119,14 +119,13 @@ priv fn take_event(row: std.json.Value, since: i64, until: i64, mut hours: token
 @derive(Copy, std.Json)
 @std.Json(rename_all: "camelCase")
 priv struct Progress {
-    @std.Json(omit_empty: true) read_at: Option<i64> = .None
     @std.Json(omit_empty: true) tried_at: Option<i64> = .None
     @std.Json(omit_empty: true) covered_to: Option<i64> = .None
 }
 priv fn progress(account: str) -> store.Slot<Progress> { store.Slot.at("cursorTokens:$account") }
 
 /// Replaces one half-open window `[since, until)` and remembers how far back this account has been read.
-priv fn save_window(id: str, since: i64, until: i64, hours: token_history.Hours, covered_to: i64, read_at: i64)
+priv fn save_window(id: str, since: i64, until: i64, hours: token_history.Hours, covered_to: i64)
     needs { db.Db, std.sys.Clock } fails { kit.Error }
 {
     db.tx({ =>
@@ -140,7 +139,7 @@ priv fn save_window(id: str, since: i64, until: i64, hours: token_history.Hours,
                     store.int(h.counts.cache_read), store.int(h.counts.cache_write),
                 ])?
             }
-            let _ = progress(id).put(Progress { read_at: .Some(read_at), tried_at: .Some(kit.now()), covered_to: .Some(covered_to) })?
+            let _ = progress(id).put(Progress { tried_at: .Some(kit.now()), covered_to: .Some(covered_to) })?
         }
     })?
 }
@@ -150,7 +149,7 @@ priv fn save_window(id: str, since: i64, until: i64, hours: token_history.Hours,
 pub fn poll_tokens(r: Reach = Reach {}) needs { credentials.Renewal } fails { kit.Error } {
     let me = store.node_id()?
     for a in store.list<protocol.Account>()? {
-        if work.Queue.is_stopping() || std.tasks.scope_cancelled() { return }
+        if work.is_over() { return }
         if a.provider != .Cursor || !a.enabled { continue }
         let c = store.get<protocol.Credential>(a.id)? ?? continue
         if c.is_dead() || c.holder != me { continue }
@@ -169,20 +168,20 @@ priv fn read_account(id: str, covered_to: Option<i64>, r: Reach) needs { credent
     let older = covered_to ?? end
     let access = credentials.current(id)?.access_token
     // Once any week is stored, the latest week is read again.
-    if covered_to is .Some(_) { read_window(id, access, hour_of(end - LATE_MS), end, older, end - 1, r)? }
+    if covered_to is .Some(_) { read_window(id, access, hour_of(end - LATE_MS), end, older, r)? }
     while older > floor {
         if work.Queue.is_stopping() { return }
         let since = hour_of(std.num.max(floor, older - r.chunk))
-        read_window(id, access, since, older, since, end - 1, r)?
+        read_window(id, access, since, older, since, r)?
         older = since
     }
 }
 priv fn hour_of(at: i64) -> i64 { at - at % 3_600_000 }
-priv fn read_window(id: str, access: str, since: i64, until: i64, covered_to: i64, read_at: i64, r: Reach)
+priv fn read_window(id: str, access: str, since: i64, until: i64, covered_to: i64, r: Reach)
     needs { db.Db, http.Client, std.sys.Clock, std.tasks.Tasks } fails { kit.Error }
 {
     let hours = try { with_timeout(std.time.millis(45_000)) { usage_history(access, since, until - 1, r.page)? } } catch {
         std.tasks.Timeout { .. } => fail kit.user("Cursor usage history timed out"), e => fail e,
     }
-    save_window(id, since, until, hours, std.num.min(covered_to, since), read_at)?
+    save_window(id, since, until, hours, std.num.min(covered_to, since))?
 }

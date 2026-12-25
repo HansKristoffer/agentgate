@@ -22,13 +22,6 @@ test "what the user must fix is listed, and what clears on its own is left out" 
     assert titles(newer)? == ["laptop isn't syncing"]
 }
 
-test "machines that skip project groups are named only when a group exists" {
-    let nodes = "\"nodes\":[{\"id\":\"laptop\",\"protocol\":19,\"version\":\"0.56.4\"},{\"id\":\"server\",\"protocol\":18,\"version\":\"0.55.0\"},{\"id\":\"another\",\"protocol\":19,\"version\":\"0.56.0\"}]"
-    assert titles(nodes)? == ["2 machines on an older version"]
-    let found = problems(status("$nodes,\"projects\":[{\"id\":\"group:work\"}]")?)
-    assert found.len() == 1 && found[0].detail.contains("on server after you update") && found[0].detail.contains("Also on an older version · another")
-}
-
 test "the block has one line per problem, and nothing when all is well" {
     assert lines(status("\"accounts\":[${account("work", ",\"refreshError\":\"invalid_grant\"")}]")?) == ["", "needs attention", "  work couldn't refresh its login: invalid_grant"]
     assert lines(status("\"accounts\":[${account("work", "")}],\"localClaudeLogin\":{\"state\":\"signing-in\"}")?).is_empty()

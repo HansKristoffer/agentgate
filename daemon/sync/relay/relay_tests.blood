@@ -59,7 +59,6 @@ priv fn invites() needs { home.Home, std.sys.Random } fails { kit.Error } {
     for url in ["http://relay.example", "https://u:p@relay.example", "https://relay.example/?q=1", "https://relay.example/#f", "nope"] {
         assert (try check_url(url)) is .Err(.User(_))
     }
-    // As the TypeScript version normalizes it, so both make the same invite.
     assert check_url("HTTPS://Relay.Example:443/base//")? == "https://relay.example/base"
     let made = make_invite("https://relay.example/")?
     assert parse_invite(made)?.secret.len() == 32 && made != make_invite("https://relay.example")?
@@ -165,13 +164,15 @@ priv fn service_keys() needs { ag.All } fails { kit.Error } {
     set_service_key(.Some("deploy-secret"))?
     assert url()? == "https://relay.self-hosted.example/"
     assert service_key_for("https://relay.self-hosted.example")? == .Some("deploy-secret")
-    assert service_key_for(DEFAULT_URL)? is .None && service_key_for("$DEFAULT_URL/")? is .None
+    for other in [DEFAULT_URL.clone(), "$DEFAULT_URL/", "https://old.self-hosted.example"] { assert service_key_for(other)? is .None }
+    // Joining or creating a group on a self-hosted relay comes before using it.
+    assert group(make_invite(DEFAULT_URL)?)?.service_key is .None && group(make_invite("https://relay.test")?)?.service_key == .Some("deploy-secret")
     Target.Active.put(Membership { invite: make_invite(DEFAULT_URL)? })?
-    assert service_key_for(DEFAULT_URL)? == .Some("deploy-secret")
+    assert service_key_for(DEFAULT_URL)? == .Some("deploy-secret") && service_key_for("https://relay.self-hosted.example")? is .None
     set_service_key(.Some(""))?
     assert service_key()? is .None
 }
-test "a service key never goes to the hosted relay unless this node uses it" { provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_machine("keys")? } }
+test "a service key goes to the relay this node uses, and to one it is joining" { provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_machine("keys")? } }
 
 priv fn shown() needs { ag.All } fails { kit.Error } {
     assert status()? is .None
@@ -183,7 +184,7 @@ priv fn shown() needs { ag.All } fails { kit.Error } {
     assert store.Changes.snapshot(false).token != before
     let s = status()? ?? fail kit.Error.Unreadable
     assert s.url == "https://relay.test" && !s.hosted && s.reconciling && s.cursor == 9
-    assert s.push_error == .Some("mcp a, mcp b, skill c and 1 more: larger than the relay's 1 MiB record limit, so it reaches no machine through the relay")
+    assert s.push_error == .Some("mcp a, mcp b, skill c and 1 more: larger than the relay's 5 MiB record limit, so it reaches no machine through the relay")
     let text = std.json.encode(s)
     assert !text.contains(invite()? ?? "none") && !text.contains(g.keys.auth)
     // Leaving keeps nothing of the group but a deletion that failed.
@@ -228,11 +229,22 @@ priv fn leftovers() needs { ag.All, http.ClientStubCtrl } fails { kit.Error } {
     assert !cleanup(false)?
     let sent = http.ClientStubCtrl.requests()
     assert sent[sent.len() - 1].headers.get("x-relay-key") == .Some("later")
+
+    // On any other relay, hosted or not, only the key a deletion was queued with goes out.
+    for (key, at) in [("", DEFAULT_URL.clone()), ("", "https://old.test"), ("own", "https://older.test")] {
+        set_service_key(.Some(key.clone()))?
+        queue_cleanup(make_invite(at)?)?
+    }
+    set_service_key(.Some("later"))?
+    assert !cleanup(false)?
+    let all = http.ClientStubCtrl.requests()
+    let keys: Vec<Option<str>> = [r.headers.get("x-relay-key") for r in all.slice(sent.len(), all.len())]
+    assert keys == [.None, .None, .Some("own")]
 }
 test "a refusal's wait and an old deletion's missing key stay their own" { provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_machine("leftovers")? } }
 
 priv fn names() needs { ag.All } fails { kit.Error } {
-    let _ = store.put(protocol.Node { id: "taken", url: .None, protocol: .None, version: .None, routing: .None, login_problems: .None, login_checked: .None, t3: .None })?
+    let _ = store.put(protocol.Node { id: "taken" })?
     // The name lands in a shell line the user pastes, and must not collide with an existing machine.
     for bad in ["Mac Mini", "x;rm -rf ~", "-x", "", "taken"] { assert (try new_node_name(bad)) is .Err(.User(_)) }
     assert new_node_name("mac-mini")? == "mac-mini"
@@ -244,7 +256,7 @@ priv fn rotation_waits() needs { ag.All, http.ClientStubCtrl } fails { kit.Error
     let g = in_group()?
     let next = make_invite("https://relay.test")?
     let _ = ROTATION.put(Rotation { invite: next.clone(), started_at: 1 })?
-    answers(g, .Post, "", 200, "{\"protocol\":1,\"generation\":\"$GENERATION\",\"headSeq\":0}")
+    answers(g, .Post, "", 200, "{\"protocol\":1,\"generation\":\"$GENERATION\",\"headSeq\":0,\"blobBytes\":5242880}")
     answers(g, .Get, "/changes", 200, page([entry(g, 1, 1, variable("theirs", 1))?], 1))
     http.ClientStubCtrl.on(.Post, .Any, 503, "{\"error\":\"x\",\"code\":\"disabled\"}")
     let _ = store.put(protocol.ShellVar { id: "MINE", value: "x" })?

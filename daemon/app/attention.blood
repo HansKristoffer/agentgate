@@ -17,7 +17,6 @@ pub struct Status {
     @std.Json(default: true) pub skill_conflicts: Vec<str>
     @std.Json(default: true) pub skill_repos: Vec<Repo>
     @std.Json(default: true) pub file_errors: Map<str, str>
-    @std.Json(default: true) pub projects: Vec<Project>
     @std.Json(default: true) pub nodes: Vec<Node>
     @std.Json(omit_empty: true) pub shell_vars: Option<ShellVars>
     @std.Json(default: true) pub logins: Vec<Login>
@@ -59,14 +58,11 @@ pub struct Server {
 @derive(std.Json)
 pub struct Repo { pub url: str, @std.Json(omit_empty: true) pub error: Option<str> }
 @derive(std.Json)
-pub struct Project { pub id: str }
-@derive(std.Json)
 @std.Json(rename_all: "camelCase")
 pub struct Node {
     pub id: str
     pub online: bool = false
     pub version: str = ""
-    pub protocol: u64 = 0
     @std.Json(omit_empty: true) pub sync_error: Option<str>
     /// An `update.State`, read by `known`.
     @std.Json(omit_empty: true) pub update: Option<std.json.Value>
@@ -172,22 +168,12 @@ pub fn problems(status: Status) -> Vec<Problem> {
     out
 }
 
-/// Older peers do not block editing. This names the ones where a group's assignments won't take effect yet.
 fn versions(status: Status, mut out: Vec<Problem>) {
     let newest = ""
     for n in status.nodes { if update.compare_versions(n.version, newest) > 0 { newest = n.version.clone() } }
     // One that reports none predates reporting, so it is older too.
     let behind = [n.id.clone() for n in status.nodes if update.compare_versions(n.version, newest) < 0]
-    let grouped = status.projects.any({ p => protocol.is_group(p.id) })
-    let skipping = [n.id.clone() for n in status.nodes if grouped && n.id != status.node && n.protocol < protocol.PROJECT_GROUP_PROTOCOL]
-    if !skipping.is_empty() {
-        behind.retain({ id => !skipping.contains(id) })
-        let also = if behind.is_empty() { "" } else { " Also on an older version · ${joined(behind)}." }
-        out.push(Problem {
-            title: "Update Agentgate to use project groups on every machine",
-            detail: "Project groups will take effect on ${joined(skipping)} after you update Agentgate there.$also",
-        })
-    } else if !behind.is_empty() {
+    if !behind.is_empty() {
         out.push(Problem { title: "${counted(behind.len(), "machine")} on an older version", detail: "${joined(behind)}. Paired machines work best on the same release." })
     }
 }

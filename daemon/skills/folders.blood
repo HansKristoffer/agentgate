@@ -86,7 +86,7 @@ fn publish(dir: str, id: str, rev: str, copy: bool) needs { db.Db, skills.Memory
         let printed: Vec<skills.Printed> = []
         for f in skill.files {
             let bytes = content(f)?
-            printed.push(skills.Printed { path: f.path.clone(), size: bytes.len(), executable: f.executable ?? false, digest: digest(bytes) })
+            printed.push(skills.Printed { path: f.path.clone(), size: bytes.len(), executable: f.executable ?? false, digest: kit.sha256_hex(bytes) })
         }
         skills.Manifest { rev: rev.clone(), files: printed }
     }
@@ -119,7 +119,6 @@ fn publish(dir: str, id: str, rev: str, copy: bool) needs { db.Db, skills.Memory
 fn content(f: protocol.SkillFile) -> Vec<u8> fails { kit.Error } {
     std.enc.base64_decode_vec(f.data, .Standard) catch { _ => fail kit.Error.Unreadable }
 }
-fn digest(bytes: [u8]) -> str { std.enc.hex_32(kit.sha256(bytes)) }
 
 /// Whether the folder holds exactly these files at this revision. A file is only hashed again when it was touched since
 /// the last pass; one that cannot be read is rebuilt.
@@ -130,7 +129,7 @@ fn is_current(dir: str, mut m: skills.Manifest) -> bool needs { std.sys.Fs } {
         let st = (try std.sys.Fs.stat(path)).ok() ?? return false
         if !(st.kind is .File) || st.len != f.size || (st.mode & 0x49 != 0) != f.executable { return false }
         if f.seen == st.modified.ns { continue }
-        if digest(std.sys.Fs.read(path) ?? return false) != f.digest { return false }
+        if kit.sha256_hex(std.sys.Fs.read(path) ?? return false) != f.digest { return false }
         f.seen = st.modified.ns
     }
     true

@@ -4,7 +4,7 @@ namespace app_tests
 fn with(more: Vec<(str, str)>) -> str {
     let text = status(two(), "")
     for (key, value) in more { text = std.text.replace(text, "\"$key\":[]", "\"$key\":[$value]") }
-    std.text.replace(text, "\"build\":\"x\"", "\"build\":\"x\",\"projectAssignments\":true")
+    text
 }
 const SERVER: str = "{\"id\":\"docs\",\"label\":\"Docs\",\"template\":\"custom\",\"transport\":\"http\",\"mode\":\"shared\",\"endpoint\":\"https://docs.example/mcp\",\"loggedIn\":false,\"needsLogin\":true}"
 const PROJECTS: str = "{\"id\":\"*\",\"mcp\":{\"docs\":\"other\"},\"agentsMd\":\"Be nice\",\"revision\":\"g1\"},{\"id\":\"org/app\",\"mcp\":{\"d\":\"docs\"}},{\"id\":\"org/web\"},{\"id\":\"group:team\",\"members\":[\"org/app\",\"org/web\"]}"
@@ -91,9 +91,9 @@ test "a tool's settings are saved one operation each, and only those that change
     // Nothing changed, nothing sent.
     done(mut d, with([("servers", SERVER)]))
     send(mut d, .Servers(.Tools("docs")))
-    let _ = finish(mut d, .Ok("{\"tools\":[{\"name\":\"find\"}],\"tuning\":{\"id\":\"docs\"}}"))
+    let _ = finish(mut d, .Ok("{\"tools\":[{\"name\":\"find\",\"chars\":400}],\"tuning\":{\"id\":\"docs\"}}"))
     done(mut d, with([("servers", SERVER)]))
-    assert says(d, "1 of 1 offered") && press(mut d, "None") && press(mut d, "Save") && says(d, "Offer agents at least one tool")
+    assert says(d, "1 of 1 offered · 0.4 KB of definitions") && press(mut d, "None") && press(mut d, "Save") && says(d, "Offer agents at least one tool")
     assert press(mut d, "Select all") && press(mut d, "Save") && d.m.dialog is .None && d.m.tasks.all({ t => t.kind is .Read(_) })
 }
 test "a preview ticks what is new, never what conflicts, and installs into the chosen projects" {

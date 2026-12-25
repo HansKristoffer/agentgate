@@ -36,7 +36,7 @@ pub fn update(mut m: app.Model, move msg: Msg) {
         }
         .Paired(node) => {
             if !m.shows("machines") { return }
-            if (try std.json.decode<data.PairingLink>(m.reply)) is .Ok(l) { m.t3.machines.link = .Some((node.clone(), l.clone())) } else { m.wrong("The daemon answered with something this version of the app can't read.") }
+            if (try std.json.decode<data.PairingLink>(m.reply)) is .Ok(l) { m.t3.machines.link = .Some((node.clone(), l.clone())) } else { m.wrong(app.UNREADABLE) }
         }
     }
 }
@@ -59,7 +59,6 @@ pub fn connection(x: data.NodeThreads, now: i64) -> str {
 }
 
 const WIDTH: f32 = 560.0
-const INNER: f32 = 518.0
 pub fn dialog(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
     let s = m.t3.machines
     shell.modal(m, mut v, "Machines", WIDTH) { mut v =>

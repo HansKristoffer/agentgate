@@ -13,7 +13,6 @@ pub struct Cooldown {
     @std.Json(omit_empty: true) pub model: Option<str> = .None
     pub reason: llm.Failure
     pub retry_at: i64
-    pub observed_at: i64
 }
 
 pub shareable service Timers {
@@ -88,7 +87,6 @@ pub fn start(account: str, reason: llm.Failure, retry_at: i64, model: Option<str
     if retry_at <= kit.now() || !store.has(.Account, account)? { return }
     let changed = Timers.add(Cooldown {
         account_id: account.clone(), scope: if model is .None { .Account } else { .Model }, model: model.clone(), reason, retry_at,
-        observed_at: kit.now(),
     })
     // The app shows the reason and `retryAt`, and works out the end from `retryAt` itself.
     llm.tell(changed)

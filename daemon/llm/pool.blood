@@ -232,7 +232,7 @@ priv fn choose(mut r: Run, mut x: web.Exchange, own: Option<str>) needs { creden
             t.count += 1
             if attempt_account(mut r, mut x, mut t, a, decision.reason)? { return }
             t.accounts.push(a.id.clone())
-        } else if nobody(mut r, mut x, mut t, own, only, decision)? { return }
+        } else if nobody(mut r, mut x, mut t, own, only)? { return }
     }
 }
 /// Ends the request when its client left or its time to a reply ran out.
@@ -244,7 +244,7 @@ priv fn is_over(mut r: Run, mut x: web.Exchange) -> bool needs { store.Writes, w
 }
 
 /// No account is left to try: answers with why, or waits for the soonest reset and returns false to try again.
-priv fn nobody(mut r: Run, mut x: web.Exchange, mut t: Tried, own: Option<str>, only: Option<str>, decision: routing.Route) -> bool
+priv fn nobody(mut r: Run, mut x: web.Exchange, mut t: Tried, own: Option<str>, only: Option<str>) -> bool
     needs { Serving, std.sys.Random } fails { kit.Error }
 {
     if t.rate_limited is .Some(j) { r.close(429, .Rate); j.pass_on(mut x); return true }
@@ -268,7 +268,7 @@ priv fn nobody(mut r: Run, mut x: web.Exchange, mut t: Tried, own: Option<str>, 
         r.refuse(mut x, 503, why, .Login)
         return true
     }
-    if !decision.candidates.any({ c => !c.reasons.any({ w => w.is_model() }) }) {
+    if !all.any({ s => s.may_serve() }) {
         r.refuse(mut x, 400, "no eligible account for this model", .Model)
         return true
     }
@@ -378,7 +378,7 @@ priv fn call_account(mut r: Run, mut x: web.Exchange, mut t: Tried, a: protocol.
     let seen = provider.usage(r.by, j.headers, kit.now())
     if failure == .Quota {
         let windows: Vec<protocol.QuotaWindow> = if seen is .Some(o) { o.windows.clone() } else { [] }
-        observe(a.id, llm.Observation { windows, status: .Exhausted }, exhausted_until(seen, j.headers))
+        observe(a.id, llm.Observation { windows }, exhausted_until(seen, j.headers))
         llm.event(r.by.id(), a.id, "quota exhausted; switching")
         return .Another
     }

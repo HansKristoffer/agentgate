@@ -59,7 +59,6 @@ priv fn count(n: std.json.DocNode, key: str) -> Option<i64> {
     if n.get(key) is .Some(v) { if v.is_number() { .Some(llm.count(v.as_f64() ?? 0.0)) } else { .None } } else { .None }
 }
 
-/// A Claude Code session's turns.
 pub fn claude(path: str) -> Vec<Turn> needs { std.sys.Fs, std.sys.Clock } fails { kit.Error } {
     let out: Vec<Turn> = []
     let seen: Map<str, u64> = Map.new()
@@ -86,7 +85,7 @@ priv fn claude_line(line: [u8], mut out: Vec<Turn>, mut seen: Map<str, u64>) nee
     if seen.lookup(key) is .Some(i) { out[i].counts = counts; return }
     seen.insert(key.clone(), out.len())
     let model = text(message, "model")
-    out.push(Turn { at: llm.millis(text(root, "timestamp")) ?? kit.now(), model: if model.is_empty() { "unknown" } else { model }, counts, key: .Some(key) })
+    out.push(Turn { at: kit.millis(text(root, "timestamp")) ?? kit.now(), model: if model.is_empty() { "unknown" } else { model }, counts, key: .Some(key) })
 }
 
 /// Runs `take` on every line of a file.
@@ -130,7 +129,6 @@ priv struct Rollout {
     last_at: Option<i64>
     out: Vec<Turn>
 }
-/// A Codex session's turns.
 pub fn codex(path: str) -> Vec<Turn> needs { std.sys.Fs, std.sys.Clock } fails { kit.Error } {
     let r = Rollout {
         path: path.clone(), model: "", looked: false, totals: Raw { input: 0, output: 0, cached: 0, written: 0, reasoning: 0 }, counted: false,
@@ -144,7 +142,7 @@ pub fn codex(path: str) -> Vec<Turn> needs { std.sys.Fs, std.sys.Clock } fails {
 priv fn codex_line(line: [u8], mut r: Rollout) needs { std.sys.Fs, std.sys.Clock } {
     let doc = std.json.Doc.parse_bytes(line) ?? return
     let root = doc.root()
-    let at = llm.millis(text(root, "timestamp"))
+    let at = kit.millis(text(root, "timestamp"))
     if r.copying && at is .Some(now) && r.last_at is .Some(before) { if now - before > SEED_GAP_MS { r.copying = false } }
     if at is .Some(_) { r.last_at = at }
     let kind = text(root, "type")

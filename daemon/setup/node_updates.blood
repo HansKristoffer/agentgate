@@ -31,11 +31,7 @@ fn update_node(node: str) -> Outcome
     needs { kit.Machine, db.Db, work.Queue, http.Client, std.sys.Random, std.sys.Stdio } fails { kit.Error }
 {
     if node == store.node_id()? { return update_here()? }
-    let answer = handoff.peer_call(node, "POST", "/update", .None, 90_000) catch {
-        kit.Error.Status { status: 404, .. } => fail kit.user("$node runs an agentgate too old to update from here; run agentgate update on $node")
-        e => fail e
-    }
-    std.json.decode<Outcome>(answer.encode()) catch { _ => fail kit.Error.Internal("$node answered an update in another shape") }
+    handoff.peer_ask<Outcome>(node, "POST", "/update", .None, 90_000)?
 }
 
 /// Where an update this daemon started stands, until the node runs the new release: shown in status so the app and
@@ -121,6 +117,5 @@ pub fn route_node(node: str, on: bool) -> Routed
     needs { kit.Machine, store.Writes, http.Client, logins.Machine, std.sys.Random } fails { kit.Error }
 {
     if node == store.node_id()? { return Routed { node: node.clone(), message: setup.route_here(on)? } }
-    let answer = handoff.peer_call(node, "POST", "/setup/primary", .Some("{\"on\":$on}"), 30_000)?
-    std.json.decode<Routed>(answer.encode()) catch { _ => fail kit.Error.Internal("$node answered in another shape") }
+    handoff.peer_ask<Routed>(node, "POST", "/setup/primary", .Some("{\"on\":$on}"), 30_000)?
 }

@@ -11,9 +11,6 @@ pub const DRIVERS: [Driver; 2] = [Driver.ClaudeAgent, Driver.Codex]
 pub fn Driver.id(d: Driver) -> str { match d { .ClaudeAgent => "claudeAgent", .Codex => "codex" } }
 pub fn Driver.from_id(s: str) -> Option<Driver> { for d in DRIVERS { if d.id() == s { return .Some(d) } }; .None }
 
-/// The node protocol that takes Codex sessions in a handoff (`store.NODE_PROTOCOL`).
-pub const CODEX_PROTOCOL: u64 = 17
-
 /// Why a thread on a driver that is not a `Driver` cannot be handed off.
 pub fn unmovable(driver: str) -> str {
     if driver == "antigravity" { "Antigravity threads cannot be handed off yet: T3 Code cannot import Antigravity sessions" }
@@ -113,7 +110,7 @@ const CHUNK: u64 = 1_048_576
 /// often nothing. A transcript can be hundreds of megabytes, so it is read a piece at a time. Like JavaScript's
 /// decoder, a byte order mark at the start is dropped and bytes that are not UTF-8 become U+FFFD.
 @inline
-pub fn each_line(path: str, each: (str, bool) -> () from { each } fails E) needs { std.sys.Fs } fails { kit.Error, E } {
+fn each_line(path: str, each: (str, bool) -> () from { each } fails E) needs { std.sys.Fs } fails { kit.Error, E } {
     let fd = std.sys.Fs.open(path, .Read) catch { e => fail kit.io(e) }
     defer std.sys.Fs.close_quiet(move fd)
     let buf = std.bytes.Bytes.new()
@@ -201,7 +198,7 @@ fn copy_to(out: std.os.Fd, from: str, transcript: bool, old_paths: Vec<str>, cwd
 }
 /// Copies `from` to `target` through a temporary file that is renamed into place, so a symlink at `target` is replaced
 /// rather than followed.
-pub fn place_file(from: str, target: str, old_paths: Vec<str>, cwd: str) needs { std.sys.Fs, std.sys.Random } fails { kit.Error } {
+fn place_file(from: str, target: str, old_paths: Vec<str>, cwd: str) needs { std.sys.Fs, std.sys.Random } fails { kit.Error } {
     let temp = "$target.${kit.uuid()}.tmp"
     let out = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .CreateNew, 0x180) catch { e => fail kit.io(e) }
     errdefer { std.sys.Fs.remove(temp) ?? () }
@@ -212,12 +209,10 @@ pub fn place_file(from: str, target: str, old_paths: Vec<str>, cwd: str) needs {
     if synced is .Err(e) { fail kit.io(e) }
     std.sys.Fs.rename(temp, target) catch { e => fail kit.io(e) }
 }
-/// A copy of `from` with the same bytes, for a folder that is agentgate's own.
-pub fn copy_plain(from: str, to: str) needs { std.sys.Fs, std.sys.Random } fails { kit.Error } {
+/// A copy of `from`, or of what it links to, for a folder that is agentgate's own.
+pub fn copy_plain(from: str, to: str) needs { std.sys.Fs } fails { kit.Error } {
     files.make_dirs(std.path.parent(to) ?? "")?
-    let bytes = "$to.part"
-    place_file(from, bytes, [], "")?
-    std.sys.Fs.rename(bytes, to) catch { e => fail kit.io(e) }
+    try { let _ = std.sys.Fs.copy_file(std.sys.Fs.resolve(from)?, to)? } catch { e => fail kit.io(e) }
 }
 
 /// Creates `dir` under `root` without passing through a symlink, so placed files stay inside the provider's home.

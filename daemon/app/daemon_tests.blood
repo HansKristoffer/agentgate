@@ -22,7 +22,7 @@ priv fn on_the_tailnet() needs { ag.All, control.All, web.App } fails { kit.Erro
         assert status_of("/api/status", .Tailnet, headers) == 401
     }
     assert status_of("/api/status", .Tailnet, admin) == 200
-    for path in ["/mcp", "/anthropic/v1/messages", "/codex/x", "/cursor/agent.v1.AgentService/Run", "/api/session", "/api/shim", "/api/checkout"] {
+    for path in ["/mcp", "/anthropic/v1/messages", "/codex/x", "/cursor/agent.v1.AgentService/Run", "/api/session", "/api/checkout"] {
         assert status_of(path, .Tailnet, admin) == 404
     }
     assert status_of("/api/backup", .Tailnet, admin) == 403
@@ -57,9 +57,6 @@ priv fn from_pages() needs { ag.All, control.All, web.App } fails { kit.Error } 
 priv fn refusals() needs { ag.All, control.All, web.App } fails { kit.Error } {
     assert ask("GET", "/nope") == (404, "404 Not Found") && ask("DELETE", "/api/status").0 == 404
     assert ask("POST", "/api/ops/nope", "{}") == (404, "{\"error\":\"No such operation\"}")
-    // How a CLI up to 0.57 asks for any operation: it is told why that no longer works.
-    let old = ask("POST", "/api/ops-terminal", "{\"words\":[\"env\",\"ls\"],\"cwd\":\"/\"}")
-    assert old.0 == 400 && old.1.starts_with("{\"error\":\"This agentgate is older than the daemon, which runs ${update.VERSION}")
     let before = store.settings()?
     assert ask("POST", "/api/ops/settings%20set", "{nope") == (400, "{\"error\":\"Invalid JSON\"}")
     let form = web.call("POST", "/api/ops/settings%20set", "a=1")
@@ -182,11 +179,10 @@ test "a daemon serves, and a stop waits for work that must finish and cuts off t
         let d = db.open(":memory:")?
         provide { db.Db.Live(move d), std.sys.Signals.Test } {
             let t = std.r#test.TempDir.with_prefix("ag")?
+            defer std.r#test.TempDir.close_quiet(move t)
             let c = kit.test_home(t.path())
             c.env.insert("PATH", "${t.path()}/bin:/usr/bin:/bin")
-            let r = provide { home.Home.Of(move c), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh, control.Live } { try lives(t.path()) }
-            std.r#test.TempDir.close(move t)?
-            if r is .Err(e) { fail e }
+            provide { home.Home.Of(move c), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh, control.Live } { lives(t.path())? }
         }
     }
 }

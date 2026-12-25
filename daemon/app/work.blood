@@ -127,11 +127,11 @@ pub fn Work.run(w: Work) needs { ag.All } fails { kit.Error } {
         .HealthSample => health.take_sample()
         .HealthDocker => health.measure_docker()
 
-        .LinkSkills(_) => said("skills", "sync", try skill_links.sync())
+        .LinkSkills(_) => skill_links.sync()?
         .WatchSkills => watching.run()
-        .SyncSkillRepos => said("skills", "repos", try skills.sync_repos())
+        .SyncSkillRepos => skills.sync_repos()?
         .UpdateSkills => skills.update_quietly()
-        .SyncCheckouts(_) => said("checkout files", "sync", try checkout.sync())
+        .SyncCheckouts(_) => checkout.sync()?
         .FillCheckout(f) => checkout.fill_or_log(f)
         .LookAtWorktree { path, .. } => watching.look(path)
 
@@ -139,10 +139,10 @@ pub fn Work.run(w: Work) needs { ag.All } fails { kit.Error } {
         .LoginsChanged => logins.changed(false)?
         .BindCheckouts => logins.infisical.bind_checkouts()?
         .SignIn(n) => logins.run_sign_in(n)
-        .CheckOwnClaude => if !home.is_dev() { let _ = claude_local.login()? }
+        .CheckOwnClaude => { let _ = claude_local.login()? }
         .SignInOwnClaude(n) => claude_local.run_sign_in(n)?
         .RefreshShellVars => shell_vars.refresh()
-        .NoteStaleShells => if !home.is_dev() { shell_vars.note_stale()? }
+        .NoteStaleShells => shell_vars.note_stale()?
         .PollDesktop => desktop.poll()?
 
         .ResumeHandoffs => handoff.tick()
@@ -157,9 +157,6 @@ pub fn Work.run(w: Work) needs { ag.All } fails { kit.Error } {
         .Restart => std.sys.Process.kill(std.sys.Process.pid().to_u64(), std.sys.Signal.Term.number()) catch { _ => fail kit.Error.Internal("could not restart") }
         .RefreshCopies(attempt) => update.refresh_all_copies(attempt)
     }
-}
-priv fn said(area: str, what: str, r: Result<(), kit.Error>) needs { std.sys.Stdio } {
-    if r is .Err(e) && !(e is .Cancelled) { kit.log("$area: $what failed: ${e.logged()}") }
 }
 
 /// How a stopping daemon treats work under way.
@@ -242,6 +239,8 @@ pub shareable service Queue {
     fn is_daemon() -> bool
 }
 pub fn soon(w: Work) needs { Queue } { Queue.later(w, 0) }
+/// The daemon is stopping, or whoever asked is gone: work ends early, and what failed says nothing about what it asked.
+pub fn is_over() -> bool needs { Queue } { Queue.is_stopping() || std.tasks.scope_cancelled() }
 
 priv struct Waiting { work: Work, at_ns: u64 }
 priv struct Known { waiting: Vec<Waiting>, running: Vec<Work>, stopping: bool }

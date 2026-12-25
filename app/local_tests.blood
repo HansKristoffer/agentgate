@@ -32,6 +32,68 @@ test "the connection of a dev app is kept apart, and a missing one is this machi
         assert load_connection(own)?.url == "http://127.0.0.1:1234"
     }
 }
-test "JSON is indented without touching what is inside text" {
-    assert pretty("{\"a\":[1,2],\"b\":{},\"c\":\"x,{y\\\"}:\"}") == "{\n  \"a\": [\n    1,\n    2\n  ],\n  \"b\": {},\n  \"c\": \"x,{y\\\"}:\"\n}"
+/// Moving the app that was updated back into place fails too, as on a disk that went away.
+layer std.sys.Fs.Stuck: std.sys.Fs needs { std.sys.Fs } {
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        if from.ends_with("/old") { fail std.sys.io(.Denied, to) }
+        std.sys.Fs.rename(from, to)?
+    }
+    ..
+}
+test "an update that can't take the app's place leaves the app, or says where it is" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("app")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let app = dir.join("Agentgate.app")?
+        std.sys.Fs.make_dir_all(app)?
+        private_write("$app/program", "old")?
+        private_write(dir.join("other")?, "x")?
+        provide { Machine.Of(Facts { home: dir.path(), dir: dir.path(), config: dir.path(), port: 1, dev: true, exe: "/x", env: [] }) } {
+            // An archive without the app in it.
+            let _ = command(["/usr/bin/tar", "-czf", dir.join("update.tar.gz")?, "-C", dir.path(), "other"], 60_000)?
+            let archive = std.sys.Fs.read(dir.join("update.tar.gz")?)?
+            assert (try swap_app(app, archive)) is .Err(_) && read("$app/program")? == "old"
+            assert !std.sys.Fs.list(dir.path())?.any({ e => e.name.starts_with(".agentgate-update-") })
+            let failed = try { provide { std.sys.Fs.Stuck } { swap_app(app, archive)? } }
+            let left = std.sys.Fs.list(dir.path())?.find({ e => e.name.starts_with(".agentgate-update-") }) ?? fail work.failed("the app is gone")
+            let kept = "${dir.path()}/${left.name}/old"
+            assert read("$kept/program")? == "old" && failed is .Err(e) && e.why.contains(kept)
+        }
+    }
+}
+/// Answers as a daemon of this version.
+priv fn daemon_runs(version: str) needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.on_get("/api/status", 200, "{\"daemon\":{\"version\":\"$version\"}}")
+}
+test "an older daemon is restarted until it runs the app's version, and a stopped or current one is left alone" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
+        let dir = std.test.TempDir.with_prefix("app")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let f = Facts { home: root.clone(), dir: "$root/gate", config: "$root/config", port: 1, dev: false, exe: "$root/app/Agentgate", env: [] }
+        for service in ["Library/LaunchAgents/dev.agentgate.plist", ".config/systemd/user/agentgate.service"] {
+            std.sys.Fs.make_dir_all(std.path.parent("$root/$service") ?? root)?
+            private_write("$root/$service", installed(f))?
+        }
+        std.sys.Fs.make_dir_all("$root/app")?
+        let program = "#!/bin/sh\necho \"$$*\" >> '$root/calls'\n[ -e '$root/works' ] || { echo 'no service manager' >&2; exit 1; }\n"
+        private_write(bundled(f), program)?
+        provide { Machine.Of(f.clone()) } {
+            // Nothing listens on port 1, as the app's own client sees it.
+            provide { http.Client.Reactor(app.client()) } { refresh_daemon()? }
+            assert read(installed(f))? == program && !std.sys.Fs.exists("$root/calls")?
+
+            private_write(installed(f), "older")?
+            daemon_runs("0.0.1")
+            assert (try refresh_daemon()) is .Err(e) && e.why == "no service manager"
+            private_write("$root/works", "")?
+            refresh_daemon()?
+            assert read("$root/calls")? == "service restart\nservice restart\n"
+
+            daemon_runs(VERSION)
+            refresh_daemon()?
+            assert read("$root/calls")? == "service restart\nservice restart\n"
+        }
+    }
 }

@@ -85,14 +85,13 @@ pub layer Projects.Live: Projects needs { link.All, skills.All, web.Sockets, std
     }
     fn defaults(id: str, on: bool) -> projects.Saved fails { kit.Error } {
         protocol.need(protocol.is_project_id(id), "id", "is not a project")?
-        let saved = projects.set(projects.Edit { id: id.clone(), inherit_defaults: .Some(on) })?
-        projects.told(projects.Saved { on: .Some(on), ..saved })
+        projects.told(projects.set(projects.Edit { id: id.clone(), inherit_defaults: .Some(on) })?)
     }
     fn remove(id: str) -> projects.Id fails { kit.Error } { projects.remove(id)?; projects.told(projects.Id { id: id.clone() }) }
     fn mirroring(project: str, on: bool) -> projects.Mirrored fails { kit.Error } { projects.Mirrored { checkouts: projects.mirror(project, on)? } }
     fn infisical(input: projects.Profile) -> projects.Profile fails { kit.Error } {
         let profile = input.profile.text.clone()
-        if profile is .Some(p) { projects.need_length(p, 64, "profile")? }
+        if profile is .Some(p) { protocol.len(p, 1, 64, "profile")? }
         let project = projects.canonical(input.project)?
         logins.infisical.bind_repo(project, profile)?
         projects.Profile { project, profile: input.profile.clone() }
@@ -106,7 +105,7 @@ pub layer Projects.Live: Projects needs { link.All, skills.All, web.Sockets, std
         projects.Setup { project, command: projects.OrNull { text: command } }
     }
     fn scan(dir: str) -> projects.Scanned fails { kit.Error } { projects.Scanned { repos: projects.scan(dir)? } }
-    fn tools(id: str) -> Vec<projects.Tool> fails { kit.Error } { projects.need_length(id, 512, "id")?; projects.tools_of(id)? }
+    fn tools(id: str) -> Vec<projects.Tool> fails { kit.Error } { protocol.len(id, 1, 512, "id")?; projects.tools_of(id)? }
     fn add_files(project: Option<str>, cwd: Option<str>, paths: Vec<str>) -> projects.Of fails { kit.Error } {
         projects.Of {
             project: match projects.place_of(project, cwd, paths)? {
@@ -134,13 +133,13 @@ pub layer Projects.Live: Projects needs { link.All, skills.All, web.Sockets, std
         }
     }
     fn enable(input: projects.Endpoint) -> remote.Address fails { kit.Error } {
-        projects.need_length(input.id, 80, "id")?
+        protocol.len(input.id, 1, 80, "id")?
         projects.told(remote.enable(input.id, input.served_by)?)
     }
-    fn rotate_secret(id: str) -> remote.Address fails { kit.Error } { projects.need_length(id, 80, "id")?; projects.told(remote.rotate_secret(id)?) }
-    fn regenerate(id: str) -> remote.Address fails { kit.Error } { projects.need_length(id, 80, "id")?; projects.told(remote.regenerate(id, .None)?) }
+    fn rotate_secret(id: str) -> remote.Address fails { kit.Error } { protocol.len(id, 1, 80, "id")?; projects.told(remote.rotate_secret(id)?) }
+    fn regenerate(id: str) -> remote.Address fails { kit.Error } { protocol.len(id, 1, 80, "id")?; projects.told(remote.regenerate(id, .None)?) }
     fn disable(id: str) -> projects.Id fails { kit.Error } {
-        projects.need_length(id, 80, "id")?
+        protocol.len(id, 1, 80, "id")?
         remote.disable(id)?
         projects.told(projects.Id { id: id.clone() })
     }
@@ -175,7 +174,6 @@ pub struct Repo { pub repo: str, pub path: str }
 @derive(std.Json)
 pub struct Scanned { pub repos: Vec<Repo> }
 
-fn need_length(s: str, max: u64, path: str) fails { kit.Error } { protocol.need(!s.is_empty() && protocol.units(s) <= max, path, "must have 1 to $max characters")? }
 fn canonical(project: str) -> str needs { db.Db } fails { kit.Error } {
     protocol.need(protocol.is_project_id(project), "project", "$project is not a project")?
     store.canonical_project(project)?
@@ -193,7 +191,7 @@ fn mirror(project: str, on: bool) -> Vec<str> needs { skills.All } fails { kit.E
 }
 /// Registers every repository directly inside a folder.
 fn scan(dir: str) -> Vec<Repo> needs { skills.All } fails { kit.Error } {
-    need_length(dir, 4096, "dir")?
+    protocol.len(dir, 1, 4096, "dir")?
     let folder = home.expand(dir)
     let found = git.scan_repos(folder) catch { kit.Error.Cancelled => fail kit.Error.Cancelled, _ => fail kit.user("Cannot read the folder $folder") }
     // Registering starts git, which finds a worktree's main checkout; a main checkout already registered for its
@@ -217,13 +215,13 @@ enum Place {
 fn place_of(project: Option<str>, cwd: Option<str>, paths: Vec<str>) -> Place needs { kit.Machine, db.Db } fails { kit.Error } {
     protocol.need(project.is_some() != cwd.is_some(), "", "Name a project or a folder")?
     protocol.need(!paths.is_empty() && paths.len() <= 100, "paths", "must name 1 to 100 files")?
-    for p in paths { need_length(p, 4096, "paths")? }
+    for p in paths { protocol.len(p, 1, 4096, "paths")? }
     let .Some(dir) = cwd else {
         let id = project ?? ""
         protocol.need(protocol.is_project_id(id), "project", "$id is not a project")?
         return .Project(id.clone())
     }
-    need_length(dir, 4096, "cwd")?
+    protocol.len(dir, 1, 4096, "cwd")?
     let top = disk.real(git.output(dir, ["rev-parse", "--show-toplevel"]) ?? fail kit.user("$dir is not in a checkout of a repository"))?
     let here = disk.real(dir)?
     .Checkout { project: checkout.project_at(top)?.project, paths: [std.path.relative(top, std.path.normalize(std.path.join(here, p))) for p in paths], top }

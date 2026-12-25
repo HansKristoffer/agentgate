@@ -1,6 +1,7 @@
 import { env, exports } from "cloudflare:workers";
 import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
+import { opened } from "./socket.ts";
 
 // Remote MCP endpoints on real workerd: hashes set by the node, one hibernatable socket, no replay.
 const TOKEN = "T".repeat(43);
@@ -34,20 +35,7 @@ async function connect(key: string, token = TOKEN) {
   const res = await exports.default.fetch(`https://relay.test/e/${key}/connect`, {
     headers: { upgrade: "websocket", authorization: `Bearer ${token}`, "x-agentgate-node": "srv" },
   });
-  expect(res.status).toBe(101);
-  const ws = res.webSocket!;
-  ws.accept();
-  const frames: any[] = [];
-  const waiters: (() => void)[] = [];
-  ws.addEventListener("message", (e) => {
-    frames.push(JSON.parse(e.data as string));
-    waiters.splice(0).forEach((w) => w());
-  });
-  const next = async () => {
-    while (!frames.length) await new Promise<void>((r) => waiters.push(r));
-    return frames.shift();
-  };
-  return { ws, next };
+  return opened(res);
 }
 
 describe("remote MCP endpoints", () => {

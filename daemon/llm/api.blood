@@ -9,8 +9,7 @@ pub fn route(mut x: web.Exchange) -> bool needs { credentials.Renewal, pool.Serv
             "/requests" => {
                 let f = filter(x.req)?
                 telemetry.flush()
-                x.json_bytes(200, telemetry.requests_json(f)?)
-                return true
+                std.json.encode(telemetry.requests(f)?)
             }
             "/proxy/tokens" => { telemetry.flush(); token_history.per_model(since(x.req)?)? }
             "/proxy/tokens/hours" => { telemetry.flush(); token_history.per_hour(since(x.req)?)? }

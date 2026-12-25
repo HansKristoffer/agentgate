@@ -20,14 +20,12 @@
     "cli": "scripts/dev.sh",
     "check": "bun scripts/test.ts check",
     "test": "bun scripts/test.ts",
-    "test:workers": "bun scripts/test.ts relay-workers",
     "typecheck": "bun check --no-script -p tsconfig.json && bun check --no-script -p relay/tsconfig.workers.json",
     "fmt": "bun fmt --no-script .",
     "build": "scripts/build.sh",
-    "build:relay": "relay/build.sh",
     "build:site": "bun run --filter @agentgate/site build",
     "deploy:relay": "relay/build.sh && bunx wrangler deploy --config relay/wrangler.toml",
-    "prepare": "bun scripts/install-hooks.ts",
+    "prepare": "[ ! -e .git ] || git config core.hooksPath .githooks 2>/dev/null || true",
     "seed-dev-store": "bun scripts/seed.ts"
   },
   "packageManager": "bun@1.4.4"

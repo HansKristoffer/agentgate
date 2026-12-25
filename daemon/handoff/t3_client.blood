@@ -193,7 +193,7 @@ fn Client.open(c: Client) -> Rpc
 {
     let answer = c.request(http.ClientRequest.post("${c.url}/api/auth/websocket-ticket"), "/api/auth/websocket-ticket")?
     let t = std.json.decode<Ticket>(answer) catch { _ => fail kit.user("T3 Code on ${c.node} sent an unreadable answer for /api/auth/websocket-ticket") }
-    let query = handoff.form([("wsTicket", t.ticket), ("orchestrationProtocol", PROTOCOL)])
+    let query = web.query([("wsTicket", t.ticket), ("orchestrationProtocol", PROTOCOL)])
     let url = "ws${std.text.strip_prefix(c.url, "http") ?? c.url}/ws?$query"
     let big: u64 = 256 * 1024 * 1024
     let config = http.WsDialConfig { allow_insecure: true, allow_private_ips: true, client: http.WsClientConfig { max_frame_bytes: big, max_message_bytes: big } }
@@ -275,7 +275,7 @@ fn failure(node: str, cause: str) -> kit.Error {
     for c in causes {
         let e: std.json.Value = c.get("error") ?? (c.get("defect") ?? c.clone())
         if store.str_in(e, "_tag") == .Some("EnvironmentAuthorizationError") {
-            let permission = store.str_in(e, "requiredPermission") ?? (store.str_in(e, "requiredScope") ?? "undefined")
+            let permission = store.str_in(e, "requiredPermission") ?? (store.str_in(e, "requiredScope") ?? "unknown")
             return kit.Error.Call { status: 403, reason: "T3 Code on $node has not given agentgate the $permission permission; pair it again: Connect T3 Code under Machines on the T3 Code page, or agentgate t3 connect on $node" }
         }
         said.push(if e is .Str(s) { s.clone() } else { store.str_in(e, "message") ?? (store.str_in(e, "_tag") ?? "request failed") })
@@ -317,10 +317,8 @@ pub fn Rpc.send_message(mut r: Rpc, thread: str, text: str, queued: bool) -> str
 // Which home a provider's sessions live in
 
 fn real(path: str) -> str needs { home.Home, std.sys.Fs } {
-    let at = home.expand(path)
-    let whole = std.path.normalize(if at.starts_with("/") { at } else { std.path.join(std.sys.Fs.resolve(".") ?? "/", at) })
     // A home that does not exist yet compares by its path.
-    handoff.session.real_path(whole)
+    handoff.session.real_path(disk.absolute(path))
 }
 fn str_of(v: Option<view std.json.Value>, key: str) -> str { if v is .Some(o) { handoff.trimmed(store.str_in(o, key) ?? "") } else { "" } }
 fn is_off(v: std.json.Value) -> bool { v.get_view("enabled") is .Some(.Bool(on)) && !on }

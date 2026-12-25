@@ -2,11 +2,9 @@
 namespace foreign
 
 pub fn field(v: std.json.Value, key: str) -> Option<std.json.Value> { if v.get_view(key) is .Some(f) { .Some(f.to_owned()) } else { .None } }
-pub fn number(v: std.json.Value, key: str) -> Option<f64> { field(v, key)?.as_f64() }
-/// A string that is not empty. `store.str_in` also gives an empty one.
-pub fn text(v: std.json.Value, key: str) -> Option<str> {
-    let s = store.str_in(v, key)?
-    if s.is_empty() { .None } else { .Some(s) }
+/// Whether a field is set to something, as JavaScript sees it.
+pub fn is_truthy(v: std.json.Value, key: str) -> bool {
+    match v.get_view(key) { .None | .Some(.Null) | .Some(.Bool(false)) | .Some(.Str("")) => false, .Some(n) => n.as_f64() != .Some(0.0) }
 }
 /// The items of the list under `key`; none for anything else.
 pub fn items(v: std.json.Value, key: str) -> Vec<std.json.Value> {

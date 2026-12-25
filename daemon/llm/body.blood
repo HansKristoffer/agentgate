@@ -18,7 +18,6 @@ pub struct Peek {
     pub model_name: Option<Found>
     pub details_model: Option<Found>
     pub requested_model: Option<Found>
-    /// `stream` is true.
     pub streams: bool
 }
 

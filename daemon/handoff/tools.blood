@@ -31,14 +31,11 @@ pub fn tools() -> Vec<mcp.Tool> needs { db.Db, std.sys.Clock } {
 struct AgentsMdWrite { text: str, @std.Json(omit_empty: true) revision: Option<str> }
 
 /// A result for an agent to read: JSON, indented.
-fn shown<T: std.Json>(v: T) -> std.json.Value {
-    let text = std.json.encode<T>(v)
-    mcp.tool_text(std.json.format_pretty(text) ?? text)
-}
+fn shown<T: std.Json>(v: T) -> str { mcp.tool_text(js.pretty(js.of<T>(v))) }
 fn agents_md_revision() -> str needs { db.Db } fails { kit.Error } { store.revision(.Project, "*")? }
 
 /// Runs one of the tools. A failure is a tool result that says why.
-pub fn call_tool(name: str, args: std.json.Value) -> std.json.Value needs { All } fails { kit.Error } {
+pub fn call_tool(name: str, args: std.json.Value) -> str needs { All } fails { kit.Error } {
     match try run_tool(name, args) {
         .Ok(v) => v
         .Err(e) => if e is .Cancelled { fail e } else { mcp.tool_fail(e.shown() ?? "the tool failed") }
@@ -51,7 +48,7 @@ struct Saved { status: str, revision: str }
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
 struct Moving { status: str, handoff_id: str, node: str, to: str }
-fn run_tool(name: str, args: std.json.Value) -> std.json.Value needs { All } fails { kit.Error } {
+fn run_tool(name: str, args: std.json.Value) -> str needs { All } fails { kit.Error } {
     match name {
         "agents_md_read" => shown(Text { text: skills.agents_md()?, path: skills.agents_md_path(), revision: agents_md_revision()? })
         "agents_md_write" => {

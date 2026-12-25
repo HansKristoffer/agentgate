@@ -51,18 +51,20 @@ pub fn rotate_secret(id: str) -> Address needs { store.Writes, std.sys.Random } 
     db.tx({ => save(id, protocol.Remote { secret: token(32), ..endpoint(id)? })? })?
 }
 /// A new key, secret and token: a new URL that no removed machine has seen. The old relay object is deleted best-effort
-/// (queued, and retried), since a token another machine knows can't revoke it.
-pub fn regenerate(id: str, served_by: Option<str>) -> Address needs { store.Writes, std.sys.Random } fails { kit.Error } {
+/// (queued, and retried), since a token another machine knows can't revoke it. The new one is on this machine's relay
+/// group's relay. Without a group it stays where it was: a relay reads this traffic, so it never moves to the default one.
+pub fn regenerate(id: str, served_by: Option<str>) -> Address needs { store.Writes, home.Home, std.sys.Random } fails { kit.Error } {
     db.tx({ =>
         let r = endpoint(id)?
         queue_delete(r)?
-        save(id, fresh(r.relay, served_by.clone() ?? r.served_by.clone(), r.enabled))?
+        let at = if relay.invite()? is .Some(_) { relay.check_url(relay.url()?)? } else { r.relay.clone() }
+        save(id, fresh(at, served_by.clone() ?? r.served_by.clone(), r.enabled))?
     })?
 }
 @derive(Eq, std.Json)
 pub struct Moved { pub project: str, pub url: str }
 /// After unpairing `removed`: every endpoint gets a new URL, and ones it served move here.
-pub fn regenerate_after_unpair(removed: str) -> Vec<Moved> needs { store.Writes, std.sys.Random } fails { kit.Error } {
+pub fn regenerate_after_unpair(removed: str) -> Vec<Moved> needs { store.Writes, home.Home, std.sys.Random } fails { kit.Error } {
     let me = store.node_id()?
     let out: Vec<Moved> = []
     for p in store.list<protocol.Project>()? {
@@ -106,7 +108,7 @@ pub fn delete_queued() needs { home.Home, db.Db, work.Queue, http.Client, std.sy
         let req = http.ClientRequest.delete("${d.relay}/e/${d.key}").with_timeout(web.within(10_000))
         let answer = try web.fetch(relay.signed(req, d.token, relay.service_key_for(d.relay)?)?)
         let gone = answer is .Ok(res) && (res.is_ok() || res.status == 404 || res.status == 401)
-        if relay.ended() { return }
+        if work.is_over() { return }
         db.tx({ =>
             let queue = deletions()?
             if gone { queue.retain({ q => q.key != d.key }) }
@@ -131,19 +133,16 @@ pub struct Summary {
     pub enabled: bool
     pub served_by: str
     pub url: str
-    @std.Json(omit_empty: true) pub connected: Option<bool>
-    @std.Json(omit_empty: true) pub updating: Option<bool>
-    @std.Json(omit_empty: true) pub error: Option<str>
-    @std.Json(omit_empty: true) pub failed_aliases: Option<Vec<str>>
-    @std.Json(omit_empty: true) pub last_call: Option<i64>
+    @std.Json(omit_empty: true) pub connected: Option<bool> = .None
+    @std.Json(omit_empty: true) pub updating: Option<bool> = .None
+    @std.Json(omit_empty: true) pub error: Option<str> = .None
+    @std.Json(omit_empty: true) pub failed_aliases: Option<Vec<str>> = .None
+    @std.Json(omit_empty: true) pub last_call: Option<i64> = .None
 }
 /// An endpoint's state, with what only its serving node knows.
 pub fn summary(p: protocol.Project) -> Option<Summary> needs { db.Db, Endpoints } fails { kit.Error } {
     let r = p.remote.clone() ?? return .None
-    let out = Summary {
-        enabled: r.enabled, served_by: r.served_by.clone(), url: endpoint_url(r), connected: .None, updating: .None, error: .None,
-        failed_aliases: .None, last_call: .None,
-    }
+    let out = Summary { enabled: r.enabled, served_by: r.served_by.clone(), url: endpoint_url(r) }
     if r.served_by != store.node_id()? { return .Some(out) }
     out.connected = .Some(false)
     out.updating = .Some(r.enabled && PUSHED.of(r.key).get()? != .Some(pushed(r)))

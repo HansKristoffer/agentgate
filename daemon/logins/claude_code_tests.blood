@@ -3,7 +3,7 @@ namespace claude_local
 const CREDENTIALS: str = ".claude/.credentials.json"
 priv fn oauth(fields: str) needs { ag.All } fails { kit.Error } { logins.put_file(CREDENTIALS, "{\"claudeAiOauth\":{\"accessToken\":\"native-secret\",$fields}}")? }
 priv fn health() needs { ag.All, std.sys.Clock.TestControl } fails { kit.Error } {
-    logins.boot(16)?
+    logins.boot()?
     logins.put_file(".claude.json", "{\"oauthAccount\":{\"emailAddress\":\"me@example.com\",\"accountUuid\":\"u\"}}")?
     std.sys.Clock.Test.advance(std.time.millis(1_000_000))
     let now = kit.now()
@@ -26,7 +26,7 @@ priv fn health() needs { ag.All, std.sys.Clock.TestControl } fails { kit.Error }
     assert account(dir) is .Some(a) && store.str_in(a, "accountUuid") == .Some("u")
 }
 priv fn on_a_mac() needs { ag.All } fails { kit.Error } {
-    logins.boot(16)?
+    logins.boot()?
     logins.fake("security", "[ \"$$3\" = 'Claude Code-credentials' ] && echo '{\"claudeAiOauth\":{\"loginEnded\":\"x\"}}' || exit 44")?
     assert read(home.under(".claude")) is .Some(_) && read("/other") is .None
     assert logins.log_of("security").starts_with("find-generic-password -s Claude Code-credentials-")
@@ -39,15 +39,14 @@ printf 'https://claude.ai/oauth/auth'; sleep 0.15; printf 'orize?state=test\nsec
 read -r code
 [ "$code" = 'code#test' ] || exit 1
 echo '{"claudeAiOauth":{"expiresAt":1}}' > "$HOME/.claude/.credentials.json""#
-priv fn drain() needs { ag.All } { while !work.Queue.is_stopping() { logins.run_jobs() ?? (); std.sys.Clock.sleep(std.time.millis(5)) } }
 priv fn signs_in() needs { ag.All } fails { kit.Error } {
-    logins.boot(16)?
+    logins.boot()?
     logins.fake("claude", CLAUDE, ".local/bin")?
     oauth("\"loginEnded\":\"lineage_expired\"")?
     let _ = login()?
     assert logins.why(try finish("x")) == "Start Claude Code sign-in again"
     scope {
-        let helper = fork { drain() }
+        let helper = fork { logins.drain() }
         let r = try {
             // Shared by clicks.
             let first = start()?
@@ -75,7 +74,7 @@ priv fn signs_in() needs { ag.All } fails { kit.Error } {
     assert store.list<protocol.Credential>()?.is_empty()
 }
 priv fn in_a_checkout() needs { ag.All } fails { kit.Error } {
-    logins.boot(16)?
+    logins.boot()?
     oauth("\"loginEnded\":\"x\"")?
     assert login()? is .None && logins.why(try start()).contains("must not do")
 }
@@ -83,35 +82,29 @@ priv fn in_a_checkout() needs { ag.All } fails { kit.Error } {
 test "a login only the user can repair shows for this machine's own Claude Code, and nothing else does" {
     provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
         let t = std.r#test.TempDir.with_prefix("ag")?
-        let r = try {
-            let (a, b, c) = (logins.Box { dir: t.path(), name: "a" }, logins.Box { dir: t.path(), name: "b" }, logins.Box { dir: t.path(), name: "c" })
-            let d = a.store()?
-            provide { std.sys.Clock.Test } {
-                provide { home.Home.Of(a.config()), db.Db.Live(move d), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } { health()? }
-            }
-            let e = b.store()?
-            provide { home.Home.Of(b.config()), db.Db.Live(move e), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } {
-                provide { logins.Machine.Mac } { on_a_mac()? }
-            }
-            let f = c.store()?
-            provide { home.Home.Of(c.dev()), db.Db.Live(move f), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } { in_a_checkout()? }
+        defer std.r#test.TempDir.close_quiet(move t)
+        let (a, b, c) = (logins.Box { dir: t.path(), name: "a" }, logins.Box { dir: t.path(), name: "b" }, logins.Box { dir: t.path(), name: "c" })
+        let d = a.store()?
+        provide { std.sys.Clock.Test } {
+            provide { home.Home.Of(a.config()), db.Db.Live(move d), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } { health()? }
         }
-        std.r#test.TempDir.close(move t)?
-        if r is .Err(e) { fail e }
+        let e = b.store()?
+        provide { home.Home.Of(b.config()), db.Db.Live(move e), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } {
+            provide { logins.Machine.Mac } { on_a_mac()? }
+        }
+        let f = c.store()?
+        provide { home.Home.Of(c.dev()), db.Db.Live(move f), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } { in_a_checkout()? }
     }
 }
 test "Claude Code's browser sign-in is shared by clicks, takes a code, can be cancelled and keeps its output private" {
     provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
         let t = std.r#test.TempDir.with_prefix("ag")?
-        let r = try {
-            let a = logins.Box { dir: t.path(), name: "a" }
-            let c = a.config()
-            c.env.insert("CLAUDE_CONFIG_DIR", "/an/isolated/session")
-            c.env.insert("ANTHROPIC_API_KEY", "sk-x")
-            let d = a.store()?
-            provide { home.Home.Of(move c), db.Db.Live(move d), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } { signs_in()? }
-        }
-        std.r#test.TempDir.close(move t)?
-        if r is .Err(e) { fail e }
+        defer std.r#test.TempDir.close_quiet(move t)
+        let a = logins.Box { dir: t.path(), name: "a" }
+        let c = a.config()
+        c.env.insert("CLAUDE_CONFIG_DIR", "/an/isolated/session")
+        c.env.insert("ANTHROPIC_API_KEY", "sk-x")
+        let d = a.store()?
+        provide { home.Home.Of(move c), db.Db.Live(move d), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } { signs_in()? }
     }
 }

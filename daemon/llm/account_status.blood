@@ -29,8 +29,6 @@ pub struct AccountStatus {
     pub exhausted: bool
     @std.Json(omit_empty: true) pub exhausted_until: Option<i64> = .None
     @std.Json(omit_empty: true) pub observed_at: Option<i64> = .None
-    @std.Json(omit_empty: true) pub observed_by: Option<str> = .None
-    @std.Json(omit_empty: true) pub observation_source: Option<protocol.UsageSource> = .None
     pub active: bool
     pub needs_login: bool
     @std.Json(omit_empty: true) pub holder: Option<str> = .None
@@ -103,8 +101,6 @@ pub fn account_status(a: protocol.Account) -> AccountStatus needs { db.Db, coold
         } for w in usage.windows]
         if (usage.exhausted_until ?? 0) > now { out.exhausted_until = usage.exhausted_until }
         out.observed_at = .Some(usage.observed_at)
-        out.observed_by = .Some(usage.observed_by.clone())
-        out.observation_source = usage.source
         out.quota_state = if now - usage.observed_at >= quota.STALE_MS { .Stale } else { .Fresh }
     }
     if c is .Some(held) {

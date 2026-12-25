@@ -80,14 +80,6 @@ fn t3_line(t: t3.NodeState) -> str {
     if !t.connected { "token expired, pair again" } else if t.repair == .Some(true) { "$url, pair again soon" } else { url.clone() }
 }
 
-/// The time of day as JavaScript's `toLocaleTimeString` writes it: `2:05:09 PM`.
-fn time_of_day(ms: i64) -> str needs { std.sys.Clock } {
-    let at = std.time.Timestamp { ns: ms * 1_000_000 }
-    let t = std.time.local(at) ?? std.time.utc(at)
-    let hour = t.time.hour.to_u64()
-    "${if hour % 12 == 0 { 12u64 } else { hour % 12 }}${std.time.format_civil(t, ":%M:%S")} ${if hour < 12 { "AM" } else { "PM" }}"
-}
-
 fn tool_lines() -> Vec<str> needs { home.Home, db.Db, std.sys.Fs, std.sys.Clock } fails { kit.Error } {
     let t = setup.tools_state()
     let uses = [if on { "uses agentgate" } else { "does not use agentgate" } for on in [t.claude, t.codex]]
@@ -98,7 +90,8 @@ fn tool_lines() -> Vec<str> needs { home.Home, db.Db, std.sys.Fs, std.sys.Clock 
     if !t.claude || !t.codex { out.push("  to route them: agentgate setup --primary") }
     let restored = setup.restored_at().get()? ?? 0
     if t.mcp && restored > kit.now() - 86_400_000 {
-        out.push("  agentgate put its MCP server back in Claude Code at ${time_of_day(restored)}; to remove it for good: agentgate setup --mcp off")
+        let at = std.time.Timestamp { ns: restored * 1_000_000 }
+        out.push("  agentgate put its MCP server back in Claude Code at ${std.time.format_civil(std.time.local(at) ?? std.time.utc(at), "%H:%M")}; to remove it for good: agentgate setup --mcp off")
     }
     out
 }

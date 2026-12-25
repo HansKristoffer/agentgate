@@ -1,6 +1,6 @@
 # Proxy controls and diagnostics
 
-The daemon serves Claude, Codex, and Cursor traffic on loopback. Management operations run on the daemon selected in the native app; a remote account check describes that remote machine. Provider capabilities and daemon version/build are shown in Settings and `agentgate proxy capabilities`.
+The daemon serves Claude, Codex, and Cursor traffic on loopback. Management operations run on the daemon selected in the native app; a remote account check describes that remote machine. The daemon's version and build are shown in Settings; `agentgate proxy capabilities` prints them with the provider capabilities.
 
 ## Accounts and quota
 

@@ -1,0 +1,28 @@
+namespace socket
+
+priv fn two_at_once() needs { ag.All } fails { kit.Error } {
+    let asked: Mutex<Map<u64, Frame>> = Mutex.new(Map.new())
+    defer { let _ = Mutex.into_inner(move asked) }
+    let outbox: std.sync.Channel<(u64, str)> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move outbox)
+    let cancelled: Mutex<Set<u64>> = Mutex.new(Set.new())
+    defer { let _ = Mutex.into_inner(move cancelled) }
+    for (n, id) in [(1u64, "first"), (2u64, "second")] { asked.with { mut s => s.insert(n, Frame { t: "req", id: id.clone(), headers: Map.new() }) } }
+    let line = Line.Channel(Dial { url: "wss://relay.test", headers: [] })
+    // The later one's task gets to run first.
+    for (n, id) in [(2u64, "second"), (1u64, "first")] {
+        serve(line, n, asked, outbox, cancelled)
+        assert outbox.try_recv() is .Ok(said) && said.0 == n && said.1.contains("\"id\":\"$id\"")
+        assert outbox.try_recv() is .Ok(end) && end.0 == n && end.1.is_empty()
+    }
+}
+test "each request is answered under its own number, whichever task runs first" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
+        let c = kit.test_home("/tmp/none")
+        let d = db.open(":memory:")?
+        provide { home.Home.Of(move c), db.Db.Live(move d), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh } {
+            store.prepare()?
+            two_at_once()?
+        }
+    }
+}

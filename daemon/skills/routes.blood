@@ -39,29 +39,11 @@ pub struct Status {
 @derive(Eq, std.Json)
 pub struct CheckoutStatus { pub path: str, pub project: str, pub skills: Vec<str>, pub mirror: bool }
 pub fn status() -> Status needs { home.Home, db.Db, remote.Endpoints, Memory, std.sys.Fs, std.sys.Clock } fails { kit.Error } {
-    let gen = db.Db.cache_gen()
     let have = summaries()?
-    let (shown, repos): (Vec<projects.Shown>, Vec<RepoSummary>) = if gen > 0 && memory({ mut k => k.status_cache.clone() }) is .Some(sc) && sc.gen == gen {
-        let list = sc.shown.clone()
-        for (idx, p) in sc.remote_projects { list[idx].remote = remote.summary(p)? }
-        (list, sc.repos.clone())
-    } else {
-        let ps = store.list<protocol.Project>()?
-        let list: Vec<projects.Shown> = []
-        let remotes: Vec<(u64, protocol.Project)> = []
-        for i in 0..ps.len() {
-            let p = ps[i].clone()
-            if p.remote.is_some() { remotes.push((i, p.clone())) }
-            list.push(projects.shown(p)?)
-        }
-        let rs = repo_summaries_of(ps, have)?
-        if gen > 0 {
-            memory { mut k => k.status_cache = .Some(StatusCache { gen, shown: list.clone(), remote_projects: remotes.clone(), repos: rs.clone() }) }
-        }
-        (list, rs)
-    }
+    let all = store.list<protocol.Project>()?
+    let repos = repo_summaries_of(all, have)?
     Status {
-        projects: shown, skills: have, skill_conflicts: skill_links.conflicts()?,
+        projects: [projects.shown(p)? for p in all], skills: have, skill_conflicts: skill_links.conflicts()?,
         skill_kept: skill_links.kept()?, agents_md_path: agents_md_path(), skill_health: skill_links.health()?, skill_repos: repos,
         file_errors: checkout.errors()?,
         checkouts: [CheckoutStatus { path: path.clone(), project: project.clone(), skills: carried(path), mirror: is_mirroring(path)? } for (path, project) in registered_checkouts()?.entries()],

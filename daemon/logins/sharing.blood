@@ -10,8 +10,6 @@ fn say(id: protocol.LoginId, account: str, what: str)
 fn read_here(id: protocol.LoginId) -> Result<protocol.Login, str>
     needs { kit.Machine, db.Db, http.Client, flights.Flights, Machine, std.tasks.Tasks } fails { kit.Error }
 {
-    let old = store.nodes_below(id.since())?
-    if !old.is_empty() { return .Err("update agentgate on ${std.text.join(old, ", ")} first") }
     // Compared as the store will keep it.
     match (try { read(id)?.check()? }) {
         .Ok(l) => .Ok(l.clone())

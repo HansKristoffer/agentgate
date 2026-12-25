@@ -11,9 +11,9 @@ pub struct Tool {
     pub input_schema: std.json.Value
     @std.Json(omit_empty: true) pub annotations: Option<std.json.Value>
 }
-/// A tools/call result, as MCP has it.
-pub fn tool_text(text: str) -> std.json.Value { std.json.Value.parse(rpc.tool_result(text, false)) ?? .Null }
-pub fn tool_fail(text: str) -> std.json.Value { std.json.Value.parse(rpc.tool_result(text, true)) ?? .Null }
+/// A tools/call result, as MCP has it, as JSON text.
+pub fn tool_text(text: str) -> str { rpc.tool_result(text, false) }
+pub fn tool_fail(text: str) -> str { rpc.tool_result(text, true) }
 
 /// Codex's limit.
 const MAX_TOOL_NAME: u64 = 64
@@ -32,16 +32,6 @@ priv fn plain(name: str) -> str {
     let out = ""
     for c in name.chars() { if c < 128 && (protocol.is_alnum(c.to_u8()) || c == '_' || c == '-') { std.text.push_scalar(mut out, c) } else { out.push("_") } }
     out
-}
-/// The order people see names in: letters without regard to case, after digits, after punctuation.
-priv fn by_name(a: str, b: str) -> Ordering {
-    let folded = fold(a).cmp(fold(b))
-    if folded is .Equal { b.cmp(a) } else { folded }
-}
-priv fn fold(s: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len())
-    for b in std.bytes.of_str(s) { out.push_byte(if b == '_' { 1 } else if b == '-' { 2 } else if b == '.' { 3 } else { std.text.ascii_lower(b) }) }
-    std.bytes.Bytes.into_str_lossy(move out)
 }
 
 /// Who asks for tools.
@@ -65,13 +55,13 @@ pub enum Source {
     Skills
 }
 /// A server that answers, under its tool prefix.
-pub struct Server { pub alias: str, pub inst: protocol.Mcp, pub client: link.Client, pub config: str = "", pub checked_gen: u64 = 0 }
+pub struct Server { pub alias: str, pub inst: protocol.Mcp, pub client: link.Client }
 pub fn Source.alias(s: Source) -> str { match s { .Server(v) => v.alias.clone(), .Builtin => BUILTIN_ALIAS, .Skills => skill_tools.ALIAS } }
 /// What agentgate itself has for the asker.
 priv fn Turn.ours(t: Turn) -> Source { match t.who { .Session(_) => .Builtin, .Endpoint(_) => .Skills } }
 
 /// A server of the project's and where its connection stands.
-pub struct Claimed { pub alias: str, pub inst: protocol.Mcp, pub claim: link.Claim, pub config: str = "", pub checked_gen: u64 = 0 }
+pub struct Claimed { pub alias: str, pub inst: protocol.Mcp, pub claim: link.Claim }
 /// Asks for the jobs of the new ones. All start at once, so that the slowest bounds a wait and not their sum.
 priv fn start_new(claimed: Vec<Claimed>) needs { work.Queue } {
     for c in claimed { if c.claim is .Starting { n, fresh: true } { work.soon(.McpLink(n)) } }
@@ -79,34 +69,23 @@ priv fn start_new(claimed: Vec<Claimed>) needs { work.Queue } {
 /// The server once it is connected, waiting `wait_ms` for it at most (0: as long as it takes).
 priv fn Claimed.arrived(c: Claimed, wait_ms: u64) -> Source needs { work.Queue, link.Links, std.sys.Clock } fails { link.Failure } {
     let client = match c.claim { .Ready(v) => v.clone(), .Resting(s) => fail link.Failure.Resting(s), .Starting { n, .. } => link.arrival(n, wait_ms)? }
-    .Server(Server { alias: c.alias.clone(), inst: c.inst.clone(), client, config: c.config.clone(), checked_gen: c.checked_gen })
+    .Server(Server { alias: c.alias.clone(), inst: c.inst.clone(), client })
 }
-priv fn claim_shared(alias: str, id: str, gen: u64) -> Option<Claimed>
+priv fn claim_shared(alias: str, id: str) -> Option<Claimed>
     needs { db.Db, link.Links, std.sys.Clock } fails { kit.Error }
 {
     let .Some(m) = store.get<protocol.Mcp>(id)? else { return .None }
     if m.mode != .Shared { return .None }
     // A test that reached the server since it failed ends the wait.
     let retry = server_health(id)? is .Some(h) && h.ok
-    let spec = link.Spec.shared(m)?
-    let config = spec.config.clone()
-    .Some(Claimed { alias: alias.clone(), inst: m.clone(), claim: link.Links.claim(spec, kit.now(), retry), config, checked_gen: gen })
+    .Some(Claimed { alias: alias.clone(), inst: m.clone(), claim: link.Links.claim(link.Spec.shared(m)?, kit.now(), retry) })
 }
-/// The project's shared servers, or only the one under `only`.
-priv fn shared_servers(project: str, only: Option<str> = .None) -> Vec<Claimed>
+/// The project's shared servers.
+priv fn shared_servers(project: str) -> Vec<Claimed>
     needs { db.Db, work.Queue, link.Links, std.sys.Clock } fails { kit.Error }
 {
-    let gen = db.Db.cache_gen()
     let out: Vec<Claimed> = []
-    if only is .Some(o) {
-        if aliases_for(project)?.lookup(o) is .Some(id) {
-            if claim_shared(o, id, gen)? is .Some(c) { out.push(c) }
-        }
-    } else {
-        for (alias, id) in aliases_for(project)?.entries() {
-            if claim_shared(alias, id, gen)? is .Some(c) { out.push(c) }
-        }
-    }
+    for (alias, id) in aliases_for(project)?.entries() { if claim_shared(alias, id)? is .Some(c) { out.push(c) } }
     start_new(out)
     out
 }
@@ -120,9 +99,8 @@ pub fn own_servers(s: Session) -> Vec<Claimed> needs { db.Db, work.Queue, link.L
         link.Links.retire_others(s.id, wanted.keys())
         let claims: Vec<Claimed> = []
         for (alias, m) in wanted.entries() {
-            let config = session_binding(m)
-            let spec = link.Spec { owner: .Session { id: s.id.clone(), alias: alias.clone() }, inst: m.clone(), config: config.clone(), place: s.place.clone() }
-            claims.push(Claimed { alias: alias.clone(), inst: m.clone(), claim: link.Links.claim(spec, kit.now(), false), config })
+            let spec = link.Spec { owner: .Session { id: s.id.clone(), alias: alias.clone() }, inst: m.clone(), config: session_binding(m), place: s.place.clone() }
+            claims.push(Claimed { alias: alias.clone(), inst: m.clone(), claim: link.Links.claim(spec, kit.now(), false) })
         }
         claims
     })?
@@ -153,15 +131,10 @@ pub fn Turn.source(t: Turn, alias: str) -> Option<Source> needs { db.Db, work.Qu
     let ours = t.ours()
     if alias == ours.alias() { return .Some(ours) }
     // Look up this single alias first so shared servers never decode all other MCP records in `own_servers`.
-    let gen = db.Db.cache_gen()
     let id = (aliases_for(t.project()) catch { e => fail link.Failure.of(e) }).lookup(alias) ?? return .None
-    let m = (store.get<protocol.Mcp>(id) catch { e => fail link.Failure.of(e) }) ?? return .None
-    if m.mode == .Shared {
-        let retry = (server_health(id) catch { e => fail link.Failure.of(e) }) is .Some(h) && h.ok
-        let spec = link.Spec.shared(m) catch { e => fail link.Failure.of(e) }
-        let config = spec.config.clone()
-        let c = Claimed { alias: alias.clone(), inst: m.clone(), claim: link.Links.claim(spec, kit.now(), retry), config, checked_gen: gen }
-        if c.claim is .Starting { n, fresh: true } { work.soon(.McpLink(n)) }
+    let shared = claim_shared(alias, id) catch { e => fail link.Failure.of(e) }
+    if shared is .Some(c) {
+        start_new([c.clone()])
         return .Some(c.arrived(0)?)
     }
     if t.who is .Session(s) {
@@ -206,8 +179,14 @@ priv fn Turn.offered(t: Turn, from: Source, tools: Vec<link.Listed>) -> Vec<Offe
     out
 }
 
+/// Counts a source as missing, for all or some of its tools, and logs why.
+priv fn Turn.failed(mut t: Turn, from: Source, f: link.Failure) needs { home.Home, db.Db, std.sys.Stdio } {
+    t.missing.push(from.alias())
+    t.note_failure(from.alias(), if from is .Server(v) { .Some(v.inst.clone()) } else { .None }, f)
+}
+
 /// Every source's tools, asked for at once, and remembers which name is whose. A source that fails is logged and left
-/// out.
+/// out, and so is a tool whose name another has already: the first keeps it.
 pub fn Turn.list(mut t: Turn, fresh: bool) -> Vec<Offered> needs { link.All } fails { kit.Error } {
     let from = t.sources(0)?
     let answers: Vec<Result<Vec<link.Listed>, link.Failure>> = []
@@ -220,15 +199,20 @@ pub fn Turn.list(mut t: Turn, fresh: bool) -> Vec<Offered> needs { link.All } fa
     let routes: Map<str, Route> = Map.new()
     for i in 0..from.len() {
         match answers[i] {
-            .Err(f) => { t.missing.push(from[i].alias()); t.note_failure(from[i].alias(), if from[i] is .Server(v) { .Some(v.inst.clone()) } else { .None }, f) }
-            .Ok(tools) => for o in t.offered(from[i], tools) {
-                if routes.contains(o.name) { fail kit.user("duplicate MCP tool name ${o.name}") }
-                routes.insert(o.name.clone(), o.route.clone())
-                out.push(o.clone())
+            .Err(f) => t.failed(from[i], f)
+            .Ok(tools) => {
+                // Reported once, however many tools a broken listing repeats.
+                let repeated: Option<str> = .None
+                for o in t.offered(from[i], tools) {
+                    if routes.contains(o.name) { if repeated is .None { repeated = .Some(o.name.clone()) }; continue }
+                    routes.insert(o.name.clone(), o.route.clone())
+                    out.push(o.clone())
+                }
+                if repeated is .Some(name) { t.failed(from[i], .Broken("duplicate MCP tool name $name")) }
             }
         }
     }
-    out.sort_by { a, b => by_name(a.name, b.name) }
+    out.sort_by { a, b => logins.by_locale(a.name, b.name) }
     if t.who is .Session(s) { Sessions.set_routes(s.id, routes) }
     out
 }

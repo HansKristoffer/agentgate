@@ -45,6 +45,8 @@ fn closed(c: Change, owner: str) needs { home.Home, db.Db, App, std.sys.Fs, std.
     if !store.acquire_lease(LEASE, owner, LEASE_MS)? { fail kit.user("Another Claude Desktop change started meanwhile; nothing was changed") }
     // Undo a gateway change and finish a login switch that a crash left halfway, before anything reads Desktop's files.
     restore_gateway()?
+    // Every change writes these, a login switch only after the login: refuse before anything has changed.
+    let _ = gateway_files()?
     if switching().get()? is .Some(j) {
         // The login being left was saved before the crash; if the target can't go back in (e.g. after a Desktop update),
         // sign out on this Mac. If that fails too, the record stays, so nothing saves Desktop's mixed login until a later

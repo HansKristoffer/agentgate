@@ -1,0 +1,9 @@
+namespace protocol
+
+// The same names and ids as in app/assign_tests.blood: the app shows the id before the daemon makes it.
+test "a typed name becomes an id" {
+    assert slugify("PostHog Work") == "posthog-work" && slugify("  Café -- Ærø 2 ") == "cafe-r-2" && slugify("Łódź Šport") == "odz-sport" && slugify("e\u{301}t") == "et"
+    assert slugify("--").is_empty() && slugify("").is_empty() && slugify(std.text.repeat("abc-", 40)).len() == 63
+    // Never longer than the 64 an id may be, wherever a dash falls.
+    assert slugify("${std.text.repeat("a", 63)} b").len() == 63
+}

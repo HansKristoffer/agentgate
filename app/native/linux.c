@@ -2,16 +2,6 @@
 #include <stdint.h>
 #include <stddef.h>
 
-uint32_t agentgate_dark(void);
-uint32_t agentgate_visible(void);
-void agentgate_opened(void);
-void agentgate_activate(const uint8_t *bundle, size_t len);
-void agentgate_show(void);
-uint32_t agentgate_reduced_motion(void);
-void agentgate_tray(const uint8_t *title, size_t title_len, const uint8_t *items, size_t items_len);
-void agentgate_tray_close(void);
-int64_t agentgate_tray_take(void);
-
 uint32_t agentgate_dark(void) { return 2; }
 uint32_t agentgate_visible(void) { return 1; }
 void agentgate_opened(void) {}

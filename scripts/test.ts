@@ -13,8 +13,6 @@ type Suite = {
   part: "check" | "unit" | "app" | "relay-shell";
   name: string;
   run: string[];
-  env?: Record<string, string>;
-  needsRelay?: boolean;
 };
 
 const args = process.argv.slice(2);
@@ -32,14 +30,8 @@ const suites: Suite[] = [
     part: "relay-shell",
     name: "relay-shell",
     run: ["bun", "test", "--preload", "./relay/worker/preload.ts", "./relay/worker/shell.test.ts"],
-    needsRelay: true,
   },
-  {
-    part: "relay-shell",
-    name: "relay-workers",
-    run: ["bunx", "vitest", "run", "--root", "relay"],
-    needsRelay: true,
-  },
+  { part: "relay-shell", name: "relay-workers", run: ["bunx", "vitest", "run", "--root", "relay"] },
 ];
 
 /** Release Please writes the version into every line it is told of; one that was missed would release a wrong one. */
@@ -94,15 +86,19 @@ async function step(name: string, cmd: string[], env: Record<string, string> = {
 }
 
 await step("packages", ["blood", "pkg", "fetch"]);
-if (picked.some((s) => s.needsRelay)) await step("build-relay", ["relay/build.sh"]);
+if (picked.some((s) => s.part === "relay-shell")) await step("build-relay", ["relay/build.sh"]);
 for (const s of picked) {
-  const cc =
-    s.part === "app" && process.platform === "linux"
-      ? Bun.spawnSync([join(import.meta.dir, "linux-app.sh")])
-          .stdout.toString()
-          .trim()
-      : "";
-  await step(s.name, s.run, { ...s.env, ...(cc ? { AGENTGATE_CC: cc } : {}) });
+  const env: Record<string, string> = {};
+  if (s.part === "app" && process.platform === "linux") {
+    const cc = Bun.spawnSync([join(import.meta.dir, "linux-app.sh")], { stderr: "inherit" });
+    if (cc.exitCode !== 0) {
+      failed++;
+      console.log(`FAILED  ${s.name}: scripts/linux-app.sh ended with ${cc.exitCode}`);
+      continue;
+    }
+    env.AGENTGATE_CC = cc.stdout.toString().trim();
+  }
+  await step(s.name, s.run, env);
 }
 
 const time = `${Math.round(process.uptime())} s`;

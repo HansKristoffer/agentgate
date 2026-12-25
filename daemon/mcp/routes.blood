@@ -32,20 +32,12 @@ pub fn is_call(r: web.Request) -> bool {
     r.path == "/mcp" && r.method == "POST" && std.bytes.find(r.body, 0, r.body.len(), b"tools/call") < r.body.len()
 }
 
-@derive(std.Json)
-priv struct Own { alias: str, instance: protocol.Mcp }
 /// The gateway's routes. False for a path it does not have.
 pub fn route(mut x: web.Exchange) -> bool needs { handoff.All, link.All, skills.Memory } fails { kit.Error } {
     let local = x.req.listener == .Loopback
     match x.req.path {
         "/mcp" if local => handle(mut x)?
         "/api/session" if local && x.req.method == "POST" => start_session(mut x)?
-        // Sessions that an `agentgate mcp` up to 0.57 started before an update still ask for their own servers, which it
-        // runs itself.
-        "/api/shim" if local && x.req.method == "GET" => {
-            let all = session_servers_for(x.req.param("project") ?? "*")?.entries()
-            x.json(200, std.json.encode([Own { alias: a.clone(), instance: m.clone() } for (a, m) in all]))
-        }
         "/oauth/callback" if x.req.method == "GET" => finish_login(mut x)?
         "/api/presets" if x.req.method == "GET" => x.json(200, std.json.encode(templates.presets()))
         path => {
@@ -109,7 +101,7 @@ priv fn check_version(mut x: web.Exchange) -> bool needs { web.Sockets } {
 /// Starts a session and answers its `initialize`. A server that does not connect in time is left out for now; one of the
 /// session's own is announced when it arrives.
 priv fn start(mut x: web.Exchange, project: str, place: Option<link.Place>, limit: Option<str>, hello: str)
-    needs { store.Writes, web.Sockets, home.Home, work.Queue, link.Links, Sessions, std.sys.Random, std.sys.Stdio } fails { kit.Error }
+    needs { store.Writes, web.Sockets, work.Queue, link.Links, Sessions, std.sys.Random, std.sys.Stdio } fails { kit.Error }
 {
     let info = rpc.raw_at(hello, ["params", "clientInfo"])
     let s = Session {
@@ -118,7 +110,7 @@ priv fn start(mut x: web.Exchange, project: str, place: Option<link.Place>, limi
     }
     if !Sessions.add(s, kit.now()) { x.text(503, "too many MCP sessions"); return }
     let t = Turn { who: .Session(s.clone()) }
-    let from = t.sources(session_wait_ms()) catch { e => { end_session(s.id); fail e } }
+    let from = t.sources(SESSION_WAIT_MS) catch { e => { end_session(s.id); fail e } }
     if place is .Some(_) && !t.missing.is_empty() {
         Sessions.set_late(s.id)
         // One that came between the wait and the line above.
@@ -210,7 +202,7 @@ priv fn Turn.respond(mut t: Turn, m: rpc.Message, params: str, mut x: web.Exchan
 
 /// Opens the notification stream of a session, which tells it when its tools changed for as long as both are there. The
 /// server keeps it open and asks `news` for what to say.
-priv fn serve_stream(s: Session, mut x: web.Exchange) needs { web.Sockets, home.Home, work.Queue, Sessions, std.sys.Clock } {
+priv fn serve_stream(s: Session, mut x: web.Exchange) needs { web.Sockets, work.Queue, Sessions, std.sys.Clock } {
     if !(x.req.header("accept") ?? "").contains("text/event-stream") { refuse(mut x, 406, REFUSED, "Not Acceptable: Client must accept text/event-stream"); return }
     if !check_version(mut x) { return }
     if !Sessions.open_stream(s.id) { refuse(mut x, 409, REFUSED, "Conflict: Only one SSE stream is allowed per session"); return }
@@ -221,7 +213,7 @@ priv fn serve_stream(s: Session, mut x: web.Exchange) needs { web.Sockets, home.
 pub fn news(session: str) -> Option<str> needs { Sessions } {
     if Sessions.take_notice(session)? { .Some(sse(rpc.notification(rpc.LIST_CHANGED))) } else { .Some("") }
 }
-pub fn stream_left(session: str) needs { home.Home, work.Queue, Sessions, std.sys.Clock } {
+pub fn stream_left(session: str) needs { work.Queue, Sessions, std.sys.Clock } {
     Sessions.close_stream(session, kit.now())
     leave_later(session)
 }

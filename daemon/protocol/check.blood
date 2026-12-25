@@ -3,15 +3,16 @@ namespace protocol
 
 pub fn bad(path: str, message: str) -> kit.Error { kit.Error.Invalid { path: path.clone(), message: message.clone() } }
 pub fn need(ok: bool, path: str, message: str) fails { kit.Error } { if !ok { fail bad(path, message) } }
-/// Whether `s` has at most `max` characters. The TypeScript's limits (zod's) count an emoji as one: a record another
-/// machine accepted is accepted here.
+/// Whether `s` has at most `max` characters. An emoji counts as one, on every machine: a record another one
+/// accepted is accepted here.
 pub fn is_within(s: str, max: u64) -> bool {
     if s.len() <= max { return true }
     let n: u64 = 0
     for _ in s.chars() { n += 1; if n > max { return false } }
     true
 }
-fn len(s: str, min: u64, max: u64, path: str) fails { kit.Error } { need(s.len() >= min && is_within(s, max), path, "must have $min to $max characters")? }
+/// Refuses a text of fewer than `min` or more than `max` characters.
+pub fn len(s: str, min: u64, max: u64, path: str) fails { kit.Error } { need(s.len() >= min && is_within(s, max), path, "must have $min to $max characters")? }
 pub fn units(s: str) -> u64 {
     let n: u64 = 0
     for c in s.chars() { n += if c > 0xffff { 2 } else { 1 } }
@@ -29,9 +30,8 @@ pub fn first_units(s: str, max: u64) -> str {
     }
     out
 }
-fn opt_len(s: Option<str>, min: u64, max: u64, path: str) fails { kit.Error } { if s is .Some(v) { len(v, min, max, path)? } }
-/// The largest whole number JavaScript holds exactly. The TypeScript refuses one above it, and adding to one near the end
-/// of ours would end the daemon.
+pub fn opt_len(s: Option<str>, min: u64, max: u64, path: str) fails { kit.Error } { if s is .Some(v) { len(v, min, max, path)? } }
+/// The largest whole number JavaScript holds exactly. Adding to one near the end of ours would end the daemon.
 pub const MAX_WHOLE: i64 = 9_007_199_254_740_991
 /// A count or a time.
 pub fn is_count(n: i64) -> bool { n >= 0 && n <= MAX_WHOLE }
@@ -83,35 +83,12 @@ fn check_oauth(tokens: Option<std.json.Value>, client: Option<std.json.Value>) f
     if tokens is .Some(t) { need(has_str(t, "access_token") && has_str(t, "token_type"), "tokens", "are not OAuth tokens")? }
     if client is .Some(r) { need(has_str(r, "client_id"), "client", "is not a client registration")? }
 }
-/// An answer without the members a TypeScript machine would refuse the whole login for: what a server sent in another
-/// type than OAuth has it. A lifetime sent as text becomes the number it says.
-fn typed(v: Option<std.json.Value>, texts: Vec<str>, numbers: Vec<str>) -> Option<std.json.Value> {
-    let .Some(.Object { keys, values }) = v else { return v.clone() }
-    let out = std.json.object()
-    for i in 0..keys.len() {
-        let key = keys.get(i)
-        let each = values.get(i)
-        if texts.contains(key) && !(each is .Str(_)) { continue }
-        if numbers.contains(key) && !(each is .Number(_)) {
-            let n = (try std.num.parse_f64((each.as_str() ?? "").trim())).ok() ?? continue
-            if n.is_finite() { out.push(key, .Number(std.json.Number { text: js.number(n) })) }
-            continue
-        }
-        out.push(key, each)
-    }
-    .Some(out.finish())
-}
-/// The login as the store keeps it.
-pub fn McpCredential.check(c: McpCredential) -> McpCredential fails { kit.Error } {
+pub fn McpCredential.check(c: McpCredential) fails { kit.Error } {
     len(c.instance_id, 1, 512, "instanceId")?
     len(c.holder, 1, 512, "holder")?
     opt_zero(c.expires_at, "expiresAt")?
     opt_len(c.login_id, 1, 512, "loginId")?
     check_oauth(c.tokens, c.client)?
-    McpCredential {
-        tokens: typed(c.tokens, ["id_token", "scope", "refresh_token"], ["expires_in"]),
-        client: typed(c.client, ["client_secret"], ["client_id_issued_at", "client_secret_expires_at"]), ..c.clone()
-    }
 }
 pub fn RefreshRequest.check(r: RefreshRequest) fails { kit.Error } {
     need(r.target_kind == "credential" || r.target_kind == "mcpCredential" || r.target_kind == "login", "targetKind", "is not a kind of credential")?
@@ -145,7 +122,6 @@ pub fn Mcp.check(m: Mcp) fails { kit.Error } {
     for t in tools { len(t, 0, 200, "tools")? }
     small(m.max_result_chars, "maxResultChars")?
     if m.tool_options is .Some(all) { for (name, o) in all.entries() { len(name, 0, 200, "toolOptions")?; small(o.max_result_chars, "toolOptions")? } }
-    if m.oauth is .Some(o) { check_oauth(o.tokens, o.client)? }
 }
 
 /// Keeps ids once each, and checks each is one.
@@ -176,11 +152,10 @@ pub fn Project.check(p: Project) -> Project fails { kit.Error } {
         for m in ms { need(is_project_id(m) && is_repository(m), "members", "Choose a repository")? }
     }
     if p.remote is .Some(r) {
-        need(is_b64url(r.key, 22) && is_b64url(r.secret, 43) && is_b64url(r.token, 43), "remote", "is not an endpoint")?
+        need(is_b64url(r.key, 22, 22) && is_b64url(r.secret, 43, 43) && is_b64url(r.token, 43, 43), "remote", "is not an endpoint")?
         len(r.served_by, 1, 512, "remote")?
         need(r.relay.len() <= 2000 && (try http.parse_url(r.relay)) is .Ok(_), "remote", "is not a URL")?
     }
-    opt_zero(p.seen_at, "seenAt")?
     opt_len(p.t3_title, 0, 500, "t3Title")?
     if p.files is .Some(fs) { check_files(fs)? }
     let list: Vec<str> = p.file_list.clone() ?? []
@@ -300,21 +275,12 @@ pub fn Login.check(l: Login) -> Login fails { kit.Error } {
             len(auth_method, 0, 64, "authMethod")?
             if saved is .Some(m) { need(std.json.encode(m).len() <= 65_536, "saved", "agy's saved login is over 64 KiB")? }
         }
-        .Vercel { from, account, token, expires_at, refresh_token, holder, needs_login } => {
+        .Vercel { account, token, expires_at, refresh_token, holder, .. } => {
             len(account, 0, 320, "account")?
             len(token, 1, 4096, "token")?
             opt_len(refresh_token, 1, 4096, "refreshToken")?
             opt_len(holder, 1, 512, "holder")?
-            if expires_at is .Some(at) {
-                need(at > 0 && is_count(at), "expiresAt", "must be positive")?
-                // A record from 0.46.0 has seconds.
-                if at < 100_000_000_000 {
-                    return .Vercel {
-                        from: from.clone(), account: account.clone(), token: token.clone(), expires_at: .Some(at * 1000),
-                        refresh_token: refresh_token.clone(), holder: holder.clone(), needs_login,
-                    }
-                }
-            }
+            if expires_at is .Some(at) { need(at > 0 && is_count(at), "expiresAt", "must be positive")? }
         }
         .Gcloud { account, credentials, .. } => {
             len(account, 0, 320, "account")?

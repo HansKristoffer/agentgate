@@ -35,23 +35,19 @@ pub shareable service Logins {
     fn forget(id: protocol.LoginId) fails { kit.Error }
 }
 
-fn sized(s: str, max: u64, path: str) fails { kit.Error } {
-    protocol.need(!s.is_empty() && protocol.is_within(s, max), path, "must have 1 to $max characters")?
-}
-
 pub layer Logins.Live: Logins needs { logins.All } {
     fn share(id: Option<protocol.LoginId>) -> SharedLogins fails { kit.Error } { SharedLogins { results: logins.share(id)? } }
     fn sign_in(id: protocol.LoginId, profile: Option<str>, add: Option<bool>) -> SignInPage fails { kit.Error } {
-        if profile is .Some(p) { sized(p, 320, "profile")? }
+        if profile is .Some(p) { protocol.len(p, 1, 320, "profile")? }
         SignInPage { url: logins.start_sign_in(id, logins.Which.of(profile, add == .Some(true)))?, opened: logins.Machine.is_mac() }
     }
     fn remove(profile: str) fails { kit.Error } {
-        sized(profile, 320, "profile")?
+        protocol.len(profile, 1, 320, "profile")?
         logins.remove_profile(profile)?
     }
     fn identity(input: logins.identity.Identity) fails { kit.Error } {
-        sized(input.client_id, 512, "clientId")?
-        sized(input.client_secret, 4096, "clientSecret")?
+        protocol.len(input.client_id, 1, 512, "clientId")?
+        protocol.len(input.client_secret, 1, 4096, "clientSecret")?
         if input.site_url is .Some(u) { protocol.need(u.len() <= 2048 && logins.origin(u) is .Some(_), "siteUrl", "is not a URL")? }
         logins.identity.set(input)?
     }

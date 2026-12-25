@@ -1,5 +1,5 @@
 /// What the two machines of a handoff tell each other. A, where the thread is, asks B to prepare, uploads files, and
-/// hands over the manifest; then it asks how B is doing. Either may run the TypeScript version.
+/// hands over the manifest; then it asks how B is doing.
 namespace handoff
 
 /// The repository, so B can have its checkout ready before the thread arrives.
@@ -28,7 +28,6 @@ pub struct Manifest {
     pub snapshot: handoff.code.Snapshot
     pub bundle: bool
     pub was_working: bool
-    // Sent only when there is some, so a destination on the previous version still accepts ordinary handoffs.
     /// Background tasks that were running on the source and stopped with the move.
     @std.Json(omit_empty: true) pub background: Vec<str>
     /// The user's queued messages, in order, queued again here behind the continued turn.
@@ -91,32 +90,31 @@ pub fn Manifest.checkout_files(m: Manifest) -> Vec<str> {
 
 // Checks
 
-fn sized(s: str, max: u64, field: str) fails { kit.Error } { protocol.need(!s.is_empty() && protocol.is_within(s, max), field, "must have 1 to $max characters")? }
 fn is_sha(s: str) -> bool { s.len() >= 40 && protocol.all(s, 64, { b => protocol.is_digit(b) || (b >= 'a' && b <= 'f') }) }
 pub fn Prepare.check(p: Prepare) fails { kit.Error } {
-    sized(p.remote_url, 2048, "remoteUrl")?
-    sized(p.project_title, 512, "projectTitle")?
-    if p.branch is .Some(b) { sized(b, 512, "branch")? }
+    protocol.len(p.remote_url, 1, 2048, "remoteUrl")?
+    protocol.len(p.project_title, 1, 512, "projectTitle")?
+    if p.branch is .Some(b) { protocol.len(b, 1, 512, "branch")? }
     if p.base_sha is .Some(s) { protocol.need(is_sha(s), "baseSha", "is not a commit")? }
 }
 /// The manifest as this machine keeps it. Only the source compares `plain_tree`.
 pub fn Manifest.check(m: Manifest) -> Manifest fails { kit.Error } {
     m.prepare().check()?
-    sized(m.source, 512, "source")?
-    sized(m.source_thread_id, 512, "sourceThreadId")?
+    protocol.len(m.source, 1, 512, "source")?
+    protocol.len(m.source_thread_id, 1, 512, "sourceThreadId")?
     protocol.need(handoff.session.is_safe_id(m.session_id), "sessionId", "is not a session id")?
-    sized(m.title, 1000, "title")?
+    protocol.len(m.title, 1, 1000, "title")?
     protocol.need(m.model_selection.is_object(), "modelSelection", "is not an object")?
-    sized(m.runtime_mode, 64, "runtimeMode")?
-    sized(m.interaction_mode, 64, "interactionMode")?
+    protocol.len(m.runtime_mode, 1, 64, "runtimeMode")?
+    protocol.len(m.interaction_mode, 1, 64, "interactionMode")?
     protocol.need(is_sha(m.head_sha) && is_sha(m.snapshot.sha), "headSha", "is not a commit")?
     protocol.need(m.background.len() <= 20, "background", "at most 20")?
-    for t in m.background { sized(t, 2000, "background")? }
+    for t in m.background { protocol.len(t, 1, 2000, "background")? }
     let chars: u64 = 0
     for q in m.queued { protocol.need(!q.is_empty(), "queued", "must not be empty")?; chars += protocol.units(q) }
     protocol.need(m.queued.len() <= QUEUED_COUNT && chars <= QUEUED_CHARS, "queued", "too many")?
     protocol.need(m.old_paths.len() <= 16, "oldPaths", "at most 16")?
-    for p in m.old_paths { sized(p, 4096, "oldPaths")? }
+    for p in m.old_paths { protocol.len(p, 1, 4096, "oldPaths")? }
     protocol.need(m.files.len() <= 10_000, "files", "at most 10000")?
     for f in m.files { protocol.need(handoff.session.is_safe_relative(f.path), "files", "is not a relative path")? }
     Manifest { snapshot: handoff.code.Snapshot { plain_tree: .None, ..m.snapshot.clone() }, ..m.clone() }

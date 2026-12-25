@@ -78,7 +78,7 @@ priv fn start_child(spec: Spec) -> stdio.Child needs { home.Home, db.Db, stdio.S
     let env = if spec.place is .Some(p) { p.env.clone() } else { home.Home.config().env }
     // Infisical's server signs in with the shared machine identity.
     if spec.inst.template == "infisical" && !(spec.owner is .Session { .. }) {
-        for (k, v) in logins.infisical_mcp_env() catch { e => fail Failure.Broken(e.shown() ?? e.logged()) } { env.insert(k.clone(), v.clone()) }
+        for (k, v) in logins.infisical_mcp_env() catch { e => fail Failure.Broken(e.logged()) } { env.insert(k.clone(), v.clone()) }
     }
     for (k, v) in r.env.entries() { env.insert(k.clone(), v.clone()) }
     let cwd = if spec.place is .Some(p) { p.cwd.clone() } else { "" }

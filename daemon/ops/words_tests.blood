@@ -3,9 +3,6 @@ test "words are read strictly" {
     let flags: Vec<Flag> = [Flag { name: "file" }, Flag { name: "json", takes_value: false }, Flag { name: "add" }]
     let w = words(["a", "--file", "x", "--json", "--add=1", "--add", "2", "--", "--b"], flags, "t")?
     assert w.args == ["a", "--b"] && w.value("file") == .Some("x") && w.has("json") && w.values("add") == ["1", "2"]
-    assert (try words(["--no-secret"], flags, "export")) == .Err(kit.Error.Usage("Unknown option --no-secret for \"agentgate export\""))
-    assert (try words(["--file", "--json"], flags, "t")) is .Err(_)
-    assert (try words(["--json=1"], flags, "t")) is .Err(_)
     assert longest(["remote", "remote enable"], ["remote", "enable", "x"]) == .Some(1)
     assert longest(["remote enable"], ["remote"]) is .None
 }

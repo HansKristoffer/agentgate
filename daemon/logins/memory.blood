@@ -116,7 +116,7 @@ priv fn wait_for(n: u64, page: bool) -> Flight needs { work.Queue, Memory, std.s
     loop {
         let .Some(f) = Memory.look(n) else { fail kit.Error.Cancelled }
         if f.end is .Some(_) || (page && f.url is .Some(_)) { return f }
-        if std.tasks.scope_cancelled() || work.Queue.is_stopping() { fail kit.Error.Cancelled }
+        if work.is_over() { fail kit.Error.Cancelled }
         std.sys.Clock.sleep(std.time.nanos(LOOK_NS))
     }
 }

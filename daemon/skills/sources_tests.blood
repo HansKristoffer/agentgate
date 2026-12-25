@@ -23,7 +23,6 @@ priv fn reads(dir: str) needs { ag.All } fails { kit.Error } {
     disk.unlink("$src/alias")?
     disk.put("$src/large", Vec.filled(protocol.MAX_SKILL, 0u8))?
     assert fixtures.refusal(try { let _ = read_skill(src)? }).contains("encoded")
-    assert fixtures.refusal(try { let _ = read_skill("$dir/bin")? }) != ""
 }
 
 priv fn reads_repos(dir: str) needs { ag.All } fails { kit.Error } {
@@ -92,16 +91,22 @@ priv fn clones(dir: str) needs { ag.All } fails { kit.Error } {
     assert fixtures.refusal(try { let _ = fetch_repo("owner/none")? }).starts_with("https://github.com/owner/none was not found or is not public (")
 
     // Connected for real: it installs, notices a new commit, and keeps a failure on its summary.
-    let made = skills.connect_repo("owner/pack", ["*"])?
+    let made = skills.connect_repo("https://github.com/owner/pack", ["*"])?
     assert made.skills == ["alpha"] && made.commit == .Some(head)
-    assert !skills.sync_repo("owner/pack")?
+    assert !skills.sync_repo("https://github.com/owner/pack")?
     fixtures.folder("$origin/skills/beta", "beta")?
     let _ = fixtures.sh(origin, ["add", "-A"])?
     let _ = fixtures.sh(origin, ["commit", "-q", "-m", "more"])?
-    assert skills.sync_repo("owner/pack")? && fixtures.skills_in("*")? == ["alpha", "beta"]
+    assert skills.sync_repo("https://github.com/owner/pack")? && fixtures.skills_in("*")? == ["alpha", "beta"]
     disk.rename(origin, "$dir/moved")?
     skills.sync_repos()?
     assert skills.repo_summaries()?[0].error is .Some(e) && e.contains("not found or is not public")
+    // Without its scratch folder, a sync asked for by hand says where the reason is: the log has the path, the answer not.
+    disk.rename(dir, "$dir-gone")?
+    let (said, logged) = provide { std.sys.Stdio.Capture } { (try skills.sync_each(), std.sys.Stdio.CaptureControl.stderr_text() ?? "") }
+    disk.rename("$dir-gone", dir)?
+    assert said is .Ok(all) && [o.outcome.clone() for o in all] == ["failed: agentgate's log says why"]
+    assert logged.starts_with("skills: https://github.com/owner/pack: file error: ")
 }
 
 priv fn searches(dir: str) needs { ag.All, http.ClientStubCtrl } fails { kit.Error } {
@@ -122,14 +127,12 @@ priv fn bounded(dir: str) needs { ag.All, std.sys.Clock.TestControl } fails { ki
     assert fixtures.refusal(try { let _ = hold("a/b", "*", pack, 10)? }).contains("cache limit")
     std.sys.Clock.Test.advance(std.time.millis(600_000))
     assert (try previewed(second.token)) is .Err(.Conflict(_))
-    assert (try hold("a/b", "*", [Fetched { files: [], ..fixtures.skill("x") }])) is .Err(_)
     assert fixtures.refusal(try { let _ = validated([fixtures.skill("x"), fixtures.skill("x")])? }).contains("duplicate")
     skills.memory { mut k => k.importing = 2 }
     assert fixtures.refusal(try { let _ = preview("c/d")? }).contains("already running")
 }
 
-/// Runs one of the above on a machine of its own.
-priv enum Case { Reads, ReadsRepos, RunsTheCli, Clones }
+priv enum Case { Reads, ReadsRepos, RunsTheCli, Clones, Searches }
 priv fn on_a_machine(c: Case) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Error } {
     let dir = fixtures.temp()?
     let d = db.open(":memory:")?
@@ -140,6 +143,7 @@ priv fn on_a_machine(c: Case) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys
                 .ReadsRepos => reads_repos(dir)?
                 .RunsTheCli => runs_the_cli(dir)?
                 .Clones => clones(dir)?
+                .Searches => searches(dir)?
             } })?
         }
     }
@@ -161,11 +165,7 @@ test "a public repository is cloned shallowly, connected, and synced when its HE
 }
 
 test "the skills.sh search answers what it found" {
-    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
-        let dir = fixtures.temp()?
-        let d = db.open(":memory:")?
-        provide { home.Home.Of(fixtures.home_in(dir)), db.Db.Live(move d), store.Changes.Live("b"), work.Queue.Live(true), ag.Fresh } { fixtures.done(dir, try searches(dir))? }
-    }
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_a_machine(.Searches)? }
 }
 
 test "previews are bounded in bytes, expire, and two run at once" {

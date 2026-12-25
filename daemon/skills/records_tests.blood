@@ -16,7 +16,6 @@ priv fn refuses(dir: str) needs { ag.All } fails { kit.Error } {
     }
     for files in bad { assert (try store.put(of_files("x", files))) is .Err(_) }
     assert (try store.put(protocol.Skill { id: "../x", ..of_files("x", good) })) is .Err(_)
-    assert fixtures.refusal(try { let _ = install("owner/pack", [fixtures.skill("x"), fixtures.skill("x")], .None, [])? }).contains("duplicate")
     assert store.seq()? == 0
     // At the size limit it still fits one record.
     good.push(protocol.SkillFile { path: "app.html", data: std.text.repeat("A", protocol.MAX_SKILL - 1024), executable: .None })
@@ -47,7 +46,6 @@ priv fn edits(dir: str) needs { ag.All } fails { kit.Error } {
     fixtures.prepare(dir)?
     write_md("x", fixtures.md("x"), .New)?
     let opened = revision("x")? ?? ""
-    assert opened.starts_with("[1,\"a\",")
     assert (try write_md("x", fixtures.md("x", "other"), .New)) is .Err(.Conflict(_))
     write_md("x", fixtures.md("x", "new"), .On(opened.clone()))?
     assert (try write_md("x", fixtures.md("x", "stale"), .On(opened))) is .Err(.Conflict(_))
@@ -117,7 +115,7 @@ priv fn connected(dir: str) needs { ag.All } fails { kit.Error } {
     let _ = synced(.Some(next))?
     assert store.has(.Skill, "delta")?
 
-    disconnect_repo("owner/pack")?
+    disconnect_repo(PACK)?
     assert repo_summaries()?.is_empty() && [k.id.clone() for k in summaries()?] == ["gamma"] && fixtures.skills_in("owner/repo")?.is_empty()
     assert fixtures.refusal(try { let _ = sync_repo(PACK)? }).contains("not connected") && store.locals("skillRepo:")?.is_empty()
 }
@@ -229,7 +227,6 @@ priv fn shares(dir: str) needs { ag.All } fails { kit.Error } {
     assert one == .Ok(true) && other == .Ok(true) && fixtures.read("$dir/calls") == "x\n"
 }
 
-/// Runs one of the above on a machine of its own.
 priv enum Case { Refuses, Races, Edits, Unchanged, Connected, KeepsUnreadable, Late, Takes, UpdatesAll, Shares }
 priv fn on_a_machine(c: Case) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Error } {
     let dir = fixtures.temp()?

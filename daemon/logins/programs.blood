@@ -124,7 +124,7 @@ pub fn watch(command: std.sys.Command, n: u64, w: Watching) -> Ended
             }
             let spent = (std.sys.Clock.now() - started) / 1_000_000
             let no_page = !told && w.page_ms > 0 && spent >= w.page_ms
-            if (f is .Some(a) && a.cancelled) || work.Queue.is_stopping() || std.tasks.scope_cancelled() || no_page || spent >= w.ms {
+            if (f is .Some(a) && a.cancelled) || work.is_over() || no_page || spent >= w.ms {
                 std.sys.IoChild.abort(move child)
                 return if no_page { .NoPage } else { .Failed(std.text.from_utf8_lossy(err)) }
             }

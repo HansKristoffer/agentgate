@@ -7,12 +7,11 @@ const OWN: str = "aaaaaaaa-0000-4000-8000-000000000000"
 const TEAM: str = "bbbbbbbb-0000-4000-8000-000000000000"
 /// Signs in with a Claude Code config folder for one of a person's organizations.
 priv fn take_up(org: str, org_name: str, token: str) -> str needs { llm.fake.Lab } fails { kit.Error } {
-    let dir = temp_folder("test")?
+    let dir = disk.scratch("agentgate-test-")?
+    defer { std.sys.Fs.remove_tree(dir) ?? () }
     files.write("$dir/.credentials.json", "{\"claudeAiOauth\":{\"accessToken\":\"$token\",\"refreshToken\":\"r-$token\",\"expiresAt\":1}}")?
     files.write("$dir/.claude.json", "{\"oauthAccount\":{\"accountUuid\":\"$PERSON\",\"emailAddress\":\"rw@example.com\",\"organizationUuid\":\"$org\",\"organizationName\":\"$org_name\"}}")?
-    let id = try provider.import_from(.Claude, dir, .None)
-    std.sys.Fs.remove_tree(dir) ?? ()
-    id?
+    provider.import_from(.Claude, dir, .None)?
 }
 priv fn token_of(id: str) -> str needs { db.Db } fails { kit.Error } { if store.get<protocol.Credential>(id)? is .Some(c) { c.access_token } else { "" } }
 
@@ -103,7 +102,8 @@ priv fn cursor_browser() needs { llm.fake.Lab } fails { kit.Error } {
 
 /// Logins are taken over from a tool's folder.
 priv fn folders() needs { llm.fake.Lab } fails { kit.Error } {
-    let dir = temp_folder("test")?
+    let dir = disk.scratch("agentgate-test-")?
+    defer { std.sys.Fs.remove_tree(dir) ?? () }
     let id_token = jwt("{\"email\":\"me@x\",\"https://api.openai.com/auth\":{\"chatgpt_plan_type\":\"plus\"}}")
     assert (try provider.import_from(.Codex, dir, .None)) is .Err(e) && (e.shown() ?? "").starts_with("no auth.json in ")
     files.write("$dir/auth.json", "{\"tokens\":{\"access_token\":\"a\",\"refresh_token\":\"r\",\"id_token\":\"$id_token\",\"account_id\":\"abcd1234\"}}")?
@@ -120,7 +120,6 @@ priv fn folders() needs { llm.fake.Lab } fails { kit.Error } {
     let kept = try in_folder("tool", ["$dir/tool", "hi"], "FOLDER", .None, { _ => .Err(kit.user("no login")) })
     assert kept is .Err(e) && (e.shown() ?? "").contains("no login. Temporary login retained at ")
     if kept is .Err(e) { std.sys.Fs.remove_tree((e.shown() ?? "").split("retained at ")[1].split(";")[0]) ?? () }
-    std.sys.Fs.remove_tree(dir) ?? ()
 }
 
 /// Runs scenario `n`; false when there is none.
@@ -137,7 +136,6 @@ priv fn scenario(n: u64) -> bool needs { llm.fake.Lab } fails { kit.Error } {
     }
     true
 }
-// Every scenario has a daemon of its own. They share one test because each test compiles all it reaches again.
 test "logins become accounts" {
     let n: u64 = 0
     let more = true

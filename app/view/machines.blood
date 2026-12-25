@@ -222,8 +222,7 @@ fn logins(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
         part.panel(m, mut v, "panel", "Shared logins", "Share CLI logins across every machine, including servers that join later") { mut v =>
             for k in data.LOGIN_KINDS {
                 if !k.shared { continue }
-                let l = d.logins.find_index({ x => x.id == k.id }) ?? d.logins.len()
-                let login: Option<data.SharedLogin> = if l < d.logins.len() { .Some(d.logins[l].clone()) } else { .None }
+                let login = d.logins.find({ x => x.id == k.id })
                 shared_login(m, d, k, login, mut v)
                 if k.id == "infisical" { profiles(m, login, mut v) }
             }
@@ -233,10 +232,7 @@ fn logins(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
     }
 }
 /// Why the login does not work on `node`; empty when it does.
-fn problem_at(l: data.SharedLogin, node: str) -> str {
-    for p in l.problems { if p.node == node { return p.problem.clone() } }
-    ""
-}
+fn problem_at(l: data.SharedLogin, node: str) -> str { if l.problems.find({ p => p.node == node }) is .Some(p) { p.problem.clone() } else { "" } }
 fn shared_login(m: app.Model, d: data.Status, k: data.LoginKind, login: Option<data.SharedLogin>, mut v: ui.View<app.Msg>) {
     let off = !m.is_local()
     let share = app.Msg.Act(app.Act { job: work.op("logins share", [work.s("id", k.id)]), then: [.Machines(.Shared)] })
@@ -338,8 +334,7 @@ fn indent(mut v: ui.View<app.Msg>) { v.spacer("indent", .Fixed(30.0), .Fixed(1.0
 
 /// An Infisical machine identity on every machine, for tools that run unattended. Unlike a user login it does not expire.
 fn identity(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
-    let at = d.logins.find_index({ l => l.id == "infisical-identity" }) ?? d.logins.len()
-    let found: Option<data.SharedLogin> = if at < d.logins.len() { .Some(d.logins[at].clone()) } else { .None }
+    let found = d.logins.find({ l => l.id == "infisical-identity" })
     part.item(m, mut v, "identity") { mut v =>
         part.machine_tile(m, mut v, .KeyRound)
         part.grow(mut v, "about") { mut v =>

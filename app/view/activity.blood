@@ -84,8 +84,6 @@ pub fn typed(mut m: app.Model, key: str) {
     let a = quiet(m, .Pause(180), "typed:$n", .Activity(.Apply(n)), .All([]))
     m.act(a)
 }
-pub fn entered(mut _m: app.Model) {}
-pub fn tick(mut _m: app.Model) {}
 
 pub fn update(mut m: app.Model, move msg: Msg) {
     match msg {
@@ -106,7 +104,7 @@ pub fn update(mut m: app.Model, move msg: Msg) {
             load(mut m, at)
         }
         .Held { serial, more } => if serial == m.activity.serial {
-            let next = std.json.decode<data.RequestPage>(m.reply) ?? { m.activity.held_wrong = "The daemon answered with something this version of the app can't read."; return }
+            let next = std.json.decode<data.RequestPage>(m.reply) ?? { m.activity.held_wrong = app.UNREADABLE; return }
             if more && !next.cursor_reset && m.activity.held is .Some(old) {
                 let all = old.requests.clone()
                 all.append_cloned(next.requests)

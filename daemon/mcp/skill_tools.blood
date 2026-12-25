@@ -53,7 +53,7 @@ fn count(args: std.json.Value, key: str) -> Option<u64> {
     let n: Option<u64> = if v is .Str(s) { try std.num.parse_u64(s) } else { v.as_u64() }
     .Some(std.num.min(n?, 0x1f_ffff_ffff_ffff))
 }
-pub fn call(project: str, tool: str, args: std.json.Value) -> std.json.Value needs { db.Db, skills.Memory } fails { kit.Error } {
+pub fn call(project: str, tool: str, args: std.json.Value) -> str needs { db.Db, skills.Memory } fails { kit.Error } {
     let ids = assigned(project)?
     if tool == "list" {
         let .Some(start) = count(args, "cursor") else { return mcp.tool_fail("invalid cursor") }

@@ -79,10 +79,7 @@ pub fn is_safe(path: str) -> bool {
     let parts = path.split("/")
     parts.len() <= 32 && parts.all({ p => !p.is_empty() && p != "." && p != ".." && p != ".git" && p != ".agentgate-rev" })
 }
-fn files_of(m: app.Model, id: str) -> Vec<data.CheckoutFile> {
-    if m.status is .Some(d) { for p in d.projects { if p.id == id { return p.files.clone() ?? [] } } }
-    []
-}
+fn files_of(m: app.Model, id: str) -> Vec<data.CheckoutFile> { if m.status is .Some(d) && d.projects.find({ p => p.id == id }) is .Some(p) { p.files.clone() ?? [] } else { [] } }
 
 @derive(std.Json)
 struct Content { content: str, sha256: str }
@@ -96,7 +93,7 @@ pub fn update(mut m: app.Model, move msg: Msg) {
             let reply = m.reply.clone()
             // The dialog may have closed, or be another repository's, by the time the file arrives.
             if !m.shows("files") || of != project { return }
-            if (try std.json.decode<Content>(reply)) is .Ok(c) { edit_text(mut m, path, c.sha256, c.content) } else { m.wrong("The daemon answered with something this version of the app can't read.") }
+            if (try std.json.decode<Content>(reply)) is .Ok(c) { edit_text(mut m, path, c.sha256, c.content) } else { m.wrong(app.UNREADABLE) }
         }
         .Create => { edit_text(mut m, "", EMPTY_SHA256, ""); m.focus = .Some(shell.field_id(PATH, false)) }
         .Cancel => forget(mut m)
@@ -108,7 +105,7 @@ pub fn update(mut m: app.Model, move msg: Msg) {
         }
         .Picked => {
             let path = m.reply.clone()
-            m.act(app.Act { job: work.op("project files add", [work.s("project", project), work.v("paths", view.project_form.ids([path]))]), say: "File saved for every machine" })
+            m.act(app.Act { job: work.op("project files add", [work.s("project", project), work.v("paths", assign.ids([path]))]), say: "File saved for every machine" })
         }
     }
 }
@@ -136,10 +133,10 @@ fn list(m: app.Model, d: data.Status, project: str, mut v: ui.View<app.Msg>) {
                         if words.instant(f.updated_at) is .Some(at) { part.small(m, mut v, "saved", "Saved ${words.ago(at, m.now)}") }
                     }
                     if local { part.button(m, mut v, "edit", "Edit", part.Button { kind: .Ghost }, send(.Edit(f.path.clone()))) }
-                    part.button(m, mut v, "rm", "Stop syncing", part.Button { kind: .Ghost }, .Act(app.Act { job: work.op("project files rm", [work.s("project", project), work.v("paths", view.project_form.ids([f.path.clone()]))]), say: "Removed from every machine" }))
+                    part.button(m, mut v, "rm", "Stop syncing", part.Button { kind: .Ghost }, .Act(app.Act { job: work.op("project files rm", [work.s("project", project), work.v("paths", assign.ids([f.path.clone()]))]), say: "Removed from every machine" }))
                 }
             }
-            if files.is_empty() { part.nothing(m, mut v, "none", .FileKey, "No env files yet", if local { "Create one by entering its variables, or add one from a checkout on this machine." } else { "Create or add one in the app on that machine, or save one with buncargo." }) }
+            if files.is_empty() { part.empty(m, mut v, "none", "No env files yet", if local { "Create one by entering its variables, or add one from a checkout on this machine." } else { "Create or add one in the app on that machine, or save one with buncargo." }, .Some(.FileKey)) }
         }
         part.line(mut v, "ways") { mut v =>
             if local {

@@ -6,14 +6,10 @@ namespace areas
 
 @derive(Copy, Eq)
 pub enum Family { Accounts, ClaudeCode, Desktop, Env, Logins, Nodes, Projects, Servers, Skills, System, T3 }
-/// In the order `agentgate help` lists the operations.
+/// In the order `agentgate help` lists their commands, and then their operations.
 pub const FAMILIES: [Family; 11] = [
-    Family.ClaudeCode, Family.Accounts, Family.Desktop, Family.Env, Family.Logins, Family.Nodes, Family.Projects, Family.Servers,
-    Family.Skills, Family.System, Family.T3,
-]
-/// The families with commands that are not operations, in the order it lists them, which is before the operations.
-pub const COMMANDS: [Family; 9] = [
     Family.System, Family.Accounts, Family.Logins, Family.Servers, Family.Skills, Family.Projects, Family.Nodes, Family.T3, Family.Desktop,
+    Family.Env, Family.ClaudeCode,
 ]
 
 pub fn Family.operations(f: Family) -> Vec<ops.Operation> {
@@ -90,8 +86,8 @@ pub fn Family.command(f: Family, name: str, words: ops.Words) -> u8 needs { cli.
     }
 }
 
-/// Answers a request that passed the daemon's checks, or returns false. Provider proxies, /mcp, /api/session, /api/shim
-/// and /api/checkout only get here from this machine.
+/// Answers a request that passed the daemon's checks, or returns false. The provider proxies and /mcp check their own
+/// callers; /api/session and /api/checkout only get here from this machine.
 pub fn route(mut x: web.Exchange) -> bool needs { ag.All } fails { kit.Error } {
     pool.route(mut x) || mcp.route(mut x)? || sync.route(mut x)? || llm.api.route(mut x)? || skills.route(mut x)? || projects.route(mut x)?
         || handoff.app_route(mut x)? || desktop.route(mut x)?
@@ -114,18 +110,16 @@ pub fn started() needs { logins.All } fails { kit.Error } {
 pub fn changed(kinds: Vec<store.Kind>)
     needs { db.Db, work.Queue, link.Links, mcp.Sessions, std.sys.Clock, std.sys.Stdio } fails { kit.Error }
 {
-    let any = Set.new<store.Kind>()
-    for k in kinds { let _ = any.insert(k) }
     sync.poke()
     // As soon as a peer asks, through the ordinary refresh with its lease.
-    if any.contains(.RefreshRequest) { work.soon(.AnswerRefreshRequests) }
-    if any.contains(.Login) { work.soon(.LoginsChanged) }
-    if any.contains(.Mcp) || any.contains(.McpCredential) || any.contains(.Project) || any.contains(.Login) { mcp.tools_changed() }
-    if any.contains(.Skill) || any.contains(.Project) { skill_links.soon() }
-    if any.contains(.Project) { work.soon(.ReconcileEndpoints); checkout.soon() }
+    if kinds.contains(.RefreshRequest) { work.soon(.AnswerRefreshRequests) }
+    if kinds.contains(.Login) { work.soon(.LoginsChanged) }
+    if kinds.contains(.Mcp) || kinds.contains(.McpCredential) || kinds.contains(.Project) || kinds.contains(.Login) { mcp.tools_changed() }
+    if kinds.contains(.Skill) || kinds.contains(.Project) { skill_links.soon() }
+    if kinds.contains(.Project) { work.soon(.ReconcileEndpoints); checkout.soon() }
     // A project another machine's T3 Code has, or the sync switch, arrived: add it now rather than next round.
-    if any.contains(.Project) || any.contains(.Setting) { work.soon(.SyncT3Projects) }
-    if any.contains(.ShellVar) { work.soon(.RefreshShellVars) }
+    if kinds.contains(.Project) || kinds.contains(.Setting) { work.soon(.SyncT3Projects) }
+    if kinds.contains(.ShellVar) { work.soon(.RefreshShellVars) }
 }
 
 /// The daemon stops: closes what sessions hold open. Sockets to other machines end with the jobs that keep them.

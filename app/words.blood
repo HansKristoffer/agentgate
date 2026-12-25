@@ -133,9 +133,8 @@ pub fn window(name: str) -> str {
 pub fn plan(p: str) -> str { capital(p.strip_prefix("claude_") ?? p.clone()) }
 pub fn strategy(id: str) -> str { match id { "priority" => "Highest priority", "round-robin" => "Round robin", _ => "Automatic · soonest reset, then priority" } }
 
-/// A number with `digits` decimals.
 pub fn fixed(n: f64, digits: u64) -> str { std.text.fmt_f64_fixed(n, digits) }
-/// A number as JavaScript prints it: no decimals when it is whole, else at most `digits`.
+/// No decimals when it is whole, else at most `digits`.
 pub fn plain(n: f64, digits: u64 = 2) -> str {
     let s = fixed(n, digits)
     while s.contains(".") && (s.ends_with("0") || s.ends_with(".")) { s = s[0..s.len() - 1].clone() }

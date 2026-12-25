@@ -59,8 +59,7 @@ fn account(id: str, provider: str, more: str) -> str {
     "{\"account\":{\"id\":\"$id\",\"provider\":\"$provider\",\"label\":\"$id\",\"email\":\"$id@x.dk\",\"enabled\":true,\"priority\":0},\"windows\":[{\"name\":\"5h\",\"usedPct\":42.4,\"resetsAt\":${NOW + 3_600_000}}],\"revision\":\"r1\",\"active\":true,\"exhausted\":false,\"needsLogin\":false,\"expired\":false$more}"
 }
 fn status(accounts: str, more: str) -> str {
-    let can = "{\"quota\":true,\"models\":true,\"session\":true,\"probe\":true}"
-    "{\"apiVersion\":6,\"node\":\"laptop\",\"accounts\":[$accounts],\"detected\":[],\"servers\":[],\"projects\":[],\"skills\":[],\"skillConflicts\":[],\"skillKept\":[],\"skillRepos\":[],\"skillHealth\":{\"errors\":[]},\"fileErrors\":{},\"checkouts\":[],\"nodes\":[{\"id\":\"laptop\",\"online\":true,\"lastSeen\":0,\"version\":\"0.57.2\"},{\"id\":\"server\",\"online\":true,\"lastSeen\":0,\"version\":\"0.57.2\",\"via\":[\"tailnet\"]}],\"unknownQuota\":{},\"settings\":{},\"settingsRevision\":\"s1\",\"logins\":[],\"daemon\":{\"version\":\"0.57.2\",\"build\":\"x\",\"providers\":{\"claude\":$can,\"codex\":$can,\"cursor\":$can}}$more}"
+    "{\"apiVersion\":6,\"node\":\"laptop\",\"accounts\":[$accounts],\"detected\":[],\"servers\":[],\"projects\":[],\"skills\":[],\"skillConflicts\":[],\"skillKept\":[],\"skillRepos\":[],\"skillHealth\":{\"errors\":[]},\"fileErrors\":{},\"checkouts\":[],\"nodes\":[{\"id\":\"laptop\",\"online\":true,\"lastSeen\":0,\"version\":\"0.57.2\"},{\"id\":\"server\",\"online\":true,\"lastSeen\":0,\"version\":\"0.57.2\",\"via\":[\"tailnet\"]}],\"unknownQuota\":{},\"settings\":{},\"settingsRevision\":\"s1\",\"logins\":[],\"daemon\":{\"version\":\"0.57.2\",\"build\":\"x\"}$more}"
 }
 /// The reads that are due start, and those under `key` are answered.
 fn answer(mut d: Desk, key: str, text: str) -> u64 {
@@ -101,6 +100,17 @@ test "the window shows it is connecting, then the daemon's status, then why it l
     }
     assert says(d, "Start service") && says(d, "Subscription pool")
 }
+test "someone whose Claude Desktop shares the subscriptions hears once that the daemon stopped" {
+    let d = loaded(two(), "")
+    assert answer(mut d, "desktop", "{\"available\":true,\"mode\":\"pool\"}") == 1
+    for n in 1..4u64 {
+        d.m.now += 60_000
+        app.read_due(mut d.m)
+        let tasks = std.mem.replace(mut d.m.tasks, [])
+        for t in tasks { if t.kind is .Read(_) { send(mut d, .Heard(.Done { kind: t.kind.clone(), generation: t.generation, result: .Err("Cannot reach the daemon.") })) } }
+        assert d.m.asks.count({ a => a is .Notify { title, .. } && title == "Claude Desktop can't reach your subscriptions" }) == (if n == 1 { 0 } else { 1 })
+    }
+}
 test "a daemon this app can't talk to is named, not guessed at" {
     let d = desk()
     let _ = answer(mut d, "status", "{\"apiVersion\":5}")
@@ -134,11 +144,9 @@ test "a failed action says why, until it is dismissed" {
     send(mut d, .CloseToast { id, act: false })
     assert !says(d, "Configuration changed.")
 }
-test "an account's menu opens beside it, and deleting asks first" {
+test "deleting an account asks first" {
     let d = loaded(two(), "")
     send(mut d, .Go(.Accounts))
-    let menu = ui.key("window").child("main")
-    let _ = menu
     send(mut d, views.confirm_delete("work", app.Act { job: work.op("accounts rm", [work.s("id", "work")]), say: "Account deleted" }))
     assert says(d, "Delete work? This removes it from every paired machine.")
     // Enter does not answer a question that destroys something.
@@ -232,6 +240,9 @@ test "what must be fixed is listed with where to fix it" {
     let found = fixes.problems(work.check_status(text)?)
     assert [p.title.clone() for p in found] == ["Sign in to gone again", "The Google Cloud (application default) login doesn't work on laptop"]
     assert says(d, "Sign in") && says(d, "me: expired")
+    // The daemon may be another machine's, whose own login it is.
+    let local = fixes.problems(work.check_status(status(two(), ",\"localClaudeLogin\":{\"state\":\"needs-login\"}"))?)
+    assert [p.title.clone() for p in local] == ["Sign in to Claude Code on laptop"]
     // The login that broke is told outside the window, once.
     assert d.m.asks.count({ a => a is .Notify { .. } }) == 1
     d.m.feed.reload("status")

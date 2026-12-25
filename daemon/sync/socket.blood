@@ -38,15 +38,15 @@ pub enum Down {
 pub struct Frame { pub t: str, pub id: str, pub body: str = "", @std.Json(default: true) pub headers: Map<str, str> }
 
 priv fn is_wanted(l: Line) -> bool needs { work.Queue, channel.Link, remote.Endpoints } {
-    !relay.ended() && match l { .Channel(to) => channel.Link.wanted() == .Some(to.clone()), .Endpoint { project, serial } => remote.Endpoints.is_current(project, serial) }
+    !work.is_over() && match l { .Channel(to) => channel.Link.wanted() == .Some(to.clone()), .Endpoint { project, serial } => remote.Endpoints.is_current(project, serial) }
 }
 priv fn dial(l: Line) -> Dial
     needs { home.Home, db.Db, work.Queue, http.Client, channel.Link, remote.Endpoints } fails { kit.Error } { match l { .Channel(to) => channel.redial(to)?, .Endpoint { project, serial } => remote.dial(project, serial)? } }
 priv fn up(l: Line)
-    needs { store.Watcher, channel.Link, remote.Endpoints } { match l { .Channel(_) => channel.Link.connected(true), .Endpoint { project, serial } => remote.up(project, serial) } }
+    needs { store.Watcher, remote.Endpoints } { match l { .Channel(_) => (), .Endpoint { project, serial } => remote.up(project, serial) } }
 /// Returns the least the next attempt waits.
-priv fn down(l: Line, d: Down) -> u64 needs { db.Db, store.Watcher, channel.Link, remote.Endpoints } {
-    match l { .Channel(_) => { channel.Link.connected(false); 0 }, .Endpoint { project, serial } => remote.down(project, serial, d) }
+priv fn down(l: Line, d: Down) -> u64 needs { db.Db, store.Watcher, remote.Endpoints } {
+    match l { .Channel(_) => 0, .Endpoint { project, serial } => remote.down(project, serial, d) }
 }
 priv fn answer(l: Line, f: Frame) -> str
     needs { ag.All } { match l { .Channel(_) => channel.answer(f), .Endpoint { project, serial } => remote.answer(project, serial, f) } }
@@ -97,12 +97,12 @@ priv fn connect(l: Line, to: Dial) -> Down needs { ag.All } {
 /// A request being answered in its own task. `over`: cancelled, or answered for it, so what it still says is dropped.
 priv linear struct Call { n: u64, id: str, started: u64, over: bool, task: std.tasks.Task<(), std.tasks.NoError> }
 
-/// Answers one request from `inbox`, and gives up on it once its number is among the `cancelled`. What it says comes back
+/// Answers the request that `asked` has under its number, and gives up on it once its number is among the `cancelled`. What it says comes back
 /// through `outbox`, by the request's number, and then an empty text when it has ended.
-priv fn serve(l: Line, n: u64, inbox: std.sync.Channel<Frame>, outbox: std.sync.Channel<(u64, str)>, cancelled: Mutex<Set<u64>>)
+priv fn serve(l: Line, n: u64, asked: Mutex<Map<u64, Frame>>, outbox: std.sync.Channel<(u64, str)>, cancelled: Mutex<Set<u64>>)
     needs { ag.All }
 {
-    if (try inbox.recv()) is .Ok(f) {
+    if asked.with({ mut s => s.remove(n) }) is .Some(f) {
         race {
             { let _ = outbox.send((n, answer(l, f))) },
             wait_for_cancel(n, cancelled),
@@ -118,8 +118,8 @@ priv fn wait_for_cancel(n: u64, cancelled: Mutex<Set<u64>>) needs { std.tasks.Ta
 /// Serves an open socket until it closes or is not wanted, and returns the close code. Requests still running then are
 /// cancelled, as the relay fails them.
 priv fn converse(l: Line, mut conn: http.WsConn) -> u16 needs { ag.All } {
-    let inbox: std.sync.Channel<Frame> = std.sync.Channel.unbounded()
-    defer std.sync.Channel.release(move inbox)
+    let asked: Mutex<Map<u64, Frame>> = Mutex.new(Map.new())
+    defer { let _ = Mutex.into_inner(move asked) }
     let outbox: std.sync.Channel<(u64, str)> = std.sync.Channel.unbounded()
     defer std.sync.Channel.release(move outbox)
     let cancelled: Mutex<Set<u64>> = Mutex.new(Set.new())
@@ -156,8 +156,8 @@ priv fn converse(l: Line, mut conn: http.WsConn) -> u16 needs { ag.All } {
                     if l is .Endpoint { .. } && calls.len_linear() >= remote.IN_FLIGHT { open = say(mut conn, remote.busy(f.id)); continue }
                     n += 1
                     let id = f.id.clone()
-                    let _ = inbox.send(f)
-                    calls.push_linear(Call { n, id, started: now, over: false, task: fork { serve(l, n, inbox, outbox, cancelled) } })
+                    asked.with { mut s => s.insert(n, f) }
+                    calls.push_linear(Call { n, id, started: now, over: false, task: fork { serve(l, n, asked, outbox, cancelled) } })
                 },
                 .Ok(.Some(.Closed(how))) => {
                     if how is .Clean(.Status { code: c, .. }) { code = c }

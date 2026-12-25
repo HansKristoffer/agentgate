@@ -1,7 +1,8 @@
 /// The gateway between a client and a server of its own, over a real socket.
 namespace mcp
 
-/// A hosted server without sessions, which counts what it is asked: `echo` answers its arguments, `boom` a 500.
+/// A hosted server without sessions, which counts what it is asked: `echo` answers its arguments, `boom` a 500,
+/// and `cut` breaks off inside an event, to be resumed after the one before it.
 priv shareable service Upstream { fn seen(method: str) -> u64; fn note(method: str) }
 priv layer Upstream.Live: Upstream {
     let m: Mutex<Vec<str>> = seen_new()
@@ -14,15 +15,22 @@ priv layer Hosted: web.App needs { kit.Sys, Upstream } {
     fn limit(_path: str) -> u64 { web.MAX_BODY }
     fn handle(mut x: web.Exchange) {
         let body = std.text.from_utf8_lossy(x.req.body)
-        let .Some(m) = rpc.read(body) else { x.reply(405, http.ClientHeaders.new(), []); return }
+        let events = web.headers([("content-type", "text/event-stream")])
+        let .Some(m) = rpc.read(body) else {
+            let last = x.req.header("last-event-id") ?? ""
+            if last.is_empty() { x.reply(405, http.ClientHeaders.new(), []); return }
+            x.reply(200, events, "id: end\ndata: ${rpc.response(last, .Result(rpc.tool_result("whole", false)))}\n\n")
+            return
+        }
         Upstream.note(m.method)
         if m.id.is_empty() { x.reply(202, http.ClientHeaders.new(), []); return }
         let result: str = match m.method {
             "initialize" => "{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"u\",\"version\":\"0\"},\"instructions\":\"Ask nicely.\"}",
-            "tools/list" => "{\"tools\":[{\"name\":\"echo\",\"inputSchema\":{\"type\":\"object\"},\"outputSchema\":{\"type\":\"object\"}},{\"name\":\"boom\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"null\",\"inputSchema\":{\"type\":\"object\"}}]}",
+            "tools/list" => "{\"tools\":[{\"name\":\"echo\",\"inputSchema\":{\"type\":\"object\"},\"outputSchema\":{\"type\":\"object\"}},{\"name\":\"boom\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"null\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"cut\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"echo\",\"description\":\"The second echo\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"boom\",\"inputSchema\":{\"type\":\"object\"}}]}",
             _ => {
                 if rpc.text_at(body, ["params", "name"]) == "boom" { x.text(500, "a stack trace with a secret"); return }
                 if rpc.text_at(body, ["params", "name"]) == "null" { x.json(200, "{\"id\":${m.id},\"result\":null}"); return }
+                if rpc.text_at(body, ["params", "name"]) == "cut" { x.reply(200, events, "retry: 1\nid: ${m.id}\ndata:\n\nid: lost\ndata: {\"jsonrpc"); return }
                 rpc.tool_result(rpc.raw_at(body, ["params", "arguments"]), false)
             },
         }
@@ -73,6 +81,8 @@ priv fn exercise(url: str) needs { ag.All, Upstream } fails { kit.Error } {
     assert post(session, rpc.notification("notifications/initialized"))?.0 == 202
     let listed = post(session, rpc.request("2", "tools/list", ""))?.2
     assert listed.contains("\"name\":\"up__echo\"") && !listed.contains("outputSchema")
+    // Of two tools with one name the first stays, with every other tool.
+    assert !listed.contains("The second echo") && listed.contains("\"name\":\"up__boom\"")
     assert rpc.text_at(rpc.elements(rpc.raw_at(tool(session, "up__echo")?, ["result", "content"]))[0], ["text"]) == "{\"a\":1.0}"
     // The tool list and the connection are kept, also for the next session.
     let (_, second, _) = post("", rpc.request("1", "initialize", "{}"))?
@@ -84,6 +94,9 @@ priv fn exercise(url: str) needs { ag.All, Upstream } fails { kit.Error } {
     assert rpc.text_at(failure, ["error", "message"]) == "HTTP 500" && Upstream.seen("tools/call") == before + 1
     // An answer that is none is an error in valid JSON.
     assert rpc.text_at(tool(session, "up__null")?, ["error", "message"]).contains("neither a result nor an error")
+    before += 1
+    // An answer that breaks off is resumed after the last event that was all here, and not asked for again.
+    assert tool(session, "up__cut")?.contains("whole") && Upstream.seen("tools/call") == before + 2
     before += 1
     // No such tool: every server was asked once more, and nothing was called.
     assert tool(session, "up__nope")?.contains("agentgate: unavailable tool up__nope") && Upstream.seen("tools/call") == before + 1
@@ -103,6 +116,10 @@ priv fn exercise(url: str) needs { ag.All, Upstream } fails { kit.Error } {
     let failed = answer_remote("@grok", mut x) ?? []
     let (code, body) = web.reply_of(move x)
     assert code == 200 && failed == ["up"] && rpc.text_at(body, ["error", "message"]) == "up failed"
+    // The tools left out for their names count once against their server.
+    let turn = Turn { who: .Endpoint("@grok") }
+    let _ = turn.list(false)?
+    assert turn.missing == ["up"]
 
     // A session that is over is unknown, which is what lets a client send its call again.
     let end = web.call("DELETE", "/mcp", "")

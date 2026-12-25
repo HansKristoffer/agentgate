@@ -49,14 +49,14 @@ fn reads_text_limit() -> bool needs { kit.Machine } {
 
 /// A saved identity counts unless the credentials say that the login has ended.
 fn has_own_login(dir: str) -> bool needs { kit.Machine, logins.Machine } {
-    (files.exists(std.path.join(dir, ".credentials.json")) || is_set(read_config(claude_local.json_in(dir)), "oauthAccount")) && claude_local.read(dir).is_none()
+    (files.exists(std.path.join(dir, ".credentials.json")) || foreign.is_truthy(read_config(claude_local.json_in(dir)), "oauthAccount")) && claude_local.read(dir).is_none()
 }
 /// Claude Code needs a usable login even though the proxy replaces it. A missing or ended one (`own_login` false) gets
 /// the placeholder; a healthy native login keeps Claude's connectors, which any auth token disables. User-configured
 /// auth stays theirs.
 fn proxy_auth(env: std.json.Value, own_login: bool) -> std.json.Value {
     let placeholder = store.str_in(env, "ANTHROPIC_AUTH_TOKEN") == .Some(PLACEHOLDER_TOKEN)
-    let theirs = is_set(env, "ANTHROPIC_API_KEY") || (is_set(env, "ANTHROPIC_AUTH_TOKEN") && !placeholder)
+    let theirs = foreign.is_truthy(env, "ANTHROPIC_API_KEY") || (foreign.is_truthy(env, "ANTHROPIC_AUTH_TOKEN") && !placeholder)
     if theirs || own_login != placeholder { return env.clone() }
     if own_login { store.without(env, ["ANTHROPIC_AUTH_TOKEN"]) } else { with(env, "ANTHROPIC_AUTH_TOKEN", .Str(PLACEHOLDER_TOKEN)) }
 }

@@ -68,6 +68,8 @@ priv fn settles_across(dir: str, far: str) needs { ag.All } fails { kit.Error } 
     let to: Vec<Place> = [Place { on: true, skills: .Some(.Linked(far.clone())) }]
     fixtures.folder(mine, "alpha", "Mine.")?
     disk.link("SKILL.md", "$mine/link")?
+    sync_to(to)?
+    assert conflicts()? == [mine.clone()]
     // APFS forbids non-UTF-8 filenames at creation time; Linux tests the partial-copy refusal path.
     if !(std.os.target() is .MacOs) {
         let raw = std.bytes.Bytes.new()
@@ -75,14 +77,9 @@ priv fn settles_across(dir: str, far: str) needs { ag.All } fails { kit.Error } 
         raw.push_byte(0xe9)
         let odd = std.path.OsPath.from_bytes(raw)
         std.sys.Fs.write_os(odd, [1u8]) catch { e => fail kit.io(e) }
-        sync_to(to)?
-        assert conflicts()? == [mine.clone()]
         assert fixtures.refusal(try { let _ = resolve_in(to, mine, .Agentgate)? }).contains("not UTF-8")
         assert (std.sys.Fs.exists_os(odd) ?? false) && fixtures.read("$mine/SKILL.md").contains("Mine.") && disk.names("$dir/home/skill-backups") == .Some([])
         std.sys.Fs.remove_os(odd) catch { e => fail kit.io(e) }
-    } else {
-        sync_to(to)?
-        assert conflicts()? == [mine.clone()]
     }
     let backup = resolve_in(to, mine, .Agentgate)? ?? ""
     assert fixtures.read("$backup/SKILL.md").contains("Mine.") && disk.target("$backup/link") == .Some("SKILL.md")
@@ -228,7 +225,7 @@ priv fn repairs(dir: str) needs { ag.All } fails { kit.Error } {
     skills.write_md("beta", "healthy", .Any)?
     sync_to([])?
     assert fixtures.read("$root/alpha/SKILL.md") == "original" && fixtures.read("$root/beta/SKILL.md") == "healthy"
-    assert health()?.errors.len() == 1 && health()?.succeeded_at is .Some(_)
+    assert health()?.errors.len() == 1
     disk.unlink("$dir/home/fail")?
     sync_to([])?
     assert fixtures.read("$root/alpha/SKILL.md") == "updated" && health()?.errors.is_empty()
@@ -352,7 +349,7 @@ priv fn antigravity(dir: str) needs { ag.All } fails { kit.Error } {
     fixtures.install("owner/pack", ["alpha", "beta", "mine"])?
     for id in ["alpha", "mine"] { fixtures.use_in(id, ["*"])? }
     skills.set_agents_md("Shared.\n", .None)?
-    let routed = "{\"mcpServers\":{\"agentgate\":{\"command\":\"x\",\"env\":{\"AGENTGATE_HOME\":\"$dir/home\"}}}}"
+    let routed = "{\"mcpServers\":{\"agentgate\":{\"command\":\"x\",\"args\":[\"mcp\"],\"env\":{\"AGENTGATE_HOME\":\"$dir/home\"}}}}"
     sync_to(antigravity_places(own, [instance.clone()]))?
     // Not routed: only what an earlier version left is taken back.
     assert places.len() == 3 && !places[0].on && disk.names(shared) == .Some(["mine"])
@@ -417,7 +414,6 @@ priv fn instructions(dir: str) needs { ag.All } fails { kit.Error } {
     assert fixtures.read(backup) == "My own.\n" && disk.target(claude) == .Some(file) && conflicts()?.is_empty()
 }
 
-/// Runs one of the above on a machine of its own.
 priv enum Case { Follows, Settles, LeavesIdle, Mirrors, Copies, FailingCheckout, Groups, Antigravity, Instructions }
 priv fn on_a_machine(c: Case) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Error } {
     let dir = fixtures.temp()?

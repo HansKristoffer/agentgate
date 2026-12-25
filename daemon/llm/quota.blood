@@ -78,30 +78,29 @@ priv fn merged(id: str, previous: Option<protocol.Usage>, seen: llm.Observation,
     }
     windows.sort_by { a, b => a.name.cmp(b.name) }
     let before: Option<i64> = if previous is .Some(p) { p.exhausted_until } else { .None }
+    let exhausted_until: Option<i64> = if until is .Some(_) { until } else if source == .Headers && (before ?? 0) > now { before } else { .None }
+    let status: protocol.UsageStatus = if exhausted_until is .Some(_) || seen.windows.any({ w => w.used_pct >= 100.0 }) { .Exhausted } else { .Ok }
     protocol.Usage {
-        account_id: id.clone(), observed_at: now, observed_by: node.clone(), windows, status: seen.status, source: .Some(source),
-        exhausted_until: if until is .Some(_) { until } else if source == .Headers && (before ?? 0) > now { before } else { .None },
+        account_id: id.clone(), observed_at: now, observed_by: node.clone(), windows, status, source: .Some(source), exhausted_until,
     }
 }
 
+/// What an account's record becomes with what was seen, or none when there is nothing to write.
+priv fn updated(id: str, seen: llm.Observation, until: Option<i64>, source: protocol.UsageSource) -> Option<protocol.Usage>
+    needs { db.Db, std.sys.Clock } fails { kit.Error }
+{
+    if !store.has(.Account, id)? { return .None }
+    let previous = store.get<protocol.Usage>(id)?
+    let next = merged(id, previous, seen, until, source, kit.now(), store.node_id()?)
+    // An unchanged observation is skipped, but one is still written every five minutes so `observedAt` stays fresh.
+    if previous is .Some(p) && same(p, next, next.observed_at) && next.observed_at - p.observed_at < 300_000 { return .None }
+    .Some(next)
+}
 /// Keeps what was seen of an account's quota, merged with what was known.
 pub fn record(id: str, seen: llm.Observation, until: Option<i64>, source: protocol.UsageSource) needs { store.Writes } fails { kit.Error } {
     // Fast path outside a write transaction: skip `begin immediate` when cached usage is unchanged and fresh.
-    if !store.has(.Account, id)? { return }
-    let now = kit.now()
-    if store.get<protocol.Usage>(id)? is .Some(p) {
-        let next = merged(id, .Some(p.clone()), seen, until, source, now, store.node_id()?)
-        if same(p, next, now) && now - p.observed_at < 300_000 { return }
-    }
-    db.tx({ =>
-        if store.has(.Account, id)? {
-            let previous = store.get<protocol.Usage>(id)?
-            let next = merged(id, previous.clone(), seen, until, source, kit.now(), store.node_id()?)
-            // An unchanged observation is skipped, but one is still written every five minutes so `observedAt` stays fresh.
-            let known = if previous is .Some(p) { same(p, next, next.observed_at) && next.observed_at - p.observed_at < 300_000 } else { false }
-            if !known { let _ = store.put(next)? }
-        }
-    })?
+    if updated(id, seen, until, source)? is .None { return }
+    db.tx({ => if updated(id, seen, until, source)? is .Some(next) { let _ = store.put(next)? } })?
 }
 
 /// The last read of an account's usage, and why the latest one failed.
@@ -158,11 +157,12 @@ priv fn read(id: str, force: bool) -> bool needs { credentials.Renewal } fails {
 
     let started = store.revision(.Credential, id)?
     let said = try { with_timeout(std.time.millis(READ_MS)) { ask(id, account.provider) } } catch {
-        std.tasks.Timeout { .. } => Answer { login: started, usage: .Err(llm.timed_out()) }
+        std.tasks.Timeout { .. } => credentials.Answer<Option<llm.Observation>> { login: .None, said: .Err(llm.timed_out()) }
     }
-    let failed: kit.Error = match said.usage {
+    let login = said.login ?? started
+    let failed: kit.Error = match said.said {
         .Ok(.Some(seen)) => {
-            if !is_unchanged(id, said.login)? { return false }
+            if !is_unchanged(id, login)? { return false }
             db.tx({ => if store.revision(.Usage, id)? == usage_revision { record(id, seen, .None, .Poll)? } })?
             llm.tell(health(id).put(Health { attempted_at: .Some(now), succeeded_at: .Some(kit.now()) })?)
             return true
@@ -170,7 +170,7 @@ priv fn read(id: str, force: bool) -> bool needs { credentials.Renewal } fails {
         .Ok(.None) => kit.user("no recognizable quota windows")
         .Err(e) => e.clone()
     }
-    if !std.tasks.scope_cancelled() && is_unchanged(id, said.login)? {
+    if !std.tasks.scope_cancelled() && is_unchanged(id, login)? {
         llm.tell(health(id).put(Health {
             attempted_at: .Some(now), succeeded_at: prior.succeeded_at,
             error: .Some("Usage refresh failed (${llm.why(failed)}); last observation retained"),
@@ -179,18 +179,8 @@ priv fn read(id: str, force: bool) -> bool needs { credentials.Renewal } fails {
     fail failed
 }
 
-/// What the provider said, and the revision of the login it was asked with.
-priv struct Answer { login: str, usage: Result<Option<llm.Observation>, kit.Error> }
-priv fn ask(id: str, by: protocol.Provider) -> Answer needs { credentials.Renewal } {
-    let login = store.revision(.Credential, id) ?? ""
-    let c = credentials.current(id) catch { e => return Answer { login, usage: .Err(e) } }
-    login = store.revision(.Credential, id) ?? ""
-    let usage = try provider.fetch_quota(by, c)
-    if !(usage is .Err(e) && e.refused() == 401) { return Answer { login, usage } }
-    // The provider refused this access token before its expiry, so it is never sent again: refresh once, as the proxy
-    // does, unless a peer or request already replaced it.
-    let next = credentials.replace_refused(id, c.access_token) catch { e => return Answer { login, usage: .Err(e) } }
-    Answer { login: store.revision(.Credential, id) ?? "", usage: try provider.fetch_quota(by, next) }
+priv fn ask(id: str, by: protocol.Provider) -> credentials.Answer<Option<llm.Observation>> needs { credentials.Renewal } {
+    credentials.ask(id, { c => try provider.fetch_quota(by, c) })
 }
 
 /// Every minute: reads the usage of the accounts that are due, four at a time.

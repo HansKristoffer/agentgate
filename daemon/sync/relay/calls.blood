@@ -8,9 +8,6 @@ const MESSAGE_BYTES: u64 = 8 * MIB
 /// The most machines in a group.
 const NODES: u64 = 64
 
-/// The daemon is stopping, or whoever asked is gone: what failed says nothing about the relay.
-pub fn ended() -> bool needs { work.Queue } { std.tasks.scope_cancelled() || work.Queue.is_stopping() }
-
 priv fn busy() -> kit.Error { kit.user("Another agentgate process is syncing with the relay; try again shortly") }
 const LEASE: str = "relay-lease"
 
@@ -29,16 +26,17 @@ priv fn exclusively<T>(wait_ms: u64, body: () -> T from { body } fails E) -> T
 priv fn take_lease(wait_ms: u64) needs { db.Db, work.Queue, Turns, std.sys.Clock } fails { kit.Error } {
     let until = std.sys.Clock.now() + wait_ms * 1_000_000
     while !store.acquire_lease(LEASE, Turns.owner())? {
-        if std.sys.Clock.now() >= until || ended() { fail busy() }
+        if std.sys.Clock.now() >= until || work.is_over() { fail busy() }
         std.sys.Clock.sleep(std.time.millis(200))
     }
 }
 
-/// A group's relay URL, keys and the service key its requests carry.
 pub struct Group { pub url: str, pub keys: Keys, pub service_key: Option<str> }
 pub fn group(invite: str) -> Group needs { home.Home, db.Db } fails { kit.Error } {
     let i = parse_invite(invite)?
-    Group { url: i.url, keys: Keys.of(i.secret)?, service_key: service_key()? }
+    // A self-hosted relay asks for its key before this node uses it: to join or create a group there.
+    let key = if trimmed(i.url) == DEFAULT_URL { service_key_for(i.url)? } else { service_key()? }
+    Group { keys: Keys.of(i.secret)?, service_key: key, url: i.url }
 }
 
 /// What every request to the relay carries: the bearer token and, for a self-hosted relay, its service key.
@@ -57,7 +55,7 @@ priv fn unreachable() -> kit.Error { kit.Error.Call { reason: "Could not reach t
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
-priv struct Refusal { @std.Json(omit_empty: true) code: Option<str>, @std.Json(omit_empty: true) reset_required: Option<bool> }
+pub struct Refusal { @std.Json(omit_empty: true) pub code: Option<str>, @std.Json(omit_empty: true) reset_required: Option<bool> }
 
 priv fn counter_conflict() -> kit.Error { kit.Error.Call { reason: "Relay counter conflict", status: 409 } }
 priv fn group_reset() -> kit.Error { kit.Error.Call { reason: "The relay group was reset", status: 409 } }
@@ -96,7 +94,7 @@ priv fn call(g: Group, method: http.Method, path: str, body: str) -> Vec<u8>
     let ready = signed(req, g.keys.auth, g.service_key)?
     let r = http.Client.execute(ready) catch {
         http.ClientError.Response { status, .. } => fail kit.Error.Call { reason: "The relay returned an unreadable response ($status)", status }
-        http.ClientError.Request { .. } => fail if ended() { kit.Error.Cancelled } else { unreachable() }
+        http.ClientError.Request { .. } => fail if work.is_over() { kit.Error.Cancelled } else { unreachable() }
     }
     if r.status >= 300 && r.status < 400 { fail kit.Error.Call { reason: "The relay answered with a redirect; refusing to follow it", status: r.status } }
     if r.status >= 400 {
@@ -106,14 +104,13 @@ priv fn call(g: Group, method: http.Method, path: str, body: str) -> Vec<u8>
     }
     r.body
 }
-/// An answer as `T`.
 priv fn read<T: std.Json>(body: [u8]) -> T fails { kit.Error } {
     std.json.decode_bytes<T>(body) catch { std.json.Bad { .. } => fail invalid("answer") }
 }
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
-priv struct State { protocol: u64, generation: str, @std.Json(omit_empty: true) blob_bytes: Option<u64> }
+priv struct State { protocol: u64, generation: str, blob_bytes: u64 }
 priv fn is_generation(s: str) -> bool { s.len() == 32 && std.enc.is_lower_hex(s) }
 /// Creates the group, or finds it as it is.
 priv fn create(g: Group) -> State needs { db.Db, work.Queue, http.Client, Turns, std.sys.Clock } fails { kit.Error } {

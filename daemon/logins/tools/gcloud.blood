@@ -5,14 +5,14 @@
 namespace gcloud
 
 /// An application-default login. `quota_project_id` is the project Google bills calls to.
-@derive(Eq, std.Json)
-pub struct Adc { pub client_id: str, pub client_secret: str, pub refresh_token: str, @std.Json(omit_empty: true) pub quota_project_id: Option<str> }
+@derive(Eq)
+pub struct Adc { pub client_id: str, pub client_secret: str, pub refresh_token: str, pub quota_project_id: Option<str> }
 /// What Google gave for a refresh token: nothing when it did not answer, and never again anything once it `refused`.
 @derive(Eq)
 pub struct Token {
     pub refused: bool = false
-    @std.Json(omit_empty: true) pub token: Option<str> = .None
-    @std.Json(omit_empty: true) pub expires_in: Option<i64> = .None
+    pub token: Option<str> = .None
+    pub expires_in: Option<i64> = .None
 }
 
 fn file() -> str needs { home.Home } {
@@ -27,8 +27,8 @@ fn parse(text: str) -> Option<Saved> {
     if v.get_view("account") is .Some(a) && !a.is_str() { return .None }
     .Some(Saved {
         login: Adc {
-            client_id: foreign.text(v, "client_id")?, client_secret: foreign.text(v, "client_secret")?,
-            refresh_token: foreign.text(v, "refresh_token")?, quota_project_id: store.str_in(v, "quota_project_id"),
+            client_id: llm.text_in(v, "client_id")?, client_secret: llm.text_in(v, "client_secret")?,
+            refresh_token: llm.text_in(v, "refresh_token")?, quota_project_id: store.str_in(v, "quota_project_id"),
         }
         account: store.str_in(v, "account") ?? ""
     })
@@ -60,22 +60,16 @@ pub fn token(c: Adc) -> Token needs { db.Db, http.Client, flights.Flights, std.t
     t
 }
 fn exchange(c: Adc) -> Token needs { http.Client } {
-    let form: str = ""
-    for (k, v) in [("client_id", c.client_id.clone()), ("client_secret", c.client_secret.clone()), ("refresh_token", c.refresh_token.clone())] {
-        form.push("$k=")
-        std.enc.push_percent(mut form, v, .Form)
-        form.push("&")
-    }
-    form.push("grant_type=refresh_token")
-    let req = (try http.ClientRequest.post("https://oauth2.googleapis.com/token").with_text_body(form).with_header("Content-Type", "application/x-www-form-urlencoded")).ok()
-        ?? return Token {}
-    let r = (try web.fetch(req.with_timeout(web.within(15_000)))).ok() ?? return Token {}
+    let body = web.query([
+        ("client_id", c.client_id.clone()), ("client_secret", c.client_secret.clone()), ("refresh_token", c.refresh_token.clone()), ("grant_type", "refresh_token"),
+    ])
+    let r = (try web.fetch(credentials.token_call("https://oauth2.googleapis.com/token", body, true).with_timeout(web.within(15_000)))).ok() ?? return Token {}
     let v = (try std.json.Value.parse_bytes(r.body)).ok() ?? return Token {}
     let why = store.str_in(v, "error") ?? ""
     Token {
         refused: r.status == 400 && (why == "invalid_grant" || why == "invalid_rapt"),
         token: if r.is_ok() { store.str_in(v, "access_token") } else { .None },
-        expires_in: if foreign.number(v, "expires_in") is .Some(s) { .Some(std.num.max(s.to_i64(), 0)) } else { .None },
+        expires_in: if llm.number_in(v, "expires_in") is .Some(s) { .Some(std.num.max(s.to_i64(), 0)) } else { .None },
     }
 }
 @derive(std.Json)

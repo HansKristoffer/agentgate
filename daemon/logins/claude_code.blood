@@ -90,8 +90,8 @@ pub fn read(dir: str) -> Option<Login> needs { kit.Machine, logins.Machine } {
     }
     let oauth = foreign.field((try std.json.Value.parse(raw)).ok()?, "claudeAiOauth")?
     if oauth.get_view("loginEnded") is .Some(m) && !m.is_str() { return .None }
-    let expires = foreign.number(oauth, "refreshTokenExpiresAt") ?? 0.0
-    let ended = foreign.text(oauth, "loginEnded").is_some() || (expires > 0.0 && expires.to_i64() <= kit.now())
+    let expires = llm.number_in(oauth, "refreshTokenExpiresAt") ?? 0.0
+    let ended = llm.text_in(oauth, "loginEnded").is_some() || (expires > 0.0 && expires.to_i64() <= kit.now())
     if !ended { return .None }
     let email = store.str_in(account(dir) ?? .Null, "emailAddress")
     .Some(Login { email: if email is .Some(e) && logins.is_email(e) { email.clone() } else { .None }, state: .NeedsLogin })

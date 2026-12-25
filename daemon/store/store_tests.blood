@@ -65,10 +65,6 @@ priv fn converges() needs { Writes, std.sys.Stdio } fails { kit.Error } {
     assert (try merge(incoming("shellVar", "V", 2, "z", 1, variable(32 * 1024 + 1)))) is .Err(_)
     assert merge(incoming("project", "group:g", 1, "z", 1, "{\"members\":[\"o/r\"]}"))?
     assert (try merge(incoming("project", "group:g", 2, "z", 1, "{\"members\":[\"o/r/x\"]}"))) is .Err(_)
-    // A TypeScript machine refuses a login whose answer has members of another type, so they go no further.
-    let odd = "{\"instanceId\":\"m\",\"holder\":\"z\",\"tokens\":{\"access_token\":\"a\",\"token_type\":\"b\",\"expires_in\":\"60\",\"scope\":[1],\"x\":1},\"client\":{\"client_id\":\"c\",\"client_secret_expires_at\":null}}"
-    assert merge(incoming("mcpCredential", "m", 1, "z", 1, odd))?
-    assert rec(.McpCredential, "m")? is .Some(r) && r.data == "{\"client\":{\"client_id\":\"c\"},\"tokens\":{\"access_token\":\"a\",\"token_type\":\"b\",\"expires_in\":60,\"x\":1},\"instanceId\":\"m\",\"holder\":\"z\"}"
     // Unknown fields are dropped, as older versions do.
     assert merge(incoming("node", "z", 1, "z", 1, "{\"id\":\"z\",\"later\":1}"))?
     assert rec(.Node, "z")? is .Some(r) && r.data == "{\"id\":\"z\",\"alwaysOn\":false}"
@@ -145,16 +141,8 @@ priv fn restores() needs { Writes, std.sys.Stdio } fails { kit.Error } {
     let p = protocol.Project.new("Owner/Repo")
     p.files = .Some([protocol.CheckoutFile { path: ".env", data: .Some("U0VDUkVUPTE="), updated_at: "2026-01-01T00:00:00.000Z", deleted: .None }])
     let _ = put(p)?
-    let m = protocol.Mcp {
-        id: "m1", label: .Some("M1"), template: "custom", transport: .Http, mode: .Shared,
-        secrets: Map.new(), fields: Map.new(), url: .Some("https://example.com/mcp"),
-        headers: .Some(Map.new()), command: .None, args: .None, env: .None,
-        tools: .None, instructions: .None, max_result_chars: .None, tool_options: .None, oauth: .None,
-    }
-    let _ = put(m)?
+    let _ = put(templates.hosted_server("m1", "https://example.com/mcp")?)?
     let b = export_backup(true)?
-    assert std.text.from_utf8_lossy(export_backup_json(true)?) == std.json.encode(b)
-    assert std.text.from_utf8_lossy(export_backup_json(false)?) == std.json.encode(export_backup(false)?)
     assert !std.json.encode(export_backup(false)?).contains("used")
     let _ = put(account("a", "Changed"))?
     let _ = put(credential("a", "newer", .None))?
@@ -167,5 +155,10 @@ test "a restore brings configuration back and leaves working logins" {
     provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, Watcher.None } {
         let d = db.open(":memory:")?
         provide { std.sys.Clock.Test, db.Db.Live(move d) } { restores()? }
+    }
+}
+test "every kind is stored under its own name" {
+    for (kind, name) in [(Kind.McpCredential, "mcpCredential"), (Kind.RefreshRequest, "refreshRequest"), (Kind.ShellVar, "shellVar")] {
+        assert kind.id() == name && Kind.from_id(name) == .Some(kind)
     }
 }

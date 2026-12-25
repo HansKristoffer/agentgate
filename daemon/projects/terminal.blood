@@ -72,34 +72,24 @@ pub fn projects(name: str, args: Vec<str>) -> u8 needs { home.Home, control.Proj
             say("removed from ${control.Projects.remove_files(.None, .Some(disk.here()), args)?.project} on every machine")
         }
         "project files set" => {
-            let (sha256, rest) = option(args, "if-sha")?
-            let path = one(rest)?
+            let w = ops.words(args, [ops.Flag { name: "if-sha" }], name)?
+            let path = one(w.args)?
             let content = piped() ?? fail ops.usage("Pipe the new contents in")
             // Usually a command before the pipe that failed: saving it would empty the file on every machine.
             if content.trim().is_empty() { fail ops.usage("The new contents are empty, so $path was left as it was. To stop syncing it: project files rm $path") }
-            let r = control.Projects.set_file(.None, .Some(disk.here()), path, content, sha256)?
+            let r = control.Projects.set_file(.None, .Some(disk.here()), path, content, w.value("if-sha"))?
             let followed = r.checkouts.parts()
             say("saved for ${r.project} on every machine${if followed.is_empty() { "" } else { "; checkouts here: ${std.text.join(followed, ", ")}" }}")
         }
         "remote enable" => {
-            let (served_by, rest) = option(args, "node")?
-            print(endpoint_lines(control.Projects.enable(projects.Endpoint { id: one(rest)?, served_by })?))
+            let w = ops.words(args, [ops.Flag { name: "node" }], name)?
+            print(endpoint_lines(control.Projects.enable(projects.Endpoint { id: one(w.args)?, served_by: w.value("node") })?))
         }
         "remote secret" => print(endpoint_lines(control.Projects.rotate_secret(one(args)?)?))
         "remote regenerate" => print(endpoint_lines(control.Projects.regenerate(one(args)?)?))
         _ => say("${control.Projects.disable(one(args)?)?.id}'s endpoint is off")
     }
     0
-}
-/// The one value of `--<name> <value>` in words read otherwise as they are, and the words without it.
-priv fn option(args: Vec<str>, name: str) -> (Option<str>, Vec<str>) fails { kit.Error } {
-    let at = args.find_index({ a => a == "--$name" })
-    let .Some(i) = at else { return (.None, args.clone()) }
-    let value = args.get_cloned(i + 1) ?? ""
-    if value.is_empty() || value.starts_with("-") { fail ops.usage("--$name needs a value") }
-    let rest = args.slice(0, i)
-    rest.append_cloned(args.slice(i + 2, args.len()))
-    (.Some(value), rest)
 }
 /// `<project> on|off`.
 priv fn switched(args: Vec<str>) -> (str, bool) fails { kit.Error } {
@@ -116,22 +106,17 @@ priv fn endpoint_lines(e: remote.Address) -> Vec<str> {
     ]
 }
 
-/// A tool definition over this many characters is worth noticing.
-const LARGE_DEFINITION: u64 = 8000
-priv fn definition_size(chars: u64) -> str {
-    if chars < 10_000 { "${std.text.fmt_f64_fixed(chars.to_f64() / 1000.0, 1)} KB" } else { "${(chars + 500) / 1000} KB" }
-}
 /// The total size of a project's tool definitions, and the large ones, largest first.
 priv fn definition_summary(tools: Vec<projects.Tool>) -> Vec<str> {
     // Per-session servers and servers that failed to connect have a row but no definition to measure.
     let measured = tools.filter { t => t.chars is .Some(_) }
     let chars: u64 = 0
     for t in measured { chars += t.chars ?? 0 }
-    let out: Vec<str> = ["${measured.len()} tools, ${definition_size(chars)} of definitions"]
-    let large = measured.filter { t => (t.chars ?? 0) > LARGE_DEFINITION }
+    let out: Vec<str> = ["${measured.len()} tools, ${kilobytes(chars)} of definitions"]
+    let large = measured.filter { t => (t.chars ?? 0) > LARGE_TOOL_DEFINITION }
     large.sort_by { a, b => (b.chars ?? 0).cmp(a.chars ?? 0) }
     if !large.is_empty() { out.push("Large definitions, which an agent loads in full before calling the tool (offer fewer with mcp tools):") }
-    for t in large { out.push("  ${pad(t.name, 40)} ${definition_size(t.chars ?? 0)}") }
+    for t in large { out.push("  ${pad(t.name, 40)} ${kilobytes(t.chars ?? 0)}") }
     out
 }
 

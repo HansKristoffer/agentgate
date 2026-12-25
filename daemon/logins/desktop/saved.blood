@@ -29,7 +29,7 @@ fn chrome_time(t: Option<f64>) -> Option<i64> {
 /// yet: Chromium flushes cookies to disk up to ~30 s after a sign-in.
 priv struct SignedIn { uuid: str, session: std.json.Value }
 fn signed_in(config: std.json.Value, jar: Jar) -> Option<SignedIn> {
-    .Some(SignedIn { uuid: foreign.text(config, ACCOUNT_KEY)?, session: session_of(jar.cookies)? })
+    .Some(SignedIn { uuid: llm.text_in(config, ACCOUNT_KEY)?, session: session_of(jar.cookies)? })
 }
 fn Saved.is_expired(l: Saved) -> bool needs { std.sys.Clock } { l.session_expires_at is .Some(at) && at != 0 && at <= kit.now() }
 /// The login Desktop has now. Safe while Desktop runs.
@@ -37,7 +37,7 @@ pub fn read_login() -> Option<Saved> needs { home.Home, App, std.sys.Fs, std.sys
 /// With Desktop's version read before, since that can run a program.
 fn read_as(version: Option<str>) -> Option<Saved> needs { home.Home, std.sys.Fs, std.sys.Clock } fails { kit.Error } {
     let config = read_json(config_file())?
-    if foreign.text(config, ACCOUNT_KEY) is .None { return .None }
+    if llm.text_in(config, ACCOUNT_KEY) is .None { return .None }
     let jar = read_jar()?
     let .Some(now) = signed_in(config, jar) else { return .None }
     let keys = std.json.object()
@@ -45,20 +45,15 @@ fn read_as(version: Option<str>) -> Option<Saved> needs { home.Home, std.sys.Fs,
     keys.push(ACCOUNT_KEY, .Str(now.uuid.clone()))
     .Some(Saved {
         account_uuid: now.uuid.clone(), captured_at: kit.now(), desktop_version: version.clone(), cookie_schema: jar.schema.clone(),
-        session_expires_at: chrome_time(foreign.number(now.session, "expires_utc")), cookies: jar.cookies.clone(), config: keys.finish(),
+        session_expires_at: chrome_time(llm.number_in(now.session, "expires_utc")), cookies: jar.cookies.clone(), config: keys.finish(),
     })
 }
 /// Desktop holds login data `read_login` cannot use, e.g. a sign-in still being written to disk. Replacing it would lose
 /// it.
 fn is_unreadable() -> bool needs { home.Home, std.sys.Fs } fails { kit.Error } {
     let config = read_json(config_file())?
-    for k in TOKEN_KEYS { if !is_blank(foreign.field(config, k)) { return true } }
+    for k in TOKEN_KEYS { if foreign.is_truthy(config, k) { return true } }
     session_of(read_jar()?.cookies) is .Some(_)
-}
-/// What JavaScript takes for false.
-fn is_blank(v: Option<std.json.Value>) -> bool {
-    let .Some(x) = v else { return true }
-    x.is_null() || x is .Bool(false) || x is .Str("") || (x.is_number() && x.as_f64() == .Some(0.0))
 }
 
 fn major(v: str) -> str { v.split(".")[0].clone() }

@@ -46,6 +46,7 @@ Claude Desktop can use your Claude subscriptions in two ways. Pick one in the Ag
 ```sh
 agentgate desktop                    # mode, account in use, saved logins
 agentgate desktop add [email]        # sign Desktop out on this Mac and save the next sign-in
+agentgate desktop add cancel         # stop waiting, and go back to the account it had
 agentgate desktop use <account>      # switch (label, email, pool id or uuid)
 agentgate desktop capture            # save the login Desktop has now
 agentgate desktop forget <account>

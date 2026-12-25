@@ -6,3 +6,12 @@ test "lines break at spaces, at line ends and in the middle of what is too long"
     assert lines("", 8) == [(0, 0)] && lines("æøå æøå", 4).len() == 2
     assert line_of(lines(text, 8), 9) == 1 && letters("æøå", 0, 6) == 3
 }
+test "undo puts the caret back where it was before the change" {
+    let m = app_tests.desk().m
+    begin(mut m, "f", "hello world")
+    let _ = apply(mut m, "f", .Place { at: 5, keep: false })
+    assert apply(mut m, "f", .Pasted("abc")) && m.val("f") == "helloabc world" && apply(mut m, "f", .Undo)
+    assert m.val("f") == "hello world" && m.edits.lookup("f") is .Some(c) && c.caret == 5
+    let _ = apply(mut m, "f", .All)
+    assert apply(mut m, "f", .Cut) && apply(mut m, "f", .Undo) && m.edits.lookup("f") is .Some(c) && c.caret == 11
+}

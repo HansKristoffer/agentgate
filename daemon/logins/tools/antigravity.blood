@@ -37,14 +37,10 @@ fn parse(raw: Option<str>) -> Option<Local> {
     for (at, key) in [(token.clone(), "access_token"), (v.clone(), "auth_method"), (v.clone(), "id_token_email")] {
         if at.get_view(key) is .Some(f) && !f.is_str() { return .None }
     }
-    // The email first, as the TypeScript daemon orders it, so the record stays the same across the two.
-    let saved = std.json.object()
-    if v.get_view("id_token_email") is .Some(e) { saved.push("id_token_email", e) }
-    for (k, x) in foreign.members(store.without(v, ["token", "auth_method", "id_token_email"])) { saved.push(k, x) }
     .Some(Local {
-        refresh: foreign.text(token, "refresh_token")?, access: store.str_in(token, "access_token"),
+        refresh: llm.text_in(token, "refresh_token")?, access: store.str_in(token, "access_token"),
         method: store.str_in(v, "auth_method") ?? "consumer", email: store.str_in(v, "id_token_email"),
-        saved: saved.finish(),
+        saved: store.without(v, ["token", "auth_method"]),
     })
 }
 /// agy's saved login on this machine, or none when it has none it can use.
@@ -68,10 +64,11 @@ pub fn read() -> protocol.Login needs { kit.Machine, db.Db, http.Client, logins.
     // Looking up the account once per login is enough.
     let known = if logins.get(.Antigravity)? is .Some(.Antigravity { account, refresh_token, .. }) && refresh_token == l.refresh { account.clone() } else { "" }
     let account = l.email ?? if known.is_empty() { gcloud.email_of(l.access) ?? "" } else { known }
-    // An older node drops `saved`, so while one is around an Enterprise sign-in reaches the others signed out, as before.
-    // One not seen for a day does not hold the rest back: when it returns still old, this goes out without `saved` again
-    // (a machine with a working copy keeps it, see apply), and once it updates, with it, which reaches it as a new
-    // revision.
+    // A node from before 0.55.3 drops `saved` and keeps, and passes on, the rest under the same revision. Sent `saved`
+    // now, it would stay signed out of an Enterprise login also once it updates, since no newer revision comes. So
+    // `saved` waits, and goes out as a new revision when that node has updated. One not seen for a day does not hold the
+    // rest back: when it returns still old, this goes out without `saved` again (a machine with a working copy keeps it,
+    // see apply).
     let old = false
     for n in store.nodes_below(SAVED_PROTOCOL)? { if kit.now() - sync.last_seen(n)? < OLD_NODE_GONE_MS { old = true } }
     let saved: Map<str, std.json.Value> = Map.new()

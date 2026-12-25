@@ -30,12 +30,7 @@ enum Part {
     Head,
     /// So many bytes of the body are still to come.
     Length { left: u64 },
-    ChunkSize,
-    Chunk { left: u64 },
-    /// The line break after a chunk.
-    ChunkEnd,
-    /// The lines after the last chunk, up to an empty one.
-    Trailer,
+    Chunked,
     /// The body ends with the connection.
     UntilClosed,
     Whole,
@@ -51,10 +46,8 @@ pub struct Response {
     pub body: std.bytes.Bytes,
     priv part: Part,
     priv raw: std.bytes.Bytes,
-    /// Of `body`: no line break before this.
-    priv seen: u64,
-    /// The data of the event that is coming in.
-    priv data: std.bytes.Bytes,
+    priv decoder: http.ChunkedDecoder,
+    priv events: wire.Events,
 }
 
 pub fn Response.new() -> Response {
@@ -65,33 +58,15 @@ pub fn Response.new() -> Response {
         body: std.bytes.Bytes.new(),
         part: .Head,
         raw: std.bytes.Bytes.new(),
-        seen: 0,
-        data: std.bytes.Bytes.new(),
+        decoder: http.ChunkedDecoder.new(),
+        events: wire.Events.new(),
     }
 }
 
 pub fn Response.is_whole(r: Response) -> bool { r.part is .Whole }
 pub fn Response.is_broken(r: Response) -> bool { r.part is .Broken }
 
-fn number(text: [u8], base: u64) -> Option<u64> {
-    if text.len() == 0 || text.len() > 15 { return .None }
-    let n: u64 = 0
-    for b in text {
-        let low = b | 32
-        let digit: u64 = if b >= '0' && b <= '9' { (b - '0').to_u64() } else if low >= 'a' && low <= 'f' { (low - 'a').to_u64() + 10 } else { 16 }
-        if digit >= base { return .None }
-        n = n * base + digit
-    }
-    .Some(n)
-}
-
-fn trimmed(text: [u8]) -> [u8] {
-    let from: u64 = 0
-    let to = text.len()
-    while from < to && (text[from] == ' ' || text[from] == '\t') { from += 1 }
-    while to > from && (text[to - 1] == ' ' || text[to - 1] == '\t') { to -= 1 }
-    text[from..to]
-}
+fn number(text: [u8]) -> Option<u64> { (try std.num.parse_u64(std.text.from_utf8_slice(text) ?? "")).ok() }
 
 fn has(text: [u8], word: str) -> bool {
     let n = word.len()
@@ -108,7 +83,7 @@ fn read_head(mut r: Response, raw: std.bytes.Bytes, len: u64) {
     let head = raw.view_range(0, len)
     r.part = .Broken
     if len < 12 || !has(head[0..9], "HTTP/1.1 ") { return }
-    let .Some(status) = number(head[9..12], 10) else { return }
+    let status = number(head[9..12]) ?? return
     r.status = status
     let part: Part = .UntilClosed
     let at = std.bytes.find(head, 0, len, "\r\n")
@@ -117,13 +92,13 @@ fn read_head(mut r: Response, raw: std.bytes.Bytes, len: u64) {
         at = std.bytes.find(head, from, len, "\r\n")
         let colon = std.bytes.find_byte(head, from, at, ':')
         if colon == at { return }
-        let value = trimmed(head[colon + 1..at])
+        let value = std.bytes.trim_ascii(head[colon + 1..at])
         if std.bytes.eq_ignore_ascii_case(head, from, colon, "content-length") {
-            let .Some(left) = number(value, 10) else { return }
-            if !(part is .ChunkSize) { part = if left == 0 { .Whole } else { .Length(left) } }
+            let left = number(value) ?? return
+            if !(part is .Chunked) { part = if left == 0 { .Whole } else { .Length(left) } }
         } else if std.bytes.eq_ignore_ascii_case(head, from, colon, "transfer-encoding") {
             if !has(value, "chunked") { return }
-            part = .ChunkSize
+            part = .Chunked
         } else if std.bytes.eq_ignore_ascii_case(head, from, colon, "content-type") {
             r.is_events = has(value, "text/event-stream")
         } else if std.bytes.eq_ignore_ascii_case(head, from, colon, "mcp-session-id") {
@@ -158,35 +133,14 @@ pub fn Response.feed(mut r: Response, data: [u8]) {
                 at += take
                 r.part = if take == left { .Whole } else { .Length(left - take) }
             },
-            .Chunk(left) => {
-                let take = std.num.min(left, n - at)
-                r.body.push_bytes(raw.view_range(at, at + take))
-                at += take
-                r.part = if take == left { .ChunkEnd } else { .Chunk(left - take) }
+            .Chunked => {
+                let used = r.decoder.feed(raw.view_range(at, n), mut r.body) catch { _ => { r.part = .Broken; break } }
+                at += used
+                if r.decoder.is_done() { r.part = .Whole } else if used == 0 { break }
             },
             .UntilClosed => {
                 r.body.push_bytes(raw.view_range(at, n))
                 at = n
-            },
-            .ChunkSize | .ChunkEnd | .Trailer => {
-                let end = std.bytes.find(raw, at, n, "\r\n")
-                if end == n {
-                    if n - at > MAX_HEAD { r.part = .Broken }
-                    break
-                }
-                let line = raw.view_range(at, end)
-                at = end + 2
-                if r.part is .ChunkEnd {
-                    r.part = if line.len() == 0 { .ChunkSize } else { .Broken }
-                } else if r.part is .Trailer {
-                    if line.len() == 0 { r.part = .Whole }
-                } else {
-                    let digits = trimmed(line[0..std.bytes.find_byte(line, 0, line.len(), ';')])
-                    r.part = match number(digits, 16) {
-                        .Some(size) => if size == 0 { .Trailer } else { .Chunk(size) },
-                        .None => .Broken,
-                    }
-                }
             },
             .Head | .Whole | .Broken => { at = n },
         }
@@ -204,29 +158,9 @@ pub fn Response.close(mut r: Response) {
 }
 
 /// The data of the next event that is all here, as one line. None when there isn't one yet.
-pub fn Response.next_event(mut r: Response) -> Option<std.bytes.Bytes> {
-    let from: u64 = 0
-    let found: Option<std.bytes.Bytes> = .None
-    while true {
-        let n = r.body.len()
-        let end = std.bytes.find_byte(r.body, r.seen, n, '\n')
-        r.seen = end
-        if end == n { break }
-        let to = if end > from && r.body.view_range(end - 1, end)[0] == '\r' { end - 1 } else { end }
-        let line = r.body.view_range(from, to)
-        from = end + 1
-        r.seen = from
-        if line.len() == 0 {
-            if r.data.is_empty() { continue }
-            found = .Some(std.mem.take(mut r.data))
-            break
-        }
-        if line.len() < 5 || !has(line[0..5], "data:") { continue }
-        // JSON has no line break in a string, so a space does as well.
-        if !r.data.is_empty() { r.data.push_byte(' ') }
-        r.data.push_bytes(trimmed(line[5..line.len()]))
-    }
-    if from == r.body.len() { r.body = std.bytes.Bytes.new() } else { r.body.consume(from) }
-    r.seen -= from
-    found
+pub fn Response.next_event(mut r: Response) -> Option<str> {
+    let came = std.mem.take(mut r.body)
+    r.events.feed(came)
+    // JSON has no line break in a string, so a space does as well.
+    .Some(std.text.replace_ascii_byte(r.events.pop()?.data, '\n', ' '))
 }

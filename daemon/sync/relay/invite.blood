@@ -10,7 +10,7 @@ priv fn default_url() -> str needs { home.Home } {
 }
 
 /// `url` without its trailing slashes.
-priv fn trimmed(url: str) -> str { url[0..std.text.rskip_bytes(url, url.len(), { b => b == '/' })].clone() }
+pub fn trimmed(url: str) -> str { url[0..std.text.rskip_bytes(url, url.len(), { b => b == '/' })].clone() }
 
 /// HTTPS only, no credentials, query or fragment; plain HTTP is a local-development opt-in. Returns it normalized.
 pub fn check_url(input: str) -> str needs { home.Home } fails { kit.Error } {
@@ -25,13 +25,10 @@ pub fn check_url(input: str) -> str needs { home.Home } fails { kit.Error } {
 
 pub struct Invite { pub text: str, pub url: str, pub secret: Vec<u8> }
 
-priv fn is_b64url(s: str, min: u64, max: u64) -> bool {
-    s.len() >= min && protocol.all(s, max, { b => protocol.is_alnum(b) || b == '_' || b == '-' })
-}
 pub fn parse_invite(text: str) -> Invite needs { home.Home } fails { kit.Error } {
     let given = text.trim()
     let parts = given.split(".")
-    if parts.len() != 3 || parts[0] != "agr1" || !is_b64url(parts[1], 1, 2800) || !is_b64url(parts[2], 43, 43) {
+    if parts.len() != 3 || parts[0] != "agr1" || !protocol.is_b64url(parts[1], 1, 2800) || !protocol.is_b64url(parts[2], 43, 43) {
         fail kit.user("That is not a valid relay invite (it should start with agr1.)")
     }
     try {
@@ -69,7 +66,7 @@ pub enum Joining { Relay { invite: str, force: bool }, Tailnet { url: str, code:
 /// and errors never echo the input (it may hold an invite).
 pub fn parse_join(text: str) -> Joining needs { home.Home } fails { kit.Error } {
     if text.len() > 4096 { fail kit.user("That pairing command is too long") }
-    let words: Vec<str> = [w.clone() for w in text.split_whitespace()]
+    let words = text.split_whitespace()
     if words.find_index({ w => w == "join" }) is .Some(at) { words = words.slice(at + 1, words.len()) }
     let force = words.contains("--force")
     words.retain({ w => w != "--force" })

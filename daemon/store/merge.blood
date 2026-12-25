@@ -12,7 +12,6 @@ fn travelling(move r: Rec) -> Rec {
     }
     r
 }
-/// An object without some of its keys.
 pub fn without(v: std.json.Value, keys: Vec<str>) -> std.json.Value {
     let out = std.json.object()
     if v is .Object { keys: names, values } {
@@ -159,5 +158,4 @@ fn is_stale_rotation(kind: Kind, incoming: Rec, ours: Rec) -> bool needs { db.Db
     gone.contains(theirs) && !gone.contains(mine)
 }
 
-/// A string field of an object.
 pub fn str_in(v: std.json.Value, key: str) -> Option<str> { if v.get_view(key) is .Some(.Str(s)) { .Some(s.clone()) } else { .None } }

@@ -37,8 +37,8 @@ priv fn Observer.split(mut o: Observer) {
     let from: u64 = 0
     let n = o.held.len()
     loop {
-        let nl = std.bytes.find_byte(o.held.view_of(), std.num.max(from, o.scanned), n, '\n')
-        if nl >= n { break }
+        let nl = std.bytes.find_byte(o.held.view_of(), o.scanned, n, '\n')
+        if nl >= n { o.scanned = n; break }
         let next = if nl + 1 < n && o.held.byte(nl + 1) == '\r' { nl + 2 } else { nl + 1 }
         // The blank line may still be on its way.
         if next >= n { o.scanned = nl; break }
@@ -60,9 +60,8 @@ priv fn Observer.split(mut o: Observer) {
         from = next + 1
         o.scanned = from
     }
-    if o.scanned < n && std.bytes.find_byte(o.held.view_of(), o.scanned, n, '\n') >= n { o.scanned = n }
     o.held.consume(from)
-    o.scanned = if o.scanned > from { o.scanned - from } else { 0 }
+    o.scanned -= from
     if o.held.len() > EVENT_LIMIT {
         if o.head is .None { o.head = .Some(o.held.view_of()[..HEAD].to_vec()) }
         let gone = o.held.len() - TAIL
@@ -74,7 +73,7 @@ priv fn Observer.split(mut o: Observer) {
 /// the largest value per field is the total. Read from text rather than JSON because Codex's `response.completed`
 /// carries the whole output and is often too large to keep; its usage sits at the end, inside the tail.
 priv fn updated_counts(c: llm.Counts, event: [u8]) -> llm.Counts {
-    let at = last(event, b"\"usage\":") ?? return c
+    let at = std.bytes.rfind(event, b"\"usage\":") ?? return c
     let usage = event[at..]
     // Codex counts cached tokens inside input_tokens.
     let cached = field(usage, "cached_tokens")
@@ -83,12 +82,6 @@ priv fn updated_counts(c: llm.Counts, event: [u8]) -> llm.Counts {
         cache_read: std.num.max(c.cache_read, field(usage, "cache_read_input_tokens") + cached),
         cache_write: std.num.max(c.cache_write, field(usage, "cache_creation_input_tokens")),
     }
-}
-priv fn last(b: [u8], word: [u8]) -> Option<u64> {
-    let out: Option<u64> = .None
-    let at = std.bytes.find(b, 0, b.len, word)
-    while at < b.len { out = .Some(at); at = std.bytes.find(b, at + 1, b.len, word) }
-    out
 }
 priv fn field(b: [u8], name: str) -> i64 {
     let word = "\"$name\":"
@@ -100,18 +93,6 @@ priv fn field(b: [u8], name: str) -> i64 {
 }
 priv fn is_blank(b: u8) -> bool { b == ' ' || b == '\t' || b == '\r' || b == '\n' }
 
-priv fn trim_start_bytes(b: [u8]) -> u64 {
-    let i: u64 = 0
-    while i < b.len && is_blank(b[i]) { i += 1 }
-    i
-}
-priv fn trim_end_bytes(b: [u8]) -> u64 {
-    let i = b.len
-    while i > 0 && is_blank(b[i - 1]) { i -= 1 }
-    i
-}
-priv fn starts_bytes(b: [u8], prefix: [u8]) -> bool { b.len >= prefix.len && b[..prefix.len].eq(prefix) }
-
 /// The event's name: its `event:` line, else the leading `type` of its data, which every Claude and Codex event has.
 priv fn name_of(event: [u8]) -> str {
     let typed: str = ""
@@ -121,41 +102,26 @@ priv fn name_of(event: [u8]) -> str {
         let nl = std.bytes.find_byte(event, pos, n, '\n')
         let end = if nl > pos && event[nl - 1] == '\r' { nl - 1 } else { nl }
         let line = event[pos..end]
-        if starts_bytes(line, b"event:") {
-            let rest = line[6..]
-            let s = trim_start_bytes(rest)
-            let e = trim_end_bytes(rest)
-            if s < e {
-                let sp = std.bytes.find_byte(rest, s, e, ' ')
-                return std.text.from_utf8_lossy(rest[s..sp])
-            }
-            return ""
+        if std.bytes.starts_with(line, b"event:") {
+            let named = std.bytes.trim_ascii(line[6..])
+            return std.text.from_utf8_lossy(named[..std.bytes.find_byte(named, 0, named.len, ' ')])
         }
-        if typed.is_empty() && starts_bytes(line, b"data:") {
-            let cur = line[5..]
-            cur = cur[trim_start_bytes(cur)..]
-            if starts_bytes(cur, b"{") {
-                cur = cur[1..]
-                cur = cur[trim_start_bytes(cur)..]
-                if starts_bytes(cur, b"\"type\"") {
-                    cur = cur[6..]
-                    cur = cur[trim_start_bytes(cur)..]
-                    if starts_bytes(cur, b":") {
-                        cur = cur[1..]
-                        cur = cur[trim_start_bytes(cur)..]
-                        if starts_bytes(cur, b"\"") {
-                            cur = cur[1..]
-                            let q = std.bytes.find_byte(cur, 0, cur.len, '"')
-                            if q < cur.len { typed = std.text.from_utf8_lossy(cur[..q]) }
-                        }
-                    }
-                }
-            }
-        }
+        if typed.is_empty() && std.bytes.starts_with(line, b"data:") { typed = leading_type(line[5..]) ?? "" }
         if nl >= n { break }
         pos = nl + 1
     }
     typed
+}
+/// The value of `type`, where that is the first key of a JSON object.
+priv fn leading_type(json: [u8]) -> Option<str> {
+    let rest = json
+    for token in ["{", "\"type\"", ":", "\""] {
+        rest = std.bytes.trim_ascii_start(rest)
+        if !std.bytes.starts_with(rest, token) { return .None }
+        rest = rest[token.len()..]
+    }
+    let end = std.bytes.find_byte(rest, 0, rest.len, '"')
+    if end < rest.len { .Some(std.text.from_utf8_lossy(rest[..end])) } else { .None }
 }
 priv fn response_id(event: [u8]) -> Option<str> {
     let data: Vec<str> = []

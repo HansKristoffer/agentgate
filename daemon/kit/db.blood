@@ -30,20 +30,26 @@ priv struct Conn {
     tx_dirty: Atomic<u64>
 }
 
-/// A prepared DML statement reused across `run` calls.
-priv linear struct CachedStmt { sql: str, stmt: bsqlite.Statement }
-const MAX_STMTS: u64 = 32
-
-priv linear struct Handle {
-    db: bsqlite.Database
-    stmts: Vec<CachedStmt>
-    victim: u64
-}
-
 priv struct KindCache {
     by_id: Map<str, CachedRow>
     live: Vec<CachedRow>
     all: Vec<CachedRow>
+}
+priv fn KindCache.take(kc: KindCache, want: Want) -> Vec<CachedRow> {
+    match want {
+        .Id(id) => if kc.by_id.get_cloned_str(id) is .Some(r) { [r] } else { [] }
+        .Live => kc.live.clone()
+        .All => kc.all.clone()
+    }
+}
+
+priv struct Locals {
+    by_key: Map<str, str>
+    sorted: Vec<(str, str)>
+}
+priv fn Locals.take(l: Locals, key: str, prefix: bool) -> Vec<(str, str)> {
+    if prefix { return [(k.clone(), v.clone()) for (k, v) in l.sorted if k.starts_with(key)] }
+    if l.by_key.get_cloned_str(key) is .Some(v) { [(key.clone(), v)] } else { [] }
 }
 
 /// Coherent in-memory cache for `local` and non-bulk `records` kinds, validated against the mmap'd WAL `-shm` word.
@@ -54,9 +60,7 @@ priv linear struct Cache {
     shm_id: Option<std.sys.FileId>
     shm_word: u32
     shm_resets: i64
-    local_loaded: bool
-    locals: Map<str, str>
-    local_sorted: Vec<(str, str)>
+    locals: Option<Locals>
     kinds: Map<str, KindCache>
     gen: u64
 }
@@ -98,13 +102,10 @@ priv fn conn_state() -> Conn {
         committing: Atomic.new(0u64), tx_dirty: Atomic.new(0u64),
     }
 }
-priv fn shared(move opened: bsqlite.Database) -> Mutex<Handle> {
-    Mutex.new(Handle { db: move opened, stmts: Vec.new_linear<CachedStmt>(), victim: 0u64 })
-}
 priv fn fresh_cache() -> Mutex<Cache> {
     Mutex.new(Cache {
         shm_path: .None, shm_map: Vec.new_linear<std.SharedReadMap>(), shm_id: .None, shm_word: 0u32, shm_resets: 0,
-        local_loaded: false, locals: Map.new(), local_sorted: [], kinds: Map.new(), gen: 1u64,
+        locals: .None, kinds: Map.new(), gen: 1u64,
     })
 }
 priv fn close_cache(move m: Mutex<Cache>) {
@@ -124,59 +125,21 @@ priv fn same_file_id(a: Option<std.sys.FileId>, b: Option<std.sys.FileId>) -> bo
     }
 }
 
-priv fn drop_orphan(move st: bsqlite.Statement) {
-    if move bsqlite.Statement.release_closed(move st) is .Some(left) { bsqlite.internal.release_statement(move left) }
-}
-priv fn finish_stmt(move st: bsqlite.Statement, mut d: bsqlite.Database) needs { std.sys.Fs } {
-    match move bsqlite.Statement.finish(move st, mut d) {
-        .WrongOwner(orphan) => drop_orphan(move orphan)
-        .Closed | .Failed(_) => ()
-    }
-}
-priv fn clear_stmts(mut h: Handle) needs { std.sys.Fs } {
-    while !h.stmts.is_empty_linear() {
-        if move (try h.stmts.pop_linear()) is .Ok(CachedStmt { stmt, .. }) { finish_stmt(move stmt, mut h.db) }
-    }
-}
-priv fn shut(move m: Mutex<Handle>) needs { std.sys.Fs } {
-    let h = Mutex.into_inner(move m)
-    clear_stmts(mut h)
-    let Handle { db, stmts } = move h
-    Vec.drain_with(move stmts) { move s => let CachedStmt { stmt, .. } = move s; drop_orphan(move stmt) }
-    bsqlite.Database.close(move db)
-}
+priv fn shut(move m: Mutex<bsqlite.Database>) needs { std.sys.Fs } { bsqlite.Database.close(Mutex.into_inner(move m)) }
 
-priv fn is_cacheable_dml(sql: str) -> bool {
-    let s = sql.trim_start()
-    s.starts_with("insert ") || s.starts_with("update ") || s.starts_with("delete ")
-        || s.starts_with("INSERT ") || s.starts_with("UPDATE ") || s.starts_with("DELETE ")
-}
-/// Bitmask of cache tables a statement may mutate: 0 = telemetry/tokens/peers/relay/handoff, 1 = records, 2 = local, 3 = all.
+/// Tables no cache is kept of.
+const UNCACHED: [str; 10] = [
+    "proxy_requests ", "proxy_attempts ", "token_usage ", "cursor_tokens ", "antigravity_tokens ", "token_records ", "peers ", "relay_counters ",
+    "relay_pending ", "handoffs ",
+]
+/// Bitmask of cache tables a statement may mutate: 0 = one of `UNCACHED`, 1 = records, 2 = local, 3 = all.
 priv fn sql_touch(sql: str) -> u64 {
     let s = sql.trim_start()
-    if s.starts_with("insert or replace into local ") || s.starts_with("delete from local ") { return 2u64 }
-    if s.starts_with("insert or replace into records ") || s.starts_with("delete from records ") || s.starts_with("update local_seq ") { return 1u64 }
-    if s.starts_with("insert into proxy_requests") || s.starts_with("insert or replace into proxy_requests")
-        || s.starts_with("update proxy_requests ") || s.starts_with("delete from proxy_requests")
-        || s.starts_with("insert into proxy_attempts") || s.starts_with("insert or replace into proxy_attempts")
-        || s.starts_with("update proxy_attempts ") || s.starts_with("delete from proxy_attempts")
-        || s.starts_with("insert into token_usage") || s.starts_with("insert or replace into token_usage")
-        || s.starts_with("update token_usage ") || s.starts_with("delete from token_usage")
-        || s.starts_with("insert into cursor_tokens") || s.starts_with("insert or replace into cursor_tokens")
-        || s.starts_with("delete from cursor_tokens")
-        || s.starts_with("insert into antigravity_tokens") || s.starts_with("insert or replace into antigravity_tokens")
-        || s.starts_with("delete from antigravity_tokens")
-        || s.starts_with("insert into token_records") || s.starts_with("insert or replace into token_records")
-        || s.starts_with("delete from token_records")
-        || s.starts_with("insert into peers") || s.starts_with("insert or replace into peers")
-        || s.starts_with("update peers ") || s.starts_with("delete from peers")
-        || s.starts_with("insert into relay_counters") || s.starts_with("insert or replace into relay_counters")
-        || s.starts_with("update relay_counters ") || s.starts_with("delete from relay_counters")
-        || s.starts_with("insert into relay_pending") || s.starts_with("insert or replace into relay_pending")
-        || s.starts_with("update relay_pending ") || s.starts_with("delete from relay_pending")
-        || s.starts_with("insert into handoffs") || s.starts_with("insert or replace into handoffs")
-        || s.starts_with("update handoffs ") || s.starts_with("delete from handoffs") {
-        return 0u64
+    for verb in ["insert into ", "insert or replace into ", "insert or ignore into ", "update ", "delete from "] {
+        let rest = std.text.strip_prefix(s, verb) ?? continue
+        if rest.starts_with("local ") { return 2u64 }
+        if rest.starts_with("records ") || rest.starts_with("local_seq ") { return 1u64 }
+        for table in UNCACHED { if rest.starts_with(table) { return 0u64 } }
     }
     3u64
 }
@@ -199,15 +162,13 @@ priv fn cached_row_at(r: bsqlite.RowSet, i: u64) -> CachedRow {
 }
 
 priv fn invalidate_all(mut ca: Cache) {
-    ca.local_loaded = false
-    ca.locals = Map.new()
-    ca.local_sorted = []
+    ca.locals = .None
     ca.kinds = Map.new()
     ca.gen += 1u64
 }
 priv fn invalidate_mask(mut ca: Cache, mask: u64) {
     if (mask & 1u64) != 0u64 { ca.kinds = Map.new() }
-    if (mask & 2u64) != 0u64 { ca.local_loaded = false; ca.locals = Map.new(); ca.local_sorted = [] }
+    if (mask & 2u64) != 0u64 { ca.locals = .None }
     if mask != 0u64 { ca.gen += 1u64 }
 }
 priv fn shm_word_live(ca: Cache) -> Option<u32> {
@@ -228,14 +189,18 @@ priv fn cache_ready(mut ca: Cache, c: Conn) -> bool {
     ca.shm_word = now_w
     false
 }
-/// Resolves `-shm` path and maps it read-only when present. Caller holds `gate` and `conn`.
-priv fn ensure_shm(mut ca: Cache, mut h: Handle) needs { std.sys.Fs } fails { bsqlite.Error } {
-    if ca.shm_path is .None {
-        let files = h.db.query("pragma database_list")?
-        let path = if files.cell(0, 2) is .Some(v) { v.as_str() ?? "" } else { "" }
-        ca.shm_path = .Some(if path.is_empty() { "" } else { "$path-shm" })
-    }
-    let shm = ca.shm_path ?? ""
+/// The path of the `-shm` file, or empty for a store in memory.
+priv fn shm_path(mut ca: Cache, mut d: bsqlite.Database) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    if ca.shm_path is .Some(known) { return known.clone() }
+    let files = d.query("pragma database_list")?
+    let path = if files.cell(0, 2) is .Some(v) { v.as_str() ?? "" } else { "" }
+    let shm = if path.is_empty() { "" } else { "$path-shm" }
+    ca.shm_path = .Some(shm.clone())
+    shm
+}
+/// Maps `-shm` read-only when present. Caller holds `gate` and `conn`.
+priv fn ensure_shm(mut ca: Cache, mut d: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let shm = shm_path(mut ca, mut d)?
     if shm.is_empty() || !ca.shm_map.is_empty_linear() { return }
     let Ok(st) = (try std.sys.Fs.stat(shm)) else { return }
     let Ok(fd) = (try std.sys.Fs.open(shm, .Read)) else { return }
@@ -253,49 +218,9 @@ priv fn ensure_shm(mut ca: Cache, mut h: Handle) needs { std.sys.Fs } fails { bs
     }
 }
 
-priv fn run_cached(mut h: Handle, sql: str, params: [bsqlite.OwnedVal]) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    if !is_cacheable_dml(sql) {
-        clear_stmts(mut h)
-        return h.db.exec_params(sql, params)?
-    }
-    let found: Option<u64> = .None
-    for i in 0..h.stmts.len_linear() {
-        if h.stmts[i].sql == sql { found = .Some(i); break }
-    }
-    let st: bsqlite.Statement = if found is .Some(i) {
-        let entry = h.stmts.swap_remove(i) ?? { assert false }
-        let CachedStmt { stmt, .. } = move entry
-        move stmt
-    } else {
-        if h.stmts.len_linear() >= MAX_STMTS {
-            let idx = h.victim % h.stmts.len_linear()
-            h.victim += 1
-            if move (try h.stmts.swap_remove(idx)) is .Ok(CachedStmt { stmt, .. }) { finish_stmt(move stmt, mut h.db) }
-        }
-        h.db.prepare(sql)?
-    }
-    let ran: Result<i64, bsqlite.Error> = try {
-        if params.len != st.parameter_count().to_u64() { fail bsqlite.Error.Usage }
-        for i in 0..params.len { st.bind((i + 1).to_u32(), params[i])? }
-        while st.step(mut h.db)? is .Row { () }
-        st.reset(mut h.db)?
-        h.db.changes()
-    }
-    match ran {
-        .Ok(n) => {
-            h.stmts.push_linear(CachedStmt { sql: sql.clone(), stmt: move st })
-            n
-        }
-        .Err(e) => {
-            finish_stmt(move st, mut h.db)
-            fail e
-        }
-    }
-}
-
-priv fn load_kind_cache(mut h: Handle, cache: view Mutex<Cache>, kind: str) -> KindCache needs { std.sys.Fs } fails { bsqlite.Error } {
-    let pre_w: Option<u32> = cache.with { mut ca => ensure_shm(mut ca, mut h)?; shm_word_live(ca) }
-    let r = h.db.query_params("select kind, id, rev, node, updated_at, deleted, data, seq from records where kind = ? order by id", [bsqlite.OwnedVal.text(kind)])?
+priv fn load_kind_cache(mut d: bsqlite.Database, cache: view Mutex<Cache>, kind: str) -> KindCache needs { std.sys.Fs } fails { bsqlite.Error } {
+    let pre_w: Option<u32> = cache.with { mut ca => ensure_shm(mut ca, mut d)?; shm_word_live(ca) }
+    let r = d.query_params("select kind, id, rev, node, updated_at, deleted, data, seq from records where kind = ? order by id", [bsqlite.OwnedVal.text(kind)])?
     let by_id: Map<str, CachedRow> = Map.new()
     let live: Vec<CachedRow> = []
     let all: Vec<CachedRow> = []
@@ -315,6 +240,20 @@ priv fn load_kind_cache(mut h: Handle, cache: view Mutex<Cache>, kind: str) -> K
     kc
 }
 
+priv fn load_locals(mut d: bsqlite.Database, cache: view Mutex<Cache>) -> Locals needs { std.sys.Fs } fails { bsqlite.Error } {
+    let pre_w: Option<u32> = cache.with { mut ca => ensure_shm(mut ca, mut d)?; shm_word_live(ca) }
+    let r = d.query("select key, value from local order by key")?
+    let l = Locals { by_key: Map.new(), sorted: [(cell_str(r, i, 0), cell_str(r, i, 1)) for i in 0..r.len()] }
+    for (k, v) in l.sorted { l.by_key.insert(k.clone(), v.clone()) }
+    cache.with { mut ca =>
+        if pre_w is .Some(pw) && shm_word_live(ca) == .Some(pw) {
+            if pw != ca.shm_word { invalidate_all(mut ca); ca.shm_word = pw }
+            ca.locals = .Some(l.clone())
+        }
+    }
+    l
+}
+
 /// Single-token channel gate: zero per-wait allocations and wakes one waiter instead of stampeding all.
 priv fn gate_new() -> std.sync.Channel<u8> {
     let ch = std.sync.Channel.new<u8>(1)
@@ -330,54 +269,105 @@ priv fn hold(c: Conn, gate: view std.sync.Channel<u8>) -> bool {
 }
 priv fn unhold(gate: view std.sync.Channel<u8>) { defer { let _ = gate.send(0u8) } }
 
+/// Notes the `-shm` word before a commit that writes the `touch` tables, for `after_commit`. Caller holds `gate`.
+priv fn before_commit(c: Conn, cache: view Mutex<Cache>, touch: u64) -> Option<u32> {
+    let word: Option<u32> = cache.with { mut ca =>
+        let w = shm_word_live(ca)
+        if w is .Some(v) && v != ca.shm_word { invalidate_all(mut ca); ca.shm_word = v }
+        w
+    }
+    c.committing.store(if touch == 0u64 { 1u64 } else { 2u64 }, .Release)
+    word
+}
+/// Drops what the commit changed, or everything when the `-shm` word moved by more than our own commit.
+priv fn after_commit(c: Conn, cache: view Mutex<Cache>, pre_w: Option<u32>, did_write: bool, touch: u64) {
+    if did_write { let _ = c.commits.fetch_add(1, .AcqRel) }
+    cache.with { mut ca =>
+        if shm_word_live(ca) is .Some(post_w) {
+            let expected = if pre_w is .Some(pw) { if did_write && ca.shm_path != .Some("") { pw + 1u32 } else { pw } } else { post_w }
+            if post_w != expected { invalidate_all(mut ca) }
+            ca.shm_word = post_w
+        }
+        invalidate_mask(mut ca, touch)
+    }
+    c.committing.store(0u64, .Release)
+}
+
+/// A plain query, waiting for a transaction of another task to end.
+priv fn rows(c: Conn, gate: view std.sync.Channel<u8>, conn: view Mutex<bsqlite.Database>, sql: str, params: [bsqlite.OwnedVal]) -> bsqlite.RowSet
+    needs { std.sys.Fs } fails { kit.Error }
+{
+    let held = hold(c, gate)
+    defer { if held { unhold(gate) } }
+    match move conn.with({ mut d => try d.query_params(sql, params) }) { .Ok(r) => r, .Err(e) => fail failed(e) }
+}
+
+priv enum Want { Id(str), Live, All }
+priv fn kind_hit(c: Conn, cache: view Mutex<Cache>, kind: str, want: Want) -> Option<Vec<CachedRow>> {
+    cache.with { mut ca =>
+        if cache_ready(mut ca, c) { if ca.kinds.get_view_str(kind) is .Some(kc) { .Some(kc.take(want)) } else { .None } } else { .None }
+    }
+}
+/// The cached rows of a kind, loading them when needed; none for a kind that is not cached and in our own transaction.
+/// The first look avoids the gate, which a writer holds through its fsync. The second spares whoever waited for the gate
+/// a load that another reader just did.
+priv fn from_kind(c: Conn, gate: view std.sync.Channel<u8>, conn: view Mutex<bsqlite.Database>, cache: Mutex<Cache>, kind: str, want: Want)
+    -> Option<Vec<CachedRow>> needs { std.sys.Fs } fails { kit.Error }
+{
+    if !is_cached_kind(kind) || c.owner.load(.Acquire) == std.tasks.job_id() { return .None }
+    if kind_hit(c, cache, kind, want) is .Some(v) { return .Some(v) }
+    let held = hold(c, gate)
+    defer { if held { unhold(gate) } }
+    if kind_hit(c, cache, kind, want) is .Some(v) { return .Some(v) }
+    match conn.with({ mut d => try load_kind_cache(mut d, cache, kind) }) { .Ok(kc) => .Some(kc.take(want)), .Err(e) => fail failed(e) }
+}
+priv fn local_hit(c: Conn, cache: view Mutex<Cache>, key: str, prefix: bool) -> Option<Vec<(str, str)>> {
+    cache.with { mut ca =>
+        if cache_ready(mut ca, c) { if ca.locals is .Some(l) { .Some(l.take(key, prefix)) } else { .None } } else { .None }
+    }
+}
+/// `from_kind` for the `local` table: the row of `key`, or those that start with it.
+priv fn from_local(c: Conn, gate: view std.sync.Channel<u8>, conn: view Mutex<bsqlite.Database>, cache: Mutex<Cache>, key: str, prefix: bool)
+    -> Option<Vec<(str, str)>> needs { std.sys.Fs } fails { kit.Error }
+{
+    if c.owner.load(.Acquire) == std.tasks.job_id() { return .None }
+    if local_hit(c, cache, key, prefix) is .Some(v) { return .Some(v) }
+    let held = hold(c, gate)
+    defer { if held { unhold(gate) } }
+    if local_hit(c, cache, key, prefix) is .Some(v) { return .Some(v) }
+    match conn.with({ mut d => try load_locals(mut d, cache) }) { .Ok(l) => .Some(l.take(key, prefix)), .Err(e) => fail failed(e) }
+}
+
 pub layer Db.Live(move opened: bsqlite.Database): Db needs { std.sys.Fs } {
     let gate: std.sync.Channel<u8> = gate_new()
     defer gate_close(move gate)
     let c: Conn = conn_state()
-    let conn: Mutex<Handle> = shared(move opened)
+    let conn: Mutex<bsqlite.Database> = Mutex.new(move opened)
     defer shut(move conn)
     let cache: Mutex<Cache> = fresh_cache()
     defer close_cache(move cache)
 
-    fn query(sql: str, params: [bsqlite.OwnedVal]) -> bsqlite.RowSet fails { kit.Error } {
-        let held = hold(c, gate)
-        defer { if held { unhold(gate) } }
-        match move conn.with({ mut h => try h.db.query_params(sql, params) }) { .Ok(r) => r, .Err(e) => fail failed(e) }
-    }
+    fn query(sql: str, params: [bsqlite.OwnedVal]) -> bsqlite.RowSet fails { kit.Error } { rows(c, gate, conn, sql, params)? }
     fn run(sql: str, params: [bsqlite.OwnedVal]) -> i64 fails { kit.Error } {
         let held = hold(c, gate)
         defer { if held { unhold(gate) } }
         let touch = sql_touch(sql)
         if !held {
             if touch != 0u64 { let _ = c.tx_dirty.fetch_or(touch, .AcqRel) }
-            let done = conn.with({ mut h => try run_cached(mut h, sql, params) })
+            let done = conn.with({ mut d => try d.exec_params(sql, params) })
             return match done { .Ok(n) => n, .Err(e) => fail failed(e) }
         }
-        let pre_w: Option<u32> = cache.with { mut ca =>
-            let w = shm_word_live(ca)
-            if w is .Some(v) && v != ca.shm_word { invalidate_all(mut ca); ca.shm_word = v }
-            w
-        }
-        c.committing.store(if touch == 0u64 { 1u64 } else { 2u64 }, .Release)
-        let (done, rows) = conn.with({ mut h => (try run_cached(mut h, sql, params), h.db.changes()) })
+        let pre_w = before_commit(c, cache, touch)
+        let (done, rows) = conn.with({ mut d => (try d.exec_params(sql, params), d.changes()) })
         let did_write = done is .Ok(_) && rows > 0
-        if did_write { let _ = c.commits.fetch_add(1, .AcqRel) }
-        cache.with { mut ca =>
-            if shm_word_live(ca) is .Some(post_w) {
-                let expected = if pre_w is .Some(pw) { if did_write && ca.shm_path != .Some("") { pw + 1u32 } else { pw } } else { post_w }
-                if post_w != expected { invalidate_all(mut ca) }
-                ca.shm_word = post_w
-            }
-            if done is .Ok(_) { invalidate_mask(mut ca, touch) }
-        }
-        c.committing.store(0u64, .Release)
+        after_commit(c, cache, pre_w, did_write, if done is .Ok(_) { touch } else { 0u64 })
         match done { .Ok(n) => n, .Err(e) => fail failed(e) }
     }
     fn enter() fails { kit.Error } {
         if !hold(c, gate) { let _ = c.depth.fetch_add(1, .AcqRel); return }
         errdefer unhold(gate)
-        if conn.with({ mut h => try h.db.exec("begin immediate") }) is .Err(e) { fail failed(e) }
-        c.before.store(conn.with({ mut h => h.db.total_changes() }), .Release)
+        if conn.with({ mut d => try d.exec("begin immediate") }) is .Err(e) { fail failed(e) }
+        c.before.store(conn.with({ mut d => d.total_changes() }), .Release)
         c.tx_dirty.store(0u64, .Release)
         c.owner.store(std.tasks.job_id(), .Release)
         c.depth.store(1, .Release)
@@ -389,47 +379,28 @@ pub layer Db.Live(move opened: bsqlite.Database): Db needs { std.sys.Fs } {
         defer { c.owner.store(0, .Release); unhold(gate) }
         if !commit {
             c.tx_dirty.store(0u64, .Release)
-            if conn.with({ mut h => try h.db.exec("rollback") }) is .Err(e) { fail failed(e) }
+            if conn.with({ mut d => try d.exec("rollback") }) is .Err(e) { fail failed(e) }
             return
         }
         let touch = c.tx_dirty.swap(0u64, .AcqRel)
-        let pre_w: Option<u32> = cache.with { mut ca =>
-            let w = shm_word_live(ca)
-            if w is .Some(v) && v != ca.shm_word { invalidate_all(mut ca); ca.shm_word = v }
-            w
-        }
-        c.committing.store(if touch == 0u64 { 1u64 } else { 2u64 }, .Release)
-        let committed = conn.with({ mut h => try h.db.exec("commit") })
+        let pre_w = before_commit(c, cache, touch)
+        let committed = conn.with({ mut d => try d.exec("commit") })
         if committed is .Err(e) {
             // A commit that a full disk refuses leaves the transaction open, and no other could begin on this connection.
-            let _ = conn.with({ mut h => try h.db.exec("rollback") })
+            let _ = conn.with({ mut d => try d.exec("rollback") })
             c.committing.store(0u64, .Release)
             fail failed(e)
         }
-        let did_write = conn.with({ mut h => h.db.total_changes() }) != c.before.load(.Acquire)
-        if did_write { let _ = c.commits.fetch_add(1, .AcqRel) }
-        cache.with { mut ca =>
-            if shm_word_live(ca) is .Some(post_w) {
-                let expected = if pre_w is .Some(pw) { if did_write && ca.shm_path != .Some("") { pw + 1u32 } else { pw } } else { post_w }
-                if post_w != expected { invalidate_all(mut ca) }
-                ca.shm_word = post_w
-            }
-            invalidate_mask(mut ca, touch)
-        }
-        c.committing.store(0u64, .Release)
+        let did_write = conn.with({ mut d => d.total_changes() }) != c.before.load(.Acquire)
+        after_commit(c, cache, pre_w, did_write, touch)
     }
     fn outside() -> i64 fails { kit.Error } {
         let held = hold(c, gate)
         defer { if held { unhold(gate) } }
-        let res: Result<i64, bsqlite.Error> = conn.with { mut h =>
+        let res: Result<i64, bsqlite.Error> = conn.with { mut d =>
             try {
                 cache.with { mut ca =>
-                    if ca.shm_path is .None {
-                        let files = h.db.query("pragma database_list")?
-                        let path = if files.cell(0, 2) is .Some(v) { v.as_str() ?? "" } else { "" }
-                        ca.shm_path = .Some(if path.is_empty() { "" } else { "$path-shm" })
-                    }
-                    let shm = ca.shm_path ?? ""
+                    let shm = shm_path(mut ca, mut d)?
                     if shm.is_empty() { return 0i64 }
                     let Ok(st) = (try std.sys.Fs.stat(shm)) else {
                         if ca.shm_id.is_some() {
@@ -478,212 +449,34 @@ pub layer Db.Live(move opened: bsqlite.Database): Db needs { std.sys.Fs } {
         match res { .Ok(n) => n, .Err(e) => fail failed(e) }
     }
     fn local_get(key: str) -> Option<str> fails { kit.Error } {
-        let in_tx = c.owner.load(.Acquire) == std.tasks.job_id()
-        if !in_tx {
-            let hit: Option<Option<str>> = cache.with { mut ca =>
-                if cache_ready(mut ca, c) && ca.local_loaded { .Some(ca.locals.get_cloned_str(key)) } else { .None }
-            }
-            if hit is .Some(v) { return v }
-        }
-        if in_tx {
-            let r = match move conn.with({ mut h => try h.db.query_params("select value from local where key = ?", [bsqlite.OwnedVal.text(key)]) }) {
-                .Ok(r) => r, .Err(e) => fail failed(e),
-            }
-            return if r.cell(0, 0) is .Some(v) { v.as_str() } else { .None }
-        }
-        let held = hold(c, gate)
-        defer { if held { unhold(gate) } }
-        let hit2: Option<Option<str>> = cache.with { mut ca =>
-            if cache_ready(mut ca, c) && ca.local_loaded { .Some(ca.locals.get_cloned_str(key)) } else { .None }
-        }
-        if hit2 is .Some(v) { return v }
-        let loaded = conn.with { mut h =>
-            try {
-                let pre_w: Option<u32> = cache.with { mut ca => ensure_shm(mut ca, mut h)?; shm_word_live(ca) }
-                let r = h.db.query("select key, value from local order by key")?
-                let map: Map<str, str> = Map.new()
-                let sorted: Vec<(str, str)> = []
-                for i in 0..r.len() {
-                    let k = cell_str(r, i, 0)
-                    let v = cell_str(r, i, 1)
-                    map.insert(k.clone(), v.clone())
-                    sorted.push((k, v))
-                }
-                let out = map.get_cloned_str(key)
-                cache.with { mut ca =>
-                    if pre_w is .Some(pw) && shm_word_live(ca) == .Some(pw) {
-                        if pw != ca.shm_word { invalidate_all(mut ca); ca.shm_word = pw }
-                        ca.locals = map
-                        ca.local_sorted = sorted
-                        ca.local_loaded = true
-                    }
-                }
-                out
-            }
-        }
-        match loaded { .Ok(v) => v, .Err(e) => fail failed(e) }
+        if from_local(c, gate, conn, cache, key, false)? is .Some(v) { return if v.get_view(0) is .Some(r) { .Some(r.1.clone()) } else { .None } }
+        let r = rows(c, gate, conn, "select value from local where key = ?", [bsqlite.OwnedVal.text(key)])?
+        if r.cell(0, 0) is .Some(v) { v.as_str() } else { .None }
     }
     fn local_prefix(prefix: str) -> Vec<(str, str)> fails { kit.Error } {
-        let in_tx = c.owner.load(.Acquire) == std.tasks.job_id()
-        if !in_tx {
-            let hit: Option<Vec<(str, str)>> = cache.with { mut ca =>
-                if cache_ready(mut ca, c) && ca.local_loaded {
-                    .Some([(k.clone(), v.clone()) for (k, v) in ca.local_sorted if k.starts_with(prefix)])
-                } else { .None }
-            }
-            if hit is .Some(v) { return v }
-        }
-        if in_tx {
-            let r = match move conn.with({ mut h =>
-                try h.db.query_params("select key, value from local where key >= ? and key < ? order by key", [bsqlite.OwnedVal.text(prefix), bsqlite.OwnedVal.text("$prefix\u{10ffff}")])
-            }) { .Ok(r) => r, .Err(e) => fail failed(e) }
-            return [(cell_str(r, i, 0), cell_str(r, i, 1)) for i in 0..r.len()]
-        }
-        let held = hold(c, gate)
-        defer { if held { unhold(gate) } }
-        let hit2: Option<Vec<(str, str)>> = cache.with { mut ca =>
-            if cache_ready(mut ca, c) && ca.local_loaded {
-                .Some([(k.clone(), v.clone()) for (k, v) in ca.local_sorted if k.starts_with(prefix)])
-            } else { .None }
-        }
-        if hit2 is .Some(v) { return v }
-        let loaded = conn.with { mut h =>
-            try {
-                let pre_w: Option<u32> = cache.with { mut ca => ensure_shm(mut ca, mut h)?; shm_word_live(ca) }
-                let r = h.db.query("select key, value from local order by key")?
-                let map: Map<str, str> = Map.new()
-                let sorted: Vec<(str, str)> = []
-                for i in 0..r.len() {
-                    let k = cell_str(r, i, 0)
-                    let v = cell_str(r, i, 1)
-                    map.insert(k.clone(), v.clone())
-                    sorted.push((k, v))
-                }
-                let out = [(k.clone(), v.clone()) for (k, v) in sorted if k.starts_with(prefix)]
-                cache.with { mut ca =>
-                    if pre_w is .Some(pw) && shm_word_live(ca) == .Some(pw) {
-                        if pw != ca.shm_word { invalidate_all(mut ca); ca.shm_word = pw }
-                        ca.locals = map
-                        ca.local_sorted = sorted
-                        ca.local_loaded = true
-                    }
-                }
-                out
-            }
-        }
-        match loaded { .Ok(v) => v, .Err(e) => fail failed(e) }
+        if from_local(c, gate, conn, cache, prefix, true)? is .Some(v) { return v }
+        let r = rows(c, gate, conn, "select key, value from local where key >= ? and key < ? order by key",
+            [bsqlite.OwnedVal.text(prefix), bsqlite.OwnedVal.text("$prefix\u{10ffff}")])?
+        [(cell_str(r, i, 0), cell_str(r, i, 1)) for i in 0..r.len()]
     }
     fn rec_get(kind: str, id: str) -> Option<CachedRow> fails { kit.Error } {
-        let in_tx = c.owner.load(.Acquire) == std.tasks.job_id()
-        if !in_tx && is_cached_kind(kind) {
-            let hit: Option<Option<CachedRow>> = cache.with { mut ca =>
-                if cache_ready(mut ca, c) {
-                    if ca.kinds.get_view_str(kind) is .Some(kc) { .Some(kc.by_id.get_cloned_str(id)) } else { .None }
-                } else { .None }
-            }
-            if hit is .Some(v) { return v }
-        }
-        let held = hold(c, gate)
-        defer { if held { unhold(gate) } }
-        if !in_tx && is_cached_kind(kind) {
-            let hit2: Option<Option<CachedRow>> = cache.with { mut ca =>
-                if cache_ready(mut ca, c) {
-                    if ca.kinds.get_view_str(kind) is .Some(kc) { .Some(kc.by_id.get_cloned_str(id)) } else { .None }
-                } else { .None }
-            }
-            if hit2 is .Some(v) { return v }
-            let loaded = conn.with { mut h => try load_kind_cache(mut h, cache, kind) }
-            return match loaded { .Ok(kc) => kc.by_id.get_cloned_str(id), .Err(e) => fail failed(e) }
-        }
-        let r = match move conn.with({ mut h =>
-            try h.db.query_params("select kind, id, rev, node, updated_at, deleted, data, seq from records where kind = ? and id = ?", [bsqlite.OwnedVal.text(kind), bsqlite.OwnedVal.text(id)])
-        }) { .Ok(r) => r, .Err(e) => fail failed(e) }
+        if from_kind(c, gate, conn, cache, kind, .Id(id.clone()))? is .Some(v) { return v.get_cloned(0) }
+        let r = rows(c, gate, conn, "select kind, id, rev, node, updated_at, deleted, data, seq from records where kind = ? and id = ?", [bsqlite.OwnedVal.text(kind), bsqlite.OwnedVal.text(id)])?
         if r.is_empty() { .None } else { .Some(cached_row_at(r, 0)) }
     }
     fn rec_list(kind: str) -> Vec<CachedRow> fails { kit.Error } {
-        let in_tx = c.owner.load(.Acquire) == std.tasks.job_id()
-        if !in_tx && is_cached_kind(kind) {
-            let hit: Option<Vec<CachedRow>> = cache.with { mut ca =>
-                if cache_ready(mut ca, c) {
-                    if ca.kinds.get_view_str(kind) is .Some(kc) { .Some(kc.live.clone()) } else { .None }
-                } else { .None }
-            }
-            if hit is .Some(v) { return v }
-        }
-        let held = hold(c, gate)
-        defer { if held { unhold(gate) } }
-        if !in_tx && is_cached_kind(kind) {
-            let hit2: Option<Vec<CachedRow>> = cache.with { mut ca =>
-                if cache_ready(mut ca, c) {
-                    if ca.kinds.get_view_str(kind) is .Some(kc) { .Some(kc.live.clone()) } else { .None }
-                } else { .None }
-            }
-            if hit2 is .Some(v) { return v }
-            let loaded = conn.with { mut h => try load_kind_cache(mut h, cache, kind) }
-            return match loaded { .Ok(kc) => kc.live, .Err(e) => fail failed(e) }
-        }
-        let r = match move conn.with({ mut h =>
-            try h.db.query_params("select kind, id, rev, node, updated_at, deleted, data, seq from records where kind = ? and deleted = 0 order by id", [bsqlite.OwnedVal.text(kind)])
-        }) { .Ok(r) => r, .Err(e) => fail failed(e) }
+        if from_kind(c, gate, conn, cache, kind, .Live)? is .Some(v) { return v }
+        let r = rows(c, gate, conn, "select kind, id, rev, node, updated_at, deleted, data, seq from records where kind = ? and deleted = 0 order by id", [bsqlite.OwnedVal.text(kind)])?
         [cached_row_at(r, i) for i in 0..r.len()]
     }
     fn rec_all_kind(kind: str) -> Vec<CachedRow> fails { kit.Error } {
-        let in_tx = c.owner.load(.Acquire) == std.tasks.job_id()
-        if !in_tx && is_cached_kind(kind) {
-            let hit: Option<Vec<CachedRow>> = cache.with { mut ca =>
-                if cache_ready(mut ca, c) {
-                    if ca.kinds.get_view_str(kind) is .Some(kc) { .Some(kc.all.clone()) } else { .None }
-                } else { .None }
-            }
-            if hit is .Some(v) { return v }
-        }
-        let held = hold(c, gate)
-        defer { if held { unhold(gate) } }
-        if !in_tx && is_cached_kind(kind) {
-            let hit2: Option<Vec<CachedRow>> = cache.with { mut ca =>
-                if cache_ready(mut ca, c) {
-                    if ca.kinds.get_view_str(kind) is .Some(kc) { .Some(kc.all.clone()) } else { .None }
-                } else { .None }
-            }
-            if hit2 is .Some(v) { return v }
-            let loaded = conn.with { mut h => try load_kind_cache(mut h, cache, kind) }
-            return match loaded { .Ok(kc) => kc.all, .Err(e) => fail failed(e) }
-        }
-        let r = match move conn.with({ mut h =>
-            try h.db.query_params("select kind, id, rev, node, updated_at, deleted, data, seq from records where kind = ? order by id", [bsqlite.OwnedVal.text(kind)])
-        }) { .Ok(r) => r, .Err(e) => fail failed(e) }
+        if from_kind(c, gate, conn, cache, kind, .All)? is .Some(v) { return v }
+        let r = rows(c, gate, conn, "select kind, id, rev, node, updated_at, deleted, data, seq from records where kind = ? order by id", [bsqlite.OwnedVal.text(kind)])?
         [cached_row_at(r, i) for i in 0..r.len()]
     }
     fn rec_has(kind: str, id: str) -> bool fails { kit.Error } {
-        let in_tx = c.owner.load(.Acquire) == std.tasks.job_id()
-        if !in_tx && is_cached_kind(kind) {
-            let hit: Option<bool> = cache.with { mut ca =>
-                if cache_ready(mut ca, c) {
-                    if ca.kinds.get_view_str(kind) is .Some(kc) {
-                        .Some(kc.by_id.get_view_str(id) is .Some(r) && r.deleted == 0)
-                    } else { .None }
-                } else { .None }
-            }
-            if hit is .Some(v) { return v }
-        }
-        let held = hold(c, gate)
-        defer { if held { unhold(gate) } }
-        if !in_tx && is_cached_kind(kind) {
-            let hit2: Option<bool> = cache.with { mut ca =>
-                if cache_ready(mut ca, c) {
-                    if ca.kinds.get_view_str(kind) is .Some(kc) {
-                        .Some(kc.by_id.get_view_str(id) is .Some(r) && r.deleted == 0)
-                    } else { .None }
-                } else { .None }
-            }
-            if hit2 is .Some(v) { return v }
-            let loaded = conn.with { mut h => try load_kind_cache(mut h, cache, kind) }
-            return match loaded { .Ok(kc) => kc.by_id.get_view_str(id) is .Some(r) && r.deleted == 0, .Err(e) => fail failed(e) }
-        }
-        let r = match move conn.with({ mut h =>
-            try h.db.query_params("select 1 from records where kind = ? and id = ? and deleted = 0", [bsqlite.OwnedVal.text(kind), bsqlite.OwnedVal.text(id)])
-        }) { .Ok(r) => r, .Err(e) => fail failed(e) }
-        !r.is_empty()
+        if from_kind(c, gate, conn, cache, kind, .Id(id.clone()))? is .Some(v) { return v.get_view(0) is .Some(r) && r.deleted == 0 }
+        !rows(c, gate, conn, "select 1 from records where kind = ? and id = ? and deleted = 0", [bsqlite.OwnedVal.text(kind), bsqlite.OwnedVal.text(id)])?.is_empty()
     }
     fn cache_gen() -> u64 {
         if c.owner.load(.Acquire) == std.tasks.job_id() { return 0u64 }

@@ -67,8 +67,6 @@ priv fn keep(key: str, value: Option<str>) -> bool needs { db.Db } fails { kit.E
     if value is .Some(v) { set_local(key, v)? } else { drop_local(key)? }
     true
 }
-pub fn local_json<T: std.Json>(key: str) -> Option<T> needs { db.Db } fails { kit.Error } { Slot.at<T>(key).get()? }
-pub fn set_local_json<T: std.Json>(key: str, value: T) -> bool needs { db.Db } fails { kit.Error } { Slot.at<T>(key).put(value)? }
 
 // Leases
 

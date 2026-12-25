@@ -5,13 +5,13 @@ namespace sync
 priv fn caller(r: web.Request) -> Option<Peer> needs { db.Db } fails { kit.Error } {
     let given = r.header("authorization") ?? return .None
     let token = std.text.strip_prefix(given, "Bearer ") ?? given
-    if token.is_empty() { .None } else { peers()?.find({ p => is_same(p.token, token) }) }
+    if token.is_empty() { .None } else { peers()?.find({ p => std.crypto.ct_eq(p.token, token) }) }
 }
 
 /// Answers `/peer/*` for a machine that shows its peer token: this module's own routes, then handoffs and health.
 /// False for a path none of them has.
 pub fn route(mut x: web.Exchange) -> bool
-    needs { handoff.All, store.Changes, health.Sampler, logins.Machine, std.sys.Stdio } fails { kit.Error }
+    needs { handoff.All, store.Changes, health.Sampler, lag.Lag, logins.Machine, std.sys.Stdio } fails { kit.Error }
 {
     if !x.req.path.starts_with("/peer/") { return false }
     let asked = "${x.req.method} ${x.req.path}"

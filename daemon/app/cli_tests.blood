@@ -18,9 +18,23 @@ test "a command takes only its own options, so a misspelt one never passes" {
     }
 }
 
-test "help lists every command once, grouped by its first word" {
+test "help lists the operations and the version" {
     let lines = help_text().split("\n")
     assert lines[2] == "  version | --version                         print this copy's version"
     for c in ops.system.commands() { assert lines.any({ l => l.starts_with("  ${c.name}") }) }
-    assert protocol.unique([l.trim().split(" ")[0].clone() for l in lines]).len() <= lines.len()
+}
+
+/// The exit status and output of words that need no store.
+priv fn without_store(line: str) -> (Option<u8>, str) {
+    provide { std.sys.Stdio.Capture } {
+        let code = answer_without_store(line.split(" "))
+        (code, std.sys.Stdio.CaptureControl.stdout_text() ?? "?")
+    }
+}
+test "an operation asked for help says how it is typed, and only free text further on may hold the word" {
+    for line in ["accounts rm --help", "accounts rename work --help", "accounts rename work -h", "project setup owner/repo --help"] {
+        let (code, said) = without_store(line)
+        assert code == .Some(0) && said.starts_with("usage: agentgate ${line.split(" ")[0]} ${line.split(" ")[1]} <")
+    }
+    assert without_store("project setup owner/repo make --help") == (.None, "")
 }

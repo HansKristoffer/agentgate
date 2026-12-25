@@ -21,7 +21,6 @@ On every daemon start, on `join`, after a group reset and on `agentgate relay re
 ## Limits and errors
 
 - One record can be at most 5 MiB once encrypted, enough for any record the local store holds (4 MiB) unless its content is unusually heavy in quotes and backslashes. A larger record does not reach machines through the relay, and is named in the upload error until it shrinks. Everything else keeps syncing.
-- Relays and daemons before this limit took 1 MiB. A daemon learns the limit from its relay, so it sends an older relay nothing larger, and a relay sends an older daemon no entry over 1 MiB; those records reach that machine only over Tailscale. Deploy a self-hosted relay before updating its machines to sync larger records.
 - Each group holds at most 64 machines and 128 MiB. Every machine stores its own copy of each record, so the space a group uses grows with the number of machines. A full group returns "out of storage"; downloads keep working while uploads are rejected.
 - Upload and download errors are reported separately. Uploads are retried with exponential backoff (and `Retry-After`), and every unacknowledged chunk is resent byte for byte.
 
@@ -49,7 +48,7 @@ Settings are `[vars]` in `relay/wrangler.toml`:
 - The `IP_LIMITER` rate-limit binding throttles each address to 1200 requests per minute.
 - Set usage alerts on the Cloudflare account as well; the caps above bound storage, not every request cost.
 - Machines that return after a group expired recreate it and reconcile; their local records and deletions are kept.
-- **Restricting a self-hosted relay:** `wrangler secret put RELAY_KEY` makes every request carry that key. Configure it on each machine with `AGENTGATE_RELAY_KEY`, or with `agentgate relay key <value>` (stored locally, never synced or shown). It is not part of the invite.
+- **Restricting a self-hosted relay:** `wrangler secret put RELAY_KEY` makes every request carry that key. Configure it on each machine with `AGENTGATE_RELAY_KEY`, or with `agentgate relay key <value>` (stored locally, never synced or shown). It is not part of the invite. A machine sends it only to the relay it uses, so after moving to another relay, a [remote endpoint](#remote-mcp-endpoints) left on the old one stops until you choose **New URL**.
 - Plain-HTTP relays are refused unless `AGENTGATE_RELAY_ALLOW_HTTP=1` is set, which is meant for local development (`wrangler dev`).
 
 `bun scripts/test.ts relay relay-shell` runs the Blood unit tests, the `relay/worker/shell.test.ts` trap-safety and 60,000-round fuzz suite on `bun:sqlite`, and the `relay/workers/*.worker.ts` Durable Objects suite in real `workerd`. Building `dist/relay.wasm` on macOS requires Homebrew LLVM and LLD (`brew install llvm lld`; `relay/build.sh` detects them automatically) because Apple Clang lacks the `wasm32` backend.
@@ -61,7 +60,6 @@ Virtual projects (`@name`) can have a public endpoint at `<relay>/mcp/<key>` for
 - **This traffic is not end-to-end encrypted.** It is encrypted in transit, but the relay reads requests, tool results and the bearer secret, so a malicious relay operator could impersonate the client or replay calls. Upstream logins and API keys stay on the serving machine.
 - **The URL and secret are a capability.** Anyone with both can call that project's tools. **New secret** keeps the URL; **New URL** replaces both and deletes the old endpoint.
 - **Unpairing a machine** gives every endpoint a new URL and secret (the removed machine knows the current ones), and endpoints it served move to this machine. Update the URLs in Grok afterwards. `relay rotate` does not change endpoints.
-- **Every machine must run a version that understands endpoints** before one can be enabled; older daemons would drop the endpoint when they edit the project.
 - One machine serves each endpoint (always-on machines by default). Its MCP servers must work on that machine; servers that start per worktree are not offered.
 - Limits: 256 KiB per request, 4 MiB per response, 4 requests in flight per endpoint (a fifth gets `503` with `Retry-After: 1`), 10 minutes per request, no JSON-RPC batches. Both `daemon/sync/remote.blood` and `relay/endpoint.blood` enforce these limits, so changing one means deploying both. An endpoint is deleted after `RELAY_RETENTION_DAYS` with neither a request nor a connected machine.
 
@@ -80,7 +78,6 @@ Thread handoff between machines that share only a relay group goes through the n
 - **End-to-end encrypted.** Calls and answers are sealed with the group key, like sync records. The relay sees node names, sizes and timing, and gates the channel with the group token.
 - **No replay.** A call carries its sender, target, id and time inside the sealed data; machines refuse calls older than five minutes or already seen. The relay never resends a call after a timeout or a dropped socket.
 - Limits: 2 MiB per call or answer (uploads go in 1 MiB chunks), 8 calls in flight per machine, 2 minutes per call, 512 MiB per handoff (enforced by the sending machine).
-- An older relay answers 404, and machines report "the relay does not support handoffs yet; update it". Tailscale handoffs keep working.
 
 | Variable                            | Default | Meaning                                   |
 | ----------------------------------- | ------- | ----------------------------------------- |

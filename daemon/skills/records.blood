@@ -7,8 +7,7 @@ fn moved_on() -> kit.Error { kit.Error.Conflict("This skill changed while you we
 
 /// A skill's version as an editor names it, or none when there is no such skill.
 pub fn revision(id: str) -> Option<str> needs { db.Db } fails { kit.Error } {
-    let .Some(r) = store.rec(.Skill, id)? else { return .None }
-    if r.deleted != 0 { .None } else { .Some("[${r.rev},${std.json.encode<str>(r.node)},${r.updated_at}]") }
+    if store.has(.Skill, id)? { .Some(store.revision(.Skill, id)?) } else { .None }
 }
 
 @derive(Eq, std.Json)
@@ -38,7 +37,6 @@ pub struct Summary {
     pub id: str
     pub description: str = ""
     @std.Json(omit_empty: true) pub source: Option<str>
-    @std.Json(omit_empty: true) pub hash: Option<str>
     @std.Json(omit_empty: true) pub content_hash: Option<str>
     pub updated_at: i64 = 0
     pub size: u64 = 0
@@ -146,7 +144,7 @@ pub fn change_projects(id: str, change: ops.ProjectChange) needs { store.Writes 
 pub fn install(source: str, fetched: Vec<skill_import.Fetched>, ids: Option<Vec<str>>, used: Vec<str>) -> Vec<str>
     needs { store.Writes } fails { kit.Error }
 {
-    let found = skill_import.validated(fetched)?
+    let found = fetched.clone()
     if ids is .Some(chosen) {
         if chosen.is_empty() { fail kit.user("Choose at least one skill") }
         let missing = protocol.unique(chosen).filter { id => !found.any({ f => f.id == id }) }
@@ -217,7 +215,7 @@ fn begin_update(id: str) -> Update needs { db.Db } fails { kit.Error } {
 /// Takes what the source holds now. Says whether anything changed.
 fn finish_update(u: Update, fetched: Vec<skill_import.Fetched>) -> bool needs { store.Writes } fails { kit.Error } {
     let id = u.skill.id.clone()
-    let next = skill_import.validated(fetched)?.find({ f => f.id == id }) ?? fail kit.user("${u.source} no longer has $id")
+    let next = fetched.find({ f => f.id == id }) ?? fail kit.user("${u.source} no longer has $id")
     let skill = next.from(u.source)
     if skill.selector is .None { skill.selector = u.skill.selector.clone() }
     db.tx({ =>

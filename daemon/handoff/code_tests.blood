@@ -10,6 +10,7 @@ fn arrive(cwd: str, branch: str, head: str, snap: Snapshot) -> Moved needs { ag.
     m
 }
 
+/// Code travels as a bundle, and the source stays untouched until it stashes.
 fn travels(root: str) needs { ag.All } fails { kit.Error } {
     handoff.testing.repos(root, ["a", "b"])?
     let (a, b, wt_a, wt_b) = ("$root/a", "$root/b", "$root/wt-a", "$root/wt-b")
@@ -35,7 +36,7 @@ fn travels(root: str) needs { ag.All } fails { kit.Error } {
     assert arrive(wt_b, "feature", head, snap)? == .Took { restore: .Some(wt_b.clone()) }
     assert read("$wt_b/feature.txt") == "committed\n" && read("$wt_b/README.md") == "edited\n" && read("$wt_b/new.txt") == "untracked\n"
     assert !files.exists("$wt_b/old.txt") && sh(wt_b, ["rev-parse", "HEAD"])? == head
-    assert worktrees(b)? == [Tree { path: b.clone(), branch: .Some("main") }, Tree { path: wt_b.clone(), branch: .Some("feature") }]
+    assert worktrees(b)? == [git.Tree { path: b.clone(), branch: .Some("main") }, git.Tree { path: wt_b.clone(), branch: .Some("feature") }]
 
     // A stashes only while its worktree is exactly what was sent.
     write("$wt_a/late.txt", "written after sending\n")?
@@ -57,6 +58,7 @@ fn travels(root: str) needs { ag.All } fails { kit.Error } {
     assert sh(wt_a, ["stash", "list"])? == ""
 }
 
+/// Ignored files travel except rebuilt folders; the destination's own versions go to a stash, a stale copy does not.
 fn ignored(root: str) needs { ag.All } fails { kit.Error } {
     handoff.testing.repos(root, ["a", "b"])?
     let (a, b) = ("$root/a", "$root/b")
@@ -112,6 +114,7 @@ fn spaced(root: str) needs { ag.All } fails { kit.Error } {
     assert sh(b, ["show", "stash@{0}^3: notes"])? == "b's own"
 }
 
+/// A destination with its own changes or commits keeps its code.
 fn keeps(root: str) needs { ag.All } fails { kit.Error } {
     handoff.testing.repos(root, ["a", "b", "c"])?
     let (a, b, c) = ("$root/a", "$root/b", "$root/c")
@@ -140,6 +143,7 @@ fn keeps(root: str) needs { ag.All } fails { kit.Error } {
     assert (try git(b, ["rev-parse", "nowhere^{commit}"])) is .Err(.User(m)) && m.starts_with("git rev-parse failed: ")
 }
 
+/// A project in a folder of its repository moves the whole checkout.
 fn folder(root: str) needs { ag.All } fails { kit.Error } {
     handoff.testing.repos(root, ["a", "b"])?
     let (a, b) = ("$root/a", "$root/b")
@@ -157,6 +161,16 @@ fn folder(root: str) needs { ag.All } fails { kit.Error } {
     assert stash_if_unchanged(app_a, snap, "sent")? && sh(a, ["status", "--porcelain"])? == ""
 }
 
+/// A fetch that did not work is the reason a commit is missing, not that origin lacks it.
+fn unreachable(root: str) needs { ag.All } fails { kit.Error } {
+    handoff.testing.repos(root, ["a"])?
+    let (a, gone) = ("$root/a", std.text.repeat("1", 40))
+    assert !ensure_commit(a, gone)? && !fetch_bundle(a, "$root/none", "h")?
+    let _ = sh(a, ["remote", "set-url", "origin", "$root/moved.git"])?
+    for r in [try { let _ = ensure_commit(a, gone)? }, try { let _ = fetch_bundle(a, "$root/none", "h")? }] { assert r is .Err(.User(m)) && m.starts_with("git fetch failed: ") }
+    assert ensure_commit(a, sh(a, ["rev-parse", "HEAD"])?)?
+}
+
 /// A stop ends a clone that waits on a dead remote, and leaves other Git alone.
 fn stops(root: str) needs { ag.All } fails { kit.Error } {
     handoff.testing.repos(root, ["a"])?
@@ -172,63 +186,33 @@ test "a token in the origin URL stays on the source; an SSH user travels" {
     assert without_credentials("https://tok@Host/x.git") == "https://host/x.git"
     assert without_credentials("ssh://git@host/x.git") == "ssh://git@host/x.git" && without_credentials("git@host:x.git") == "git@host:x.git"
 }
-test "code travels as a bundle, and the source stays untouched until it stashes" {
-    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
-        let dir = handoff.testing.folder()?
-        defer { std.sys.Fs.remove_tree(dir) ?? () }
-        provide { home.Home.Of(handoff.testing.config(dir)), db.Db.Live(db.open(":memory:")?), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh } {
-            handoff.testing.begin("a")?
-            handoff.testing.check(try travels(dir))
-        }
+/// False past the last one.
+fn scenario(n: u64, dir: str) -> bool needs { ag.All, http.ClientStubCtrl } fails { kit.Error } {
+    match n {
+        0 => travels(dir)?
+        1 => ignored(dir)?
+        2 => spaced(dir)?
+        3 => keeps(dir)?
+        4 => folder(dir)?
+        5 => stops(dir)?
+        6 => unreachable(dir)?
+        _ => return false
     }
+    true
 }
-test "ignored files travel except rebuilt folders; the destination's own versions go to a stash, a stale copy does not" {
-    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
-        let dir = handoff.testing.folder()?
-        defer { std.sys.Fs.remove_tree(dir) ?? () }
-        provide { home.Home.Of(handoff.testing.config(dir)), db.Db.Live(db.open(":memory:")?), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh } {
-            handoff.testing.begin("a")?
-            handoff.testing.check(try ignored(dir))
+// Every scenario has a daemon of its own. They share one test because each test compiles all it reaches again.
+test "code travels between checkouts, and each keeps what is its own" {
+    let n: u64 = 0
+    let more = true
+    while more {
+        provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
+            let dir = handoff.testing.folder()?
+            defer { std.sys.Fs.remove_tree(dir) ?? () }
+            provide { home.Home.Of(handoff.testing.config(dir)), db.Db.Live(db.open(":memory:")?), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh } {
+                handoff.testing.begin("a")?
+                handoff.testing.check(try { more = scenario(n, dir)? })
+            }
         }
-    }
-}
-test "a file whose name starts with a space travels, and the destination's own goes to a stash" {
-    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
-        let dir = handoff.testing.folder()?
-        defer { std.sys.Fs.remove_tree(dir) ?? () }
-        provide { home.Home.Of(handoff.testing.config(dir)), db.Db.Live(db.open(":memory:")?), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh } {
-            handoff.testing.begin("a")?
-            handoff.testing.check(try spaced(dir))
-        }
-    }
-}
-test "a destination with its own changes or commits keeps its code" {
-    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
-        let dir = handoff.testing.folder()?
-        defer { std.sys.Fs.remove_tree(dir) ?? () }
-        provide { home.Home.Of(handoff.testing.config(dir)), db.Db.Live(db.open(":memory:")?), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh } {
-            handoff.testing.begin("a")?
-            handoff.testing.check(try keeps(dir))
-        }
-    }
-}
-test "a project in a folder of its repository moves the whole checkout" {
-    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
-        let dir = handoff.testing.folder()?
-        defer { std.sys.Fs.remove_tree(dir) ?? () }
-        provide { home.Home.Of(handoff.testing.config(dir)), db.Db.Live(db.open(":memory:")?), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh } {
-            handoff.testing.begin("a")?
-            handoff.testing.check(try folder(dir))
-        }
-    }
-}
-test "a stop ends a clone and nothing else" {
-    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
-        let dir = handoff.testing.folder()?
-        defer { std.sys.Fs.remove_tree(dir) ?? () }
-        provide { home.Home.Of(handoff.testing.config(dir)), db.Db.Live(db.open(":memory:")?), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh } {
-            handoff.testing.begin("a")?
-            handoff.testing.check(try stops(dir))
-        }
+        n += 1
     }
 }

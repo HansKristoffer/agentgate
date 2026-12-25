@@ -8,7 +8,6 @@ pub fn initialized() needs { db.Db } fails { kit.Error } {
 /// What a command may use: the machine, and the operations, each of which asks the daemon first (`Daemon` below).
 pub bundle All = { ag.All, control.All, ops.Wire }
 
-/// An operation and the family it is in.
 pub struct Found { pub family: areas.Family, pub op: ops.Operation }
 fn operations() -> Vec<Found> {
     let out: Vec<Found> = []
@@ -16,7 +15,6 @@ fn operations() -> Vec<Found> {
     out
 }
 pub fn op_named(name: str) -> Option<Found> { operations().find({ f => f.op.name == name }) }
-/// The operation the CLI words name.
 pub fn op_for(words: Vec<str>) -> Option<Found> {
     let all = operations()
     all.retain({ f => !f.op.usage.is_empty() })
@@ -38,10 +36,7 @@ pub fn no_daemon() -> kit.Error { kit.Error.Status { status: 503, message: "agen
 /// Calls the control API of this machine's daemon: `cli.api("GET", "/status", .None)`.
 pub fn api(method: str, path: str, body: Option<str>) -> std.json.Value needs { home.Home, http.Client } fails { kit.Error } {
     let url = "${home.local_url()}/api$path"
-    let req = match method {
-        "GET" => http.ClientRequest.get(url), "PUT" => http.ClientRequest.put(url), "DELETE" => http.ClientRequest.delete(url),
-        _ => http.ClientRequest.post(url),
-    }
+    let req = if method == "GET" { http.ClientRequest.get(url) } else { http.ClientRequest.post(url) }
     if body is .Some(b) { req = req.with_json_body(b) }
     let r = http.Client.execute(req.with_timeout(web.within(DAEMON_TIMEOUT_MS))) catch {
         e => { if e is .Request { kind: .Connect { .. }, .. } { fail no_daemon() } else { fail web.failed(e) } }
@@ -61,8 +56,7 @@ pub layer Alone.Live: Alone {
 }
 
 /// Runs an operation through the running daemon, so its memory and the app's change feed see it at once. When none
-/// answers, one that needs only the store runs in this process, and so does every later one: a skill preview and the
-/// install that takes its token have to happen in the same place.
+/// answers, one that needs only the store runs in this process, and so does every later one (`Alone`).
 pub layer ops.Wire.Daemon: ops.Wire needs { control.All, home.Home, db.Db, http.Client, Alone } {
     fn call(name: str, input: std.json.Value) -> std.json.Value fails { kit.Error } {
         let f = op_named(name) ?? fail kit.Error.Internal("no operation $name")
@@ -93,7 +87,6 @@ fn type_op(f: Found, words: Vec<str>) -> u8 needs { All } fails { kit.Error } {
 
 // What the families' commands share
 
-/// Prints one line.
 pub fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line\n") ?? () }
 pub fn print(lines: Vec<str>) needs { std.sys.Stdio } { for l in lines { say(l) } }
 /// The words of a command that takes none, or exactly one.
@@ -148,7 +141,7 @@ pub fn help_text() -> str {
 pub struct Chosen { pub family: areas.Family, pub command: ops.Command }
 fn commands() -> Vec<Chosen> {
     let out: Vec<Chosen> = []
-    for f in areas.COMMANDS { for c in f.commands() { out.push(Chosen { family: f, command: c.clone() }) } }
+    for f in areas.FAMILIES { for c in f.commands() { out.push(Chosen { family: f, command: c.clone() }) } }
     out
 }
 /// A command and its words, read by its name first and only with the options it takes, plus `--help` and `-h`.
@@ -170,8 +163,14 @@ fn full(argv: Vec<str>) -> Vec<str> { if argv == ["env"] { ["env", "ls"] } else 
 /// `run_argv`, so asking for the help makes no store.
 pub fn answer_without_store(given: Vec<str>) -> Option<u8> needs { std.sys.Stdio } {
     let argv = full(given)
-    // An operation reads its own words.
-    if op_for(argv) is .Some(_) { return .None }
+    // An operation reads its own words, some as free text, so only a help word right after its name or its first argument
+    // asks for help.
+    if op_for(argv) is .Some(f) {
+        let words = argv.slice(f.op.name.split(" ").len(), argv.len())
+        if !words.slice(0, std.num.min(words.len(), 2)).any({ w => w == "--help" || w == "-h" }) { return .None }
+        say("usage: agentgate ${f.op.usage}\n${f.op.summary}")
+        return .Some(0)
+    }
     let p = read_command(argv) catch { e => { std.sys.Stdio.eprintln(e.shown() ?? ""); return .Some(2) } }
     if p.words.has("help") || (p.chosen.is_none() && p.words.args.is_empty()) { std.sys.Stdio.write_out("${help_text()}\n") ?? (); return .Some(0) }
     let known = p.chosen is .Some(c) && (c.command.subs.is_empty() || p.words.args.is_empty() || c.command.subs.contains(p.words.args[0]))
