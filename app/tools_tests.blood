@@ -158,3 +158,11 @@ test "a remote machine's shell variables are listed, not shown or edited" {
     send(mut d, .Go(.Machines))
     assert says(d, "TOKEN") && !says(d, "Edit") && !says(d, "Set up") && says(d, "Values can only be seen and edited on that machine: in the app there, or with agentgate env set in a terminal.")
 }
+
+test "the shared Antigravity login and its limits are on Accounts only" {
+    let login = r#"{"id":"antigravity","account":"agy@example.com","from":"laptop","signedIn":true,"windows":[{"name":"5h:Gemini","usedPct":25},{"name":"7d:Claude/GPT","usedPct":100}]}"#
+    let d = at(.Accounts, with([("logins", login)]))
+    assert says(d, "Antigravity") && says(d, "agy@example.com") && says(d, "5-hour Gemini") && says(d, "Weekly Claude/GPT") && says(d, "25%") && says(d, "Limit reached")
+    send(mut d, .Go(.Machines))
+    assert !says(d, "Antigravity") && !says(d, "agy@example.com")
+}

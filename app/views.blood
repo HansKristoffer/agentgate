@@ -22,7 +22,7 @@ pub fn about(m: app.Model, p: app.Page) -> str {
             let on = d.accounts.count({ a => a.account.enabled })
             "${d.node} · ${words.count(on, "account", "accounts")} · $online/${words.count(d.nodes.len(), "machine", "machines")} online"
         } else { "Subscription pool, token activity and health" }
-        .Accounts => "Shared pool for Claude, Codex, Cursor and Claude Desktop"
+        .Accounts => "Subscriptions, shared logins and usage limits"
         .Servers => "Shared MCP servers across your projects and machines"
         .Skills => "Synced skills and global instructions across machines"
         .Projects => "Repository groups, MCP servers, skills and env files"
@@ -38,7 +38,7 @@ pub fn confirm_delete(name: str, move a: app.Act) -> app.Msg { .Ask(app.Question
 /// The number beside a page in the sidebar.
 pub fn count(m: app.Model, d: data.Status, p: app.Page) -> Option<u64> {
     match p {
-        .Accounts => .Some(d.accounts.len()), .Servers => .Some(d.servers.len()), .Skills => .Some(d.skills.len())
+        .Accounts => .Some(d.accounts.len() + if d.logins.any({ l => l.id == "antigravity" }) { 1 } else { 0 }), .Servers => .Some(d.servers.len()), .Skills => .Some(d.skills.len())
         .Projects => .Some(d.projects.count({ p => p.id != "*" && !p.is_group() })), .Machines => .Some(d.nodes.len())
         // What waits for the user there, once its page was open.
         .Factory => if view.factory.waiting(m) > 0 { .Some(view.factory.waiting(m)) } else { .None }

@@ -221,7 +221,7 @@ fn logins(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
     v.col("logins", ui.Box { gap: 8.0 }) { mut v =>
         part.panel(m, mut v, "panel", "Shared logins", "Share CLI logins across every machine, including servers that join later") { mut v =>
             for k in data.LOGIN_KINDS {
-                if !k.shared { continue }
+                if !k.shared || !k.in_machines { continue }
                 let login = d.logins.find({ x => x.id == k.id })
                 shared_login(m, d, k, login, mut v)
                 if k.id == "infisical" { profiles(m, login, mut v) }
@@ -233,11 +233,11 @@ fn logins(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
 }
 /// Why the login does not work on `node`; empty when it does.
 fn problem_at(l: data.SharedLogin, node: str) -> str { if l.problems.find({ p => p.node == node }) is .Some(p) { p.problem.clone() } else { "" } }
-fn shared_login(m: app.Model, d: data.Status, k: data.LoginKind, login: Option<data.SharedLogin>, mut v: ui.View<app.Msg>) {
+pub fn shared_login(m: app.Model, d: data.Status, k: data.LoginKind, login: Option<data.SharedLogin>, mut v: ui.View<app.Msg>) {
     let off = !m.is_local()
     let share = app.Msg.Act(app.Act { job: work.op("logins share", [work.s("id", k.id)]), then: [.Machines(.Shared)] })
     part.item(m, mut v, k.id) { mut v =>
-        part.machine_tile(m, mut v, .KeyRound)
+        if k.in_machines { part.machine_tile(m, mut v, .KeyRound) } else { part.antigravity(m, mut v) }
         if login is .Some(l) { login_state(m, d, k, l, share, mut v) } else {
             part.label(m, mut v, k.name, "Not shared")
             part.button(m, mut v, "share", "Share", part.Button { off }, share.clone())
@@ -257,13 +257,16 @@ fn login_state(m: app.Model, d: data.Status, k: data.LoginKind, l: data.SharedLo
     let why = l.error.clone() ?? (if l.profiles is .Some(_) { "" } else { broken.clone() })
     let signs_in = k.signs_in && l.profiles is .None
     let sign = app.Msg.Act(sign_in(k.id, "", false))
+    let agy = k.id == "antigravity"
+    let refresh = app.Msg.Act(app.Act { job: work.op("logins usage", [work.s("id", k.id)]), key: "quota:antigravity", say: "Usage refreshed" })
     let state = if from_here { if trouble { "Needs attention" } else { "Shared from this machine" } } else if !l.signed_in { "Not signed in here" } else if !broken.is_empty() { "Not working here" } else if trouble { "Needs attention" } else { "Signed in here" }
     part.grow(mut v, "about") { mut v =>
         part.line(mut v, "name") { mut v =>
-            part.word(mut v, "text", k.name, part.style(m.look.ink, 13.0, ui.FACE_MEDIUM))
-            part.badge(m, mut v, "state", state, if (from_here || l.signed_in) && !trouble { .Good } else { .Plain })
+            part.word(mut v, "text", if agy && !l.account.is_empty() { l.account.clone() } else { k.name.clone() }, part.style(m.look.ink, 13.0, ui.FACE_MEDIUM))
+            if !agy || trouble || (!from_here && !l.signed_in) { part.badge(m, mut v, "state", state, if (from_here || l.signed_in) && !trouble { .Good } else { .Plain }) }
         }
-        part.small(m, mut v, "whose", "${if l.account.is_empty() { "Signed in" } else { l.account.clone() }} · shared from ${l.from}${if l.holder is .Some(h) { " · refreshed by $h" } else { "" }}")
+        part.small(m, mut v, "whose", if agy { "Shared from ${l.from}" } else { "${if l.account.is_empty() { "Signed in" } else { l.account.clone() }} · shared from ${l.from}${if l.holder is .Some(h) { " · refreshed by $h" } else { "" }}" })
+        if l.quota_health is .Some(h) && h.error is .Some(e) { part.wrong(m, mut v, "usage", e) }
         part.wrong(m, mut v, "why", why)
         if l.error is .None && expired > 0 { part.wrong(m, mut v, "expired", "${if expired == 1 { "1 profile needs" } else { "$expired profiles need" }} a new sign-in") }
         if !same.is_empty() { part.small(m, mut v, "same", "${if !why.is_empty() || expired > 0 { "Same on" } else { "Also not working on" }} ${words.joined(same)}") }
@@ -271,9 +274,16 @@ fn login_state(m: app.Model, d: data.Status, k: data.LoginKind, l: data.SharedLo
         if !l.waiting.is_empty() { part.small(m, mut v, "waiting", "${words.joined(l.waiting)} ${if l.waiting.len() == 1 { "has" } else { "have" }} not picked up this login yet") }
     }
     if signs_in && !l.problems.is_empty() { part.button(m, mut v, "sign-in", "Sign in again", part.Button { off }, sign.clone()) }
-    if from_here { part.button(m, mut v, "share", "Share again", part.Button { off }, share.clone()) }
+    if agy {
+        if l.windows.any({ w => w.used_pct >= 100.0 && (w.resets_at ?? m.now + 1) > m.now }) { view.quota.problem_badge(m, mut v, "Limit reached") }
+        view.quota.bars_of(m, mut v, "quota:antigravity", l.windows, l.observed_at, l.quota_state, if off { .None } else { .Some(refresh.clone()) })
+    } else if from_here { part.button(m, mut v, "share", "Share again", part.Button { off }, share.clone()) }
     part.menu(m, mut v, "More for ${k.name}") { =>
         let items: Vec<app.Item> = []
+        if agy && !off {
+            items.push(app.Item { label: "Refresh usage", send: [refresh.clone()] })
+            if from_here { items.push(app.Item { label: "Share again", send: [share.clone()] }) }
+        }
         // A session can end before anyone sees a problem, such as gcloud's daily one in some organizations.
         if signs_in && l.problems.is_empty() && !off { items.push(app.Item { label: "Sign in again", send: [sign.clone()] }) }
         items.push(app.Item { label: "Stop sharing", danger: true, send: [.Ask(app.Question {

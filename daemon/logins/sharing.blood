@@ -52,6 +52,7 @@ fn share_here(id: protocol.LoginId) -> Result<str, str> needs { All } fails { ki
     let .Some(kept) = kept else { return .Err("The shared login changed while reading it. Try again.") }
     // The CLI can share while the daemon is stopped. Leave only the access token with the tool before returning.
     if holder_of(kept) is .Some(_) { sync_all([id])? }
+    if id == .Antigravity && work.Queue.is_daemon() { work.soon(.PollQuota) }
     .Ok(shown_account(kept))
 }
 
@@ -62,6 +63,7 @@ pub fn forget(id: protocol.LoginId) needs { store.Writes, home.Home, std.sys.Fs,
         if !store.has(.Login, id.id())? { fail kit.user("${id.id()} is not shared") }
         store.del(.Login, id.id())?
         if store.has(.RefreshRequest, "login:${id.id()}")? { store.del(.RefreshRequest, "login:${id.id()}")? }
+        if id == .Antigravity { logins.antigravity.usage().clear()? }
         tidy(id, false)?
         set_state(id, .None)?
     })?
@@ -86,13 +88,18 @@ pub struct Listed {
     /// Machines whose last problem was with an older version of this login, which they have not checked since, such as an
     /// offline laptop after a sign-in elsewhere.
     pub waiting: Vec<str> = []
+    /// Usage limits for logins that report them (Antigravity).
+    pub windows: Vec<protocol.QuotaWindow> = []
+    @std.Json(omit_empty: true) pub observed_at: Option<i64> = .None
+    @std.Json(omit_empty: true) pub quota_state: Option<pool.QuotaState> = .None
+    @std.Json(omit_empty: true) pub quota_health: Option<quota.Health> = .None
 }
 /// Shared logins, whether this machine uses them, and the machines where they do not work.
-pub fn list() -> Vec<Listed> needs { db.Db } fails { kit.Error } {
+pub fn list() -> Vec<Listed> needs { db.Db, std.sys.Clock } fails { kit.Error } {
     let nodes = store.list<protocol.Node>()?
     [listed(l, nodes)? for l in store.list<protocol.Login>()?]
 }
-fn listed(l: protocol.Login, nodes: Vec<protocol.Node>) -> Listed needs { db.Db } fails { kit.Error } {
+fn listed(l: protocol.Login, nodes: Vec<protocol.Node>) -> Listed needs { db.Db, std.sys.Clock } fails { kit.Error } {
     let s = state_of(l)?
     let id = l.id()
     let row = Listed {
@@ -109,6 +116,12 @@ fn listed(l: protocol.Login, nodes: Vec<protocol.Node>) -> Listed needs { db.Db 
     if l is .Infisical { config, sessions, repos, .. } {
         if sessions is .Some(all) { row.profiles = .Some(logins.infisical.profile_list(config, all, s.expired)) }
         row.repos = repos.clone()
+    }
+    if id == .Antigravity && logins.antigravity.usage().get()? is .Some(r) && r.revision == revision(id)? {
+        row.windows = r.windows.clone()
+        row.quota_health = .Some(r.health.clone())
+        row.observed_at = r.health.succeeded_at
+        row.quota_state = .Some(if row.observed_at is .Some(at) { if kit.now() - at > quota.STALE_MS { .Stale } else { .Fresh } } else { .Unknown })
     }
     row
 }

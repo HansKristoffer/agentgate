@@ -90,7 +90,7 @@ pub fn Work.run(w: Work) needs { ag.All } fails { kit.Error } {
         .RotateLogs => service.rotate_logs()?
         .RefreshLogins => { credentials.tick(); logins.tick() }
         .AnswerRefreshRequests => credentials.answer_requests()?
-        .PollQuota => quota.poll()?
+        .PollQuota => { quota.poll()?; logins.antigravity.poll_usage() }
         .PollCursor => cursor.poll_tokens()?
         .CollectAntigravity => token_history.collect_antigravity(token_history.antigravity_dirs())?
         // The backfill runs once per store, and the history is only published with it.

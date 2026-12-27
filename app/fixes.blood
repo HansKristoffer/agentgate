@@ -119,7 +119,7 @@ fn login(l: data.SharedLogin, mut out: Vec<Problem>) {
     let expired: Vec<str> = if l.profiles is .Some(ps) { [p.name.clone() for p in ps if p.problem is .Some(_)] } else { [] }
     let signs_in = data.LOGIN_KINDS.any({ k => k.id == l.id && k.signs_in })
     out.push(Problem {
-        key: "login:${l.id}", page: .Machines, title: "The ${data.login_name(l.id)} login doesn't work on ${words.joined([p.node.clone() for p in l.problems])}",
+        key: "login:${l.id}", page: if l.id == "antigravity" { .Accounts } else { .Machines }, title: "The ${data.login_name(l.id)} login doesn't work on ${words.joined([p.node.clone() for p in l.problems])}",
         detail: if expired.is_empty() { "${l.account}: $why" } else { "${words.joined(expired)} ${if expired.len() == 1 { "needs" } else { "need" }} a new sign-in" },
         sign_in: if signs_in { l.id.clone() } else { "" },
     })

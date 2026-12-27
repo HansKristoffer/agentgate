@@ -1,0 +1,118 @@
+/// Each machine reads its shared login with agy. Keep observations local and tied to the login revision
+/// so a sign-in on another machine never inherits the previous account's limits.
+namespace logins.antigravity
+
+@derive(std.Json)
+pub struct Reading {
+    pub revision: str
+    pub health: quota.Health = quota.Health {}
+    pub windows: Vec<protocol.QuotaWindow> = []
+}
+pub fn usage() -> store.Slot<Reading> { store.Slot.at("antigravityUsage") }
+
+const FAILED: str = "Could not read Antigravity usage"
+
+/// agy reports the fraction left for each model group. An untouched window has an epoch reset.
+fn parse_usage(stdout: str) -> Result<Vec<protocol.QuotaWindow>, str> {
+    let v = (try std.json.Value.parse(stdout.trim())).ok() ?? return .Err(FAILED)
+    if store.str_in(v, "status") != .Some("SUCCESS") { return .Err(FAILED) }
+    let cmd = foreign.field(v, "command") ?? return .Err(FAILED)
+    if store.str_in(cmd, "name") != .Some("usage") { return .Err(FAILED) }
+    let data = foreign.field(cmd, "data") ?? return .Err(FAILED)
+    let windows: Vec<protocol.QuotaWindow> = []
+    let managed = false
+    for g in foreign.items(data, "groups") {
+        let group = std.text.lower((store.str_in(g, "name") ?? "").trim())
+        if std.text.lower(store.str_in(g, "description") ?? "").contains("contact your administrator for usage details") { managed = true }
+        for b in foreign.items(g, "buckets") {
+            let frac = (foreign.field(b, "remaining_fraction") ?? continue).as_f64() ?? continue
+            if !frac.is_finite() { continue }
+            let used_pct = std.num.max(0.0, std.num.min(100.0, (1.0 - frac) * 100.0))
+            let id = store.str_in(b, "id") ?? ""
+            let base = match store.str_in(b, "window") ?? "" { "5h" => "5h", "weekly" => "7d", _ => "quota" }
+            let third_party = group == "claude and gpt models" || group == "claude and gpt" || id.starts_with("3p-")
+            let name = if third_party { "$base:Claude/GPT" } else if group.starts_with("gemini") || id.starts_with("gemini-") { "$base:Gemini" } else { base }
+            let resets_at: Option<i64> = .None
+            if store.str_in(b, "reset_time") is .Some(rt) && (try std.time.parse_rfc3339(rt)) is .Ok(ts) && ts.ns > 0 {
+                resets_at = .Some(ts.ns / 1_000_000)
+            }
+            windows.push(quota.normalized(protocol.QuotaWindow { name, used_pct, resets_at }))
+        }
+    }
+    if !windows.is_empty() { .Ok(windows) } else if managed {
+        .Err("Google does not report quota for this account. Ask your administrator for usage details.")
+    } else { .Err(FAILED) }
+}
+
+fn usage_env(tmp: str) -> Vec<(str, str)> {
+    [
+        ("HOME", tmp.clone()),
+        ("USERPROFILE", tmp.clone()),
+        ("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1"),
+        ("SSH_CONNECTION", "127.0.0.1 0 127.0.0.1 0"),
+        ("AGY_ACP_FORCE_FILE_STORAGE", "1"),
+        ("AGY_CLI_DISABLE_AUTO_UPDATE", "true"),
+    ]
+}
+
+fn probe_usage(refresh: str, method: str, saved: Map<str, std.json.Value>) -> Result<Vec<protocol.QuotaWindow>, str>
+    needs { kit.Machine, std.sys.Random } fails { kit.Error }
+{
+    home.live_only("Reading Antigravity usage")?
+    let .Some(agy) = programs.agy_path() else { return .Err("Antigravity CLI (agy) is not installed") }
+    let tmp = std.path.join(home.dir(), "tmp/agy-usage-${kit.uuid()}")
+    defer { std.sys.Fs.remove_tree(tmp) ?? () }
+    files.write("$tmp/.gemini/antigravity-cli/antigravity-oauth-token", login_json(refresh, method, saved))?
+    let r = proc.run([agy, "usage", "--json"], proc.Options {
+        timeout_ms: 30_000, cwd: tmp.clone(), env: usage_env(tmp), max_output: 262_144,
+        unset: [
+            "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_PROJECT",
+            "GOOGLE_CLOUD_LOCATION", "GOOGLE_CLOUD_QUOTA_PROJECT", "GOOGLE_GENAI_USE_VERTEXAI", "GCLOUD_PROJECT",
+            "CLOUDSDK_CORE_PROJECT", "AGY_ACP_CCPA_PROJECT", "AGY_ACP_ENABLE_OAUTH", "GEMINI_HOME", "BROWSER",
+        ],
+    })?
+    if r.timed_out { return .Err("Antigravity usage timed out") }
+    if !r.ok {
+        let err = std.text.lower(r.err)
+        if err.contains("please sign in") { return .Err("Sign in to Antigravity to see usage") }
+        if err.contains("unexpected argument \"usage\"") { return .Err("Update agy to 1.5.22 or newer to see usage") }
+        return .Err("Could not read Antigravity usage")
+    }
+    parse_usage(r.out)
+}
+
+pub fn refresh_usage(force: bool) -> bool needs { logins.All } fails { kit.Error } {
+    flights.once(.ReadUsage("login:antigravity"), { => try { flights.Landing.Did(read_usage(force)?) } })?.did()
+}
+
+fn read_usage(force: bool) -> bool needs { logins.All } fails { kit.Error } {
+    let revision = logins.revision(.Antigravity)?
+    let .Some(.Antigravity { refresh_token, auth_method, saved, .. }) = logins.get(.Antigravity)? else {
+        if force { fail kit.user("Antigravity login is not shared") }
+        return false
+    }
+    let next = if usage().get()? is .Some(r) && r.revision == revision { r.clone() } else { Reading { revision: revision.clone() } }
+    let now = kit.now()
+    let last = next.health.attempted_at ?? 0
+    if !force && last > 0 && now - last < 600_000 && !next.windows.any({ w => w.resets_at is .Some(at) && at > last && at <= now }) { return false }
+    next.health.attempted_at = .Some(now)
+    match probe_usage(refresh_token, auth_method, saved ?? Map.new())? {
+        .Ok(windows) => {
+            next.windows = windows.clone()
+            next.health.succeeded_at = .Some(kit.now())
+            next.health.error = .None
+        }
+        .Err(why) => next.health.error = .Some(why.clone())
+    }
+    db.tx({ =>
+        if logins.revision(.Antigravity)? != revision { fail kit.user("The Antigravity login changed. Refresh usage again.") }
+        let _ = usage().put(next)?
+    })?
+    store.Watcher.changed(.Status)
+    if next.health.error is .Some(e) { fail kit.user(e) }
+    true
+}
+
+pub fn poll_usage() needs { logins.All } {
+    if !work.Queue.is_stopping() && !home.Home.config().dev { let _ = try refresh_usage(false) }
+}

@@ -33,6 +33,10 @@ pub shareable service Logins {
     /// stop sharing a login (machines stay signed in)
     @ops.op(usage: "logins forget", app: true)
     fn forget(id: protocol.LoginId) fails { kit.Error }
+
+    /// refresh usage limits for a shared login (Antigravity)
+    @ops.op(usage: "logins usage", app: true, local: true)
+    fn usage(id: protocol.LoginId) fails { kit.Error }
 }
 
 pub layer Logins.Live: Logins needs { logins.All } {
@@ -52,6 +56,10 @@ pub layer Logins.Live: Logins needs { logins.All } {
         logins.identity.set(input)?
     }
     fn forget(id: protocol.LoginId) fails { kit.Error } { logins.forget(id)? }
+    fn usage(id: protocol.LoginId) fails { kit.Error } {
+        if id != .Antigravity { fail kit.user("${id.name()} does not report usage") }
+        let _ = logins.antigravity.refresh_usage(true)?
+    }
 }
 
 // At the terminal
@@ -63,7 +71,7 @@ priv fn shared_names() -> str { std.text.join([l.name() for l in protocol.LOGIN_
 
 pub fn logins_command() -> ops.Command {
     ops.Command {
-        name: "logins", subs: ["ls", "identity", "share", "signin", "remove", "forget"],
+        name: "logins", subs: ["ls", "identity", "share", "signin", "remove", "forget", "usage"],
         flags: [ops.Flag { name: "client-id" }, ops.Flag { name: "site" }, ops.Flag { name: "new", takes_value: false }],
         help: [
             ("logins", "logins shared with every machine: ${shared_names()}"),
@@ -71,6 +79,7 @@ pub fn logins_command() -> ops.Command {
             ("logins signin ${ids({ l => l.signs_in() })}", "sign in here again in the browser (gcloud: gcloud auth application-default login), then share it"),
             ("logins signin infisical [profile] [--new]", "an Infisical CLI profile (default: the next expired one), or with --new another account or organization as a new profile"),
             ("logins remove infisical <profile>", "delete an Infisical CLI profile here and revoke its session, then share the rest"),
+            ("logins usage antigravity", "refresh usage limits for the shared Antigravity login"),
             ("logins forget ${ids({ l => l.is_shared() })}", "stop sharing (machines stay signed in)"),
             ("logins identity --client-id <id> [--site <url>]", "an Infisical machine identity for every machine (asks for the secret; the site defaults to the Infisical CLI's)"),
             ("logins forget infisical-identity", "remove it from every machine"),
@@ -121,16 +130,24 @@ pub fn logins_typed(w: ops.Words) -> u8 needs { logins.All, control.Logins } fai
             control.Logins.forget(l)?
             say(if l == .InfisicalIdentity { "ok; removed from every machine" } else { "ok; machines already signed in stay signed in" })
         }
+        "usage" => {
+            let l = id ?? .Antigravity
+            control.Logins.usage(l)?
+            if logins.list()?.find({ x => x.id == l }) is .Some(row) {
+                for line in login_lines(row, store.node_id()?, kit.now()) { say(line) }
+            }
+        }
         _ => {
             let all = logins.list()?
             if all.is_empty() { say("No shared logins. Share this machine's ${shared_names()} logins with: agentgate logins share") }
             let me = store.node_id()?
-            for l in all { print(login_lines(l, me)) }
+            let now = kit.now()
+            for l in all { print(login_lines(l, me, now)) }
         }
     }
     0
 }
-priv fn login_lines(l: logins.Listed, me: str) -> Vec<str> {
+priv fn login_lines(l: logins.Listed, me: str, now: i64) -> Vec<str> {
     let broken = l.problems.find({ p => p.node == me })
     let here = if l.error is .None && broken is .Some(p) { "not working here: ${p.problem}" } else if l.from == me { "shared from here" }
         else if l.signed_in { "signed in here" } else { "not signed in here yet" }
@@ -138,6 +155,11 @@ priv fn login_lines(l: logins.Listed, me: str) -> Vec<str> {
     if l.holder is .Some(h) { here.push(" (refreshed by $h)") }
     let out: Vec<str> = ["${pad(l.id.id(), 10)} ${pad(if l.account.is_empty() { "-" } else { l.account }, 28)} from ${pad(l.from, 12)} $here"]
     let gap = pad("", 10)
+    for w in l.windows {
+        let resets = if (w.resets_at ?? 0) > 0 { "  resets in ${std.num.max(0i64, std.f64.floor(((w.resets_at ?? 0) - now).to_f64() / 60_000.0 + 0.5).to_i64())} min" } else { "" }
+        out.push("$gap ${pad(w.name, 10)} ${std.f64.floor(w.used_pct + 0.5).to_i64()}%$resets")
+    }
+    if l.quota_health is .Some(h) && h.error is .Some(e) { out.push("$gap usage: $e") }
     for p in l.profiles ?? [] {
         let why = if p.problem is .Some(w) { ": not working here: $w" } else { "" }
         out.push("$gap profile ${p.name}${if p.email is .Some(e) { " ($e)" } else { "" }}$why")

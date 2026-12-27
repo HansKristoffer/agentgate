@@ -7,6 +7,8 @@ pub struct Options {
     pub cwd: str = ""
     /// On top of this process's environment.
     pub env: Vec<(str, str)> = []
+    /// Inherited variables that would select a different profile or account.
+    unset: Vec<str> = []
     /// Its stdin. Secrets go here rather than in the arguments.
     pub input: str = ""
     /// The most bytes stdout and stderr may each hold. 0 is no limit but the system's.
@@ -24,8 +26,9 @@ pub struct Result {
 }
 
 /// The environment for a child: ours with `extra` over it.
-pub fn environment(extra: Vec<(str, str)>) -> Vec<str> needs { home.Home } {
+pub fn environment(extra: Vec<(str, str)>, unset: Vec<str> = []) -> Vec<str> needs { home.Home } {
     let env = home.Home.config().env
+    for k in unset { let _ = env.remove(k) }
     for (k, v) in extra { env.insert(k.clone(), v.clone()) }
     let out: Vec<str> = []
     env.for_each { k, v => out.push("$k=$v") }
@@ -48,7 +51,7 @@ pub fn command(argv: Vec<str>, o: Options) -> std.sys.Command needs { home.Home,
     let c = std.sys.command(which(argv[0]) ?? "/dev/null/${argv[0]}")
     c.args = argv.slice(1, argv.len())
     c.cwd = o.cwd.clone()
-    c.env = .Some(environment(o.env))
+    c.env = .Some(environment(o.env, o.unset))
     c
 }
 

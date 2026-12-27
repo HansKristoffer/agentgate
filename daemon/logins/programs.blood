@@ -41,7 +41,8 @@ pub fn vercel(args: Vec<str>) -> Option<Ran> needs { kit.Machine } fails { kit.E
     match move kit.to_the_end({ => try run(find("vercel", usual()), args, proc.Options { timeout_ms: 60_000 }) }) { .Ok(ran) => ran, .Err(e) => fail e }
 }
 
-pub fn has_agy() -> bool needs { home.Home, std.sys.Fs } { find("agy", [home.under(".local/bin")]).is_some() }
+pub fn agy_path() -> Option<str> needs { home.Home, std.sys.Fs } { find("agy", [home.under(".local/bin")]) }
+pub fn has_agy() -> bool needs { home.Home, std.sys.Fs } { agy_path().is_some() }
 /// Google's installer for agy, which only downloads it, checks its SHA-512 and copies it to ~/.local/bin; it leaves
 /// shell profiles alone. The download is a few hundred MB.
 pub fn install_agy() -> bool needs { kit.Machine, http.Client } fails { kit.Error } {

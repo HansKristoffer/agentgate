@@ -1,0 +1,44 @@
+namespace logins.antigravity
+
+test "managed accounts and invalid output do not become zero usage" {
+    assert parse_usage(r#"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"buckets":[],"description":"Contact your administrator for usage details."}]}}}"#) is .Err(reason) && reason.contains("administrator")
+    assert parse_usage("private output") == .Err(FAILED)
+    assert parse_usage(r#"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"buckets":[{"id":"empty"}]}]}}}"#) == .Err(FAILED)
+}
+
+priv fn check_usage() needs { ag.All } fails { kit.Error } {
+    logins.boot()?
+    let _ = store.put<protocol.Login>(.Antigravity { from: "b", account: "first", refresh_token: "fake", auth_method: "consumer", saved: .None })?
+    logins.fake("agy", r#"test "$*" = "usage --json" || exit 1
+test "$AGY_CLI_FORCE_FILE_TOKEN_STORAGE" = 1 || exit 1
+test -s "$HOME/.gemini/antigravity-cli/antigravity-oauth-token" || exit 1
+echo '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
+{"name":"Gemini Models","buckets":[{"id":"gemini-session","window":"5h","remaining_fraction":0.75,"reset_time":"2030-01-01T00:00:00Z"}]},
+{"name":"Claude and GPT Models","buckets":[{"id":"3p-weekly","window":"weekly","remaining_fraction":0,"reset_time":"1970-01-01T00:00:00Z"}]}
+]}}}'"#)?
+    assert refresh_usage(false)?
+    assert !refresh_usage(false)?
+    let row = logins.list()?[0]
+    assert row.windows.len() == 2 && row.quota_state == .Some(.Fresh)
+    assert row.windows[0].name == "5h:Gemini" && row.windows[0].used_pct == 25.0 && row.windows[0].resets_at == .Some(1_893_456_000_000)
+    assert row.windows[1].name == "7d:Claude/GPT" && row.windows[1].used_pct == 100.0 && row.windows[1].resets_at is .None
+    assert logins.log_of("agy").is_empty() && (std.sys.Fs.list("${home.dir()}/tmp") ?? []).is_empty()
+    logins.fake("agy", "echo private >&2; exit 1")?
+    assert logins.why(try refresh_usage(true)) == FAILED
+    let stale = logins.list()?[0]
+    assert stale.windows == row.windows && stale.quota_health is .Some(h) && h.error == .Some(FAILED)
+    let _ = store.put<protocol.Login>(.Antigravity { from: "b", account: "second", refresh_token: "other", auth_method: "consumer", saved: .None })?
+    assert logins.list()?[0].windows.is_empty()
+    logins.forget(.Antigravity)?
+    assert usage().get()? is .None
+}
+
+test "agy reads the shared login in isolation and keeps the last good limits for that login only" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
+        let t = std.r#test.TempDir.with_prefix("ag")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let a = logins.Box { dir: t.path(), name: "a" }
+        let d = a.store()?
+        provide { home.Home.Of(a.config()), db.Db.Live(move d), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } { check_usage()? }
+    }
+}

@@ -246,11 +246,21 @@ pub fn page(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
     }
     // A provider gets a group once it has an account, and Claude whenever Claude Desktop is here.
     let shown = [p for p in data.PROVIDERS if d.accounts.any({ a => a.account.provider == p }) || (p is .Claude && desktop is .Some(_))]
-    if shown.is_empty() { part.card(m, mut v, "none") { mut v => part.empty(m, mut v, "empty", "No accounts yet", "Add a Claude, Codex or Cursor subscription to share it across your sessions.") } }
+    if shown.is_empty() && !d.logins.any({ l => l.id == "antigravity" }) { part.card(m, mut v, "none") { mut v => part.empty(m, mut v, "empty", "No accounts yet", "Add a Claude, Codex or Cursor subscription to share it across your sessions.") } }
     for p in shown {
         v.col(p.id(), ui.Box { gap: 8.0 }) { mut v =>
             group(m, d, p, if p is .Claude { desktop.clone() } else { .None }, here, mut v)
             if d.unknown_quota.get_view_str(p.id()) is .Some(_) { part.foot(m, mut v, "foot", "Quota headers were not recognized for ${p.name()}. Routing still uses provider limit responses.") }
+        }
+    }
+    for k in data.LOGIN_KINDS {
+        if k.in_machines { continue }
+        let login = d.logins.find({ l => l.id == k.id })
+        let about = if login is .Some(_) { "Shared CLI login · Gemini and Claude/GPT have separate limits" }
+            else if m.is_local() { "Sign in with agy, then share the login across your machines" }
+            else { "Share the login from the machine where you signed in with agy" }
+        part.panel(m, mut v, k.id, k.name, about) { mut v =>
+            view.machines.shared_login(m, d, k, login, mut v)
         }
     }
 }
