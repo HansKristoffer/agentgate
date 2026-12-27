@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.60.0](https://github.com/HansKristoffer/agentgate/compare/v0.59.0...v0.60.0) (2026-12-27)
+
+
+### Features
+
+* **accounts:** show Antigravity usage and sharing controls on Accounts ([#276](https://github.com/HansKristoffer/agentgate/issues/276)) ([512a1ca](https://github.com/HansKristoffer/agentgate/commit/512a1ca35dc17789339dae0bd99c0feae54c2816))
+
 ## [0.59.0](https://github.com/HansKristoffer/agentgate/compare/v0.58.1...v0.59.0) (2026-12-25)
 
 
