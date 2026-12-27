@@ -295,14 +295,18 @@ pub struct SharedLogin {
     @std.Json(omit_empty: true) pub error: Option<str>
     @std.Json(default: true) pub problems: Vec<LoginProblem>
     @std.Json(default: true) pub waiting: Vec<str>
+    @std.Json(default: true) pub windows: Vec<QuotaWindow>
+    @std.Json(omit_empty: true) pub observed_at: Option<i64> = .None
+    @std.Json(omit_empty: true) pub quota_state: Option<str> = .None
+    @std.Json(omit_empty: true) pub quota_health: Option<QuotaHealth> = .None
 }
-/// A login Agentgate shares (LOGIN_KINDS): its id, its name, whether signing in again in a browser fixes it, and
-/// whether `logins share` reads it from this machine's own tool.
-pub struct LoginKind { pub id: str, pub name: str, pub signs_in: bool = false, pub shared: bool = true }
+/// A login Agentgate shares (LOGIN_KINDS): its id, its name, whether signing in again in a browser fixes it, whether
+/// `logins share` reads it from this machine's own tool, and whether it is shown under Machines → Shared logins.
+pub struct LoginKind { pub id: str, pub name: str, pub signs_in: bool = false, pub shared: bool = true, pub in_machines: bool = true }
 pub const LOGIN_KINDS: [LoginKind; 7] = [
     LoginKind { id: "github", name: "GitHub" }, LoginKind { id: "infisical", name: "Infisical", signs_in: true },
     LoginKind { id: "infisical-identity", name: "Infisical machine identity", shared: false }, LoginKind { id: "opencode", name: "OpenCode" },
-    LoginKind { id: "antigravity", name: "Antigravity" }, LoginKind { id: "vercel", name: "Vercel" },
+    LoginKind { id: "antigravity", name: "Antigravity", in_machines: false }, LoginKind { id: "vercel", name: "Vercel" },
     LoginKind { id: "gcloud", name: "Google Cloud (application default)", signs_in: true },
 ]
 pub fn login_name(id: str) -> str {

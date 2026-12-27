@@ -113,6 +113,23 @@ fn diamond(mut c: ui.canvas.Ctx, r: f32, st: ui.canvas.StrokeStyle) {
     let p = [ui.canvas.Pt { x: 8.0, y: 8.0 - r }, ui.canvas.Pt { x: 8.0 + r, y: 8.0 }, ui.canvas.Pt { x: 8.0, y: 8.0 + r }, ui.canvas.Pt { x: 8.0 - r, y: 8.0 }]
     for i in 0..4u64 { c.line(p[i], p[(i + 1) % 4], st) }
 }
+/// Antigravity's mark, matching the provider tiles on Accounts.
+pub fn antigravity(m: app.Model, mut v: ui.View<app.Msg>) {
+    let t = m.look
+    let ink = if t.dark { ui.Color.from_rgb(0x60a5fa, 1.0) } else { ui.Color.from_rgb(0x2563eb, 1.0) }
+    let bg = look.soft(t.surface, ink, 0.13)
+    let s = v.style(ui.Style { bg: .Some(bg), radius: 8.0 })
+    v.row("provider", ui.Box { w: .Fixed(30.0), h: .Fixed(30.0), align: .Center, justify: .Center, style: s }) { mut v =>
+        v.canvas_static("mark", ui.Size { w: 16.0, h: 16.0 }) { mut c =>
+            let st = ui.canvas.StrokeStyle { width: 1.6, ink, caps: ui.CAP_ROUND }
+            // An upward chevron with a dot underneath: Antigravity's lift.
+            c.line(ui.canvas.Pt { x: 3.5, y: 12.0 }, ui.canvas.Pt { x: 8.0, y: 3.5 }, st)
+            c.line(ui.canvas.Pt { x: 8.0, y: 3.5 }, ui.canvas.Pt { x: 12.5, y: 12.0 }, st)
+            c.arc(ui.canvas.Pt { x: 8.0, y: 10.6 }, 1.05, 0.0, 6.2831855, ui.canvas.StrokeStyle { width: 2.1, ..st })
+        }
+        v.decorative()
+    }
+}
 /// Agentgate's gate, from the app's icon.
 pub fn app_mark(m: app.Model, mut v: ui.View<app.Msg>, size: f32) {
     let k = size / 1024.0

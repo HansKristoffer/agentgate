@@ -79,6 +79,7 @@ pub struct Login {
     pub account: str
     @std.Json(default: true) pub problems: Vec<logins.Problem>
     @std.Json(default: true) pub profiles: Vec<Profile>
+    @std.Json(default: true) pub windows: Vec<protocol.QuotaWindow>
 }
 @derive(std.Json)
 pub struct Profile { pub name: str, @std.Json(omit_empty: true) pub problem: Option<str> }

@@ -82,6 +82,16 @@ pub fn read() -> protocol.Login needs { kit.Machine, db.Db, http.Client, logins.
 pub fn is_stale(refresh: str, method: str, saved: Map<str, std.json.Value>) -> bool needs { home.Home, logins.Machine, std.sys.Fs } {
     !logins.Machine.is_mac() && t3_files().any({ f => !is_current(parse(files.text(f)), refresh, method, saved) })
 }
+fn login_json(refresh: str, method: str, saved: Map<str, std.json.Value>) -> str {
+    // agy fetches an access token with the refresh token the first time it runs.
+    let token = std.json.object()
+    token.push("refresh_token", .Str(refresh.clone()))
+    token.push("token_type", .Str("Bearer"))
+    let whole = std.json.object()
+    for (k, v) in saved.entries() { whole.push(k, v) }
+    foreign.with(foreign.with(whole.finish(), "token", .Some(token.finish())), "auth_method", .Some(.Str(method.clone()))).encode()
+}
+
 pub fn apply(refresh: str, method: str, saved: Map<str, std.json.Value>)
     needs { kit.Machine, http.Client, logins.Machine, std.sys.Random } fails { kit.Error }
 {
@@ -89,13 +99,7 @@ pub fn apply(refresh: str, method: str, saved: Map<str, std.json.Value>)
     if !programs.has_agy() && !programs.install_agy()? {
         fail kit.user("installing the Antigravity CLI failed; install it with curl -fsSL https://antigravity.google/cli/install.sh | bash")
     }
-    // agy fetches an access token with the refresh token the first time it runs.
-    let token = std.json.object()
-    token.push("refresh_token", .Str(refresh.clone()))
-    token.push("token_type", .Str("Bearer"))
-    let whole = std.json.object()
-    for (k, v) in saved.entries() { whole.push(k, v) }
-    let login = foreign.with(foreign.with(whole.finish(), "token", .Some(token.finish())), "auth_method", .Some(.Str(method.clone()))).encode()
+    let login = login_json(refresh, method, saved)
     if !logins.Machine.is_mac() {
         let all: Vec<str> = [own_file()]
         all.append_cloned(t3_files())

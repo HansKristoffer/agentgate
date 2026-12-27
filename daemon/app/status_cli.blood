@@ -111,6 +111,19 @@ pub fn show_status()
         std.json.decode<Vec<attention.Account>>(std.json.encode(status.accounts()?)) catch { _ => fail kit.Error.Internal("accounts read back in another shape") }
     }
     let out = account_lines(accounts, kit.now())
+    let agy_windows: Option<(str, Vec<protocol.QuotaWindow>)> = if told is .Some(s) {
+        if s.logins.find({ l => l.id == "antigravity" }) is .Some(l) { .Some((l.account.clone(), l.windows.clone())) } else { .None }
+    } else if logins.list()?.find({ l => l.id == .Antigravity }) is .Some(l) {
+        .Some((l.account.clone(), l.windows.clone()))
+    } else { .None }
+    if agy_windows is .Some((who, windows)) {
+        let now = kit.now()
+        out.push("")
+        out.push("antigravity")
+        out.push("  ${if who.is_empty() { "shared login" } else { who }}")
+        for w in windows { out.push("    ${pad(w.name, 10)} ${bar(w.used_pct)}  resets in ${minutes(w.resets_at, now)}") }
+        if windows.is_empty() { out.push("    no quota data yet") }
+    }
     if told is .Some(s) { out.append_move(attention.lines(s)) }
     out.append_move(node_lines()?)
     if relay.status()? is .Some(r) { out.append_move(relay_lines(r)) }
