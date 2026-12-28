@@ -6,7 +6,7 @@ const INFISICAL: str = r#"case "$1 $2" in
 "login --help") cat "$HOME/help" ;;
 "login status")
   email=me@example.com; name="$5"; state=$(cat "$HOME/state.$name" 2>/dev/null || echo authenticated)
-  echo "checking"; echo "{\"sessions\":[{\"principalType\":\"user\",\"email\":\"$email\",\"status\":\"$state\",\"token\":{\"exp\":1793109462}}]}" ;;
+  echo "checking"; echo "{\"sessions\":[{\"principalType\":\"user\",\"email\":\"$email\",\"status\":\"$state\",\"authMethod\":\"$(cat "$HOME/method.$name" 2>/dev/null)\",\"token\":{\"exp\":1793109462}}]}" ;;
 "login --profile")
   if [ -f "$HOME/wrong" ]; then printf '\033[31mProfile belongs to x, but you signed in as %s.\033[0m\nNothing was stored.\n' other@example.com >&2; exit 1; fi
   printf 'open this address: https://eu.infisical.com/login?callback_port=42' >&2; sleep 0.2; printf '42 \n' >&2
@@ -195,9 +195,35 @@ priv fn runs(which: u64) needs { kit.Sys, std.sys.Env } fails { kit.Error, std.s
     let a = Box { dir: t.path(), name: "a" }
     let d = a.store()?
     provide { home.Home.Of(a.config()), db.Db.Live(move d), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } {
-        match which { 0 => signs_in()?, 1 => other_sign_ins()?, _ => repos_bound()? }
+        match which { 0 => signs_in()?, 1 => other_sign_ins()?, 3 => provider_pages()?, _ => repos_bound()? }
     }
 }
 test "signing in to Infisical again in the daemon picks the expired profile, answers with the address, and shares it" { provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } { runs(0)? } }
 test "Infisical profiles are added, removed and refused in words that say what to do" { provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } { runs(1)? } }
+test "signing in to one Infisical account opens its own provider, so the browser never signs the other one out" { provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } { runs(3)? } }
+/// The page a sign-in to `work` opens when its account last used `method`.
+priv fn page_for(method: str) -> str needs { ag.All } fails { kit.Error } { put_file("method.work", method)?; logins.infisical.provider_page("work")? }
+priv fn provider_pages() needs { ag.All } fails { kit.Error } {
+    boot()?
+    profiles_here("{}")?
+    let work = ",{\"name\":\"work\",\"email\":\"work@example.com\",\"domain\":\"https://eu.infisical.com/api\",\"organizationSlug\":\"work-x1\"}"
+    put_file(CONFIG, config_with("$ACME$work", "{}"))?
+    let _ = share(.Some(.Infisical))?
+    let sso = "https://eu.infisical.com/api/v1/sso/redirect"
+    assert page_for("google-saml")? == "$sso/saml2/organizations/work-x1?callback_port="
+    assert page_for("google")? == "$sso/google?callback_port="
+    // No provider page: the CLI's own one stays.
+    assert page_for("email")? == "" && logins.infisical.provider_page("nobody")? == ""
+    assert programs.instead_of("https://x/login?callback_port=42", "") == "https://x/login?callback_port=42"
+    // The app is told the provider's page, on the port the CLI answers on.
+    put_file("method.work", "google")?
+    let f = Memory.begin(.SignIn { id: .Infisical, which: .Known("work") })
+    put_file("finish", "")?
+    assert sign_in(.Infisical, .Known("work"), .App(f.n))? == "work"
+    assert Memory.look(f.n) is .Some(x) && x.url == .Some("$sso/google?callback_port=4242")
+    // On macOS the CLI opens its page with `open`.
+    files.write(home.under("opener"), programs.opener("/bin/echo"), 0x1c0)?
+    let run = proc.run([home.under("opener"), "https://x/login?callback_port=42"], proc.Options { timeout_ms: 5_000, env: [("AGENTGATE_SIGN_IN_PAGE", "$sso/google?callback_port=")] })?
+    assert run.out.trim() == "$sso/google?callback_port=42"
+}
 test "a repository's Infisical profile is bound in every checkout, never over the user's own binding" { provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } { runs(2)? } }

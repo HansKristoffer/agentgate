@@ -50,11 +50,33 @@ fn profile_to(which: logins.Which) -> str needs { home.Home, db.Db, std.sys.Fs }
     if (logins.state(.Infisical)?.expired ?? Map.new()).keys().get_cloned(0) is .Some(name) { name } else { profile_for(shared.account())? }
 }
 
+/// The page that signs in with the provider `profile` last used, up to the port the CLI answers on; empty when there is no
+/// such page. The CLI's own page goes on as whichever account the browser has, and a CLI login leaves its own session in
+/// the browser, so signing out there to switch accounts would revoke the other account's profile. Infisical's provider
+/// pages, the ones behind its login buttons, replace the browser's session without signing it out.
+fn provider_page(profile: str) -> str needs { kit.Machine } fails { kit.Error } {
+    let .Some(p) = named(local() ?? .Null, profile) else { return "" }
+    let .Some(site) = logins.origin(store.str_in(p, "domain") ?? "") else { return "" }
+    if !can_tell_status()? { return "" }
+    for s in sessions_here(.Some(profile.clone()))? ?? [] {
+        if store.str_in(s, "principalType") != .Some("user") || (store.str_in(s, "profile") ?? profile.clone()) != profile { continue }
+        let method = store.str_in(s, "authMethod") ?? ""
+        if method == "google" || method == "github" || method == "gitlab" { return "$site/api/v1/sso/redirect/$method?callback_port=" }
+        // A sub-organization signs in through its parent, which the profile does not name.
+        if method.ends_with("-saml") && llm.text_in(p, "subOrganizationId") is .None && llm.text_in(p, "organizationSlug") is .Some(slug) {
+            let page = "$site/api/v1/sso/redirect/saml2/organizations/"
+            std.url.encode_component(mut page, slug)
+            return "$page?callback_port="
+        }
+    }
+    ""
+}
+
 /// Signs the CLI here in to a profile and returns its name; `logins` then shares the fresh login. A new profile leaves the
 /// CLI's default alone. The CLI opens the browser on macOS; in a terminal it also takes the token the browser shows when
 /// it cannot reach a headless server.
 pub fn sign_in(which: logins.Which, screen: programs.Screen) -> str
-    needs { kit.Machine, db.Db, work.Queue, logins.Memory } fails { kit.Error }
+    needs { kit.Machine, db.Db, work.Queue, logins.Memory, logins.Machine, std.sys.Random } fails { kit.Error }
 {
     home.live_only("Signing in to Infisical")?
     let profile = profile_to(which)?
@@ -68,7 +90,8 @@ pub fn sign_in(which: logins.Which, screen: programs.Screen) -> str
     // profile has no instance yet, and without --domain the CLI asks for one on a terminal the daemon does not have.
     let args: Vec<str> = ["login", if add { "--save-as" } else { "--profile" }, profile.clone()]
     if add && domain() is .Some(d) { args.push("--domain"); args.push(d) }
-    match programs.browser_login("infisical", args, "(https?://\\S+callback_port=[0-9]+)[\\s&\\x1b]", screen)? {
+    let page = if add { "" } else { provider_page(profile)? }
+    match programs.browser_login("infisical", args, "(https?://\\S+callback_port=[0-9]+)[\\s&\\x1b]", screen, page)? {
         .Some(.SignedIn) => profile
         .Some(.Failed(printed)) => fail kit.user(other_account(printed, profile) ?? "the Infisical login did not finish")
         .Some(.NoPage) => fail kit.user("the Infisical login did not finish")
@@ -80,7 +103,7 @@ pub fn sign_in(which: logins.Which, screen: programs.Screen) -> str
 fn other_account(printed: str, profile: str) -> Option<str> {
     let said = logins.first("but you signed in as (\\S+)", proc.ansi_free(printed))?
     let other = if said.len() > 1 { (try std.text.strip_suffix(said, ".")).ok() ?? said } else { said }
-    .Some("the browser is signed in to Infisical as $other, not the account of profile $profile; sign out of Infisical in the browser and try again, or use Add sign-in to keep $other as a new profile")
+    .Some("the browser is signed in to Infisical as $other, not the account of profile $profile; switch accounts in the browser and try again, or use Add sign-in to keep $other as a new profile. Signing out of Infisical in the browser also ends the session of $other here")
 }
 
 /// Deletes a CLI profile here, which also revokes its session with Infisical. The last one stays: stop sharing instead.

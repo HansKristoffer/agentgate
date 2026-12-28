@@ -335,6 +335,14 @@ pub fn icon_button(m: app.Model, mut v: ui.View<app.Msg>, key: str, name: str, w
     }
     tip(m, mut v, name)
 }
+/// The way back from a page that another page opened.
+pub fn back(m: app.Model, mut v: ui.View<app.Msg>, words: str, move msg: app.Msg) {
+    v.row("back", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+        v.on_click(move msg)
+        icon(mut v, "icon", .ArrowLeft, 13.0, m.look.muted)
+        word(mut v, "text", words, ui.Style { hover_color: .Some(m.look.ink), inherit_hover: true, ..style(m.look.muted, 12.5, ui.FACE_MEDIUM) })
+    }
+}
 /// Copies `words` and says `done`.
 pub fn copy(m: app.Model, mut v: ui.View<app.Msg>, key: str, name: str, words: str, done: str) { button(m, mut v, key, name, Button { icon: .Some(.Copy) }, .Copy { text: words.clone(), done: done.clone() }) }
 

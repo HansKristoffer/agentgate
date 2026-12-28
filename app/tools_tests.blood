@@ -167,6 +167,24 @@ test "the shared Antigravity login and its limits are on Accounts only" {
     assert !says(d, "Antigravity") && !says(d, "agy@example.com")
 }
 
+/// Whether the shared login's row offers a new sign-in, and sharing it again.
+fn offers(id: str, more: str) -> (bool, bool) {
+    let d = at(.Machines, with([("logins", "{\"id\":\"$id\",\"account\":\"me\",\"from\":\"laptop\",\"signedIn\":true$more}")]))
+    (says(d, "Sign in again"), says(d, "Share again"))
+}
+fn ended_on(node: str) -> str { ",\"problems\":[{\"node\":\"$node\",\"problem\":\"ended\"}]" }
+test "a login that ended here offers a new sign-in, not sharing it again" {
+    assert offers("gcloud", "") == (false, true)
+    assert offers("gcloud", ended_on("laptop")) == (true, false)
+    // It works here, so sharing it again can help the machine where it does not.
+    assert offers("gcloud", ended_on("server")) == (true, true)
+    // The app cannot sign gh in, so after `gh auth login` sharing is the way on.
+    assert offers("github", ended_on("laptop")) == (false, true)
+    let gone = "{\"name\":\"a\",\"problem\":\"ended\"}"
+    assert offers("infisical", "${ended_on("laptop")},\"profiles\":[$gone]") == (false, false)
+    assert offers("infisical", "${ended_on("laptop")},\"profiles\":[$gone,{\"name\":\"b\"}]") == (false, true)
+}
+
 test "adding Antigravity shares agy and keeps the dialog open when agy needs sign-in" {
     let d = at(.Accounts, with([]))
     assert press(mut d, "Add account")

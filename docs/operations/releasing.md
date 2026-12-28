@@ -35,7 +35,7 @@ The public key in `app/updater.blood` (matching earlier Tauri releases) rejects 
 
 ## Going back
 
-Machines can go back to `0.58.x` with the store they have: it opens the same one and speaks the same sync, relay and handoff protocols. Do not go back further. [0.58.0 is the oldest version](../internals/overview.md#versions-and-old-nodes) that still works with machines on this one.
+Machines can go back to `0.58.x` with the store they have: it opens the same one and speaks the same sync and relay protocols. Do not go back further. [0.58.0 is the oldest version](../internals/overview.md#versions-and-old-nodes) that still works with machines on this one.
 
 - **CLI installs:** move the latest pointers back so `install.sh`, `agentgate update` and `npm install -g @hanskristoffer/agentpool` serve `0.58.1` again:
   ```sh

@@ -1,4 +1,4 @@
-/// Following the threads of paired machines, so the app here shows a change there within a second.
+/// Following the T3 Code connections of paired machines (the `threads` topic), so the app here shows a change there within a second.
 namespace sync
 
 /// The longest one poll stays open.
@@ -10,7 +10,7 @@ priv struct Threads { threads: u64 }
 priv struct Topics { token: str, versions: Threads }
 
 /// Every 250 ms: while an app waits on this daemon's `/api/changes`, one long poll to each peer seen in the last minute
-/// turns a change to that peer's threads into a local one, so the app shows it within a second. With no app open
+/// turns a change to that peer's into a local one, so the app shows it within a second. With no app open
 /// nothing runs; after the last app leaves, each poll ends with its peer's next answer. Relay-only machines have no such
 /// feed; the app's slower poll covers them.
 pub fn follow_peers() needs { db.Db, store.Changes, work.Queue, Memory, std.sys.Clock } fails { kit.Error } {
@@ -22,13 +22,13 @@ pub fn follow_peers() needs { db.Db, store.Changes, work.Queue, Memory, std.sys.
         work.soon(.Follow(p.node.clone()))
     }
 }
-pub fn follow(node: str) needs { db.Db, store.Changes, work.Queue, http.Client, handoff.Memory, Memory, std.sys.Clock } {
+pub fn follow(node: str) needs { db.Db, store.Changes, work.Queue, http.Client, t3.Memory, Memory, std.sys.Clock } {
     let ended = try { while store.Changes.app_waiting() && !work.Queue.is_stopping() && ask_topics(node)? {} }
     // Any failure waits one pull interval before the next long poll.
     Memory.unfollow(node, if ended is .Err(_) { kit.now() + PULL_INTERVAL } else { 0 })
 }
 /// One long poll. False once the peer is gone.
-priv fn ask_topics(node: str) -> bool needs { db.Db, store.Changes, http.Client, handoff.Memory, Memory } fails { kit.Error } {
+priv fn ask_topics(node: str) -> bool needs { db.Db, store.Changes, http.Client, t3.Memory, Memory } fails { kit.Error } {
     // The row as it is now: the peer may have been re-paired or removed meanwhile.
     let .Some(p) = peer(node)? else { return false }
     let last = Memory.known(node)
@@ -41,7 +41,7 @@ priv fn ask_topics(node: str) -> bool needs { db.Db, store.Changes, http.Client,
     let req = http.ClientRequest.get(url).with_timeout(web.within(TOPICS_WAIT + 10_000)).with_max_response_bytes(65_536)
     let next: Topics = web.fetch_json(signed(req, p)?)?
     if last is .Some(t) && next.token != t {
-        handoff.Memory.forget_told(node)
+        t3.Memory.forget_told(node)
         store.Changes.from_peer()
     }
     Memory.know(node, next.token)

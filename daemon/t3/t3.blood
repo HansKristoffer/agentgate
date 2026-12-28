@@ -1,0 +1,129 @@
+/// T3 Code as the CLI and the app ask for it.
+namespace control
+
+/// A setting, and why what it turns on did not work here.
+@derive(std.Json)
+pub struct Switched { pub on: bool, @std.Json(omit_empty: true) pub error: Option<str> = .None }
+
+/// The words for these are the commands below, which show more than the answer.
+@derive(ops.Family)
+pub shareable service T3 {
+    // It takes a pairing token, and a pairing link is a credential, so both take local callers only.
+    /// connect a machine's agentgate to its T3 Code
+    @ops.op(usage: "t3 connect", app: true, local: true)
+    fn connect(node: Option<str>, connect: t3.Connect) -> t3.NodeState fails { kit.Error }
+
+    /// create a pairing link to connect a T3 Code client to a machine's T3 Code
+    @ops.op(usage: "t3 pair", app: true, local: true)
+    fn pair(node: Option<str>, tailscale: Option<bool>) -> t3.PairingLink fails { kit.Error }
+
+    /// disconnect a machine's agentgate from its T3 Code
+    @ops.op(usage: "t3 disconnect", app: true)
+    fn disconnect(node: Option<str>) fails { kit.Error }
+
+    // The app's Machines page asks for a sync when it opens; it runs in the background.
+    /// add the GitHub projects one machine's T3 Code has to every other machine's
+    @ops.op(usage: "t3 sync", app: true)
+    fn sync(on: Option<bool>) -> Switched fails { kit.Error }
+
+    /// each machine's connection to its T3 Code
+    @ops.op(usage: "t3 machines", app: true, daemon: true)
+    fn machines() -> Vec<t3.OnNode> fails { kit.Error }
+}
+
+pub layer T3.Live: T3 needs { t3.All } {
+    // For another node the pairing token travels over the peer channel, like every other credential, and that node
+    // redeems it with its own T3 Code.
+    fn connect(node: Option<str>, connect: t3.Connect) -> t3.NodeState fails { kit.Error } {
+        let .Some(n) = elsewhere(node)? else { return t3.connect_with(connect)? }
+        sync.peer_ask<t3.NodeState>(n, "POST", "/t3/connect", .Some(std.json.encode(connect)), 90_000)?
+    }
+    fn pair(node: Option<str>, tailscale: Option<bool>) -> t3.PairingLink fails { kit.Error } {
+        let .Some(n) = elsewhere(node)? else { return t3.create_pairing_link(tailscale ?? false)? }
+        sync.peer_ask<t3.PairingLink>(n, "POST", "/t3/pairing-link", .Some(std.json.encode(sync.PairAsk { tailscale })), 90_000)?
+    }
+    fn disconnect(node: Option<str>) fails { kit.Error } {
+        let .Some(n) = elsewhere(node)? else { return t3.disconnect()? }
+        let _ = sync.peer_call(n, "POST", "/t3/disconnect", .None, 30_000)?
+    }
+    fn sync(on: Option<bool>) -> Switched fails { kit.Error } {
+        if on is .Some(v) { db.tx({ => let s = store.settings()?; s.t3_project_sync = v; let _ = store.put(s)? })? }
+        // A daemon that is not running syncs when it starts.
+        if work.Queue.is_daemon() { work.soon(.SyncT3Projects) }
+        Switched { on: store.settings()?.t3_project_sync, error: t3.state()?.project_sync_error }
+    }
+    fn machines() -> Vec<t3.OnNode> fails { kit.Error } { t3.on_nodes()? }
+}
+/// `node` when it is another machine, which only the running daemon reaches, over its peer channels.
+priv fn elsewhere(node: Option<str>) -> Option<str> needs { db.Db, work.Queue } fails { kit.Error } {
+    protocol.opt_len(node, 1, 512, "node")?
+    if node is .None || node == .Some(store.node_id()?) { return .None }
+    if !work.Queue.is_daemon() { fail kit.user("agentgate is not running (agentgate serve or service start)") }
+    node.clone()
+}
+
+// At the terminal
+
+namespace cli
+
+pub fn t3_commands() -> Vec<ops.Command> {
+    [
+        ops.Command {
+            name: "t3"
+            help: [
+                ("t3 connect [<pairing link> | --url <url> --token <token>] [--node <node>]", "connect a machine's agentgate to its T3 Code; with no link, its T3 Code creates one"),
+                ("t3 pair [--tailscale] [--node <node>]", "create a pairing link to connect a T3 Code client to a machine's T3 Code"),
+                ("t3 [status] | disconnect [--node <node>]", ""),
+                ("t3 machines", "each machine's connection to its T3 Code"),
+                ("t3 sync [on|off]", "add the GitHub projects one machine's T3 Code has to every other machine's"),
+            ]
+            // Every t3 command takes these, though only connect, pair and disconnect read them.
+            flags: [ops.Flag { name: "node" }, ops.Flag { name: "url" }, ops.Flag { name: "token" }, ops.Flag { name: "tailscale", takes_value: false }]
+            subs: ["status", "machines", "connect", "pair", "disconnect", "sync"]
+        },
+    ]
+}
+/// `agentgate t3 ...`
+pub fn t3_command(w: ops.Words) needs { db.Db, control.T3, std.sys.Clock, std.sys.Stdio } fails { kit.Error } {
+    // Another machine (--node) is set up through this machine's daemon, which forwards the link to it.
+    let node = w.value("node")
+    if node == .Some("") || node == .Some(store.node_id()?) { node = .None }
+    match w.args.get_cloned(0) ?? "status" {
+        "connect" => {
+            // No link: that machine's T3 Code creates one with `t3 pair`.
+            let how = if w.args.get_cloned(1) is .Some(link) { t3.Connect { pairing_url: .Some(link) } }
+                else if w.value("url") is .Some(url) { t3.Connect { url: .Some(url), token: .Some(w.value("token") ?? fail kit.user("--token is required")) } }
+                else { t3.Connect { create: .Some(true) } }
+            let s = control.T3.connect(node, how)?
+            say("connected ${node ?? "this machine"} to T3 Code${if t3_label(s) is .Some(l) { " ($l)" } else { "" }}; the token expires ${day(s.expires_at)}")
+        }
+        "pair" => {
+            let link = control.T3.pair(node, if w.has("tailscale") { .Some(true) } else { .None })?
+            say(link.url)
+            if link.expires_at is .Some(at) { say("single use, expires $at") }
+            print(link.notes)
+        }
+        "machines" => for x in control.T3.machines()? {
+            let of = x.t3 ?? t3.NodeState { connected: false }
+            let said = if x.error is .Some(e) { e.clone() } else if of.url is .None { "T3 Code not connected" } else { "${token_of(of)}${if of.project_sync_error is .Some(e) { "; $e" } else { "" }}" }
+            say("${pad(x.node, 24)} $said")
+        }
+        "disconnect" => { control.T3.disconnect(node)?; say("disconnected") }
+        "sync" => {
+            let s = control.T3.sync(on_or_off(w, "t3 sync [on|off]")?)?
+            say("T3 project sync is ${if s.on { "on" } else { "off" }} on every machine${if s.error is .Some(e) { "; here: $e" } else { "" }}")
+        }
+        _ => {
+            let s = t3.state()?
+            let .Some(url) = s.url else { say("T3 Code is not connected. With T3 Code running, run: agentgate t3 connect"); return }
+            say("T3 Code${if t3_label(s) is .Some(l) { " $l" } else { "" }} at $url: ${token_of(s)}${if s.repair == .Some(true) { "; pair again soon: agentgate t3 connect" } else { "" }}")
+        }
+    }
+}
+priv fn token_of(s: t3.NodeState) -> str { if s.connected { "connected, token expires ${day(s.expires_at)}" } else { "token expired" } }
+priv fn t3_label(s: t3.NodeState) -> Option<str> { if s.label == .Some("") { .None } else { s.label.clone() } }
+priv fn day(ms: Option<i64>) -> str { kit.iso(ms ?? 0)[0..10].clone() }
+/// The second word, when there is one.
+priv fn on_or_off(w: ops.Words, usage: str) -> Option<bool> fails { kit.Error } {
+    match w.args.get_cloned(1) { .None => .None, .Some("on") => .Some(true), .Some("off") => .Some(false), _ => fail kit.user(usage) }
+}

@@ -110,11 +110,33 @@ pub fn page(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
     }
 }
 
-const PAGES: [(str, str, str, look.Icon); 5] = [
-    ("Board", "Every open issue, its plan, proof and decisions", "#/", look.Icon.LayoutDashboard), ("Dashboard", "Delivery and review statistics", "#/dashboard", look.Icon.ChartColumn),
-    ("Intake", "Where new issues and reviews come from", "#/intake", look.Icon.Inbox), ("Done", "What shipped, and what was dropped", "#/done", look.Icon.CircleCheck),
-    ("Settings", "Models, limits and repositories", "#/settings", look.Icon.Settings),
+/// The service's own pages besides its board, which this page shows.
+const PAGES: [(str, str, str, look.Icon); 4] = [
+    ("Dashboard", "Delivery and review statistics", "#/dashboard", look.Icon.ChartColumn), ("Intake", "Where new issues and reviews come from", "#/intake", look.Icon.Inbox),
+    ("Done", "What shipped, and what was dropped", "#/done", look.Icon.CircleCheck), ("Settings", "Models, limits and repositories", "#/settings", look.Icon.Settings),
 ]
+/// The Factory's pages under its entry in the sidebar, while it shows and its service answers.
+pub fn sections(m: app.Model, mut v: ui.View<app.Msg>) {
+    let .Some(from) = at(m) else { return }
+    if !is_up(m) { return }
+    v.col("factory-pages", ui.Box { gap: 2.0, style: v.style(ui.Style { pad: ui.Insets { left: 26.0, top: 0.0, right: 0.0, bottom: 4.0 } }) }) { mut v =>
+        section(m, mut v, "Board", "", .Layers, true, .Go(.Factory))
+        for (title, about, hash, which) in PAGES { section(m, mut v, title, "$about. Opens in your browser.", which, false, .Browse("$from/$hash")) }
+    }
+}
+fn section(m: app.Model, mut v: ui.View<app.Msg>, title: str, about: str, which: look.Icon, on: bool, move msg: app.Msg) {
+    let t = m.look
+    let ink = if on { t.side_ink } else { t.side_muted }
+    let s = v.style(ui.Style { bg: .Some(if on { t.side_row } else { ui.Color.clear() }), hover_bg: .Some(if on { t.side_row } else { t.side_hover }), radius: 8.0, pad: ui.Insets.xy(10.0, 0.0) })
+    v.row(title, ui.Box { h: .Fixed(30.0), gap: 8.0, align: .Center, style: s }) { mut v =>
+        v.on_click(move msg)
+        v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { 0 }, if on { title.clone() } else { "$title, opens in your browser" })
+        part.icon(mut v, "icon", which, 14.0, ink)
+        v.text_box("title", title, .Fill, .Hug, v.style(part.style(ink, 13.0, ui.FACE_MEDIUM)))
+        if !on { part.icon(mut v, "out", .ExternalLink, 12.0, t.side_muted) }
+    }
+    part.tip(m, mut v, about)
+}
 fn board(m: app.Model, name: str, from: str, why: str, mut v: ui.View<app.Msg>) {
     if !why.is_empty() { part.callout(m, mut v, "lost", .Warn, "Reconnecting", why) { mut v => part.button(m, mut v, "retry", "Retry", part.Button {}, send(.Look)) } }
     if m.factory.board is .Some(b) {
@@ -128,17 +150,12 @@ fn board(m: app.Model, name: str, from: str, why: str, mut v: ui.View<app.Msg>) 
         }
         if !others.is_empty() { part.panel(m, mut v, "others", "In progress", "") { mut v => for i in others { issue(m, from, i, mut v) } } }
     } else if !m.feed.error("$BOARD$from").is_empty() { part.card(m, mut v, "unread") { mut v => part.item_wrong(m, mut v, "why", m.feed.error("$BOARD$from")) } }
-    v.col("pages", ui.Box { gap: 8.0 }) { mut v =>
-        part.panel(m, mut v, "panel", "Open in your browser", "") { mut v =>
-            for (title, about, hash, which) in PAGES {
-                part.item_button(m, mut v, title, .Browse("$from/$hash")) { mut v =>
-                    part.machine_tile(m, mut v, which)
-                    part.label(m, mut v, title, about)
-                    part.icon(mut v, "out", .ExternalLink, 14.0, m.look.faint)
-                }
-            }
+    part.card(m, mut v, "web") { mut v =>
+        part.item_button(m, mut v, "open", .Browse("$from/#/")) { mut v =>
+            part.machine_tile(m, mut v, .Factory)
+            part.label(m, mut v, "Open Factory in your browser", words.dotted([if m.factory.health is .Some(h) && h.version is .Some(x) { "Factory $x on $name" } else { "Factory on $name" }, from.clone()]))
+            part.icon(mut v, "out", .ExternalLink, 14.0, m.look.faint)
         }
-        part.foot(m, mut v, "foot", words.dotted([if m.factory.health is .Some(h) && h.version is .Some(x) { "Factory $x on $name" } else { "Factory on $name" }, from.clone()]))
     }
 }
 fn tone(t: str) -> look.Tone { match t { "warn" => .Warn, "bad" => .Bad, "live" => .Accent, "ok" => .Good, _ => .Plain } }

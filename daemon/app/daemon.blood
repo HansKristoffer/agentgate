@@ -177,8 +177,8 @@ fn dispatch_work(given: std.sync.Channel<work.Work>, cut: std.sync.Channel<work.
     }
 }
 
-/// How long a stop waits for handoff steps. Refreshes and requests are waited for in full.
-const HANDOFF_STOP_MS: i64 = 15_000
+/// How long a stop waits for work that the next start resumes. Refreshes and requests are waited for in full.
+const RESUMED_STOP_MS: i64 = 15_000
 /// How often the CLI's writes are looked for, which show only in the database. Our own show at once.
 const LOOK_NS: u64 = 250_000_000
 
@@ -232,9 +232,9 @@ fn run(signals: std.sys.SignalWatcher, loopback: std.os.Fd) needs { ag.All, web.
         store.Changes.close()
         cut.close()
         areas.stop()
-        // A request or a quota read may hold the only copy of a rotated token, so all but a handoff step is waited for. One
-        // that outlasts its time resumes on the next start. A second signal ends it all.
-        let until = kit.now() + HANDOFF_STOP_MS
+        // A request or a quota read may hold the only copy of a rotated token, so all but what the next start resumes is
+        // waited for in full. A second signal ends it all.
+        let until = kit.now() + RESUMED_STOP_MS
         while work.Queue.running().any({ w => w.ending() == .Finish || (w.ending() == .Resume && kit.now() < until) }) {
             if is_signalled(signals) { std.sys.Process.exit(1) }
         }

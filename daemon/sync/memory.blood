@@ -1,4 +1,4 @@
-/// What this process knows of its peers: whose pull runs, who was online, and whose threads are followed.
+/// What this process knows of its peers: whose pull runs, who was online, and whose changes are followed.
 namespace sync
 
 /// A peer's pull. `serial` tells those who wait for it when it ended, and `last` whether it caught up with the peer.
@@ -8,7 +8,7 @@ priv struct Remembered {
     pulls: Map<str, Running>
     /// The machines last seen online, or none before the first look.
     online: Option<Vec<str>>
-    /// Peers whose threads are followed, when to try one again that failed, and each one's last answer. That is kept
+    /// Peers whose changes are followed, when to try one again that failed, and each one's last answer. That is kept
     /// between runs, so a change made while no app waited still shows when one returns.
     following: Set<str>
     retry_at: Map<str, i64>

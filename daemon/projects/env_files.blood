@@ -89,12 +89,10 @@ pub fn content(project: str, path: str) -> Content needs { home.Home, db.Db, std
     Content { content: text, sha256: sha_of(n.file) }
 }
 
-/// This machine's checkouts of a repository: the main ones registered and the ones agentgate made, each with every
-/// worktree of its repository.
+/// This machine's checkouts of a repository: the ones registered, each with every worktree of its repository.
 fn checkouts_of(project: str, k: str) -> Vec<str> needs { kit.Machine, db.Db } fails { kit.Error } {
     let known: Vec<str> = []
     for (cwd, p) in skills.registered_checkouts()?.entries() { if std.text.lower(p) == std.text.lower(project) { known.push(cwd.clone()) } }
-    for (cwd, x) in created()?.entries() { if x == k { known.push(cwd.clone()) } }
     let out: Vec<str> = []
     for cwd in known {
         if !disk.leads(cwd) { continue }
@@ -155,7 +153,7 @@ fn save(project: str, path: str, text: str, expected: Option<str>, plain: Vec<st
         }
     }
     write_store(store_dir(n.key), [Put.now(path, std.bytes.of_str(text))], [])?
-    // A file made here is listed like one `add` saved, so handoffs carry a checkout's edits to it.
+    // A file made here is listed like one `add` saved.
     if n.file is .None { edit_list(n.project) { had => let all = had.clone(); all.push(path.clone()); all }? }
     let _ = reconcile(n.key)?
     done

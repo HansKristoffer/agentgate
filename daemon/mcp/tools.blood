@@ -148,7 +148,7 @@ pub fn Turn.source(t: Turn, alias: str) -> Option<Source> needs { db.Db, work.Qu
 priv fn Source.tools(s: Source, fresh: bool) -> Vec<link.Listed> needs { link.All } fails { link.Failure } {
     match s {
         .Server(v) => if v.inst.mode == .Shared { v.client.tools(fresh)? } else { v.client.list_tools()? }
-        .Builtin => [listed(t) for t in handoff.tools()]
+        .Builtin => [listed(t) for t in own_tools.tools()]
         .Skills => [listed(t) for t in skill_tools.tools()]
     }
 }

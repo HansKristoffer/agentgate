@@ -1,6 +1,6 @@
 # Checkout files
 
-A repository's gitignored files (`.env.local`, `apps/expo-app/.env`) live in a per-machine **file store** that [buncargo](https://github.com/HansKristoffer/buncargo) defines and copies into every checkout, keeping local edits. Buncargo owns what happens inside a checkout. Agentgate owns moving the store between machines and carrying a checkout's local edits in a handoff ([`env_files.blood`](../../daemon/projects/env_files.blood), [`env_store.blood`](../../daemon/projects/env_store.blood), [`env_sync.blood`](../../daemon/projects/env_sync.blood)).
+A repository's gitignored files (`.env.local`, `apps/expo-app/.env`) live in a per-machine **file store** that [buncargo](https://github.com/HansKristoffer/buncargo) defines and copies into every checkout, keeping local edits. Buncargo owns what happens inside a checkout. Agentgate owns moving the store between machines ([`env_files.blood`](../../daemon/projects/env_files.blood), [`env_store.blood`](../../daemon/projects/env_store.blood), [`env_sync.blood`](../../daemon/projects/env_sync.blood)).
 
 ## The contract (owned by buncargo)
 

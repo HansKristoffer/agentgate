@@ -585,7 +585,7 @@ pub struct Health {
     pub history: Vec<HealthPoint>
 }
 
-// T3 Code's threads and their handoffs
+// T3 Code
 
 /// A machine's connection to the T3 Code beside it.
 @derive(Eq, std.Json)
@@ -602,50 +602,10 @@ pub struct T3State {
     @std.Json(omit_empty: true) pub project_sync_error: Option<str>
 }
 @derive(Eq, std.Json)
-@std.Json(rename_all: "camelCase")
-pub struct Thread {
-    pub id: str
-    pub title: str
-    pub project: str
-    @std.Json(omit_empty: true) pub branch: Option<str>
-    pub running: bool
-    /// A handoff can move it: a Claude Code or Codex thread. Named when only Claude Code's could move.
-    pub claude: bool
-    pub last_activity: str
-    @std.Json(omit_empty: true) pub working_since: Option<str>
-    @std.Json(omit_empty: true) pub snoozed_until: Option<str>
-    @std.Json(omit_empty: true) pub link: Option<str>
+pub struct T3Node {
     pub node: str
-}
-@derive(Eq, std.Json)
-pub struct HandoffTiming { pub step: str, pub node: str, pub ms: f64 }
-@derive(Eq, std.Json)
-@std.Json(rename_all: "camelCase")
-pub struct Handoff {
-    pub id: str
-    pub role: str
-    /// The machine that drives it.
-    pub node: str
-    pub from: str
-    pub to: str
-    pub thread: str
-    @std.Json(omit_empty: true) pub title: Option<str>
-    pub step: str
-    /// running, imported, done or failed. `imported` is success already: the thread runs on `to`.
-    pub status: str
-    pub warnings: Vec<str>
-    @std.Json(omit_empty: true) pub error: Option<str>
-    pub timings: Vec<HandoffTiming>
-    pub updated_at: i64
-}
-@derive(Eq, std.Json)
-pub struct NodeThreads {
-    pub node: str
-    pub server: bool
-    pub online: bool
     @std.Json(omit_empty: true) pub t3: Option<T3State>
-    pub threads: Vec<Thread>
-    pub jobs: Vec<Handoff>
+    /// Why the machine did not say.
     @std.Json(omit_empty: true) pub error: Option<str>
 }
 /// A pairing link a machine's T3 Code made, good for one use within a few minutes.

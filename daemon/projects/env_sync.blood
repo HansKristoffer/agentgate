@@ -146,7 +146,7 @@ pub fn sync() needs { skills.All, work.Queue } fails { kit.Error } {
     defer skills.Memory.end(.Files)
     for k in protocol.unique(keys) {
         match (try reconcile(k)) {
-            .Ok(changed) => if changed { fill_created(k)? },
+            .Ok(_) => (),
             .Err(.Cancelled) => return,
             // A busy store is tried again by the event that ends the write, or the next pass.
             .Err(e) => if !is_busy(e) { kit.log("checkout files: $k: ${e.logged()}") },

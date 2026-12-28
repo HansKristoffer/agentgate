@@ -58,7 +58,7 @@ Example settings patch:
 
 ## Activity
 
-Activity filters requests by provider, account, model, outcome, failure, time, and ID/model/account search, and applies each filter as you change it. Follow updates live as requests finish. Pause preserves the current page, and loading older requests pauses automatically; the app keeps at most 1,000 loaded rows. Request detail shows every account attempt and retry. **Copy NDJSON** exports those rows and attempts as NDJSON to the clipboard. Use the CLI for a larger file export:
+In the app, open **Settings → Activity**. It filters requests by provider, account, model, outcome, failure, time, and ID/model/account search, and applies each filter as you change it. Follow updates live as requests finish. Pause preserves the current page, and loading older requests pauses automatically; the app keeps at most 1,000 loaded rows. Request detail shows every account attempt and retry. **Copy NDJSON** exports those rows and attempts as NDJSON to the clipboard. Use the CLI for a larger file export:
 
 ```sh
 agentgate requests --provider claude --outcome failed

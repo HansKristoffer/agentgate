@@ -177,6 +177,7 @@ pub fn page(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
     let shown = page_of(m)
     let why = if m.activity.paused { m.activity.held_wrong.clone() } else { m.feed.error(key_of(m)) }
     let today = m.zone.midnight(m.now)
+    part.back(m, mut v, "Back to Settings", .Go(.Settings))
     part.panel(m, mut v, "requests", "", if m.activity.paused { "Paused · showing captured page" } else { "Live · updates as requests finish" }) { mut v =>
         filters(m, d, mut v)
         if !why.is_empty() { part.item_wrong(m, mut v, "wrong", why) }

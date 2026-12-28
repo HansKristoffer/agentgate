@@ -87,7 +87,7 @@ pub shareable service Nodes {
     @ops.op(usage: "relay key <value> | relay key --clear", local: true)
     fn relay_key(input: Nodes.ServiceKey) -> Nodes.Done fails { kit.Error }
 
-    /// where handoffs put new worktrees and clones on this machine
+    /// where T3 Code's worktrees are and synced projects are cloned on this machine
     @ops.op(usage: "t3 dirs [--worktrees <dir>] [--clones <dir>]")
     fn folders(worktrees: Option<str>, clones: Option<str>) -> Nodes.Folders fails { kit.Error }
 }
@@ -123,7 +123,7 @@ pub layer Nodes.Live: Nodes needs { kit.Machine, relay.Round, health.Sampler, la
         let name = node ?? store.node_id()?
         if name == store.node_id()? { return health.read()? }
         let _ = machine(name)?
-        handoff.peer_ask<health.Machine>(name, "GET", "/health", .None, 30_000) catch { e => fail kit.user(e.shown() ?? "$name is not reachable") }
+        sync.peer_ask<health.Machine>(name, "GET", "/health", .None, 30_000) catch { e => fail kit.user(e.shown() ?? "$name is not reachable") }
     }
     fn update(node: str) -> update.Outcome fails { kit.Error } {
         let _ = machine(node)?
@@ -137,7 +137,7 @@ pub layer Nodes.Live: Nodes needs { kit.Machine, relay.Round, health.Sampler, la
         let _ = machine(node)?
         update.route_node(node, on) catch { e => {
             // Routing words its errors for the user, and a paired node answers 409 with them.
-            let status = handoff.refusal(e)
+            let status = sync.refusal_status(e)
             fail kit.user(if status > 0 && status != 409 { "$node answered $status" } else { e.shown() ?? "$node is not reachable" })
         } }
     }
@@ -157,9 +157,9 @@ pub layer Nodes.Live: Nodes needs { kit.Machine, relay.Round, health.Sampler, la
     fn folders(worktrees: Option<str>, clones: Option<str>) -> Nodes.Folders fails { kit.Error } {
         // Both are read before either is kept.
         let (trees, repos) = (whole_folder(worktrees)?, whole_folder(clones)?)
-        if trees is .Some(dir) { handoff.kept_worktrees_dir().put(dir)? }
-        if repos is .Some(dir) { handoff.kept_clone_dir().put(dir)? }
-        Nodes.Folders { worktrees_dir: handoff.worktrees_dir()?, clone_dir: handoff.clone_dir()? }
+        if trees is .Some(dir) { t3.kept_worktrees_dir().put(dir)? }
+        if repos is .Some(dir) { t3.kept_clone_dir().put(dir)? }
+        Nodes.Folders { worktrees_dir: t3.worktrees_dir()?, clone_dir: t3.clone_dir()? }
     }
 }
 

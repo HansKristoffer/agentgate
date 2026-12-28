@@ -13,7 +13,7 @@
 namespace shots
 
 fn page(name: str) -> app.Page {
-    for p in [app.Page.Overview, app.Page.Accounts, app.Page.Servers, app.Page.Skills, app.Page.Projects, app.Page.Machines, app.Page.T3, app.Page.Factory, app.Page.Activity, app.Page.Settings] { if views.title(p) == name { return p } }
+    for p in [app.Page.Overview, app.Page.Accounts, app.Page.Servers, app.Page.Skills, app.Page.Projects, app.Page.Machines, app.Page.Factory, app.Page.Activity, app.Page.Settings] { if views.title(p) == name { return p } }
     .Overview
 }
 fn key_code(name: str) -> i64 {

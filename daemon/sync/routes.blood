@@ -8,10 +8,10 @@ priv fn caller(r: web.Request) -> Option<Peer> needs { db.Db } fails { kit.Error
     if token.is_empty() { .None } else { peers()?.find({ p => std.crypto.ct_eq(p.token, token) }) }
 }
 
-/// Answers `/peer/*` for a machine that shows its peer token: this module's own routes, then handoffs and health.
+/// Answers `/peer/*` for a machine that shows its peer token: this module's own routes, then the shared ones and health.
 /// False for a path none of them has.
 pub fn route(mut x: web.Exchange) -> bool
-    needs { handoff.All, store.Changes, health.Sampler, lag.Lag, logins.Machine, std.sys.Stdio } fails { kit.Error }
+    needs { t3.All, store.Changes, health.Sampler, lag.Lag, logins.Machine, std.sys.Stdio } fails { kit.Error }
 {
     if !x.req.path.starts_with("/peer/") { return false }
     let asked = "${x.req.method} ${x.req.path}"
@@ -32,7 +32,7 @@ pub fn route(mut x: web.Exchange) -> bool
             x.json(200, std.json.encode(store.Changes.snapshot(true)))
         }
         "POST /peer/poke" => { work.soon(.SyncPoked(from)); x.json(200, "{\"ok\":true}") }
-        _ => return handoff.route(mut x)? || health.route(mut x)?
+        _ => return shared_route(mut x)? || health.route(mut x)?
     }
     true
 }

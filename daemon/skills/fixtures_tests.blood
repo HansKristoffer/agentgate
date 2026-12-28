@@ -29,7 +29,7 @@ pub fn prepare(dir: str) needs { ag.All } fails { kit.Error } {
     disk.put("$dir/gitconfig", "[user]\n\tname = a\n\temail = a@b\n[init]\n\tdefaultBranch = main\n[uploadpack]\n\tallowFilter = true\n")?
 }
 
-pub fn sh(cwd: str, args: Vec<str>) -> str needs { ag.All } fails { kit.Error } { handoff.testing.sh(cwd, args)? }
+pub fn sh(cwd: str, args: Vec<str>) -> str needs { ag.All } fails { kit.Error } { t3.testing.sh(cwd, args)? }
 /// A repository with one commit, and `trees` as worktrees of it.
 pub fn repo(at: str, trees: Vec<str>) needs { ag.All } fails { kit.Error } {
     disk.make(at)?

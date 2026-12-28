@@ -4,7 +4,7 @@
 namespace app
 
 @derive(Copy, Eq, Show)
-pub enum Page { Overview, Accounts, Servers, Skills, Projects, Machines, T3, Factory, Activity, Settings }
+pub enum Page { Overview, Accounts, Servers, Skills, Projects, Machines, Factory, Activity, Settings }
 
 /// What the user did, or what came back. The first group is for every view.
 pub enum Msg {

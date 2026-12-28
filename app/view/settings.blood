@@ -131,6 +131,13 @@ pub fn update(mut m: app.Model, move msg: Msg) {
 // The page
 
 pub fn page(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
+    part.card(m, mut v, "activity") { mut v =>
+        part.item_button(m, mut v, "open", .Go(.Activity)) { mut v =>
+            part.machine_tile(m, mut v, .Activity)
+            part.label(m, mut v, "Activity", "Model requests routed by ${d.node}, live, with every attempt and failure")
+            part.icon(mut v, "go", .ChevronRight, 14.0, m.look.muted)
+        }
+    }
     if m.is_local() { tools(m, d, mut v) }
     if m.settings.base is .Some(b) { pool(m, d, b, mut v) }
     if m.is_local() {

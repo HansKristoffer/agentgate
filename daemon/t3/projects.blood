@@ -1,5 +1,4 @@
-/// The projects this machine's T3 Code has: finding or cloning the one a thread arrives for, and keeping them the same
-/// on every machine.
+/// Keeping the projects of T3 Code the same on every machine.
 ///
 /// Every T3 project's checkout is registered for skill links, whatever the setting: Claude Code and Codex read skills
 /// before a session could report the checkout, so a project T3 cloned or the user added would miss them the first time.
@@ -9,7 +8,7 @@
 /// reusing a checkout it already has or letting T3 clone it with this machine's GitHub login. Additions only: removing a
 /// T3 project stays on that machine, and a repository this node had once is never added again. A clone counts once it
 /// has arrived: removing a failed clone in T3 lets the next round try again.
-namespace handoff.projects
+namespace t3.projects
 
 @derive(std.Json)
 struct Made { id: str }
@@ -27,53 +26,16 @@ fn choice(folder: str, name: str, n: u64) -> str { std.path.join(folder, if n ==
 
 /// Tells skill links about a checkout this node has, so a repository's first session here already has its skills. A dev
 /// daemon connected to the real T3 Code must not link its skills into real repositories.
-pub fn register(path: str, project: Option<str>) needs { skills.All } {
+fn register(path: str, project: Option<str>) needs { skills.All } {
     if home.is_dev() { return }
     if (try skills.register(path, project)) is .Err(e) { kit.log("skills of $path: ${e.logged()}") }
 }
 
-// For a thread that arrives
-
-/// This node's T3 project for the repository, matched by `owner/repo` of its origin.
-pub fn find(remote: str) -> Option<t3.Project> needs { kit.Machine, db.Db, http.Client } fails { kit.Error } {
-    if git.parse_remote(remote) is .None { return .None }
-    for p in t3.client()?.shell()?.projects { if files.exists(p.workspace_root) && is_clone_of(p.workspace_root, remote)? { return .Some(p.clone()) } }
-    .None
-}
-/// Whether the checkout at `dir` has `remote`'s repository as its origin.
-fn is_clone_of(dir: str, remote: str) -> bool needs { kit.Machine } fails { kit.Error } {
-    let want = git.parse_remote(remote) ?? return false
-    let have = git.parse_remote(git.origin_of(dir)?) ?? return false
-    std.text.lower(want) == std.text.lower(have)
-}
-
-@derive(std.Json)
-struct T3Json { scripts: Vec<t3.Script> }
-/// Clones the repository with this node's own git credentials and makes it a T3 project. A clone an earlier attempt
-/// finished is used again; one cut short (a stop, a crash) lives under a temporary name and is replaced.
-pub fn clone(remote: str) -> handoff.destination.Repo
-    needs { t3.Reach, db.Db, work.Queue, std.sys.Process, std.tasks.Tasks } fails { kit.Error }
-{
-    let name = disk.name(git.parse_remote(remote) ?? std.text.strip_suffix(remote, ".git") ?? remote)
-    let folder = handoff.clone_dir()?
-    files.make_dirs(folder, 0x1ed)?
-    let n: u64 = 1
-    while files.exists(choice(folder, name, n)) && !is_clone_of(choice(folder, name, n), remote)? { n += 1 }
-    let dir = choice(folder, name, n)
-    if !files.exists(dir) {
-        let partial = "$folder/.${disk.name(dir)}.cloning"
-        std.sys.Fs.remove_tree(partial) catch { e => fail kit.io(e) }
-        handoff.code.clone(folder, remote, partial)?
-        std.sys.Fs.rename(partial, dir) catch { e => fail kit.io(e) }
-    }
-    let project_id = create(t3.client()?, name, dir)?
-    // A new T3 project has no scripts of its own: the setup script of a fresh clone is the one the repository shares in
-    // its `t3.json`. A missing or unreadable one means the repository has none.
-    let shared = files.json<T3Json>("$dir/t3.json")
-    handoff.destination.Repo { project_id: .Some(project_id), main: dir, setup_command: if shared is .Some(s) { t3.setup_command(s.scripts) } else { .None } }
-}
-
-// Sync
+/// Where a checkout really is (macOS reports /tmp as /private/tmp), as it is registered. One that is gone was registered
+/// under the path itself.
+fn real_path(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.resolve(path) ?? path.clone() }
+/// The daemon is stopping: what was cut short runs again on the next start.
+fn is_stopped(e: kit.Error) -> bool needs { work.Queue } { e is .Cancelled || work.is_over() }
 
 /// The repositories this node's T3 Code has or had, lowercase.
 fn known() -> store.Slot<Vec<str>> { store.Slot.at("t3:repos") }
@@ -114,14 +76,14 @@ pub fn sync() needs { skills.All, t3.Reach, work.Queue } fails { kit.Error } {
     // Registering spawns git; a checkout already registered for its repository needs none.
     let registered = skills.registered_checkouts()?
     for h in here {
-        let as_repo = registered.lookup(handoff.session.real_path(h.project.workspace_root)) ?? ""
+        let as_repo = registered.lookup(real_path(h.project.workspace_root)) ?? ""
         if std.text.lower(as_repo) != std.text.lower(store.canonical_project(h.at.repo)?) { register(h.project.workspace_root, .Some(h.at.repo.clone())) }
     }
 
     // Repositories' setup commands go into this T3 Code's settings, whatever the project sync setting.
     let errors: Vec<str> = []
     if (try write_setup(client, here)) is .Err(e) {
-        if handoff.is_stopped(e) { fail e }
+        if is_stopped(e) { fail e }
         errors.push("setup commands: ${e.logged()}")
     }
     if store.settings()?.t3_project_sync { errors.append_cloned(add_missing(client, shell, here)?) }
@@ -171,7 +133,7 @@ fn add_missing(c: t3.Client, shell: t3.Shell, here: Vec<Here>) -> Vec<str>
             .Ok(.Cloning(dir)) => { clones.insert(key, dir); save_started(clones)? }
             .Ok(.Waits) => ()
             .Err(e) => {
-                if handoff.is_stopped(e) { fail e }
+                if is_stopped(e) { fail e }
                 if t3.is_denied(e) { denied = .Some(e.logged()) } else { failed.push_entry(e.logged(), p.id.clone()) }
             }
         }
@@ -198,7 +160,7 @@ fn add(c: t3.Client, shell: t3.Shell, repo: str, title: str, checkout: Option<st
     // The project T3 Code keeps for a clone this node started: without a checkout yet, it is running or failed.
     if started is .Some(dir) && shell.projects.any({ p => p.workspace_root == dir }) { return if on_github(dir)?.is_some() { .Known } else { .Waits } }
     if !may { return .Waits }
-    let folder = handoff.clone_dir()?
+    let folder = t3.clone_dir()?
     files.make_dirs(folder, 0x1ed)?
     let name = repo.split("/").get_cloned(1) ?? repo.clone()
     let n: u64 = 1
@@ -219,7 +181,7 @@ fn add(c: t3.Client, shell: t3.Shell, repo: str, title: str, checkout: Option<st
 fn local_checkouts() -> Map<str, str> needs { kit.Machine, db.Db } fails { kit.Error } {
     let found: Map<str, str> = Map.new()
     let all = skills.registered_checkouts()?.entries()
-    let folder = handoff.clone_dir()?
+    let folder = t3.clone_dir()?
     if files.exists(folder) { for r in git.scan_repos(folder)? { all.push((r.path.clone(), r.repo.clone())) } }
     for (path, repo) in all {
         let key = std.text.lower(repo)

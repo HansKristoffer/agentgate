@@ -36,7 +36,7 @@ fn roots(of: Of) -> Vec<str> needs { home.Home, db.Db, skills.Memory, std.sys.Fs
     match of {
         .Links => { out.push(home.dir()); out.append_cloned(skills.memory({ mut k => k.watched.clone() })) }
         .Stores => out.push(checkout.root())
-        .Worktrees => if !home.is_dev() && (try handoff.worktrees_dir()) is .Ok(dir) { out.push(dir.clone()) }
+        .Worktrees => if !home.is_dev() && (try t3.worktrees_dir()) is .Ok(dir) { out.push(dir.clone()) }
     }
     out.filter { dir => files.is_dir(dir) }
 }

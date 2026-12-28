@@ -81,7 +81,7 @@ pub fn Family.command(f: Family, name: str, words: ops.Words) -> u8 needs { cli.
         .Servers => cli.mcp(words)?
         .Skills => cli.skill_command(name, words)?
         .System => ops.system.command(name, words)?
-        .T3 => cli.t3_command(name, words)?
+        .T3 => { cli.t3_command(words)?; 0 }
         .ClaudeCode | .Env => fail ops.usage()
     }
 }
@@ -90,7 +90,7 @@ pub fn Family.command(f: Family, name: str, words: ops.Words) -> u8 needs { cli.
 /// callers; /api/session and /api/checkout only get here from this machine.
 pub fn route(mut x: web.Exchange) -> bool needs { ag.All } fails { kit.Error } {
     pool.route(mut x) || mcp.route(mut x)? || sync.route(mut x)? || llm.api.route(mut x)? || skills.route(mut x)? || projects.route(mut x)?
-        || handoff.app_route(mut x)? || desktop.route(mut x)?
+        || desktop.route(mut x)?
 }
 /// The most a body may have where it is not the usual 16 MiB. A model request resends the whole conversation; one over
 /// the proxy's own limit still gets there, for a message that the coding tool shows.

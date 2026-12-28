@@ -48,7 +48,7 @@ RELAY_FAILED_AUTH_PER_MINUTE = "20"
 RELAY_MAX_ENDPOINTS = "5000"
 RELAY_ENDPOINTS_PER_IP_PER_DAY = "20"
 RELAY_ENDPOINT_REQUESTS_PER_MINUTE = "600"
-# Node channel (thread handoff between group members): calls and MiB forwarded per group per minute.
+# Node channel (calls between group members): calls and MiB forwarded per group per minute.
 RELAY_CHANNEL_REQUESTS_PER_MINUTE = "1200"
 RELAY_CHANNEL_MIB_PER_MINUTE = "256"
 # Operator switch: "1" stops new groups; existing groups keep working.

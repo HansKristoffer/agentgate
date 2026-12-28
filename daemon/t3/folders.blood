@@ -1,0 +1,15 @@
+/// The folders on this machine that T3 Code's worktrees and the projects it gets are in. A checkout's dev daemon keeps
+/// them in its own state.
+namespace t3
+
+/// Where T3 Code makes worktrees, as `t3 dirs` sets it: they are counted for health and watched for new ones.
+pub fn worktrees_dir() -> str
+    needs { home.Home, db.Db } fails { kit.Error } { kept_worktrees_dir().get()? ?? own_folder("worktrees", ".t3/worktrees") }
+/// Where project sync clones, as `t3 dirs` sets it.
+pub fn clone_dir() -> str
+    needs { home.Home, db.Db } fails { kit.Error } { kept_clone_dir().get()? ?? own_folder("clones", "Documents/GitHub") }
+// Named after the thread handoffs these folders were first for.
+pub fn kept_worktrees_dir() -> store.Note { store.Note.at("handoff:worktreesDir") }
+pub fn kept_clone_dir() -> store.Note { store.Note.at("handoff:cloneDir") }
+fn own_folder(dev: str, own: str) -> str
+    needs { home.Home } { if home.is_dev() { std.path.join(home.dir(), dev) } else { home.under(own) } }

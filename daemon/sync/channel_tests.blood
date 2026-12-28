@@ -46,7 +46,7 @@ priv fn answers() needs { ag.All, std.sys.Clock.TestControl } fails { kit.Error 
     // A refused one was not recorded, so it cannot fill the store.
     assert ANSWERED.all()?.len() == 1
 
-    // Only handoffs and health are reached this way: not the change feed.
+    // Only the shared routes and health are reached this way: not the change feed.
     let (feed, changes) = sealed_call("mac", "GET", "/changes?since=0", [], now)?
     assert reply("mac", feed, now, answer(frame(changes)))?.meta.status == .Some(404)
 
@@ -65,7 +65,7 @@ test "a call is answered once, and anything else gets an empty answer" { provide
 priv fn calls() needs { ag.All, http.ClientStubCtrl } fails { kit.Error } {
     let refusals: [(u16, str, str); 4] = [
         (503, "{\"code\":\"offline\"}", "srv is not reachable through the relay (offline, or T3 Code is not connected there)"),
-        (504, "{\"code\":\"timeout\"}", "srv did not answer through the relay in time"), (429, "", "the relay is rate limiting handoffs; try again in a minute"),
+        (504, "{\"code\":\"timeout\"}", "srv did not answer through the relay in time"), (429, "", "the relay is rate limiting calls; try again in a minute"),
         (500, "Bearer x", "the relay answered 500"),
     ]
     for r in refusals {

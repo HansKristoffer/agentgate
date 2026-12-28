@@ -1,0 +1,33 @@
+/// What this run of the daemon heard of the T3 Code on other machines.
+namespace t3
+
+/// What connecting and asking other machines take.
+pub bundle All = {
+    store.Writes, kit.Machine, web.Sockets, work.Queue, http.Client, http.HostLookup, Memory,
+    std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks
+}
+
+priv struct Kept { told: Told, until_ns: u64 }
+/// How long a machine's answer is reused: every open app asks for all of them at once.
+const TOLD_NS: u64 = 2_000_000_000
+priv fn nothing_kept() -> Mutex<Map<str, Kept>> { Mutex.new(Map.new()) }
+
+pub shareable service Memory {
+    /// What another machine told of its T3 Code a moment ago.
+    fn told(node: str) -> Option<Told>
+    fn set_told(node: str, told: Told)
+    fn forget_told(node: str)
+}
+pub layer Memory.Live: Memory needs { std.sys.Clock } {
+    let kept: Mutex<Map<str, Kept>> = nothing_kept()
+
+    fn told(node: str) -> Option<Told> {
+        let now = std.sys.Clock.now()
+        kept.with { mut k => if k.get_view(node) is .Some(x) && x.until_ns > now { .Some(x.told.clone()) } else { .None } }
+    }
+    fn set_told(node: str, told: Told) {
+        let until_ns = std.sys.Clock.now() + TOLD_NS
+        kept.with { mut k => k.insert(node.clone(), Kept { told: told.clone(), until_ns }) }
+    }
+    fn forget_told(node: str) { kept.with { mut k => let _ = k.remove(node) } }
+}

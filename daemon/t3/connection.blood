@@ -24,7 +24,7 @@ fn kept_label() -> store.Note { store.Note.at("t3:label") }
 fn kept_expiry() -> store.Note { store.Note.at("t3:expiresAt") }
 fn kept_sync_error() -> store.Note { store.Note.at("t3:projectSyncError") }
 
-/// The connection is shown with the threads, so the app hears of it only when it `changed`.
+/// The app hears of the connection only when it `changed`.
 fn tell(changed: bool) needs { store.Watcher } { if changed { store.Watcher.changed(.Threads) } }
 /// Notes why the last project sync could not add a project, or that nothing is wrong.
 pub fn note_sync_errors(errors: Vec<str>) needs { db.Db, store.Watcher } fails { kit.Error } {
@@ -183,7 +183,7 @@ pub fn connect(p: Pairing, minted_by: str = "") -> NodeState
         ]
         changes.contains(true)
     })?)
-    // Check the protocol now rather than at the first handoff.
+    // Check the protocol now rather than at the first project sync.
     let _ = client()?.shell()?
     publish()?
     state()?

@@ -165,7 +165,7 @@ priv fn slow_checks() -> Slow needs { kit.Machine, db.Db, http.Client, Sampler }
     if Sampler.slow() is .Some(s) && now - s.at < SERVICES_MS { return s }
     let s = Slow {
         at: now, tailscale: tailscale_running(), t3: if t3.state()?.url is .Some(url) { .Some(answers(url)) } else { .None },
-        worktrees: count_worktrees(handoff.worktrees_dir()?),
+        worktrees: count_worktrees(t3.worktrees_dir()?),
     }
     Sampler.set_slow(s)
     s
