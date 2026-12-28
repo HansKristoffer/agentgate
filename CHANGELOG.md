@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.62.0](https://github.com/HansKristoffer/agentgate/compare/v0.61.0...v0.62.0) (2026-12-28)
+
+
+### ⚠ BREAKING CHANGES
+
+* thread handoff is removed, and T3 Code moves to Machines ([#280](https://github.com/HansKristoffer/agentgate/issues/280))
+
+### Features
+
+* thread handoff is removed, and T3 Code moves to Machines ([#280](https://github.com/HansKristoffer/agentgate/issues/280)) ([dda8044](https://github.com/HansKristoffer/agentgate/commit/dda8044249c35e80e8d608beae14e3eec1de1918))
+
 ## [0.61.0](https://github.com/HansKristoffer/agentgate/compare/v0.60.0...v0.61.0) (2026-12-28)
 
 
