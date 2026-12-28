@@ -15,7 +15,20 @@ done
 version=$(sed -n 's/^  "version": "\(.*\)",$/\1/p' package.json)
 out="$PWD/dist/mac"
 app="$out/Agentgate.app"
-sign() { codesign --force --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$@"; }
+# Apple's servers can stall without ever answering: one release sat over an hour on the DMG, past notarytool's own
+# --timeout, until the job was cancelled. So each call to them gets a deadline in minutes, and two more tries.
+apple() {
+  minutes=$1; shift
+  for try in 1 2 3; do
+    "$@" & pid=$!
+    (sleep $((minutes * 60)); kill $pid 2>/dev/null) & dog=$!
+    if wait $pid; then kill $dog 2>/dev/null || true; return 0; fi
+    kill $dog 2>/dev/null || true
+    echo "$1 failed or timed out (try $try of 3)" >&2
+  done
+  return 1
+}
+sign() { apple 5 codesign --force --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$@"; }
 
 # The programs people install without the app. An ad-hoc signed one is a new app to macOS after every update, so it asks
 # again for privacy grants such as access to ~/Documents, which a headless server cannot answer.
@@ -31,12 +44,14 @@ codesign --verify --strict --deep "$app"
 [ "$("$app/Contents/MacOS/agentgate" version)" = "$version" ]
 
 notarize() {
-  xcrun notarytool submit "$1" --wait --timeout 30m --key "$APPLE_API_KEY_PATH" --key-id "$APPLE_API_KEY" --issuer "$APPLE_API_ISSUER" --output-format json | tee "$out/notary.json"
+  # A command, not a function, so the deadline stops notarytool itself.
+  apple 20 xcrun notarytool submit "$1" --wait --timeout 15m --key "$APPLE_API_KEY_PATH" --key-id "$APPLE_API_KEY" --issuer "$APPLE_API_ISSUER" --output-format json > "$out/notary.json"
+  cat "$out/notary.json"
   grep -q '"status" *: *"Accepted"' "$out/notary.json" || { echo "$1 was not notarized" >&2; exit 1; }
 }
 ditto -c -k --keepParent "$app" "$out/app.zip"
 notarize "$out/app.zip"
-xcrun stapler staple "$app"
+apple 5 xcrun stapler staple "$app"
 spctl --assess --type execute "$app"
 
 archive=Agentgate_universal.app.tar.gz
@@ -50,6 +65,6 @@ ln -s /Applications "$out/image/Applications"
 hdiutil create -volname Agentgate -srcfolder "$out/image" -ov -format UDZO "$dmg"
 sign "$dmg"
 notarize "$dmg"
-xcrun stapler staple "$dmg"
+apple 5 xcrun stapler staple "$dmg"
 rm -r "$out/image" "$out/app.zip" "$out/notary.json"
 ls -l "$out"
