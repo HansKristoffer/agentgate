@@ -6,6 +6,15 @@ test "managed accounts and invalid output do not become zero usage" {
     assert parse_usage(r#"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"buckets":[{"id":"empty"}]}]}}}"#) == .Err(FAILED)
 }
 
+priv fn both(a: str, b: str) -> Result<Vec<protocol.QuotaWindow>, str> {
+    parse_groups(std.json.Value.parse("{\"groups\":[{\"displayName\":\"Gemini\",\"buckets\":[{\"window\":\"weekly\",\"remainingFraction\":$a},{\"window\":\"weekly\",\"remainingFraction\":$b}]}]}") ?? .Null)
+}
+test "the fullest of several limits on the same group and period is the one that counts" {
+    for (a, b) in [("0.5", "0"), ("0", "0.5")] {
+        assert both(a.clone(), b.clone()) is .Ok(ws) && ws.len() == 1 && ws[0].name == "7d:Gemini" && ws[0].used_pct == 100.0
+    }
+}
+
 priv fn check_usage() needs { ag.All } fails { kit.Error } {
     logins.boot()?
     let _ = store.put<protocol.Login>(.Antigravity { from: "b", account: "first", refresh_token: "fake", auth_method: "consumer", saved: .None, others: .None, automatic: .None })?
@@ -82,6 +91,53 @@ echo 'Error: no quota summary is available for this account' >&2; exit 1"#)?
     http.ClientStubCtrl.clear_routes()
     http.ClientStubCtrl.on_get(path, 200, r#"{"overageInfo":{"enabled":true}}"#)
     assert logins.why(try refresh_usage(true)) == UNREPORTED
+}
+
+/// Google's whole answer. `remaining` is a oneof in its schema, so a used-up quota is written as 0, not left out.
+priv fn answer(left: str) -> str {
+    r#"{"groups":[{"displayName":"Gemini Enterprise Quota","description":"Your project's weekly Gemini Enterprise base quota.","buckets":[{"bucketId":"gemini-enterprise-weekly","displayName":"Weekly","description":"Weighted token units available to your project this week.","window":"weekly","resetTime":"2030-01-01T00:00:00Z"LEFT}]}],"overageInfo":{"enabled":true,"prepaidBalanceState":"AVAILABLE"}}"#.replace("LEFT", left)
+}
+priv fn active() -> str needs { logins.All } fails { kit.Error } {
+    let l = logins.get(.Antigravity)? ?? fail kit.user("Missing Antigravity login")
+    l.agy_profiles()[0].account.clone()
+}
+priv fn check_enterprise_switch() needs { ag.All, http.ClientStubCtrl } fails { kit.Error } {
+    logins.boot()?
+    let saved: Map<str, std.json.Value> = Map.new()
+    for (k, v) in [("project_id", "acme-1"), ("user_tier", "standard-tier")] { saved.insert(k.clone(), .Str(v.clone())) }
+    let standby = protocol.AgyProfile { account: "home@example.com", refresh_token: "spare", auth_method: "consumer", saved: .None }
+    let _ = store.put<protocol.Login>(.Antigravity { from: store.node_id()?, account: "work@example.com", refresh_token: "fake", auth_method: "gcp", saved: .Some(saved), others: .Some([standby.clone()]), automatic: .Some(true) })?
+    logins.put_file(".gemini/antigravity-cli/antigravity-oauth-token", r#"{"token":{"refresh_token":"fake"},"auth_method":"gcp"}"#)?
+    logins.fake("agy", r#"echo '{"token":{"access_token":"fetched","refresh_token":"fake"},"auth_method":"gcp"}' > "$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified"
+exit 1"#)?
+    let room = quota.normalized(protocol.QuotaWindow { name: "7d:Gemini", used_pct: 10.0, resets_at: .None })
+    let _ = usage(standby).put(Reading { health: quota.Health { succeeded_at: .Some(kit.now()) }, windows: [room] })?
+    let path = "/v1beta/projects/acme-1/locations/global:fetchQuotaStatus"
+    // An amount we cannot turn into a share is an error, never a used-up limit.
+    for unknown in ["", r#","remainingAmount":"0""#] {
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get(path, 200, answer(unknown.clone()))
+        assert logins.why(try refresh_usage(true, .Some("work@example.com"))) == FAILED
+        maybe_switch()?
+        assert active()? == "work@example.com"
+    }
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.on_get(path, 200, answer(r#","remainingFraction":0"#))
+    assert refresh_usage(true, .Some("work@example.com"))?
+    let row = logins.list()?[0]
+    assert row.windows.len() == 1 && row.windows[0].name == "7d:Gemini" && row.windows[0].used_pct == 100.0
+    maybe_switch()?
+    assert active()? == "home@example.com"
+}
+
+test "a used-up Gemini Enterprise quota shows as 100% and switches; one Google words differently does not" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
+        let t = std.r#test.TempDir.with_prefix("ag")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let a = logins.Box { dir: t.path(), name: "a" }
+        let d = a.store()?
+        provide { home.Home.Of(a.config()), db.Db.Live(move d), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } { check_enterprise_switch()? }
+    }
 }
 
 test "a Gemini Enterprise login's quota comes from Google when agy has none to print" {
