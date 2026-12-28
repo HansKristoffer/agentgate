@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.62.2](https://github.com/HansKristoffer/agentgate/compare/v0.62.1...v0.62.2) (2026-12-28)
+
+
+### Bug Fixes
+
+* **logins:** offline machines on old versions no longer block adding Antigravity accounts ([#284](https://github.com/HansKristoffer/agentgate/issues/284)) ([ff3cb14](https://github.com/HansKristoffer/agentgate/commit/ff3cb14eaffef623c7b2be99a2c825a84ccb732c))
+
 ## [0.62.1](https://github.com/HansKristoffer/agentgate/compare/v0.62.0...v0.62.1) (2026-12-28)
 
 
