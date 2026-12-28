@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.62.1](https://github.com/HansKristoffer/agentgate/compare/v0.62.0...v0.62.1) (2026-12-28)
+
+
+### Bug Fixes
+
+* **logins:** Antigravity sharing finds agy 1.6's unified login ([#282](https://github.com/HansKristoffer/agentgate/issues/282)) ([326345d](https://github.com/HansKristoffer/agentgate/commit/326345dc1a50f56f51020091fb3d268a90f9659c))
+
 ## [0.62.0](https://github.com/HansKristoffer/agentgate/compare/v0.61.0...v0.62.0) (2026-12-28)
 
 
