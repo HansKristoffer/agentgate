@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.62.3](https://github.com/HansKristoffer/agentgate/compare/v0.62.2...v0.62.3) (2026-12-28)
+
+
+### Bug Fixes
+
+* **logins:** Gemini Enterprise Antigravity accounts show their usage ([#287](https://github.com/HansKristoffer/agentgate/issues/287)) ([1c060bf](https://github.com/HansKristoffer/agentgate/commit/1c060bfa9c3979dd1f42d73c778a8d5062538cb6))
+
 ## [0.62.2](https://github.com/HansKristoffer/agentgate/compare/v0.62.1...v0.62.2) (2026-12-28)
 
 
