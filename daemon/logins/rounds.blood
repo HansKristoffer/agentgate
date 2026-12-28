@@ -62,7 +62,9 @@ fn sync_login(original: protocol.Login)
     let id = original.id()
     let login = original.clone()
     let version = revision(id)?
-    let sharing = login.from() == store.node_id()? && id.is_shared()
+    if id == .Antigravity && get(id)? != .Some(original.clone()) { return }
+    let pending = id == .Antigravity && agy_pending().get()? == .Some(version.clone())
+    let sharing = !pending && login.from() == store.node_id()? && id.is_shared()
     if sharing {
         let here = read_here(id)?
         if here is .Err(why) {
@@ -80,7 +82,7 @@ fn sync_login(original: protocol.Login)
     let digest = hash(login)
     let before = state(id)?
     let new = before.hash != .Some(digest.clone()) || before.error.is_some()
-    let writes = (!sharing && new) || is_stale(login)?
+    let writes = pending || (!sharing && new) || is_stale(login)?
     if writes && (try apply(login)) is .Err(e) {
         if e == .Cancelled { fail kit.Error.Cancelled }
         // Remember the previous file we wrote so forgetting a failed replacement can still remove it.
@@ -92,6 +94,7 @@ fn sync_login(original: protocol.Login)
     let done = State { hash: .Some(digest) }
     if new { if writes { set_state(id, .Some(done.clone()))? } else { note(id, version, done)? } }
     if revision(id)? != version { return }
+    if pending { db.tx({ => if agy_pending().get()? == .Some(version.clone()) { agy_pending().clear()? } })? }
     if writes && !sharing { say(id, login.account(), "signed in with the login shared from ${login.from()}") }
     let health = check(login)?
     note(id, version, State { problem: health.problem.clone(), expired: health.expired.clone(), ..done })?

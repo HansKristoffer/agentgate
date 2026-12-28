@@ -1,0 +1,57 @@
+namespace logins
+
+pub enum AgyChange { Select(str), Remove(str), Automatic(bool) }
+
+// A switch makes this node the source. Until agy has accepted the selected revision, reading
+// the previous login back from disk would undo the switch, including after a daemon restart.
+fn agy_pending() -> store.Note { store.Note.at("agyPending") }
+
+pub fn change_agy(change: AgyChange, expected: Option<str> = .None) needs { All } fails { kit.Error } {
+    home.live_only("Changing Antigravity accounts")?
+    let version = db.tx({ =>
+        let l = get(.Antigravity)? ?? fail kit.user("Antigravity is not shared")
+        let before = revision(.Antigravity)?
+        if expected is .Some(v) && before != v { fail kit.user("Antigravity changed. Try again.") }
+        let all = l.agy_profiles()
+        let active = all[0].clone()
+        let automatic = l.agy_auto()
+        let from = l.from()
+        match change {
+            .Automatic(on) => {
+                if on && all.len() < 2 { fail kit.user("Add another Antigravity account first") }
+                automatic = on
+            }
+            .Select(email) | .Remove(email) => {
+                let p = all.find({ p => std.text.lower(p.account) == std.text.lower(email) }) ?? fail kit.user("Unknown Antigravity account")
+                if p.account == active.account { fail kit.user("This account is active. Switch accounts first or stop sharing Antigravity.") }
+                if change is .Select(_) {
+                    active = p.clone()
+                    from = store.node_id()?
+                } else {
+                    all = [x.clone() for x in all if x.account != p.account]
+                }
+            }
+        }
+        let others = [p.clone() for p in all if p.account != active.account]
+        if !others.is_empty() { logins.antigravity.require_profiles()? }
+        let kept = store.put<protocol.Login>(.Antigravity {
+            from, account: active.account.clone(), refresh_token: active.refresh_token.clone(), auth_method: active.auth_method.clone(),
+            saved: active.saved.clone(), others: if others.is_empty() { .None } else { .Some(others) },
+            automatic: if automatic && all.len() > 1 { .Some(true) } else { .None },
+        })?
+        let after = revision(.Antigravity)?
+        if change is .Select(_) || agy_pending().get()? == .Some(before) {
+            agy_pending().put(after)?
+        } else if state_of(l)?.hash == .Some(hash(l)) {
+            set_state(.Antigravity, .Some(State { hash: .Some(hash(kept)) }))?
+        }
+        logins.antigravity.prune(all)?
+        after
+    })?
+    if change is .Select(_) {
+        sync_all([.Antigravity])?
+        if revision(.Antigravity)? != version { fail kit.user("Antigravity changed. Check the active account.") }
+        if state(.Antigravity)?.error is .Some(e) { fail kit.user(e) }
+        if agy_pending().get()? == .Some(version) { fail kit.user("Antigravity switch is still pending") }
+    }
+}

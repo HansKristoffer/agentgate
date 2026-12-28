@@ -1,0 +1,33 @@
+namespace outlook
+
+priv fn exercise() needs { llm.fake.Lab } fails { kit.Error } {
+    llm.fake.begin()?
+    llm.fake.add("a", .Claude)?
+    llm.fake.add("b", .Claude)?
+    let start = kit.now()
+    let reset = start + 5 * HOUR
+    quota.record("a", llm.fake.windows([("7d", 50.0, reset), ("5h", 10.0, reset)]), .None, .Poll)?
+    quota.record("b", llm.fake.windows([("7d", 20.0, reset)]), .None, .Poll)?
+    sample()?
+    assert charts()?.all({ c => c.future.is_empty() })
+    llm.fake.pass(STEP)
+    quota.record("a", llm.fake.windows([("7d", 55.0, reset)]), .None, .Poll)?
+    sample()?
+    let groups = charts()?
+    let c = groups.find({ x => x.name == "7d" }) ?? fail kit.user("no weekly chart")
+    assert c.past[0].left == 130.0 && c.left == 125.0 && c.rate == 30.0
+    assert c.accounts.any({ a => a.label == "a" && a.empty == kit.now() + 90 * 60_000 })
+    assert c.accounts.any({ a => a.label == "b" && a.empty == 0 })
+    assert c.future.any({ p => p.at == reset && p.left == 80.0 })
+    assert c.future.any({ p => p.at == reset && p.left == 200.0 })
+    llm.fake.pass(quota.STALE_MS)
+    assert charts()?.is_empty()
+}
+
+test "quota history separates limits, projects depletion and refills, and drops stale accounts" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()), llm.fake.ByToken } {
+        let c = kit.test_home("/tmp/none")
+        let d = db.open(":memory:")?
+        provide { std.sys.Clock.Test, home.Home.Of(move c), db.Db.Live(move d), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh } { exercise()? }
+    }
+}

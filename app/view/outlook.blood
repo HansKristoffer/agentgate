@@ -1,0 +1,170 @@
+/// The daemon supplies observations, estimated depletion times and both sides of each quota refill.
+namespace view.outlook
+
+@derive(std.Json)
+pub struct Point { pub at: i64, pub left: f64 }
+@derive(std.Json)
+pub struct Account { pub label: str, pub left: f64, pub reset: i64, pub empty: i64, pub rate: Option<f64> }
+@derive(std.Json)
+pub struct Chart {
+    pub provider: str
+    pub name: str
+    pub now: i64
+    pub left: f64
+    pub rate: f64
+    pub accounts: Vec<Account>
+    pub past: Vec<Point>
+    pub future: Vec<Point>
+}
+
+const PICK: str = "overview.limit"
+fn key(c: Chart) -> str { "${c.provider}:${c.name}" }
+fn title(c: Chart) -> str { "${words.capital(c.provider)} · ${words.window(c.name)}" }
+
+pub fn panel(m: app.Model, mut v: ui.View<app.Msg>) {
+    let all = m.overview.charts
+    if all.is_empty() { return }
+    let options = [(key(c), title(c)) for c in all]
+    let weekly = all.find_index({ x => x.name == "7d" }) ?? 0
+    if weekly != 0 { options.swap(0, weekly) }
+    let c = all[all.find_index({ x => key(x) == m.val(PICK) }) ?? weekly]
+    if c.accounts.is_empty() { return }
+    let t = m.look
+    let count = c.accounts.len()
+    let width = shell.page_width(m, v) - 28.0
+    part.panel_with(m, mut v, "outlook", "Quota remaining", "${words.count(count, "account", "accounts")} with recent readings · 100% each", { mut v =>
+        part.select(m, mut v, PICK, "Provider and limit", options, .Fixed(std.num.min(260.0, width * 0.48)))
+    }) { mut v =>
+        part.item_stack(m, mut v, "chart") { mut v =>
+            v.row("top", ui.Box { align: .Baseline, gap: 6.0 }) { mut v =>
+                part.word(mut v, "left", "${words.round(c.left)}%", part.style(t.ink, 28.0, ui.FACE_SEMIBOLD))
+                part.word(mut v, "max", "of ${count * 100}%", part.style(t.muted, 13.0))
+                v.space()
+                if !c.future.is_empty() { part.word(mut v, "rate", "${words.plain(c.rate, 1)}%/h · last 3h", part.style(t.ink, 13.0, ui.FACE_MEDIUM)) }
+            }
+            plot(m, c, width, mut v)
+            let note = if c.future.is_empty() { "Collecting readings for the forecast. This takes at least 10 minutes." }
+                else { "Solid shows recorded quota. Dashed assumes each account keeps its recent pace and includes its next known reset." }
+            part.small(m, mut v, "legend", note)
+        }
+        for i in 0..count {
+            let a = c.accounts[i]
+            let empty = if a.left <= 0.0 { "Limit reached" } else if a.empty > c.now { "Empty around ${m.zone.short(a.empty)}" }
+                else if a.rate is .None { "Collecting readings" } else if a.rate == .Some(0.0) { "No recent use" }
+                else if a.reset > c.now && a.reset <= c.now + 7 * words.DAY { "Resets before empty" } else { "Over 7 days left" }
+            part.item(m, mut v, "account:$i") { mut v =>
+                part.label(m, mut v, a.label, if a.reset > c.now { "Resets ${m.zone.short(a.reset)}" } else { "Reset time unknown" })
+                part.word(mut v, "left", "${words.round(a.left)}% left", part.style(t.muted, 12.0))
+                part.word(mut v, "empty", empty, part.style(if a.left <= 0.0 { t.warning } else { t.ink }, 12.0, ui.FACE_MEDIUM))
+            }
+        }
+    }
+}
+
+const AXIS: f32 = 46.0
+const TOP: f32 = 24.0
+const HEIGHT: f32 = 142.0
+
+fn spot(p: Point, now: i64, unit: i64, span: f32, maximum: f64) -> ui.canvas.Pt {
+    let fraction = 0.3 + ((p.at - now).to_f64() / (10 * unit).to_f64()).to_f32()
+    ui.canvas.Pt { x: AXIS + span * ui.clamp01(fraction), y: TOP + HEIGHT * (1.0 - ui.clamp01((p.left / maximum).to_f32())) }
+}
+
+fn plot(m: app.Model, c: Chart, width: f32, mut v: ui.View<app.Msg>) {
+    let t = m.look
+    let ink = if c.provider == "claude" { ui.Color.from_rgb(if t.dark { 0xf19b79 } else { 0xc85932 }, 1.0) } else { t.accent }
+    let maximum = c.accounts.len().to_f64() * 100.0
+    let short = c.name == "5h" || c.name.starts_with("5h:")
+    let unit = if short { 3_600_000i64 } else { words.DAY }
+    let span = width - AXIS - 24.0
+    let now = AXIS + span * 0.3
+    let quiet = part.style(t.muted, 11.0)
+    v.stack("plot", ui.Box { w: .Fixed(width), h: .Fixed(194.0) }) { mut v =>
+        v.canvas_static("lines", ui.Size { w: width, h: 194.0 }) { mut g =>
+            let grid = ui.canvas.StrokeStyle { width: 1.0, ink: t.border }
+            for i in 0..3u64 {
+                let y = TOP + HEIGHT * i.to_f32() / 2.0
+                g.line(ui.canvas.Pt { x: AXIS, y }, ui.canvas.Pt { x: AXIS + span, y }, grid)
+            }
+            g.line(ui.canvas.Pt { x: now, y: TOP - 5.0 }, ui.canvas.Pt { x: now, y: TOP + HEIGHT + 4.0 }, ui.canvas.StrokeStyle { ink: t.faint, ..grid })
+            let solid = ui.canvas.StrokeStyle { width: 2.0, ink, caps: ui.CAP_ROUND }
+            for i in 1..c.past.len() {
+                let a = c.past[i - 1]
+                let b = c.past[i]
+                if a.at < c.now - 3 * unit || b.at - a.at > 1_200_000 { continue }
+                let x = spot(a, c.now, unit, span, maximum)
+                let y = spot(b, c.now, unit, span, maximum)
+                g.line(x, ui.canvas.Pt { x: x.x, y: TOP + HEIGHT }, ui.canvas.StrokeStyle { width: std.num.max(1.0, y.x - x.x), ink: ink.with_alpha(0.12) })
+                g.line(x, y, solid)
+            }
+            for i in 1..c.future.len() {
+                let a = c.future[i - 1]
+                let b = c.future[i]
+                if a.at >= c.now + 7 * unit { break }
+                let end = c.now + 7 * unit
+                let until = if b.at > end {
+                    Point { at: end, left: a.left + (b.left - a.left) * (end - a.at).to_f64() / (b.at - a.at).to_f64() }
+                } else { b.clone() }
+                g.line(spot(a, c.now, unit, span, maximum), spot(until, c.now, unit, span, maximum),
+                    ui.canvas.StrokeStyle { width: 2.0, ink, caps: ui.CAP_DASH, dash_period: 10.0, dash_duty: 0.58 })
+            }
+            let at = spot(Point { at: c.now, left: c.left }, c.now, unit, span, maximum)
+            g.arc(at, 2.0, 0.0, 6.2831855, ui.canvas.StrokeStyle { width: 4.0, ink })
+        }
+        part.put(mut v, "now", now - 12.0, 0.0, 40.0) { mut v => part.word(mut v, "text", "Now", quiet) }
+        for i in 0..3u64 {
+            part.put(mut v, "y:$i", 0.0, TOP + HEIGHT * i.to_f32() / 2.0 - 7.0, AXIS - 6.0) { mut v =>
+                part.text(mut v, "text", "${words.round(maximum * (2 - i).to_f64() / 2.0)}%", ui.Style { text_align: .Some(.Right), ..quiet })
+            }
+        }
+        for i in 0..11i64 {
+            if span < 620.0 && i % 2 == 1 { continue }
+            let at = c.now + (i - 3) * unit
+            let label = if short { m.zone.clock(at) } else { std.time.format_civil(m.zone.local(at), "%a %d") }
+            part.put(mut v, "x:$i", AXIS + span * i.to_f32() / 10.0 - 24.0, TOP + HEIGHT + 9.0, 48.0) { mut v =>
+                part.centered(mut v, "text", label, quiet, 48.0)
+            }
+        }
+        let hover = m.overview.quota_at
+        let points = if hover == 0 { [] } else if hover < c.now { c.past.clone() } else { c.future.clone() }
+        if hover >= c.now - 3 * unit && hover <= c.now + 7 * unit && reading(points, hover, hover < c.now) is .Some(p) {
+            let at = spot(p, c.now, unit, span, maximum)
+            v.canvas_static("cursor", ui.Size { w: width, h: 194.0 }) { mut g =>
+                g.line(ui.canvas.Pt { x: at.x, y: TOP }, ui.canvas.Pt { x: at.x, y: TOP + HEIGHT }, ui.canvas.StrokeStyle { width: 1.0, ink: t.muted })
+                g.arc(at, 3.0, 0.0, 6.2831855, ui.canvas.StrokeStyle { width: 2.0, ink: t.ink })
+            }
+            part.put(mut v, "readout", std.num.min(width - 144.0, at.x + 8.0), TOP, 144.0) { mut v =>
+                part.bubble(m, mut v, "${m.zone.short(p.at)}\n${words.round(p.left)}% ${if p.at > c.now { "estimated" } else { "left" }}")
+            }
+        } else if c.future.find({ p => p.left <= 0.0 && p.at > c.now && p.at <= c.now + 7 * unit }) is .Some(empty) {
+            let at = spot(empty, c.now, unit, span, maximum)
+            part.put(mut v, "empty", std.num.min(width - 142.0, at.x - 42.0), TOP + HEIGHT - 23.0, 142.0) { mut v =>
+                part.word(mut v, "text", "Empty ${m.zone.weekday(empty.at)}", part.style(t.ink, 11.0, ui.FACE_MEDIUM))
+            }
+        }
+        v.describe(0, "${title(c)} · ${words.round(c.left)}% remaining")
+    }
+    let origin = c.now
+    v.on_input { move e =>
+        let at = origin + ((ui.clamp01((e.x - AXIS) / span).to_f64() * 10.0 - 3.0) * unit.to_f64()).to_i64()
+        match e.kind {
+            .Move => .Send(.Overview(.Quota(at)))
+            .Leave => .Send(.Overview(.Quota(0)))
+            _ => .Pass
+        }
+    }
+}
+
+/// Show actual samples in the past. Only the forecast is linear between events.
+fn reading(points: Vec<Point>, at: i64, past: bool) -> Option<Point> {
+    let i = points.find_index({ p => p.at >= at })?
+    let b = points[i]
+    if b.at == at { return .Some(b.clone()) }
+    if i == 0 { return .None }
+    let a = points[i - 1]
+    if past {
+        if b.at - a.at > 1_200_000 { return .None }
+        return .Some(if at - a.at < b.at - at { a.clone() } else { b.clone() })
+    }
+    .Some(Point { at, left: a.left + (b.left - a.left) * (at - a.at).to_f64() / (b.at - a.at).to_f64() })
+}

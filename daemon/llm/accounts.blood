@@ -225,6 +225,7 @@ pub fn commands() -> Vec<ops.Command> {
             name: "proxy", flags: [ops.Flag { name: "model" }],
             help: [
                 ("proxy route <claude|codex|cursor> [--model <id>]", "explain selection without sending traffic"),
+                ("proxy outlook", "quota history and projected depletion by account and limit"),
                 ("proxy capabilities", "daemon version and provider features"),
             ],
         },
@@ -286,6 +287,7 @@ priv fn check(action: str, w: ops.Words) needs { home.Home, http.Client, std.sys
     show(cli.api("POST", "/accounts/batch", .Some(std.json.encode(batch)))?)
 }
 priv fn explain(sub: str, w: ops.Words) needs { home.Home, http.Client, std.sys.Stdio } fails { kit.Error } {
+    if sub == "outlook" { show(cli.api("GET", "/proxy/outlook", .None)?); return }
     if sub == "capabilities" {
         show(cli.api("GET", "/status", .None)?.get("daemon") ?? .Null)
         return

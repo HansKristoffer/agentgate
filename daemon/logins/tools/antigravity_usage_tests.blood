@@ -8,7 +8,7 @@ test "managed accounts and invalid output do not become zero usage" {
 
 priv fn check_usage() needs { ag.All } fails { kit.Error } {
     logins.boot()?
-    let _ = store.put<protocol.Login>(.Antigravity { from: "b", account: "first", refresh_token: "fake", auth_method: "consumer", saved: .None })?
+    let _ = store.put<protocol.Login>(.Antigravity { from: "b", account: "first", refresh_token: "fake", auth_method: "consumer", saved: .None, others: .None, automatic: .None })?
     logins.fake("agy", r#"test "$*" = "usage --json" || exit 1
 test "$AGY_CLI_FORCE_FILE_TOKEN_STORAGE" = 1 || exit 1
 test -s "$HOME/.gemini/antigravity-cli/antigravity-oauth-token" || exit 1
@@ -27,10 +27,10 @@ echo '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
     assert logins.why(try refresh_usage(true)) == FAILED
     let stale = logins.list()?[0]
     assert stale.windows == row.windows && stale.quota_health is .Some(h) && h.error == .Some(FAILED)
-    let _ = store.put<protocol.Login>(.Antigravity { from: "b", account: "second", refresh_token: "other", auth_method: "consumer", saved: .None })?
+    let _ = store.put<protocol.Login>(.Antigravity { from: "b", account: "second", refresh_token: "other", auth_method: "consumer", saved: .None, others: .None, automatic: .None })?
     assert logins.list()?[0].windows.is_empty()
     logins.forget(.Antigravity)?
-    assert usage().get()? is .None
+    assert readings().all()?.is_empty()
 }
 
 test "agy reads the shared login in isolation and keeps the last good limits for that login only" {
