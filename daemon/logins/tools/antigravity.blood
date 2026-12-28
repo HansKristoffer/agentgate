@@ -4,12 +4,14 @@
 /// without them as signed out.
 ///
 /// agy keeps its login with go-keyring: in the Keychain on macOS, and in a file on Linux without a D-Bus session, which
-/// is every headless server. ponytail: a Linux desktop with a keyring keeps it in the Secret Service instead, which is
+/// is every headless server. Since 1.6 agy signs in to a unified login, kept beside the old one under its own name, and
+/// uses that one when it has it; so does agentgate. ponytail: a Linux desktop with a keyring keeps it in the Secret Service instead, which is
 /// neither read nor written here.
 namespace logins.antigravity
 
 const SERVICE: str = "gemini"
 const ACCOUNT: str = "antigravity"
+const UNIFIED: str = "antigravity-unified"
 const PREFIX: str = "go-keyring-base64:"
 /// The node protocol that keeps the `saved` part of the login.
 const SAVED_PROTOCOL: u64 = 18
@@ -28,6 +30,14 @@ fn t3_files() -> Vec<str> needs { home.Home, std.sys.Fs } {
     out
 }
 
+/// The file agy uses where it would keep `f`: the unified login's once it has one.
+fn in_use(f: str) -> str needs { std.sys.Fs } {
+    let unified = "$f-unified"
+    if files.exists(unified) { unified } else { f.clone() }
+}
+/// The Keychain entry agy uses, likewise.
+fn mac_account() -> str needs { kit.Machine } { if programs.keychain(SERVICE, UNIFIED, 5_000) is .Some(_) { UNIFIED } else { ACCOUNT } }
+
 /// agy's login as it saves it. `saved` is all of it but the token and the method.
 priv struct Local { refresh: str, access: Option<str>, method: str, email: Option<str>, saved: std.json.Value }
 fn parse(raw: Option<str>) -> Option<Local> {
@@ -45,8 +55,8 @@ fn parse(raw: Option<str>) -> Option<Local> {
 }
 /// agy's saved login on this machine, or none when it has none it can use.
 fn local() -> Option<Local> needs { kit.Machine, logins.Machine } {
-    if !logins.Machine.is_mac() { return parse(files.text(own_file())) }
-    let raw = programs.keychain(SERVICE, ACCOUNT, 5_000)?
+    if !logins.Machine.is_mac() { return parse(files.text(in_use(own_file()))) }
+    let raw = programs.keychain(SERVICE, mac_account(), 5_000)?
     if !raw.starts_with(PREFIX) { return parse(.Some(raw)) }
     let bytes = (try std.enc.base64_decode_vec(raw[PREFIX.len()..], .Standard)).ok()?
     parse(.Some(std.text.from_utf8_lossy(bytes)))
@@ -97,7 +107,7 @@ pub fn read() -> protocol.Login needs { kit.Machine, db.Db, http.Client, logins.
 }
 /// T3 can create a provider instance after the login was applied, including on the sharing machine.
 pub fn is_stale(refresh: str, method: str, saved: Map<str, std.json.Value>) -> bool needs { home.Home, logins.Machine, std.sys.Fs } {
-    !logins.Machine.is_mac() && t3_files().any({ f => !is_current(parse(files.text(f)), refresh, method, saved) })
+    !logins.Machine.is_mac() && t3_files().any({ f => !is_current(parse(files.text(in_use(f))), refresh, method, saved) })
 }
 fn login_json(refresh: str, method: str, saved: Map<str, std.json.Value>) -> str {
     // agy fetches an access token with the refresh token the first time it runs.
@@ -120,10 +130,13 @@ pub fn apply(refresh: str, method: str, saved: Map<str, std.json.Value>)
     if !logins.Machine.is_mac() {
         let all: Vec<str> = [own_file()]
         all.append_cloned(t3_files())
-        for f in all { if !is_current(parse(files.text(f)), refresh, method, saved) { files.write(f, login)? } }
+        for f in all {
+            let f = in_use(f)
+            if !is_current(parse(files.text(f)), refresh, method, saved) { files.write(f, login)? }
+        }
         return
     }
     if is_current(local(), refresh, method, saved) { return }
-    programs.set_keychain(SERVICE, ACCOUNT, "$PREFIX${std.enc.base64_str(login, .Standard)}")?
+    programs.set_keychain(SERVICE, mac_account(), "$PREFIX${std.enc.base64_str(login, .Standard)}")?
     if !(local() is .Some(now) && now.refresh == refresh) { fail kit.user("the Antigravity login could not be saved in the Keychain") }
 }

@@ -57,7 +57,7 @@ test "the shell variable, login, Claude Code and Desktop operations read their w
         provide { home.Home.Of(a.config()), db.Db.Live(move d), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh, control.Live } {
             environment()?
             shared_logins()?
-            claude_and_desktop()?
+            provide { desktop.App.Absent } { claude_and_desktop()? }
             cli.desktop_shows()?
         }
     }
