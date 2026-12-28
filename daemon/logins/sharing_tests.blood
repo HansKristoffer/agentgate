@@ -384,8 +384,9 @@ test "Antigravity keeps accounts across switches and peers, and auto switches on
         let (a, b) = (Box { dir: t.path(), name: "a" }, Box { dir: t.path(), name: "b" })
         let rs: Vec<store.Rec> = []
         let d = a.store()?
-        provide { home.Home.Of(a.config()), db.Db.Live(move d), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh, control.Live } {
-            provide { Machine.Linux } { rs = agy_accounts()? }
+        provide { home.Home.Of(a.config()), db.Db.Live(move d), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } {
+            // Bind the CLI controls after selecting file storage, even on a Mac host.
+            provide { Machine.Linux } { provide { control.Live } { rs = agy_accounts()? } }
         }
         let e = b.store()?
         provide { home.Home.Of(b.config()), db.Db.Live(move e), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } {
