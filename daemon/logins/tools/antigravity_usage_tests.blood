@@ -136,7 +136,10 @@ test "a used-up Gemini Enterprise quota shows as 100% and switches; one Google w
         defer std.r#test.TempDir.close_quiet(move t)
         let a = logins.Box { dir: t.path(), name: "a" }
         let d = a.store()?
-        provide { home.Home.Of(a.config()), db.Db.Live(move d), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } { check_enterprise_switch()? }
+        provide { home.Home.Of(a.config()), db.Db.Live(move d), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } {
+            // A Mac would look for agy's login in the Keychain instead of the file.
+            provide { logins.Machine.Linux } { check_enterprise_switch()? }
+        }
     }
 }
 
