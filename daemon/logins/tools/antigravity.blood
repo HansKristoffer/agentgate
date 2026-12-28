@@ -69,9 +69,11 @@ fn is_current(here: Option<Local>, refresh: str, method: str, saved: Map<str, st
         && saved.entries().all({ e => h.saved.get_view(e.0) is .Some(mine) && foreign.is_same(mine, e.1) })
 }
 
-pub fn require_profiles() needs { db.Db } fails { kit.Error } {
-    // Older peers would silently drop the other accounts when forwarding this login.
-    let behind = store.nodes_below(20)?
+pub fn require_profiles() needs { db.Db, std.sys.Clock } fails { kit.Error } {
+    // Older peers would silently drop the other accounts when forwarding this login. One not seen for a day does not
+    // hold the user back, as with `saved` in read: it keeps only the active account until it updates.
+    let behind: Vec<str> = []
+    for n in store.nodes_below(20)? { if kit.now() - sync.last_seen(n)? < OLD_NODE_GONE_MS { behind.push(n.clone()) } }
     if !behind.is_empty() { fail kit.user("Update Agentgate on ${std.text.join(behind, ", ")} before sharing multiple Antigravity accounts") }
 }
 

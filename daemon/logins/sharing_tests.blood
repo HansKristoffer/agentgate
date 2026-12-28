@@ -334,6 +334,10 @@ echo '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"G
     assert share(.Some(.Antigravity))?[0].account == .Some("one@example.com")
     put_file(AGY_FILE, r#"{"id_token_email":"two@example.com","token":{"refresh_token":"fake-two"}}"#)?
     node("b", 19)?
+    // One not seen for over a day does not hold the user back; one seen lately does.
+    sync.heard_of("b", kit.now() - 2 * 86_400_000)?
+    assert (try logins.antigravity.require_profiles()) is .Ok(_)
+    sync.heard_of("b", kit.now())?
     assert (share(.Some(.Antigravity))?[0].skipped ?? "").contains("Update Agentgate")
     node("b", store.NODE_PROTOCOL)?
     sync_all([.Antigravity])?
