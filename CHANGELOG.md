@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.61.0](https://github.com/HansKristoffer/agentgate/compare/v0.60.0...v0.61.0) (2026-12-28)
+
+
+### Features
+
+* **accounts:** switch Antigravity accounts and forecast quota usage ([#278](https://github.com/HansKristoffer/agentgate/issues/278)) ([2e32376](https://github.com/HansKristoffer/agentgate/commit/2e32376213f06fe2eef3fdb6b0dc5417ba15f4a8))
+
 ## [0.60.0](https://github.com/HansKristoffer/agentgate/compare/v0.59.0...v0.60.0) (2026-12-27)
 
 
