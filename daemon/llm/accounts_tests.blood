@@ -131,6 +131,7 @@ priv fn api() needs { Lab } fails { kit.Error } {
     assert call("GET", "/api/requests?limit=1&provider=claude&outcome=success")?.starts_with("200 {\"requests\":[{\"id\":\"${t.request.id}\"")
     assert call("GET", "/api/requests?limit=0")? == "400 {\"error\":\"limit: must be 1 to 100\"}" && call("GET", "/api/requests?outcome=odd")?.starts_with("400") && call("GET", "/api/requests?nope=1")?.starts_with("400")
     assert call("GET", "/api/requests/${t.request.id}")?.starts_with("200 {\"request\":") && call("GET", "/api/requests/x")? == "404 {\"error\":\"No such request\"}"
+    assert call("GET", "/api/proxy/outlook")? == "200 []"
     assert call("GET", "/api/proxy/tokens?since=0")? == "200 []" && call("GET", "/api/proxy/tokens/hours")? == "200 []"
     assert call("GET", "/api/proxy/route?provider=claude&model=opus")?.contains("\"account\":\"a\"") && call("GET", "/api/proxy/route")?.starts_with("400")
     assert call("GET", "/api/accounts")? == "404 none"
@@ -190,6 +191,8 @@ priv fn commands_run() needs { Lab } fails { kit.Error } {
     http.ClientStubCtrl.clear_requests()
     assert cli.typed("requests export --outcome failed")? == "{\"request\":{}}"
     assert asked()[0].ends_with("?outcome=failed&limit=100") && asked()[1].ends_with("/api/requests/r1")
+    http.ClientStubCtrl.on_get("/api/proxy/outlook", 200, "[]")
+    assert cli.typed("proxy outlook")? == "[]"
     http.ClientStubCtrl.on_get("/api/proxy/tokens", 200, "[]")
     for (word, since) in [("all", 0i64), ("today", kit.now() - 12 * 3_600_000), ("7d", kit.now() - 7 * 86_400_000)] {
         http.ClientStubCtrl.clear_requests()

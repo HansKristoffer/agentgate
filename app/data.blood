@@ -292,6 +292,8 @@ pub struct SharedLogin {
     @std.Json(omit_empty: true) pub holder: Option<str>
     pub from: str
     pub signed_in: bool
+    pub inactive: bool = false
+    pub automatic: bool = false
     @std.Json(omit_empty: true) pub error: Option<str>
     @std.Json(default: true) pub problems: Vec<LoginProblem>
     @std.Json(default: true) pub waiting: Vec<str>

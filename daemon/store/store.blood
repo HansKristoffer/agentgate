@@ -3,7 +3,7 @@ namespace store
 
 /// Sync features this daemon understands. Every supported node (0.58.0 or later) has 19; `logins/tools/antigravity.blood`
 /// says why 18 is still gated. A new record kind or field that older nodes drop takes the next number.
-pub const NODE_PROTOCOL: u64 = 19
+pub const NODE_PROTOCOL: u64 = 20
 
 @derive(Copy, Eq, Show, Ord, Hash, std.Json, std.Name, std.FromName)
 @std.Json(rename_all: "camelCase")

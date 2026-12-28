@@ -1,14 +1,20 @@
-/// Each machine reads its shared login with agy. Keep observations local and tied to the login revision
+/// Each machine reads its shared login with agy. Keep observations local and tied to the individual profile
 /// so a sign-in on another machine never inherits the previous account's limits.
 namespace logins.antigravity
 
 @derive(std.Json)
 pub struct Reading {
-    pub revision: str
     pub health: quota.Health = quota.Health {}
     pub windows: Vec<protocol.QuotaWindow> = []
 }
-pub fn usage() -> store.Slot<Reading> { store.Slot.at("antigravityUsage") }
+fn readings() -> store.Slots<Reading> { store.Slots.at("agyUsage:") }
+fn key(p: protocol.AgyProfile) -> str { kit.sha256_hex(std.json.encode(p)) }
+pub fn usage(p: protocol.AgyProfile) -> store.Slot<Reading> { readings().of(key(p)) }
+pub fn prune(all: Vec<protocol.AgyProfile>) needs { db.Db } fails { kit.Error } {
+    let keep = [key(p) for p in all]
+    for (id, _) in readings().all()? { if !keep.contains(id) { readings().of(id).clear()? } }
+    if store.Note.at("antigravityUsage").get()?.is_some() { store.Note.at("antigravityUsage").clear()? }
+}
 
 const FAILED: str = "Could not read Antigravity usage"
 
@@ -81,22 +87,23 @@ fn probe_usage(refresh: str, method: str, saved: Map<str, std.json.Value>) -> Re
     parse_usage(r.out)
 }
 
-pub fn refresh_usage(force: bool) -> bool needs { logins.All } fails { kit.Error } {
-    flights.once(.ReadUsage("login:antigravity"), { => try { flights.Landing.Did(read_usage(force)?) } })?.did()
-}
-
-fn read_usage(force: bool) -> bool needs { logins.All } fails { kit.Error } {
-    let revision = logins.revision(.Antigravity)?
-    let .Some(.Antigravity { refresh_token, auth_method, saved, .. }) = logins.get(.Antigravity)? else {
+pub fn refresh_usage(force: bool, account: Option<str> = .None) -> bool needs { logins.All } fails { kit.Error } {
+    let .Some(l) = logins.get(.Antigravity)? else {
         if force { fail kit.user("Antigravity login is not shared") }
         return false
     }
-    let next = if usage().get()? is .Some(r) && r.revision == revision { r.clone() } else { Reading { revision: revision.clone() } }
+    let p = l.agy_profiles().find({ p => account is .None || std.text.lower(account ?? "") == std.text.lower(p.account) })
+        ?? fail kit.user("Unknown Antigravity account")
+    flights.once(.ReadUsage("login:antigravity:${key(p)}"), { => try { flights.Landing.Did(read_usage(p, force)?) } })?.did()
+}
+
+fn read_usage(p: protocol.AgyProfile, force: bool) -> bool needs { logins.All } fails { kit.Error } {
+    let next = usage(p).get()? ?? Reading {}
     let now = kit.now()
     let last = next.health.attempted_at ?? 0
     if !force && last > 0 && now - last < 600_000 && !next.windows.any({ w => w.resets_at is .Some(at) && at > last && at <= now }) { return false }
     next.health.attempted_at = .Some(now)
-    match probe_usage(refresh_token, auth_method, saved ?? Map.new())? {
+    match probe_usage(p.refresh_token, p.auth_method, p.saved ?? Map.new())? {
         .Ok(windows) => {
             next.windows = windows.clone()
             next.health.succeeded_at = .Some(kit.now())
@@ -105,14 +112,47 @@ fn read_usage(force: bool) -> bool needs { logins.All } fails { kit.Error } {
         .Err(why) => next.health.error = .Some(why.clone())
     }
     db.tx({ =>
-        if logins.revision(.Antigravity)? != revision { fail kit.user("The Antigravity login changed. Refresh usage again.") }
-        let _ = usage().put(next)?
+        if !(logins.get(.Antigravity)? is .Some(l) && l.agy_profiles().contains(p)) { fail kit.user("The Antigravity login changed. Refresh usage again.") }
+        let _ = usage(p).put(next)?
     })?
     store.Watcher.changed(.Status)
     if next.health.error is .Some(e) { fail kit.user(e) }
     true
 }
 
+fn fresh(p: protocol.AgyProfile, now: i64) -> Vec<protocol.QuotaWindow> needs { db.Db } fails { kit.Error } {
+    let r = usage(p).get()? ?? return []
+    let at = r.health.succeeded_at ?? return []
+    if r.health.error.is_some() || at > now || now - at >= 600_000 { return [] }
+    [w.clone() for w in r.windows if !quota.is_over(w, now)]
+}
+
+// Only the sharing node decides. Never switch on a failed probe, an expired limit,
+// or to an account missing the model group that reached its limit.
+pub fn maybe_switch() needs { logins.All } fails { kit.Error } {
+    let version = logins.revision(.Antigravity)?
+    let l = logins.get(.Antigravity)? ?? return
+    if !l.agy_auto() || l.from() != store.node_id()? { return }
+    let all = l.agy_profiles()
+    let now = kit.now()
+    let exhausted = [w.name.clone() for w in fresh(all[0], now)? if w.used_pct >= 100.0 && w.name.contains(":")]
+    if exhausted.is_empty() { return }
+    for p in all {
+        if p.account == all[0].account { continue }
+        let windows = fresh(p, now)?
+        if windows.any({ w => w.used_pct >= 100.0 }) || !exhausted.all({ name => windows.any({ w => w.name == name }) }) { continue }
+        if !(local() is .Some(h) && h.refresh == all[0].refresh_token) { return }
+        logins.change_agy(.Select(p.account.clone()), .Some(version))?
+        return
+    }
+}
+
 pub fn poll_usage() needs { logins.All } {
-    if !work.Queue.is_stopping() && !home.Home.config().dev { let _ = try refresh_usage(false) }
+    if home.Home.config().dev || work.Queue.is_stopping() { return }
+    let .Some(l) = logins.get(.Antigravity) ?? .None else { return }
+    for p in l.agy_profiles() {
+        if work.Queue.is_stopping() { return }
+        let _ = try refresh_usage(false, .Some(p.account.clone()))
+    }
+    let _ = try maybe_switch()
 }

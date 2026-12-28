@@ -1,8 +1,10 @@
 /// The first page: what needs fixing, the pool's accounts, and what they were used for.
 namespace view.overview
 
-pub enum Msg { Day(i64), Slice(i64) }
+pub enum Msg { Day(i64), Slice(i64), Quota(i64) }
 pub struct State {
+    pub quota_at: i64 = 0
+    pub charts: Vec<view.outlook.Chart> = []
     /// Tokens by hour over the last year, as (hour, tokens).
     hours: Option<Vec<(i64, f64)>> = .None
     usage: Map<str, Vec<data.ModelTokens>> = Map.new()
@@ -28,15 +30,18 @@ fn first_day(m: app.Model) -> i64 {
 fn weekday(m: app.Model, midnight: i64) -> i64 { ((midnight + m.zone.offset(midnight)) / words.DAY + 4) % 7 }
 
 pub fn reads(m: app.Model) -> Vec<feed.Read> {
-    if m.status is .Some(d) && d.accounts.is_empty() { return [] }
+    if m.status is .Some(d) && d.accounts.is_empty() && !d.logins.any({ l => l.id == "antigravity" }) { return [] }
     let range = range(m)
     [
+        feed.Read { key: "outlook", job: .Get("/proxy/outlook"), topics: [.Status], every: 60_000, gap: 30_000, fresh: 10_000 },
         feed.Read { key: "hours", job: .Get("/proxy/tokens/hours?since=${first_day(m)}"), topics: [.Activity], every: 60_000, gap: 30_000, fresh: 10_000 },
         feed.Read { key: "tokens:$range", job: .Get("/proxy/tokens?since=${since(m, range)}"), topics: [.Activity], every: 60_000, gap: 30_000, fresh: 10_000 },
     ]
 }
 pub fn arrived(mut m: app.Model, key: str, text: str) -> bool {
-    if key == "hours" {
+    if key == "outlook" {
+        m.overview.charts = std.json.decode<Vec<view.outlook.Chart>>(text) ?? return false
+    } else if key == "hours" {
         let rows = std.json.decode<Vec<Vec<f64>>>(text) ?? return false
         m.overview.hours = .Some([(r[0].to_i64(), r[1]) for r in rows if r.len() == 2])
     } else if key.starts_with("tokens:") {
@@ -45,11 +50,12 @@ pub fn arrived(mut m: app.Model, key: str, text: str) -> bool {
     true
 }
 pub fn typed(mut m: app.Model, key: str) { if key == RANGE { m.overview.slice = -1 } }
-pub fn update(mut m: app.Model, move msg: Msg) { match msg { .Day(i) => m.overview.day = i, .Slice(i) => m.overview.slice = i } }
+pub fn update(mut m: app.Model, move msg: Msg) { match msg { .Quota(at) => m.overview.quota_at = at, .Day(i) => m.overview.day = i, .Slice(i) => m.overview.slice = i } }
 
 pub fn page(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
     stats(m, d, mut v)
     attention(m, d, mut v)
+    if !d.accounts.is_empty() || d.logins.any({ l => l.id == "antigravity" }) { view.outlook.panel(m, mut v) }
     pool(m, d, mut v)
     if !d.accounts.is_empty() {
         calendar(m, mut v)

@@ -59,11 +59,26 @@ fn is_current(here: Option<Local>, refresh: str, method: str, saved: Map<str, st
         && saved.entries().all({ e => h.saved.get_view(e.0) is .Some(mine) && foreign.is_same(mine, e.1) })
 }
 
+pub fn require_profiles() needs { db.Db } fails { kit.Error } {
+    // Older peers would silently drop the other accounts when forwarding this login.
+    let behind = store.nodes_below(20)?
+    if !behind.is_empty() { fail kit.user("Update Agentgate on ${std.text.join(behind, ", ")} before sharing multiple Antigravity accounts") }
+}
+
 pub fn read() -> protocol.Login needs { kit.Machine, db.Db, http.Client, logins.Machine } fails { kit.Error } {
     let .Some(l) = local() else { fail kit.user("the Antigravity CLI is not logged in (run agy and sign in)") }
     // Looking up the account once per login is enough.
-    let known = if logins.get(.Antigravity)? is .Some(.Antigravity { account, refresh_token, .. }) && refresh_token == l.refresh { account.clone() } else { "" }
+    let existing = logins.get(.Antigravity)?
+    let all = if existing is .Some(login) { login.agy_profiles() } else { [] }
+    let known = if all.find({ p => p.refresh_token == l.refresh }) is .Some(p) { p.account.clone() } else { "" }
     let account = l.email ?? if known.is_empty() { gcloud.email_of(l.access) ?? "" } else { known }
+    let others = [p.clone() for p in all if p.refresh_token != l.refresh && (account.is_empty() || std.text.lower(p.account) != std.text.lower(account))]
+    if !others.is_empty() {
+        if account.is_empty() || others.any({ p => p.account.is_empty() }) {
+            fail kit.user("Sign in with agy again so both Antigravity accounts have an email address")
+        }
+        require_profiles()?
+    }
     // A node from before 0.55.3 drops `saved` and keeps, and passes on, the rest under the same revision. Sent `saved`
     // now, it would stay signed out of an Enterprise login also once it updates, since no newer revision comes. So
     // `saved` waits, and goes out as a new revision when that node has updated. One not seen for a day does not hold the
@@ -76,6 +91,8 @@ pub fn read() -> protocol.Login needs { kit.Machine, db.Db, http.Client, logins.
     .Antigravity {
         from: store.node_id()?, account, refresh_token: l.refresh.clone(), auth_method: l.method.clone(),
         saved: if saved.is_empty() || old { .None } else { .Some(saved) },
+        others: if others.is_empty() { .None } else { .Some(others) },
+        automatic: if existing is .Some(login) && login.agy_auto() { .Some(true) } else { .None },
     }
 }
 /// T3 can create a provider instance after the login was applied, including on the sharing machine.

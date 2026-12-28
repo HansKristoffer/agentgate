@@ -269,11 +269,21 @@ pub fn Login.check(l: Login) -> Login fails { kit.Error } {
                 len(c.key, 1, 4096, "credentials")?
             }
         }
-        .Antigravity { account, refresh_token, auth_method, saved, .. } => {
-            len(account, 0, 320, "account")?
-            len(refresh_token, 1, 4096, "refreshToken")?
-            len(auth_method, 0, 64, "authMethod")?
-            if saved is .Some(m) { need(std.json.encode(m).len() <= 65_536, "saved", "agy's saved login is over 64 KiB")? }
+        .Antigravity { .. } => {
+            let all = l.agy_profiles()
+            need(all.len() <= 32, "accounts", "at most 32 Antigravity accounts")?
+            let names: Vec<str> = []
+            let tokens: Vec<str> = []
+            for p in all {
+                len(p.account, if all.len() > 1 { 1 } else { 0 }, 320, "account")?
+                len(p.refresh_token, 1, 4096, "refreshToken")?
+                len(p.auth_method, 0, 64, "authMethod")?
+                if p.saved is .Some(m) { need(std.json.encode(m).len() <= 65_536, "saved", "agy's saved login is over 64 KiB")? }
+                let name = std.text.lower(p.account)
+                need(!names.contains(name) && !tokens.contains(p.refresh_token), "accounts", "duplicate Antigravity account")?
+                names.push(name)
+                tokens.push(p.refresh_token.clone())
+            }
         }
         .Vercel { account, token, expires_at, refresh_token, holder, .. } => {
             len(account, 0, 320, "account")?

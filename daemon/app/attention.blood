@@ -77,6 +77,7 @@ pub struct Login {
     /// Perhaps one this version does not share yet.
     pub id: str
     pub account: str
+    pub inactive: bool = false
     @std.Json(default: true) pub problems: Vec<logins.Problem>
     @std.Json(default: true) pub profiles: Vec<Profile>
     @std.Json(default: true) pub windows: Vec<protocol.QuotaWindow>

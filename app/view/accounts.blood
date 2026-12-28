@@ -33,6 +33,7 @@ pub enum Msg {
     ChooseFolder
     Folder
     Submit
+    SharedAntigravity
     Edit(str)
     Save
 }
@@ -154,8 +155,21 @@ pub fn update(mut m: app.Model, move msg: Msg) {
         .Add => { for (k, x) in [("add.mode", "login"), ("add.provider", "claude"), ("add.label", ""), ("add.folder", "")] { m.set(k, x) }; m.open("add") }
         .ChooseFolder => m.asks.push(.Pick { kind: .Folder, name: "", then: [.Accounts(.Folder)] })
         .Folder => { let path = m.reply.clone(); m.set("add.folder", path) }
+        .SharedAntigravity => {
+            if !m.shows("add") { return }
+            if (try std.json.Value.parse(m.reply)) is .Ok(r) && r.get_view("results") is .Some(.List(items)) && items.len() == 1 {
+                let why = work.text_of(items.get(0).encode(), "skipped")
+                if !why.is_empty() { m.wrong(why); return }
+                m.close()
+                m.say("Antigravity login shared")
+            } else { m.wrong("Couldn't share the Antigravity login") }
+        }
         .Submit => {
-            let provider = data.Provider.from_id(m.val("add.provider")) ?? .Claude
+            if m.val("add.provider") == "antigravity" {
+                if m.is_local() { m.act(app.Act { job: work.op("logins share", [work.s("id", "antigravity")]), then: [.Accounts(.SharedAntigravity)] }) }
+                return
+            }
+            let provider = data.Provider.from_id(m.val("add.provider")) ?? return
             let label = m.val("add.label").trim().clone()
             if m.val("add.mode") != "import" { update(mut m, .Start { provider, label, email: "" }); return }
             let fields: Vec<(str, std.json.Value)> = [work.s("provider", provider.id()), work.s("dir", m.val("add.folder").trim())]
@@ -256,11 +270,18 @@ pub fn page(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
     for k in data.LOGIN_KINDS {
         if k.in_machines { continue }
         let login = d.logins.find({ l => l.id == k.id })
-        let about = if login is .Some(_) { "Shared CLI login · Gemini and Claude/GPT have separate limits" }
+        let about = if login is .Some(_) { "The active account is used for new sessions on every paired machine" }
             else if m.is_local() { "Sign in with agy, then share the login across your machines" }
             else { "Share the login from the machine where you signed in with agy" }
         part.panel(m, mut v, k.id, k.name, about) { mut v =>
-            view.machines.shared_login(m, d, k, login, mut v)
+            if login is .None { view.machines.shared_login(m, d, k, .None, mut v) }
+            for l in d.logins { if l.id == k.id { view.machines.shared_login(m, d, k, .Some(l.clone()), mut v) } }
+            if login is .Some(active) && d.logins.any({ l => l.id == k.id && l.inactive }) {
+                if m.is_local() {
+                    part.toggle(m, mut v, "auto", "Switch automatically", "When a limit is reached, use a standby account with available quota.", active.automatic, "agy-auto",
+                        .Act(app.Act { job: work.op("logins auto antigravity", [work.b("on", !active.automatic)]), key: "agy-auto" }))
+                } else { part.foot(m, mut v, "auto", if active.automatic { "Automatic switching is on" } else { "Automatic switching is off" }) }
+            }
         }
     }
 }
@@ -310,16 +331,16 @@ fn account(m: app.Model, d: data.Status, a: data.AccountStatus, desktop: Option<
         if desktop is .Some(x) && login is .Some(l) { claude_desktop.note(m, x, l) } else { "" }, if not_saved { "Claude Desktop login not saved" } else { "" }
         if !here { "" } else if local is .Some(l) && l.error is .Some(e) { e.clone() } else if m.is_local() { "Claude Code needs sign-in on this machine" } else { "Claude Code needs sign-in on ${d.node}: agentgate accounts claude-code login" }
     ])
+    // Keep room for the name when Desktop and the pool both have a status to show.
+    let width = shell.page_width(m, v)
+    let stacked = width < 740.0 || (width < 900.0 && current) || needs_login || not_saved || here
     part.item_stack(m, mut v, id) { mut v =>
         v.row("row", ui.Box { gap: 8.0, align: .Center, min_h: 30.0 }) { mut v =>
             part.provider(m, mut v, p)
             part.label(m, mut v, a.account.label, about)
-            if a.active && a.account.enabled && problem.is_empty() && !here { part.badge(m, mut v, "active", "In ${p.tool()}", .Good) }
-            if current { part.badge(m, mut v, "desktop", "In Claude Desktop", .Good) }
-            // A missing login shows its button instead.
-            if !needs_login && !problem.is_empty() { view.quota.problem_badge(m, mut v, problem) }
+            if !stacked { badges(m, mut v, a, current, here, problem) }
             if not_saved { part.button(m, mut v, "save", "Save login", part.Button {}, claude_desktop.save([])) }
-            view.quota.bars(m, mut v, a, .Some(refresh.clone()))
+            if !stacked { view.quota.bars(m, mut v, a, .Some(refresh.clone())) }
             if here && local is .Some(l) { claude_sign_in(m, l, mut v) }
             if needs_login { part.button(m, mut v, "sign-in", if here { "Sign in to pool" } else { "Sign in again" }, part.Button {}, start(p, a.account.label, email)) }
             pin(m, d, a, needs_login, mut v)
@@ -334,8 +355,22 @@ fn account(m: app.Model, d: data.Status, a: data.AccountStatus, desktop: Option<
                 items
             }
         }
+        if stacked {
+            v.row("limits", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                v.col("states", ui.Box { gap: 4.0 }) { mut v =>
+                    badges(m, mut v, a, current, here, problem)
+                }
+                view.quota.bars(m, mut v, a, .Some(refresh.clone()))
+            }
+        }
         view.quota.notes(m, mut v, a)
     }
+}
+fn badges(m: app.Model, mut v: ui.View<app.Msg>, a: data.AccountStatus, current: bool, here: bool, problem: str) {
+    if a.active && a.account.enabled && problem.is_empty() && !here { part.badge(m, mut v, "active", "In ${a.account.provider.tool()}", .Good) }
+    if current { part.badge(m, mut v, "desktop", "In Claude Desktop", .Good) }
+    // A missing login shows its button instead.
+    if !fixes.needs_login(a) && !problem.is_empty() { view.quota.problem_badge(m, mut v, problem) }
 }
 fn pin(m: app.Model, d: data.Status, a: data.AccountStatus, needs_login: bool, mut v: ui.View<app.Msg>) {
     let on = is_pinned(m, a)
@@ -370,7 +405,7 @@ const WIDTH: f32 = 440.0
 const INNER: f32 = 398.0
 pub fn dialog(m: app.Model, d: data.Status, name: str, mut v: ui.View<app.Msg>) {
     match name {
-        "add" => add(m, mut v)
+        "add" => add(m, d, mut v)
         "login" => if m.accounts.login is .Some(l) { finish_login(m, l, mut v) }
         "claude" => finish_claude(m, d, mut v)
         "edit" => if m.accounts.editing is .Some(a) { edit_account(m, a, mut v) }
@@ -380,11 +415,22 @@ pub fn dialog(m: app.Model, d: data.Status, name: str, mut v: ui.View<app.Msg>) 
 }
 fn providers() -> Vec<(str, str)> { [(p.id(), p.name()) for p in data.PROVIDERS] }
 
-fn add(m: app.Model, mut v: ui.View<app.Msg>) {
+fn add(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
     let import = m.val("add.mode") == "import"
     shell.modal(m, mut v, "Add an account", WIDTH) { mut v =>
         if m.is_local() { part.segmented(m, mut v, "add.mode", "How to add the account", [("login", "Sign in"), ("import", "Import login")]) }
-        part.choice(m, mut v, "add.provider", "Provider", "", providers())
+        let options = providers()
+        if m.is_local() { options.push(("antigravity", "Antigravity")) }
+        part.choice(m, mut v, "add.provider", "Provider", "", options)
+        if m.val("add.provider") == "antigravity" {
+            let shared = d.logins.find({ l => l.id == "antigravity" })
+            part.para(m, mut v, "agy", "Sign in with agy on this machine first. Agentgate shares that login with every paired machine.")
+            if shared.is_some() {
+                part.para(m, mut v, "keep", "This makes the signed-in account active. Other accounts stay available on standby.")
+            }
+            shell.submit(m, mut v, if shared.is_some() { "Add and activate" } else { "Share Antigravity login" }, [], [.Accounts(.Submit)])
+            return
+        }
         part.field(m, mut v, "add.label", "Label", "", "e.g. Personal or Work")
         if import {
             part.labelled(m, mut v, "add.folder", "Login folder", "") { mut v =>

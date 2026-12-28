@@ -1,7 +1,7 @@
 /// An account's limits, on Overview and Accounts.
 namespace view.quota
 
-const NAME: f32 = 62.0
+const NAME: f32 = 86.0
 const BAR: f32 = 88.0
 const USED: f32 = 34.0
 const RESET: f32 = 92.0
@@ -14,7 +14,7 @@ pub fn bars(m: app.Model, mut v: ui.View<app.Msg>, a: data.AccountStatus, refres
 
 pub fn bars_of(m: app.Model, mut v: ui.View<app.Msg>, pending_key: str, windows: Vec<data.QuotaWindow>, observed_at: Option<i64>, quota_state: Option<str>, refresh: Option<app.Msg>) {
     let t = m.look
-    let width: f32 = if pending_key == "quota:antigravity" { 108.0 } else { NAME }
+    let width: f32 = if pending_key.starts_with("quota:antigravity:") { 108.0 } else { NAME }
     let updated = if observed_at is .Some(at) { "Updated ${words.ago(at, m.now)}" } else { "Usage unknown" }
     let stale = quota_state == .Some("stale") && !windows.is_empty()
     v.row("quota", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
@@ -38,7 +38,7 @@ pub fn bars_of(m: app.Model, mut v: ui.View<app.Msg>, pending_key: str, windows:
                     let quiet = part.style(t.muted, 11.0)
                     v.row_ix(i, ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
                         v.describe(0, "$name limit, ${words.round(w.used_pct)}% used")
-                        v.col("name", ui.Box { w: .Fixed(width), style: v.style(ui.Style { clip_children: true }) }) { mut v => part.word(mut v, "text", name, quiet) }
+                        v.col("name", ui.Box { w: .Fixed(width), style: v.style(ui.Style { clip_children: true }) }) { mut v => part.text(mut v, "text", name, quiet) }
                         part.quota(m, mut v, "bar", w.used_pct, BAR)
                         v.text_box("used", "${words.round(w.used_pct)}%", .Fixed(USED), .Hug, v.style(ui.Style { text_align: .Some(.Right), ..quiet }))
                         v.text_box("reset", words.reset_in(w.resets_at, m.now), .Fixed(RESET), .Hug, v.style(quiet))

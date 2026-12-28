@@ -1,0 +1,163 @@
+/// Quota remaining, in percentage points per account. Token counts cannot tell us how a provider
+/// meters different models. Keep three days of local samples, even while the app is closed.
+namespace outlook
+
+const STEP: i64 = 600_000
+const HOUR: i64 = 3_600_000
+const PAST: i64 = 72 * HOUR
+const AHEAD: i64 = 168 * HOUR
+
+@derive(std.Json)
+struct Value { left: f64, reset: i64 }
+@derive(std.Json)
+struct Frame { at: i64, values: Map<str, Value> }
+fn frames() -> store.Slots<Frame> { store.Slots.at("quotaFrame:") }
+
+struct Limit { provider: str, name: str, label: str, key: str, value: Value }
+fn limits() -> Vec<Limit> needs { db.Db, std.sys.Clock } fails { kit.Error } {
+    let now = kit.now()
+    let out: Vec<Limit> = []
+    for a in store.list<protocol.Account>()? {
+        if !a.enabled { continue }
+        if store.get<protocol.Usage>(a.id)? is .Some(u) {
+            add(mut out, a.provider.id(), a.id, a.label, u.windows, u.observed_at, now)
+        }
+    }
+    if logins.get(.Antigravity)? is .Some(l) {
+        for p in l.agy_profiles() {
+            if logins.antigravity.usage(p).get()? is .Some(r) {
+                add(mut out, "antigravity", std.text.lower(p.account), if p.account.is_empty() { "Antigravity" } else { p.account }, r.windows, r.health.succeeded_at ?? 0, now)
+            }
+        }
+    }
+    out
+}
+fn add(mut out: Vec<Limit>, provider: str, id: str, label: str, windows: Vec<protocol.QuotaWindow>, observed: i64, now: i64) {
+    if observed > now || now - observed >= quota.STALE_MS { return }
+    for w in windows {
+        if quota.is_over(w, now) { continue }
+        let name = if w.scope is .Some(.Model { model }) { "${w.name} · $model" } else { w.name.clone() }
+        let key = "$provider:${id.len()}:$id:$name"
+        if out.any({ l => l.key == key }) { continue }
+        out.push(Limit { provider: provider.clone(), name, label: label.clone(), key,
+            value: Value { left: 100.0 - w.used_pct, reset: if w.inferred_reset == .Some(true) { 0 } else { std.num.min(llm.FAR, w.resets_at ?? 0) } } })
+    }
+}
+
+/// One slot per ten-minute interval in a ring. No account names or credentials in the history.
+pub fn sample() needs { db.Db, std.sys.Clock } fails { kit.Error } {
+    let now = kit.now()
+    let slot = frames().of("${now / STEP % (PAST / STEP)}")
+    if slot.get()? is .Some(f) && f.at / STEP == now / STEP { return }
+    let values: Map<str, Value> = Map.new()
+    for l in limits()? { values.insert(l.key.clone(), l.value.clone()) }
+    let _ = slot.put(Frame { at: now, values })?
+}
+
+@derive(std.Json)
+pub struct Point { pub at: i64, pub left: f64 }
+@derive(std.Json)
+pub struct Account { pub label: str, pub left: f64, pub reset: i64, pub empty: i64, pub rate: Option<f64> }
+@derive(std.Json)
+pub struct Chart {
+    pub provider: str
+    pub name: str
+    pub now: i64
+    pub left: f64 = 0.0
+    pub rate: f64 = 0.0
+    pub accounts: Vec<Account> = []
+    pub past: Vec<Point> = []
+    pub future: Vec<Point> = []
+}
+
+/// Count only consumption, skipping a refill or a gap while this machine was asleep.
+fn burn(l: Limit, history: Vec<Frame>, now: i64) -> Option<f64> {
+    let last = l.value.clone()
+    let at = now
+    let spent: f64 = 0.0
+    let elapsed: i64 = 0
+    for i in 0..history.len() {
+        let f = history[history.len() - 1 - i]
+        if f.at < now - 3 * HOUR || at - f.at > 2 * STEP { break }
+        let prior = f.values.lookup(l.key) ?? break
+        if prior.reset == 0 || prior.reset > at {
+            spent += std.num.max(0.0f64, prior.left - last.left)
+            elapsed += at - f.at
+        }
+        at = f.at
+        last = prior.clone()
+    }
+    if elapsed < STEP { .None } else { .Some(spent * HOUR.to_f64() / elapsed.to_f64()) }
+}
+
+/// Between a depletion and a known refill the balance is linear. Draw both sides of each refill,
+/// and never promise another reset beyond the one the provider actually reported.
+fn balance(accounts: Vec<Account>, now: i64, at: i64, after: bool) -> f64 {
+    let total: f64 = 0.0
+    for a in accounts {
+        let reset = a.reset > 0 && (at > a.reset || (after && at == a.reset))
+        let since = if reset { a.reset } else { now }
+        let left = if reset { 100.0 } else { a.left }
+        total += std.num.max(0.0f64, left - (a.rate ?? 0.0) * (at - since).to_f64() / HOUR.to_f64())
+    }
+    total
+}
+fn depletion(now: i64, left: f64, rate: f64) -> i64 {
+    if left <= 0.0 { return now }
+    if rate <= 0.0 || rate * (AHEAD / HOUR).to_f64() < left { return 0 }
+    now + std.f64.ceil(left * HOUR.to_f64() / rate).to_i64()
+}
+fn chart(group: Vec<Limit>, history: Vec<Frame>, now: i64) -> Chart {
+    let c = Chart { provider: group[0].provider.clone(), name: group[0].name.clone(), now }
+    for f in history {
+        let left: f64 = 0.0
+        let complete = true
+        for l in group {
+            let v = f.values.lookup(l.key) ?? { complete = false; break }
+            left += v.left
+        }
+        if complete { c.past.push(Point { at: f.at, left }) }
+    }
+    let times: Vec<i64> = [now + AHEAD]
+    for l in group {
+        let rate = burn(l, history, now)
+        let reset = l.value.reset
+        let empty = depletion(now, l.value.left, rate ?? 0.0)
+        if reset > 0 && empty >= reset { empty = 0 }
+        if empty > now { times.push(empty) }
+        if reset > now && reset <= now + AHEAD {
+            times.push(reset)
+            let next = depletion(reset, 100.0, rate ?? 0.0)
+            if next > reset && next <= now + AHEAD { times.push(next) }
+        }
+        c.accounts.push(Account { label: l.label.clone(), left: l.value.left, reset, empty, rate })
+        c.left += l.value.left
+        c.rate += rate ?? 0.0
+    }
+    c.past.push(Point { at: now, left: c.left })
+    if c.accounts.any({ a => a.rate.is_none() }) { return c }
+    times.sort_by { a, b => a.cmp(b) }
+    c.future.push(Point { at: now, left: c.left })
+    let last = now
+    for at in times {
+        if at <= last { continue }
+        last = at
+        c.future.push(Point { at, left: balance(c.accounts, now, at, false) })
+        if c.accounts.any({ a => a.reset == at }) { c.future.push(Point { at, left: balance(c.accounts, now, at, true) }) }
+    }
+    c
+}
+
+pub fn charts() -> Vec<Chart> needs { db.Db, std.sys.Clock } fails { kit.Error } {
+    let now = kit.now()
+    let all = limits()?
+    if all.is_empty() { return [] }
+    let history = [f.clone() for (_, f) in frames().all()? if f.at >= now - PAST && f.at < now]
+    history.sort_by { a, b => a.at.cmp(b.at) }
+    let out: Vec<Chart> = []
+    for l in all {
+        if out.any({ c => c.provider == l.provider && c.name == l.name }) { continue }
+        out.push(chart([x.clone() for x in all if x.provider == l.provider && x.name == l.name], history, now))
+    }
+    out
+}

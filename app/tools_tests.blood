@@ -166,3 +166,43 @@ test "the shared Antigravity login and its limits are on Accounts only" {
     send(mut d, .Go(.Machines))
     assert !says(d, "Antigravity") && !says(d, "agy@example.com")
 }
+
+test "adding Antigravity shares agy and keeps the dialog open when agy needs sign-in" {
+    let d = at(.Accounts, with([]))
+    assert press(mut d, "Add account")
+    send(mut d, .Input { key: "add.provider", value: "antigravity" })
+    assert press(mut d, "Share Antigravity login")
+    assert sent(finish(mut d, .Ok(r#"{"results":[{"id":"antigravity","skipped":"Run agy first"}]}"#))) == r#"logins share {"id":"antigravity"}"#
+    done(mut d, with([]))
+    assert d.m.dialog.is_some() && press(mut d, "Share Antigravity login")
+    let _ = finish(mut d, .Ok(r#"{"results":[{"id":"antigravity","account":"work"}]}"#))
+    assert d.m.dialog is .None
+}
+
+test "the current Desktop account keeps its name above its limits at laptop width" {
+    let id = "long.account.name@example.com"
+    let d = loaded(account(id, "claude", ",\"state\":{\"kind\":\"exhausted\"}"), "")
+    assert answer(mut d, "desktop", r#"{"available":true,"mode":"signed-in","current":{"accountUuid":"abc","accountId":"long.account.name@example.com"}}"#) == 1
+    send(mut d, .Go(.Accounts))
+    assert says(d, "In Claude Desktop") && says(d, "Limit reached")
+    assert place(d, id) is .Some(name) && name.w > 220.0 && name.h < 42.0
+}
+
+test "Overview shows the forecast, rate and per-account depletion time" {
+    let d = loaded(two(), "")
+    let sample = r#"[{"provider":"claude","name":"7d","now":1798080000000,"left":60,"rate":10,"accounts":[{"label":"work","left":60,"rate":10,"reset":0,"empty":1798101600000}],"past":[{"at":1798079400000,"left":62},{"at":1798080000000,"left":60}],"future":[{"at":1798080000000,"left":60},{"at":1798101600000,"left":0}]}]"#
+    assert answer(mut d, "outlook", sample) == 1
+    assert says(d, "Claude · Weekly") && says(d, "60%") && says(d, "10%/h · last 3h")
+    assert says(d, "Empty around ${d.m.zone.short(NOW + 21_600_000)}")
+    send(mut d, .Overview(.Quota(NOW + 10_800_000)))
+    assert says(d, "${d.m.zone.short(NOW + 10_800_000)}\n30% estimated")
+}
+
+test "Accounts switches a standby Antigravity account by email" {
+    let accounts = r#"{"id":"antigravity","account":"one@example.com","from":"laptop","signedIn":true},{"id":"antigravity","account":"two@example.com","from":"laptop","signedIn":false,"inactive":true}"#
+    let d = at(.Accounts, with([("logins", accounts)]).replace(two(), ""))
+    assert d.m.status is .Some(s) && views.count(d.m, s, .Accounts) == .Some(2)
+    assert says(d, "one@example.com") && says(d, "two@example.com") && says(d, "Standby") && says(d, "Switch automatically")
+    assert press(mut d, "Switch")
+    assert sent(finish(mut d, .Ok("null"))) == r#"logins use antigravity {"account":"two@example.com"}"#
+}

@@ -34,9 +34,21 @@ pub shareable service Logins {
     @ops.op(usage: "logins forget", app: true)
     fn forget(id: protocol.LoginId) fails { kit.Error }
 
+    /// select the shared Antigravity account for new sessions
+    @ops.op(usage: "logins use antigravity", app: true, local: true)
+    fn select_agy(account: str) fails { kit.Error }
+
+    /// remove a standby Antigravity account
+    @ops.op(usage: "logins remove antigravity", app: true, local: true)
+    fn remove_agy(account: str) fails { kit.Error }
+
+    /// switch shared Antigravity accounts on exhaustion
+    @ops.op(usage: "logins auto antigravity", app: true, local: true)
+    fn auto_agy(on: bool) fails { kit.Error }
+
     /// refresh usage limits for a shared login (Antigravity)
     @ops.op(usage: "logins usage", app: true, local: true)
-    fn usage(id: protocol.LoginId) fails { kit.Error }
+    fn usage(id: protocol.LoginId, account: Option<str>) fails { kit.Error }
 }
 
 pub layer Logins.Live: Logins needs { logins.All } {
@@ -55,10 +67,13 @@ pub layer Logins.Live: Logins needs { logins.All } {
         if input.site_url is .Some(u) { protocol.need(u.len() <= 2048 && logins.origin(u) is .Some(_), "siteUrl", "is not a URL")? }
         logins.identity.set(input)?
     }
+    fn select_agy(account: str) fails { kit.Error } { logins.change_agy(.Select(account.clone()))? }
+    fn remove_agy(account: str) fails { kit.Error } { logins.change_agy(.Remove(account.clone()))? }
+    fn auto_agy(on: bool) fails { kit.Error } { logins.change_agy(.Automatic(on))? }
     fn forget(id: protocol.LoginId) fails { kit.Error } { logins.forget(id)? }
-    fn usage(id: protocol.LoginId) fails { kit.Error } {
+    fn usage(id: protocol.LoginId, account: Option<str>) fails { kit.Error } {
         if id != .Antigravity { fail kit.user("${id.name()} does not report usage") }
-        let _ = logins.antigravity.refresh_usage(true)?
+        let _ = logins.antigravity.refresh_usage(true, account)?
     }
 }
 
@@ -71,7 +86,7 @@ priv fn shared_names() -> str { std.text.join([l.name() for l in protocol.LOGIN_
 
 pub fn logins_command() -> ops.Command {
     ops.Command {
-        name: "logins", subs: ["ls", "identity", "share", "signin", "remove", "forget", "usage"],
+        name: "logins", subs: ["ls", "identity", "share", "signin", "remove", "forget", "usage", "use", "auto"],
         flags: [ops.Flag { name: "client-id" }, ops.Flag { name: "site" }, ops.Flag { name: "new", takes_value: false }],
         help: [
             ("logins", "logins shared with every machine: ${shared_names()}"),
@@ -79,7 +94,10 @@ pub fn logins_command() -> ops.Command {
             ("logins signin ${ids({ l => l.signs_in() })}", "sign in here again in the browser (gcloud: gcloud auth application-default login), then share it"),
             ("logins signin infisical [profile] [--new]", "an Infisical CLI profile (default: the next expired one), or with --new another account or organization as a new profile"),
             ("logins remove infisical <profile>", "delete an Infisical CLI profile here and revoke its session, then share the rest"),
-            ("logins usage antigravity", "refresh usage limits for the shared Antigravity login"),
+            ("logins use antigravity <email>", "switch the account for new sessions on every machine"),
+            ("logins remove antigravity <email>", "remove a standby account"),
+            ("logins auto antigravity on|off", "switch accounts when a limit is reached"),
+            ("logins usage antigravity [email]", "refresh usage limits for the shared Antigravity login"),
             ("logins forget ${ids({ l => l.is_shared() })}", "stop sharing (machines stay signed in)"),
             ("logins identity --client-id <id> [--site <url>]", "an Infisical machine identity for every machine (asks for the secret; the site defaults to the Infisical CLI's)"),
             ("logins forget infisical-identity", "remove it from every machine"),
@@ -119,7 +137,21 @@ pub fn logins_typed(w: ops.Words) -> u8 needs { logins.All, control.Logins } fai
             let to = logins.sign_in(l, .of(profile, add), .Terminal)?
             say("${if l == .Infisical { "Infisical profile $to" } else { "${l.name()} ($to)" }} signed in and shared; every machine signs in with it")
         }
+        "use" | "auto" => {
+            let usage = if sub == "use" { "logins use antigravity <email>" } else { "logins auto antigravity on|off" }
+            if id != .Some(protocol.LoginId.Antigravity) || w.args.len() != 3 { fail kit.user(usage) }
+            let arg = profile ?? fail kit.user(usage)
+            if sub == "use" { control.Logins.select_agy(arg)? }
+            else { control.Logins.auto_agy(match arg { "on" => true, "off" => false, _ => fail kit.user(usage) })? }
+            say("Antigravity updated for every machine")
+        }
         "remove" => {
+            if id == .Some(protocol.LoginId.Antigravity) {
+                if w.args.len() != 3 { fail kit.user("logins remove antigravity <email>") }
+                control.Logins.remove_agy(profile ?? fail kit.user("logins remove antigravity <email>"))?
+                say("Antigravity account removed from every machine")
+                return 0
+            }
             let .Some(gone) = profile else { fail kit.user("logins remove infisical <profile>") }
             if id != .Some(protocol.LoginId.Infisical) { fail kit.user("logins remove infisical <profile>") }
             control.Logins.remove(gone)?
@@ -132,8 +164,8 @@ pub fn logins_typed(w: ops.Words) -> u8 needs { logins.All, control.Logins } fai
         }
         "usage" => {
             let l = id ?? .Antigravity
-            control.Logins.usage(l)?
-            if logins.list()?.find({ x => x.id == l }) is .Some(row) {
+            control.Logins.usage(l, profile)?
+            if logins.list()?.find({ x => x.id == l && (profile is .None || std.text.lower(profile ?? "") == std.text.lower(x.account)) }) is .Some(row) {
                 for line in login_lines(row, store.node_id()?, kit.now()) { say(line) }
             }
         }
@@ -151,6 +183,8 @@ priv fn login_lines(l: logins.Listed, me: str, now: i64) -> Vec<str> {
     let broken = l.problems.find({ p => p.node == me })
     let here = if l.error is .None && broken is .Some(p) { "not working here: ${p.problem}" } else if l.from == me { "shared from here" }
         else if l.signed_in { "signed in here" } else { "not signed in here yet" }
+    if l.inactive { here = "standby" }
+    else if l.id == .Antigravity { here.push(if l.automatic { " (active, auto-switch on)" } else { " (active)" }) }
     if l.error is .Some(e) { here.push(": $e") }
     if l.holder is .Some(h) { here.push(" (refreshed by $h)") }
     let out: Vec<str> = ["${pad(l.id.id(), 10)} ${pad(if l.account.is_empty() { "-" } else { l.account }, 28)} from ${pad(l.from, 12)} $here"]

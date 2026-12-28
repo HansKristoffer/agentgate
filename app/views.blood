@@ -38,7 +38,7 @@ pub fn confirm_delete(name: str, move a: app.Act) -> app.Msg { .Ask(app.Question
 /// The number beside a page in the sidebar.
 pub fn count(m: app.Model, d: data.Status, p: app.Page) -> Option<u64> {
     match p {
-        .Accounts => .Some(d.accounts.len() + if d.logins.any({ l => l.id == "antigravity" }) { 1 } else { 0 }), .Servers => .Some(d.servers.len()), .Skills => .Some(d.skills.len())
+        .Accounts => .Some(d.accounts.len() + d.logins.count({ l => l.id == "antigravity" })), .Servers => .Some(d.servers.len()), .Skills => .Some(d.skills.len())
         .Projects => .Some(d.projects.count({ p => p.id != "*" && !p.is_group() })), .Machines => .Some(d.nodes.len())
         // What waits for the user there, once its page was open.
         .Factory => if view.factory.waiting(m) > 0 { .Some(view.factory.waiting(m)) } else { .None }

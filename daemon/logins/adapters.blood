@@ -59,7 +59,12 @@ fn tidy(id: protocol.LoginId, here: bool) needs { home.Home, db.Db, store.Watche
     match id {
         .Infisical => logins.infisical.bind_checkouts()?
         .InfisicalIdentity => if !here { logins.identity.tidy()? }
-        .Github | .Opencode | .Antigravity | .Vercel | .Gcloud => ()
+        .Antigravity => {
+            let all = if get(id)? is .Some(l) { l.agy_profiles() } else { [] }
+            logins.antigravity.prune(all)?
+            if !here { agy_pending().clear()? }
+        }
+        .Github | .Opencode | .Vercel | .Gcloud => ()
     }
 }
 /// Who a login signs in as.
