@@ -47,7 +47,13 @@ fn parse_groups(data: std.json.Value) -> Result<Vec<protocol.QuotaWindow>, str> 
             if (try std.time.parse_rfc3339(resets)) is .Ok(ts) && ts.ns > 0 {
                 resets_at = .Some(ts.ns / 1_000_000)
             }
-            windows.push(quota.normalized(protocol.QuotaWindow { name, used_pct, resets_at }))
+            let w = quota.normalized(protocol.QuotaWindow { name, used_pct, resets_at })
+            // Of several limits on the same group and period, the fullest is the one that stops the user.
+            if windows.find({ o => o.name == w.name }) is .Some(o) {
+                if o.used_pct >= w.used_pct { continue }
+                windows = [o.clone() for o in windows if o.name != w.name]
+            }
+            windows.push(w)
         }
     }
     if !windows.is_empty() { .Ok(windows) } else if managed {
@@ -59,8 +65,9 @@ fn plain(saved: Map<str, std.json.Value>, key: str) -> Option<str> {
     let v = if (try saved.get(key)) is .Ok(.Str(s)) { s.clone() } else { "" }
     if protocol.all(v, 128, { b => protocol.is_alnum(b) || b == '-' }) { .Some(v) } else { .None }
 }
-/// Where Google answers for a Gemini Enterprise login's quota, which is its project's and which agy does not print. None
-/// for other logins. The region becomes part of the host that gets the token, so nothing but a plain name passes.
+/// Where Google answers for a Gemini Enterprise login's quota, which is its project's and which agy does not print. The
+/// answer has no field for the weekly limit an administrator can set per user, so that one can stop the user while this
+/// quota has room. None for other logins. The region becomes part of the host that gets the token, so nothing but a plain name passes.
 fn enterprise_url(saved: Map<str, std.json.Value>) -> Option<str> {
     let project = plain(saved, "project_id")?
     let tier = plain(saved, "user_tier")?
