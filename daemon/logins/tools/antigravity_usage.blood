@@ -17,6 +17,7 @@ pub fn prune(all: Vec<protocol.AgyProfile>) needs { db.Db } fails { kit.Error } 
 }
 
 const FAILED: str = "Could not read Antigravity usage"
+const UNREPORTED: str = "Google does not report quota for this account. Ask your administrator for usage details."
 
 /// agy reports the fraction left for each model group. An untouched window has an epoch reset.
 fn parse_usage(stdout: str) -> Result<Vec<protocol.QuotaWindow>, str> {
@@ -24,30 +25,56 @@ fn parse_usage(stdout: str) -> Result<Vec<protocol.QuotaWindow>, str> {
     if store.str_in(v, "status") != .Some("SUCCESS") { return .Err(FAILED) }
     let cmd = foreign.field(v, "command") ?? return .Err(FAILED)
     if store.str_in(cmd, "name") != .Some("usage") { return .Err(FAILED) }
-    let data = foreign.field(cmd, "data") ?? return .Err(FAILED)
+    parse_groups(foreign.field(cmd, "data") ?? return .Err(FAILED))
+}
+/// The model groups, as agy prints them or as Google's own API names the same fields.
+fn parse_groups(data: std.json.Value) -> Result<Vec<protocol.QuotaWindow>, str> {
     let windows: Vec<protocol.QuotaWindow> = []
     let managed = false
     for g in foreign.items(data, "groups") {
-        let group = std.text.lower((store.str_in(g, "name") ?? "").trim())
+        let group = std.text.lower((store.str_in(g, "name") ?? store.str_in(g, "displayName") ?? "").trim())
         if std.text.lower(store.str_in(g, "description") ?? "").contains("contact your administrator for usage details") { managed = true }
         for b in foreign.items(g, "buckets") {
-            let frac = (foreign.field(b, "remaining_fraction") ?? continue).as_f64() ?? continue
+            let frac = (foreign.field(b, "remaining_fraction") ?? foreign.field(b, "remainingFraction") ?? continue).as_f64() ?? continue
             if !frac.is_finite() { continue }
             let used_pct = std.num.max(0.0, std.num.min(100.0, (1.0 - frac) * 100.0))
-            let id = store.str_in(b, "id") ?? ""
+            let id = store.str_in(b, "id") ?? store.str_in(b, "bucketId") ?? ""
             let base = match store.str_in(b, "window") ?? "" { "5h" => "5h", "weekly" => "7d", _ => "quota" }
             let third_party = group == "claude and gpt models" || group == "claude and gpt" || id.starts_with("3p-")
             let name = if third_party { "$base:Claude/GPT" } else if group.starts_with("gemini") || id.starts_with("gemini-") { "$base:Gemini" } else { base }
             let resets_at: Option<i64> = .None
-            if store.str_in(b, "reset_time") is .Some(rt) && (try std.time.parse_rfc3339(rt)) is .Ok(ts) && ts.ns > 0 {
+            let resets = store.str_in(b, "reset_time") ?? store.str_in(b, "resetTime") ?? ""
+            if (try std.time.parse_rfc3339(resets)) is .Ok(ts) && ts.ns > 0 {
                 resets_at = .Some(ts.ns / 1_000_000)
             }
             windows.push(quota.normalized(protocol.QuotaWindow { name, used_pct, resets_at }))
         }
     }
     if !windows.is_empty() { .Ok(windows) } else if managed {
-        .Err("Google does not report quota for this account. Ask your administrator for usage details.")
+        .Err(UNREPORTED)
     } else { .Err(FAILED) }
+}
+
+fn plain(saved: Map<str, std.json.Value>, key: str) -> Option<str> {
+    let v = if (try saved.get(key)) is .Ok(.Str(s)) { s.clone() } else { "" }
+    if protocol.all(v, 128, { b => protocol.is_alnum(b) || b == '-' }) { .Some(v) } else { .None }
+}
+/// Where Google answers for a Gemini Enterprise login's quota, which is its project's and which agy does not print. None
+/// for other logins. The region becomes part of the host that gets the token, so nothing but a plain name passes.
+fn enterprise_url(saved: Map<str, std.json.Value>) -> Option<str> {
+    let project = plain(saved, "project_id")?
+    let tier = plain(saved, "user_tier")?
+    let place = if saved.contains_str("region") { plain(saved, "region")? } else { "global" }
+    let host = if place == "global" { "businessaicode.googleapis.com" } else { "businessaicode.$place.rep.googleapis.com" }
+    .Some("https://$host/v1beta/projects/$project/locations/$place:fetchQuotaStatus?entitlement.userTier=$tier")
+}
+fn enterprise_usage(url: str, token: str) -> Result<Vec<protocol.QuotaWindow>, str> needs { http.Client } {
+    let req = (try http.ClientRequest.get(url).with_bearer(token)).ok() ?? return .Err(FAILED)
+    let r = (try web.fetch(req.with_timeout(web.within(15_000)))).ok() ?? return .Err(FAILED)
+    if !r.is_ok() { return .Err("$FAILED (Google answered ${r.status})") }
+    let v = (try std.json.Value.parse_bytes(r.body)).ok() ?? return .Err(FAILED)
+    // A license without a metered quota has no groups.
+    if foreign.items(v, "groups").is_empty() { .Err(UNREPORTED) } else { parse_groups(v) }
 }
 
 fn usage_env(tmp: str) -> Vec<(str, str)> {
@@ -62,13 +89,14 @@ fn usage_env(tmp: str) -> Vec<(str, str)> {
 }
 
 fn probe_usage(refresh: str, method: str, saved: Map<str, std.json.Value>) -> Result<Vec<protocol.QuotaWindow>, str>
-    needs { kit.Machine, std.sys.Random } fails { kit.Error }
+    needs { kit.Machine, http.Client, std.sys.Random } fails { kit.Error }
 {
     home.live_only("Reading Antigravity usage")?
     let .Some(agy) = programs.agy_path() else { return .Err("Antigravity CLI (agy) is not installed") }
     let tmp = std.path.join(home.dir(), "tmp/agy-usage-${kit.uuid()}")
     defer { std.sys.Fs.remove_tree(tmp) ?? () }
-    files.write("$tmp/.gemini/antigravity-cli/antigravity-oauth-token", login_json(refresh, method, saved))?
+    let file = "$tmp/.gemini/antigravity-cli/antigravity-oauth-token"
+    files.write(file, login_json(refresh, method, saved))?
     let r = proc.run([agy, "usage", "--json"], proc.Options {
         timeout_ms: 30_000, cwd: tmp.clone(), env: usage_env(tmp), max_output: 262_144,
         unset: [
@@ -78,13 +106,19 @@ fn probe_usage(refresh: str, method: str, saved: Map<str, std.json.Value>) -> Re
         ],
     })?
     if r.timed_out { return .Err("Antigravity usage timed out") }
+    let told = parse_usage(r.out)
+    if r.ok && told is .Ok(_) { return told }
+    // agy has signed in by now and left an access token beside the login.
+    if enterprise_url(saved) is .Some(url) && parse(files.text(in_use(file))) is .Some(l) && l.access is .Some(token) {
+        return enterprise_usage(url, token)
+    }
     if !r.ok {
         let err = std.text.lower(r.err)
         if err.contains("please sign in") { return .Err("Sign in to Antigravity to see usage") }
         if err.contains("unexpected argument \"usage\"") { return .Err("Update agy to 1.5.22 or newer to see usage") }
-        return .Err("Could not read Antigravity usage")
+        return .Err(FAILED)
     }
-    parse_usage(r.out)
+    told
 }
 
 pub fn refresh_usage(force: bool, account: Option<str> = .None) -> bool needs { logins.All } fails { kit.Error } {

@@ -42,3 +42,54 @@ test "agy reads the shared login in isolation and keeps the last good limits for
         provide { home.Home.Of(a.config()), db.Db.Live(move d), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } { check_usage()? }
     }
 }
+
+test "only a Gemini Enterprise login has a quota address, and no saved value can move it to another host" {
+    let saved: Map<str, std.json.Value> = Map.new()
+    assert enterprise_url(saved) is .None
+    saved.insert("project_id", .Str("acme-1"))
+    saved.insert("user_tier", .Str("standard-tier"))
+    assert enterprise_url(saved) == .Some("https://businessaicode.googleapis.com/v1beta/projects/acme-1/locations/global:fetchQuotaStatus?entitlement.userTier=standard-tier")
+    saved.insert("region", .Str("eu"))
+    assert enterprise_url(saved) == .Some("https://businessaicode.eu.rep.googleapis.com/v1beta/projects/acme-1/locations/eu:fetchQuotaStatus?entitlement.userTier=standard-tier")
+    for bad in ["evil.example/", "a@b", "eu.x", "", "eu#"] {
+        saved.insert("region", .Str(bad.clone()))
+        assert enterprise_url(saved) is .None
+    }
+}
+
+priv fn check_enterprise() needs { ag.All, http.ClientStubCtrl } fails { kit.Error } {
+    logins.boot()?
+    let saved: Map<str, std.json.Value> = Map.new()
+    for (k, v) in [("project_id", "acme-1"), ("user_tier", "standard-tier"), ("region", "eu")] { saved.insert(k.clone(), .Str(v.clone())) }
+    let _ = store.put<protocol.Login>(.Antigravity { from: "b", account: "work", refresh_token: "fake", auth_method: "gcp", saved: .Some(saved), others: .None, automatic: .None })?
+    // As agy 1.6 does: the token it fetched goes to the unified login, and there is no quota to print.
+    logins.fake("agy", r#"echo '{"token":{"access_token":"fetched","refresh_token":"fake"},"auth_method":"gcp"}' > "$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified"
+echo 'Error: no quota summary is available for this account' >&2; exit 1"#)?
+    let path = "/v1beta/projects/acme-1/locations/eu:fetchQuotaStatus"
+    http.ClientStubCtrl.on_get(path, 200, r#"{"groups":[{"displayName":"Gemini Enterprise Quota","buckets":[{"bucketId":"gemini-enterprise-weekly","window":"weekly","resetTime":"2030-01-01T00:00:00Z","remainingFraction":0.75}]}]}"#)
+    assert refresh_usage(true)?
+    let row = logins.list()?[0]
+    assert row.windows.len() == 1 && row.windows[0].name == "7d:Gemini" && row.windows[0].used_pct == 25.0
+    assert row.windows[0].resets_at == .Some(1_893_456_000_000)
+    assert row.quota_health is .Some(h) && h.error is .None
+    let sent = http.ClientStubCtrl.requests()
+    assert sent.len() == 1 && sent[0].url.starts_with("https://businessaicode.eu.rep.googleapis.com/")
+
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.on_get(path, 403, "private")
+    assert logins.why(try refresh_usage(true)) == "$FAILED (Google answered 403)"
+    assert logins.list()?[0].windows == row.windows
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.on_get(path, 200, r#"{"overageInfo":{"enabled":true}}"#)
+    assert logins.why(try refresh_usage(true)) == UNREPORTED
+}
+
+test "a Gemini Enterprise login's quota comes from Google when agy has none to print" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
+        let t = std.r#test.TempDir.with_prefix("ag")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let a = logins.Box { dir: t.path(), name: "a" }
+        let d = a.store()?
+        provide { home.Home.Of(a.config()), db.Db.Live(move d), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } { check_enterprise()? }
+    }
+}
