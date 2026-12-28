@@ -237,8 +237,8 @@ test "OpenCode's API keys reach another machine on stdin, and take over from its
 // Antigravity
 
 const SECURITY: str = r#"case "$1" in
-find-generic-password) cat "$HOME/keychain/$3" 2>/dev/null || exit 44 ;;
--i) read -r _ _ _ service _ _ _ password; mkdir -p "$HOME/keychain"; echo "$password" > "$HOME/keychain/$service" ;;
+find-generic-password) cat "$HOME/keychain/$3-$5" 2>/dev/null || exit 44 ;;
+-i) read -r _ _ _ service _ account _ password; mkdir -p "$HOME/keychain"; echo "$password" > "$HOME/keychain/$service-$account" ;;
 esac"#
 const AGY_FILE: str = ".gemini/antigravity-cli/antigravity-oauth-token"
 const T3_FILE: str = ".t3/userdata/providers/antigravity/abc/antigravity-acp/antigravity-oauth-token"
@@ -248,7 +248,8 @@ priv fn agy_mac() -> Vec<store.Rec> needs { ag.All } fails { kit.Error } {
     fake("security", SECURITY)?
     fake("agy", "", ".local/bin")?
     let saved = "{\"token\":{\"access_token\":\"ya29.x\",\"refresh_token\":\"1//work\"},\"auth_method\":\"gcp\",\"project_id\":\"acme\",\"tier\":{\"a\":1,\"b\":[2]},\"id_token_email\":\"me@acme.com\"}"
-    put_file("keychain/gemini", "go-keyring-base64:${std.enc.base64_str(saved, .Standard)}")?
+    // agy 1.6 signed in to its unified login.
+    put_file("keychain/gemini-antigravity-unified", "go-keyring-base64:${std.enc.base64_str(saved, .Standard)}")?
     // A machine that would keep the login without its project and tier holds them back until it has updated.
     node("b", 17)?
     sync.heard_of("b", kit.now())?
@@ -284,6 +285,11 @@ priv fn agy_linux(rs: Vec<store.Rec>) needs { ag.All, http.ClientStubCtrl } fail
     files.make_dirs(home.under(std.path.parent(later) ?? ""))?
     sync_all([.Antigravity])?
     assert value_at(later) == want
+    // agy 1.6 signed in to its unified login, which it uses from then on.
+    put_file("$AGY_FILE-unified", "{\"token\":{\"refresh_token\":\"1//personal\"},\"auth_method\":\"consumer\"}")?
+    state_slot(.Antigravity).clear()?
+    sync_all([.Antigravity])?
+    assert value_at("$AGY_FILE-unified") == want
 }
 priv fn agy_second_mac(rs: Vec<store.Rec>) needs { ag.All } fails { kit.Error } {
     boot()?
@@ -295,7 +301,7 @@ priv fn agy_second_mac(rs: Vec<store.Rec>) needs { ag.All } fails { kit.Error } 
     fake("security", SECURITY)?
     sync_all([.Antigravity])?
     assert list()?[0].signed_in && !log_of("security").contains("go-keyring")
-    let kept = std.enc.base64_decode_vec(get_file("keychain/gemini").trim()["go-keyring-base64:".len()..], .Standard) ?? []
+    let kept = std.enc.base64_decode_vec(get_file("keychain/gemini-antigravity").trim()["go-keyring-base64:".len()..], .Standard) ?? []
     assert std.text.from_utf8_lossy(kept).contains("\"refresh_token\":\"1//work\",\"token_type\":\"Bearer\"")
 }
 test "agy's login goes from a Mac's Keychain to a server's files, installing agy first, and to another Mac's Keychain" {

@@ -18,6 +18,16 @@ pub layer App.Fake: App needs { home.Home, std.sys.Fs, std.sys.Random, db.Db } {
     }
 }
 
+/// A Mac without Claude Desktop, whatever the Mac running the tests has.
+pub layer App.Absent: App {
+    fn installed() -> bool { false }
+    fn running() -> bool { false }
+    fn quit() fails { kit.Error } { fail kit.user("Claude Desktop is not installed on this Mac") }
+    fn open() {}
+    fn version() -> Option<str> { .None }
+    fn write(path: str, text: str) fails { kit.Error } { fail kit.user("Claude Desktop is not installed on this Mac") }
+}
+
 // Chromium's cookie schema as Claude Desktop 2.19675 ships it (structure only; the values below are fake).
 const COLUMNS: str = "creation_utc INTEGER NOT NULL,host_key TEXT NOT NULL,top_frame_site_key TEXT NOT NULL,name TEXT NOT NULL,value TEXT NOT NULL,encrypted_value BLOB NOT NULL,path TEXT NOT NULL,expires_utc INTEGER NOT NULL,is_secure INTEGER NOT NULL,is_httponly INTEGER NOT NULL,last_access_utc INTEGER NOT NULL,has_expires INTEGER NOT NULL,is_persistent INTEGER NOT NULL,priority INTEGER NOT NULL,samesite INTEGER NOT NULL,source_scheme INTEGER NOT NULL,source_port INTEGER NOT NULL,last_update_utc INTEGER NOT NULL,source_type INTEGER NOT NULL,has_cross_site_ancestor INTEGER NOT NULL"
 const SCHEMA: str = "create table if not exists meta(key LONGVARCHAR NOT NULL UNIQUE PRIMARY KEY, value LONGVARCHAR); create table if not exists cookies($COLUMNS); create unique index if not exists cookies_unique_index on cookies(host_key, top_frame_site_key, has_cross_site_ancestor, name, path, source_scheme, source_port); insert or replace into meta values ('version', '24')"
@@ -298,7 +308,7 @@ priv fn runs(which: u64) needs { kit.Sys, std.sys.Env } fails { kit.Error, std.s
     let d = a.store()?
     provide { home.Home.Of(if which == 5 { a.dev() } else { a.config() }), db.Db.Live(move d), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh } {
         match which {
-            6 => elsewhere()?
+            6 => provide { App.Absent } { elsewhere()? }
             7 => stopping()?
             _ => provide { App.Fake, logins.Machine.Mac, control.Live } {
                 match which { 0 => switches()?, 1 => refuses()?, 2 => recovers()?, 3 => adds()?, 4 => gateways()?, _ => in_a_checkout()? }
@@ -327,8 +337,9 @@ priv fn vercel_while_stopping() -> bool needs { ag.All } {
 priv fn stopping() needs { ag.All } fails { kit.Error } {
     // Without an answer Desktop counts as running: replacing its cookies while it does would lose a login.
     assert asked_while_stopping()
-    // The CLI may hold the only copy of a token Vercel just rotated, so it is let finish.
-    files.write(home.under(".local/bin/vercel"), "#!/bin/sh\nsleep 0.2\necho me\n", 0o755)?
+    // The CLI may hold the only copy of a token Vercel just rotated, so it is let finish. On PATH, so a real one in
+    // /opt/homebrew/bin is not found first.
+    files.write(home.under("bin/vercel"), "#!/bin/sh\nsleep 0.2\necho me\n", 0o755)?
     assert vercel_while_stopping()
 }
 test "a daemon that stops neither takes Desktop for closed nor cuts off the Vercel CLI" { provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } { runs(7)? } }
