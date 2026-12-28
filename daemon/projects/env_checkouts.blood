@@ -1,5 +1,4 @@
-/// The env files inside checkouts and worktrees: giving each the ones it has not had yet, and telling its own edits from
-/// the store's.
+/// The env files inside checkouts and worktrees: giving each the ones it has not had yet.
 namespace checkout
 
 // Buncargo
@@ -27,22 +26,17 @@ fn buncargo(cwd: str, args: Vec<str>) -> str needs { kit.Machine } fails { kit.E
     r.out
 }
 
-/// The store's files into a checkout: buncargo's pull where the checkout uses it, else each missing file (of `only`, when
-/// given), never overwriting one.
-pub fn fill(cwd: str, key: str, only: Option<Vec<str>>) needs { kit.Machine } fails { kit.Error } {
-    let there: Vec<str> = []
-    fill_noting(cwd, key, only, mut there)?
-}
-/// The same. `there` gets each file the checkout then has, also when a later one fails.
-fn fill_noting(cwd: str, key: str, only: Option<Vec<str>>, mut there: Vec<str>) needs { kit.Machine } fails { kit.Error } {
+/// The store's files of `only` into a checkout: buncargo's pull where the checkout uses it, else each missing one, never
+/// overwriting one. `there` gets each file the checkout then has, also when a later one fails.
+fn fill_noting(cwd: str, key: str, only: Vec<str>, mut there: Vec<str>) needs { kit.Machine } fails { kit.Error } {
     if uses_buncargo(cwd) {
         let _ = buncargo(cwd, ["files", "pull"])?
-        there.append_cloned(only ?? [])
+        there.append_cloned(only)
         return
     }
     for (path, f) in read_store(store_dir(key))?.files.entries() {
         let data = f.data ?? continue
-        if only is .Some(list) && !list.contains(path) { continue }
+        if !only.contains(path) { continue }
         if disk.entry("$cwd/$path")? is .None {
             disk.make(disk.parent("$cwd/$path"))?
             disk.put_new("$cwd/$path", data, 0x180)?
@@ -51,48 +45,9 @@ fn fill_noting(cwd: str, key: str, only: Option<Vec<str>>, mut there: Vec<str>) 
     }
 }
 
-@derive(std.Json)
-struct FileState { path: str, state: str, machine: bool = false }
-@derive(std.Json)
-struct Report { version: u64, files: Vec<FileState> }
-
-/// The checkout files that differ from the store in `cwd`, which a handoff carries: buncargo's local edits and conflicts,
-/// or, without buncargo, the listed files that differ from the store. Never a machine file.
-pub fn local_edits(cwd: str, listed: Vec<str>) -> Vec<str> needs { kit.Machine } fails { kit.Error } {
-    let out: Vec<str> = []
-    if uses_buncargo(cwd) {
-        let said = buncargo(cwd, ["files", "status", "--json"])?
-        // The error says nothing of the output, which may hold values.
-        let unknown = kit.user("buncargo files status answered in a format agentgate does not know")
-        let status = std.json.decode<Report>(said) catch { _ => fail unknown }
-        if status.version != 1 { fail unknown }
-        for f in status.files {
-            if f.machine || (f.state != "local-edits" && f.state != "conflict") || !protocol.is_safe_path(f.path) { continue }
-            if disk.file("$cwd/${f.path}")? is .Some(_) { out.push(f.path.clone()) }
-        }
-        return out
-    }
-    let have = read_store(store_dir(key(cwd)?))?
-    for path in listed {
-        if !protocol.is_safe_path(path) { continue }
-        let .Some(data) = disk.file("$cwd/$path")? else { continue }
-        let same = if have.files.get_view(path) is .Some(e) { !e.is_shared() || e.sha256 == kit.sha256_hex(data) } else { false }
-        if !same { out.push(path.clone()) }
-    }
-    out
-}
-
-/// Every file the store manages for this checkout, machine-specific ones included: a handoff's snapshot leaves them to
-/// the store, which carries the edits (`local_edits`) and keeps each machine's own.
-pub fn managed(cwd: str, listed: Vec<str>) -> Vec<str> needs { kit.Machine } fails { kit.Error } {
-    let out = listed.clone()
-    out.append_move(move read_store(store_dir(key(cwd)?))?.files.keys())
-    protocol.unique(out)
-}
-
-/// Writes a handed-off checkout file unless the checkout has its own edits to it (different from both the arriving copy
-/// and the store's). Says false when it kept the checkout's own.
-pub fn place_edit(key: str, cwd: str, path: str, data: [u8]) -> bool needs { home.Home, std.sys.Fs } fails { kit.Error } {
+/// Writes a saved file into a checkout unless the checkout has its own edits to it (different from both the new text and
+/// the store's). Says false when it kept the checkout's own.
+fn place_edit(key: str, cwd: str, path: str, data: [u8]) -> bool needs { home.Home, std.sys.Fs } fails { kit.Error } {
     let target = "$cwd/$path"
     if disk.entry(target)? is .Some(st) {
         if !(st.kind is .File) { return false }
@@ -110,7 +65,7 @@ pub fn place_edit(key: str, cwd: str, path: str, data: [u8]) -> bool needs { hom
 
 /// One checkout to fill as a job of its own, for a checkout's buncargo, which can take a while.
 @derive(Eq)
-pub struct Fill { pub cwd: str, pub key: str, pub only: Option<Vec<str>> }
+pub struct Fill { pub cwd: str, pub key: str, pub only: Vec<str> }
 
 /// Per checkout or worktree, the files it has had.
 const FILLED: store.Slot<Map<str, Vec<str>>> = store.Slot.at("checkoutFiles:filled")
@@ -129,7 +84,7 @@ fn fill_trees() needs { kit.Machine, db.Db, work.Queue, skills.Memory, std.sys.S
             known.push(tree.clone())
             let has = had.lookup(tree) ?? []
             let missing = paths.filter { x => !has.contains(x) }
-            if !missing.is_empty() && skills.is_due(filling(tree)) { fill_now(Fill { cwd: tree.clone(), key: k.clone(), only: .Some(missing) }) }
+            if !missing.is_empty() && skills.is_due(filling(tree)) { fill_now(Fill { cwd: tree.clone(), key: k.clone(), only: missing }) }
         }
     }
     change_filled({ mut all => all.retain({ tree, _ => known.contains(tree) }) })?
@@ -153,7 +108,7 @@ pub fn fill_or_log(f: Fill) needs { kit.Machine, db.Db, skills.Memory, std.sys.S
     let there: Vec<str> = []
     let filled = try fill_noting(f.cwd, f.key, f.only, mut there)
     let done = try {
-        if f.only is .Some(_) && !there.is_empty() {
+        if !there.is_empty() {
             change_filled({ mut all =>
                 let has = all.lookup(f.cwd) ?? []
                 has.append_cloned(there)
@@ -165,26 +120,4 @@ pub fn fill_or_log(f: Fill) needs { kit.Machine, db.Db, skills.Memory, std.sys.S
         filled?
     }
     match done { .Ok(_) => skills.note(filling(f.cwd), .None), .Err(.Cancelled) => (), .Err(e) => skills.note(filling(f.cwd), .Some(e.logged())) }
-}
-
-/// Checkouts agentgate made itself, path → store key, which later store updates reach too.
-const CREATED: store.Slot<Map<str, str>> = store.Slot.at("checkoutFiles:checkouts")
-fn created() -> Map<str, str> needs { db.Db } fails { kit.Error } { CREATED.get()? ?? Map.new() }
-pub fn remember(path: str, key: str) needs { db.Db } fails { kit.Error } {
-    db.tx({ =>
-        let all = created()?
-        all.insert(path.clone(), key.clone())
-        let _ = CREATED.put(all)?
-    })?
-}
-fn fill_created(k: str) needs { kit.Machine, db.Db, work.Queue, skills.Memory, std.sys.Stdio } fails { kit.Error } {
-    db.tx({ =>
-        let all = created()?
-        let had = all.len()
-        all.retain({ path, _ => disk.leads(path) })
-        if all.len() < had { let _ = CREATED.put(all)? }
-    })?
-    for (path, key) in created()?.entries() {
-        if key == k { fill_now(Fill { cwd: path.clone(), key: k.clone(), only: .None }) }
-    }
 }

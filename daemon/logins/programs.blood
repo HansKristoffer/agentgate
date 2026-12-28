@@ -90,6 +90,8 @@ pub struct Watching {
     pub page_ms: u64 = 0
     /// It may ask for a code, so its stdin stays open for what the flight is sent.
     pub asks: bool = false
+    /// The page to open instead of the one it prints (`instead_of`).
+    pub instead: str = ""
     pub ms: u64
 }
 
@@ -114,7 +116,7 @@ pub fn watch(command: std.sys.Command, n: u64, w: Watching) -> Ended
             let _ = try child.read_stderr_within(mut err, 0)
             // It may write its page to either. A line it has not finished does not match yet.
             for text in [std.text.from_utf8_lossy(out), std.text.from_utf8_lossy(err)] {
-                if !told && logins.first(w.page, text) is .Some(url) { logins.Memory.tell(n, url); told = true }
+                if !told && logins.first(w.page, text) is .Some(url) { logins.Memory.tell(n, instead_of(url, w.instead)); told = true }
             }
             if ended { break }
             let f = logins.Memory.look(n)
@@ -152,16 +154,35 @@ fn on_terminal(command: std.sys.Command, ms: u64) -> bool needs { std.sys.Proces
 /// The CLIs' own browser logins give the browser 10 minutes.
 const BROWSER_MS: u64 = 660_000
 
+/// The page a sign-in opens in place of `url`, which ends in the port the program answers on: `instead`, up to that port.
+fn instead_of(url: str, instead: str) -> str {
+    let at = url.find("callback_port=") ?? return url.clone()
+    if instead.is_empty() { url.clone() } else { "$instead${url[at + 14..]}" }
+}
+/// An `open` for the front of a sign-in's PATH. On macOS the program opens its page itself, by that name, so this is
+/// where it can be another one.
+fn opener(open: str) -> str {
+    "#!/bin/sh\ncase \"$$1\" in *callback_port=*) set -- \"$$AGENTGATE_SIGN_IN_PAGE$${1##*callback_port=}\" ;; esac\nexec $open \"$$@\"\n"
+}
+
 /// gcloud's or Infisical's browser login, which answers on this machine's loopback; none when `name` is not installed.
-pub fn browser_login(name: str, args: Vec<str>, page: str, screen: Screen) -> Option<Ended>
-    needs { kit.Machine, work.Queue, logins.Memory } fails { kit.Error }
+/// `instead` is the page to open rather than the program's own, up to the port it answers on.
+pub fn browser_login(name: str, args: Vec<str>, page: str, screen: Screen, instead: str = "") -> Option<Ended>
+    needs { kit.Machine, work.Queue, logins.Memory, logins.Machine, std.sys.Random } fails { kit.Error }
 {
     let argv: Vec<str> = [find(name, usual()) ?? return .None]
     argv.append_cloned(args)
-    let c = proc.command(argv, proc.Options { timeout_ms: BROWSER_MS })
+    let env: Vec<(str, str)> = []
+    if !instead.is_empty() && logins.Machine.is_mac() {
+        let folder = std.path.join(home.dir(), "sign-in")
+        files.make_dirs(folder)?
+        files.write(std.path.join(folder, "open"), opener("/usr/bin/open"), 0x1c0)?
+        env = [("PATH", "$folder:${home.env("PATH") ?? ""}"), ("AGENTGATE_SIGN_IN_PAGE", instead.clone())]
+    }
+    let c = proc.command(argv, proc.Options { timeout_ms: BROWSER_MS, env })
     .Some(match screen {
         .Terminal => if on_terminal(c, BROWSER_MS)? { .SignedIn } else { .Failed("") }
-        .App(n) => watch(c, n, Watching { page: page.clone(), ms: BROWSER_MS })?
+        .App(n) => watch(c, n, Watching { page: page.clone(), instead: instead.clone(), ms: BROWSER_MS })?
     })
 }
 

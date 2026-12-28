@@ -33,7 +33,7 @@ pub fn is_call(r: web.Request) -> bool {
 }
 
 /// The gateway's routes. False for a path it does not have.
-pub fn route(mut x: web.Exchange) -> bool needs { handoff.All, link.All, skills.Memory } fails { kit.Error } {
+pub fn route(mut x: web.Exchange) -> bool needs { skills.All, link.All, web.Sockets } fails { kit.Error } {
     let local = x.req.listener == .Loopback
     match x.req.path {
         "/mcp" if local => handle(mut x)?
@@ -50,7 +50,7 @@ pub fn route(mut x: web.Exchange) -> bool needs { handoff.All, link.All, skills.
 }
 
 /// Answers /mcp for a local session, and starts one for a program that asks with `/mcp?project=owner/repo`.
-priv fn handle(mut x: web.Exchange) needs { handoff.All, link.All, skills.Memory } fails { kit.Error } {
+priv fn handle(mut x: web.Exchange) needs { skills.All, link.All, web.Sockets } fails { kit.Error } {
     // MCP clients are programs, never web pages: a page could otherwise record projects or run tools here.
     if is_browser(x.req) { x.error(403, "Use an MCP client"); return }
     if x.req.header("mcp-session-id") is .Some(id) {
@@ -157,7 +157,7 @@ priv fn start_session(mut x: web.Exchange)
     if project != "*" && x.status() == 200 { work.soon(.McpCheckout { project: project.clone(), cwd: input.cwd.clone() }) }
 }
 
-priv fn serve_post(s: Session, mut x: web.Exchange) needs { handoff.All, link.All, skills.Memory } {
+priv fn serve_post(s: Session, mut x: web.Exchange) needs { skills.All, link.All, web.Sockets } {
     let .Some(messages) = read_post(mut x) else { return }
     let requests: Vec<(rpc.Message, str)> = []
     for text in messages {
@@ -186,7 +186,7 @@ priv fn serve_post(s: Session, mut x: web.Exchange) needs { handoff.All, link.Al
 }
 /// The response to one request, or none when its client gave up on it.
 priv fn Turn.respond(mut t: Turn, m: rpc.Message, params: str, mut x: web.Exchange) -> Option<str>
-    needs { handoff.All, link.All, skills.Memory }
+    needs { skills.All, link.All, web.Sockets }
 {
     let o: rpc.Outcome = match m.method {
         "ping" => .Result("{}")
@@ -221,7 +221,7 @@ pub fn stream_left(session: str) needs { work.Queue, Sessions, std.sys.Clock } {
 /// Answers a public endpoint's request, for a virtual project, with none of loopback's trust: plain JSON, no session,
 /// the project's shared servers and its skills. Never reachable through an HTTP listener. Returns the
 /// prefixes of the servers that failed, for the endpoint's status.
-pub fn answer_remote(project: str, mut x: web.Exchange) -> Vec<str> needs { handoff.All, link.All, skills.Memory } fails { kit.Error } {
+pub fn answer_remote(project: str, mut x: web.Exchange) -> Vec<str> needs { skills.All, link.All, web.Sockets } fails { kit.Error } {
     if x.req.body.len() > MAX_REMOTE_REQUEST { refuse(mut x, 413, REFUSED, "request too large"); return [] }
     let body = std.text.from_utf8_lossy(x.req.body)
     if body.trim().starts_with("[") { refuse(mut x, 400, rpc.INVALID_REQUEST, "JSON-RPC batches are not supported"); return [] }

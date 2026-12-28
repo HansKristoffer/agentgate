@@ -1,0 +1,45 @@
+/// Every machine's connection to its own T3 Code, as the CLI and the app list them.
+namespace t3
+
+@derive(Eq, std.Json)
+pub struct OnNode {
+    pub node: str
+    @std.Json(omit_empty: true) pub t3: Option<NodeState> = .None
+    /// Why the machine did not say.
+    @std.Json(omit_empty: true) pub error: Option<str> = .None
+}
+/// What a machine answers (`GET /peer/threads`).
+@derive(Eq, std.Json)
+pub struct Told { @std.Json(omit_empty: true) pub t3: Option<NodeState> = .None, @std.Json(omit_empty: true) pub error: Option<str> = .None }
+/// The same with the lists that versions which handed threads over cannot read an answer without.
+@derive(std.Json)
+struct Answered { t3: NodeState, threads: Vec<str>, jobs: Vec<str> }
+pub fn told_to_peer() -> str needs { db.Db, std.sys.Clock } fails { kit.Error } { std.json.encode(Answered { t3: state()?, threads: [], jobs: [] }) }
+
+/// One machine's, or why it cannot be read: one odd machine is never the reason the others go missing.
+fn on_node(node: str) -> OnNode needs { home.Home, db.Db, http.Client, Memory, std.sys.Clock, std.sys.Random } {
+    let told = try { if node == store.node_id()? { Told { t3: .Some(state()?) } } else { told_by(node)? } } catch { e => Told { error: .Some(e.logged()) } }
+    OnNode { node: node.clone(), t3: told.t3, error: told.error }
+}
+fn told_by(node: str) -> Told needs { home.Home, db.Db, http.Client, Memory, std.sys.Clock, std.sys.Random } fails { kit.Error } {
+    if sync.way_to(node)? is .None { fail kit.user("not paired with this machine over Tailscale or a relay") }
+    if !sync.is_online(node)? { fail kit.user("offline") }
+    if Memory.told(node) is .Some(told) { return told }
+    // Remembered too: a machine that does not answer is not asked again at once.
+    let told = sync.peer_ask<Told>(node, "GET", "/threads", .None, 8_000) catch { e => Told { error: .Some(e.logged()) } }
+    Memory.set_told(node, told)
+    told
+}
+/// Every machine's, asked all at once.
+pub fn on_nodes() -> Vec<OnNode>
+    needs { home.Home, db.Db, http.Client, Memory, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { kit.Error }
+{
+    let nodes = store.list<protocol.Node>()?
+    scope {
+        let asked = Vec.new_linear<std.tasks.Task<OnNode, std.tasks.NoError>>()
+        for i in 0..nodes.len() { asked.push_linear(fork { on_node(nodes[i].id) }) }
+        let out: Vec<OnNode> = []
+        Vec.drain_with(move asked) { move t => out.push(std.tasks.Task.join_ok(move t)) }
+        out
+    }
+}

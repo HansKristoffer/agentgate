@@ -66,9 +66,9 @@ priv fn Turn.is_given_up(t: Turn, request: str, mut x: web.Exchange) -> bool nee
 priv fn Turn.say(t: Turn, mut x: web.Exchange, text: str) needs { web.Sockets } { if t.who is .Session(s) { say(mut x, s.id, text) ?? () } }
 
 /// A call of agentgate's own tools.
-priv fn call_ours(project: str, from: Source, tool: str, params: str) -> link.Event needs { handoff.All, skills.Memory } {
+priv fn call_ours(project: str, from: Source, tool: str, params: str) -> link.Event needs { skills.All } {
     let args = std.json.Value.parse(rpc.member(params, "arguments")) ?? std.json.object().finish()
-    match (try { if from is .Skills { skill_tools.call(project, tool, args)? } else { handoff.call_tool(tool, args)? } }) {
+    match (try { if from is .Skills { skill_tools.call(project, tool, args)? } else { own_tools.call(tool, args)? } }) {
         .Ok(v) => .Answer(v)
         .Err(e) => .Failed(.Broken(e.shown() ?? "the tool failed"))
     }
@@ -89,7 +89,7 @@ priv fn Turn.sent_params(t: Turn, to: Server, tool: str, params: str, progress: 
 /// Runs one tool call and returns its result. It is sent once, whatever happens to it. `x` hears of its progress; when
 /// its client leaves or cancels, so does the call.
 priv fn Turn.forward(t: Turn, to: Source, tool: str, request: str, params: str, mut x: web.Exchange) -> str
-    needs { handoff.All, link.All, skills.Memory } fails { link.Failure }
+    needs { skills.All, link.All, web.Sockets } fails { link.Failure }
 {
     if t.is_given_up(request, mut x) { fail link.Failure.Cancelled }
     let events: std.sync.Channel<link.Event> = std.sync.Channel.unbounded()
@@ -148,7 +148,7 @@ priv fn Turn.allowed(t: Turn, to: Server, tool: str) -> str needs { db.Db } fail
 }
 /// Runs one tool call over a connection it keeps open.
 priv fn Turn.invoke(t: Turn, to: Source, tool: str, request: str, params: str, mut x: web.Exchange) -> str
-    needs { handoff.All, link.All, skills.Memory } fails { link.Failure }
+    needs { skills.All, link.All, web.Sockets } fails { link.Failure }
 {
     if to is .Server(v) && v.inst.mode == .Shared {
         let config = t.allowed(v, tool) catch { e => fail link.Failure.of(e) }
@@ -173,7 +173,7 @@ priv fn Turn.told(mut t: Turn, alias: str, f: link.Failure) -> rpc.Outcome needs
 
 /// Answers `tools/call`, or returns none when its client gave up on it.
 pub fn Turn.call(mut t: Turn, request: str, params: str, mut x: web.Exchange) -> Option<rpc.Outcome>
-    needs { handoff.All, link.All, skills.Memory }
+    needs { skills.All, link.All, web.Sockets }
 {
     let session: Option<str> = if t.who is .Session(s) { .Some(s.id.clone()) } else { .None }
     if session is .Some(id) { Sessions.begin_call(id, kit.now()) }

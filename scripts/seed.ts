@@ -2,7 +2,7 @@
 // projects, skills and activity to show:
 //   bun scripts/seed.ts [--force] [--from <store>]     with the dev daemon stopped
 // Everything a dev daemon could act on stays behind: logins, MCP secrets, env files, remote endpoint keys, peers, relay
-// membership, handoffs, registered checkouts and other state of the machine. It must never refresh a real token, sync
+// membership, registered checkouts and other state of the machine. It must never refresh a real token, sync
 // with a real machine, delete a real endpoint or link skills into a real repository. What is kept is listed here, so a
 // new kind of record or table stays behind until someone decides it may come along.
 import { Database } from "bun:sqlite";

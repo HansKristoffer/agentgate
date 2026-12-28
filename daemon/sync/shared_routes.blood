@@ -1,0 +1,47 @@
+/// The peer routes that machines reach over Tailscale and the relay alike: setting up this machine's T3 Code, updating it
+/// and routing its coding tools.
+namespace sync
+
+/// The JSON body as its own struct.
+fn body<T: std.Json>(r: web.Request) -> T fails { kit.Error } {
+    if (r.header("content-type") ?? "").split(";")[0].trim() != "application/json" { fail kit.Error.Status { status: 415, message: "Send application/json" } }
+    js.input<T>(std.json.Value.parse_bytes(r.body) catch { _ => fail kit.Error.Status { status: 400, message: "Invalid JSON" } })?
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+struct Switch { on: bool }
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct PairAsk { @std.Json(omit_empty: true) pub tailscale: Option<bool> }
+
+/// Answers a peer route. False for a path it does not have.
+pub fn shared_route(mut x: web.Exchange) -> bool needs { t3.All, logins.Machine, std.sys.Stdio } fails { kit.Error } {
+    match try answer_shared(x.req) {
+        .Ok(.None) => return false
+        .Ok(.Some(text)) => x.json(200, text)
+        // Input that does not fit is not explained to a peer, and what we worded ourselves is a refusal: 409.
+        .Err(.Invalid { .. }) => x.error(400, "invalid request")
+        .Err(.User(m)) => x.error(409, m)
+        .Err(.Call { reason, .. }) => x.error(409, reason)
+        .Err(.Status { status, message }) => x.error(status, message)
+        .Err(e) => fail e
+    }
+    true
+}
+
+/// The JSON a peer gets, or none for a path that is not here.
+fn answer_shared(r: web.Request) -> Option<str> needs { t3.All, logins.Machine, std.sys.Stdio } fails { kit.Error } {
+    let path = std.text.strip_prefix(r.path, "/peer") ?? r.path.clone()
+    .Some(match "${r.method} $path" {
+        "GET /threads" => t3.told_to_peer()?
+        // Set up from another machine: it forwards the pairing link created in this machine's T3 Code, or asks for one.
+        "POST /t3/connect" => std.json.encode(t3.connect_with(body<t3.Connect>(r)?)?)
+        "POST /t3/pairing-link" => std.json.encode(t3.create_pairing_link(body<PairAsk>(r)?.tailscale ?? false)?)
+        "POST /t3/disconnect" => { t3.disconnect()?; "{\"ok\":true}" }
+        "POST /update" => std.json.encode(update.update_here()?)
+        "POST /setup/primary" => std.json.encode(update.route_node(store.node_id()?, body<Switch>(r)?.on)?)
+        // A version that still hands threads over shows this, and keeps the thread.
+        _ => if path.starts_with("/handoff/") { fail kit.user("agentgate on ${store.node_id()?} no longer takes threads; hand the thread over in T3 Code") } else { return .None }
+    })
+}

@@ -5,9 +5,9 @@ const SIDEBAR: f32 = 240.0
 /// The widest a page's groups get.
 const PAGE: f32 = 880.0
 
-const GROUPS: [(app.Page, u64); 9] = [
+const GROUPS: [(app.Page, u64); 7] = [
     (app.Page.Overview, 0), (app.Page.Accounts, 1), (app.Page.Servers, 1), (app.Page.Skills, 1), (app.Page.Projects, 1),
-    (app.Page.Machines, 2), (app.Page.T3, 2), (app.Page.Factory, 2), (app.Page.Activity, 3),
+    (app.Page.Machines, 2), (app.Page.Factory, 2),
 ]
 
 pub fn draw(m: app.Model, mut v: ui.View<app.Msg>) {
@@ -46,10 +46,11 @@ fn sidebar(m: app.Model, mut v: ui.View<app.Msg>) {
                     v.col("gap$i", ui.Box { style: v.style(ui.Style { pad: ui.Insets.xy(10.0, 6.0) }) }) { mut v => v.rect("line", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(t.side_line) }) }) }
                 }
                 entry(m, mut v, page, troubled.contains(page))
+                if page is .Factory && m.page is .Factory { view.factory.sections(m, mut v) }
             }
         }
         v.row("foot", ui.Box { gap: 8.0, style: v.style(ui.Style { pad: ui.Insets { left: 4.0, top: 10.0, right: 4.0, bottom: 0.0 } }) }) { mut v =>
-            round(m, mut v, "settings", "Settings", .Settings, m.page is .Settings, .Go(.Settings))
+            round(m, mut v, "settings", "Settings", .Settings, m.page is .Settings || m.page is .Activity, .Go(.Settings))
             round(m, mut v, "help", "Getting started", .CircleHelp, false, .Dialog(.Help))
             connection(m, mut v)
         }
@@ -65,8 +66,19 @@ fn entry(m: app.Model, mut v: ui.View<app.Msg>, page: app.Page, troubled: bool) 
         v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, if troubled { "${views.title(page)}, needs attention" } else { views.title(page) })
         part.icon(mut v, "icon", views.icon(page), 16.0, if on { t.side_ink } else { t.side_muted })
         part.word(mut v, "title", views.title(page), part.style(t.side_ink, 14.0, ui.FACE_MEDIUM))
-        if troubled || (page is .Factory && view.factory.waiting(m) > 0) { part.dot(m, mut v, "dot", .Warn, "") }
+        if troubled || (page is .Factory && view.factory.waiting(m) > 0) { side_dot(m, mut v, .Warn) }
         if m.status is .Some(d) && views.count(m, d, page) is .Some(n) { v.text_box("count", "$n", .Fill, .Hug, v.style(ui.Style { text_align: .Some(.Right), ..part.style(t.side_muted, 12.0, ui.FACE_REGULAR) })) }
+    }
+}
+/// A dot on the sidebar. On a Mac the desktop shows through there, and `ui` blends in linear light while macOS does not, so
+/// a light colour's half-covered edge would glow as a pale ring. Black under the dot, seen only at that edge, evens it out.
+fn side_dot(m: app.Model, mut v: ui.View<app.Msg>, tone: look.Tone) {
+    v.stack("dot", ui.Box { w: .Fixed(8.0), h: .Fixed(8.0) }) { mut v =>
+        if m.mac {
+            v.rect("under", ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0, 0.6)), radius: 4.0 }) })
+            v.decorative()
+        }
+        part.dot(m, mut v, "over", tone, "")
     }
 }
 fn chip(m: app.Model, on: bool) -> ui.Style {
@@ -89,7 +101,7 @@ fn connection(m: app.Model, mut v: ui.View<app.Msg>) {
     v.row("connection", ui.Box { h: .Fixed(36.0), gap: 8.0, align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(14.0, 0.0), ..chip(m, false) }) }) { mut v =>
         v.on_click(.All(connect_form(m)))
         v.describe(0, "Connection: ${if up { m.node() } else { "offline" }}")
-        part.dot(m, mut v, "dot", if up { .Good } else { .Plain }, "")
+        side_dot(m, mut v, if up { .Good } else { .Plain })
         v.col("node", ui.Box { style: v.style(ui.Style { clip_children: true }) }) { mut v => let name = part.cut(mut v, if up { m.node() } else { "Offline" }, look.font(14.0, ui.FACE_MEDIUM), if up && late > 0 { 32.0 } else { 62.0 }); part.word(mut v, "name", name, part.style(t.side_ink, 14.0, ui.FACE_MEDIUM)) }
         if up && late > 0 { part.word(mut v, "late", "${late}s", part.style(t.side_muted, 12.0)) }
         part.icon(mut v, "icon", .ChevronRight, 14.0, t.side_muted)
@@ -108,7 +120,7 @@ fn card(m: app.Model, mut v: ui.View<app.Msg>) {
         v.col("card", ui.Box { h: .Fill, style: s }) { mut v =>
             header(m, mut v, !trouble.is_empty())
             // Its key is the page's, so each page keeps its own place.
-            v.scroll("page:${views.title(m.page)}:${m.machines.health}", ui.Box { h: .Fill, style: v.style(ui.Style { pad: ui.Insets { left: 24.0, top: 16.0, right: 24.0, bottom: 24.0 } }) }) { mut v =>
+            scrolling(mut v, "page:${views.title(m.page)}:${m.machines.health}", ui.Box { h: .Fill }, ui.Insets { left: 24.0, top: 24.0, right: 24.0, bottom: 32.0 }, t.surface) { mut v =>
                 v.col("page", ui.Box { gap: 24.0, max_w: widest(m) }) { mut v =>
                     if !trouble.is_empty() { banner(m, mut v, trouble) }
                     if m.status is .Some(d) {
@@ -123,12 +135,30 @@ fn card(m: app.Model, mut v: ui.View<app.Msg>) {
         }
     }
 }
+/// A scrolling column whose content fades into `bg` at the top and bottom edge. Each fade is as tall as the padding there,
+/// so it lies on nothing until something is scrolled under it, and needs no knowledge of how far that is.
+@inline
+fn scrolling(mut v: ui.View<app.Msg>, key: str, b: ui.Box, pad: ui.Insets, bg: ui.Color, body: (mut ui.View<app.Msg>) -> ()) {
+    let inner = ui.Box { style: v.style(ui.Style { pad }), ..b }
+    v.stack(key, b) { mut v =>
+        v.scroll("scroll", inner) { mut v => body(mut v) }
+        v.col("fades", ui.Box { h: .Fill }) { mut v =>
+            fade(mut v, "top", pad.top, bg, bg.with_alpha(0.0))
+            v.space()
+            fade(mut v, "bottom", pad.bottom, bg.with_alpha(0.0), bg)
+        }
+    }
+}
+fn fade(mut v: ui.View<app.Msg>, key: str, h: f32, from: ui.Color, to: ui.Color) {
+    v.rect(key, ui.Box { h: .Fixed(h), style: v.style(ui.Style { gradient: .Some(ui.Gradient { from, to, vertical: true }) }) })
+    v.decorative()
+}
 /// Takes the clicks and the keyboard from what lies under it.
 fn cover(mut v: ui.View<app.Msg>) { v.rect("cover", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.clear()) }) }) }
 
 fn header(m: app.Model, mut v: ui.View<app.Msg>, blocked: bool) {
     let t = m.look
-    v.col("header", ui.Box { gap: 2.0, style: v.style(ui.Style { pad: ui.Insets { left: 24.0, top: 20.0, right: 24.0, bottom: 8.0 } }) }) { mut v =>
+    v.col("header", ui.Box { gap: 2.0, style: v.style(ui.Style { pad: ui.Insets { left: 24.0, top: 20.0, right: 24.0, bottom: 0.0 } }) }) { mut v =>
         v.row("title", ui.Box { gap: 10.0, align: .Center, min_h: 32.0 }) { mut v =>
             part.word(mut v, "name", views.title(m.page), part.style(t.ink, 22.0, ui.FACE_SEMIBOLD))
             if !m.is_local() { part.badge(m, mut v, "remote", "Remote") }
@@ -211,11 +241,11 @@ pub fn modal(m: app.Model, mut v: ui.View<app.Msg>, title: str, width: f32, body
             let s = v.style(ui.Style { bg: .Some(t.raised), border: .Some(if t.dark { t.border } else { t.field_border }), border_w: 1.0, radius: 14.0, overlay: true, blocks_input: true, shadow_blur: 30.0, shadow_dy: 10.0, shadow_alpha: 0.18, clip_children: true })
             v.col("panel", ui.Box { w: .Fixed(width), style: s }) { mut v =>
                 v.describe_dialog()
-                v.row("head", ui.Box { gap: 12.0, align: .Center, style: v.style(ui.Style { pad: ui.Insets { left: 20.0, top: 14.0, right: 12.0, bottom: 6.0 } }) }) { mut v =>
+                v.row("head", ui.Box { gap: 12.0, align: .Center, style: v.style(ui.Style { pad: ui.Insets { left: 20.0, top: 14.0, right: 12.0, bottom: 0.0 } }) }) { mut v =>
                     part.text(mut v, "title", title, part.style(t.ink, 15.0, ui.FACE_SEMIBOLD))
                     part.icon_button(m, mut v, "close", "Close dialog", .X, part.Button { kind: .Ghost }, .CloseDialog)
                 }
-                v.scroll("body", ui.Box { h: .Hug, max_h: room, style: v.style(ui.Style { pad: ui.Insets { left: 20.0, top: 4.0, right: 20.0, bottom: 20.0 } }) }) { mut v =>
+                scrolling(mut v, "body", ui.Box { h: .Hug, max_h: room }, ui.Insets { left: 20.0, top: 10.0, right: 20.0, bottom: 20.0 }, t.raised) { mut v =>
                     v.stack("use", ui.Box { style: v.style(ui.Style { opacity: if m.is_busy() { 0.65 } else { 1.0 } }) }) { mut v =>
                         v.col("fields", ui.Box { gap: 14.0 }) { mut v => body(mut v) }
                         if m.is_busy() { cover(mut v) }
@@ -227,10 +257,10 @@ pub fn modal(m: app.Model, mut v: ui.View<app.Msg>, title: str, width: f32, body
 }
 /// Where the keyboard goes when a dialog opens on its field `name`: in the one-line input, or in an `area`.
 pub fn field_id(name: str, area: bool) -> ui.Id {
-    let at = ui.key("window").child("modal").child("middle").child("panel").child("body").child("use").child("fields").child(name)
+    let at = ui.key("window").child("modal").child("middle").child("panel").child("body").child("scroll").child("use").child("fields").child(name)
     if area { at.child("sheet") } else { at.child("box").child("input") }
 }
-pub fn popup_id() -> ui.Id { ui.key("window").child("popup").child("place") }
+pub fn popup_id() -> ui.Id { ui.key("window").child("popup").child("place").child("menu") }
 /// The end of a dialog's form: its button, which Enter presses too.
 pub fn submit(m: app.Model, mut v: ui.View<app.Msg>, words: str, required: Vec<str>, then: Vec<app.Msg>, which: Option<look.Icon> = .None) {
     let send = app.Msg.Submit { required: required.clone(), then: then.clone() }
@@ -353,26 +383,29 @@ fn popup(m: app.Model, p: app.Popup, mut v: ui.View<app.Msg>) {
         v.decorative()
         part.put(mut v, "place", x, y, w) { mut v =>
             let s = v.style(ui.Style { bg: .Some(t.raised), border: .Some(if t.dark { look.stepped(t.border, t.ink, 0.08) } else { t.field_border }), border_w: 1.0, radius: 10.0, pad: ui.Insets.all(4.0), overlay: true, shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.16, clip_children: true })
-            v.scroll("list", ui.Box { h: .Fixed(h), style: s }) { mut v =>
-                for i in 0..p.items.len() {
-                    let it = p.items[i]
-                    let ink = if it.danger { t.danger } else { t.ink }
-                    let lit = if it.danger { t.danger.with_alpha(0.12) } else { t.fill }
-                    let hover = if t.dark && !it.danger { look.stepped(t.raised, t.ink, 0.12) } else { lit }
-                    v.row_ix(i, ui.Box { h: .Fixed(ROW), gap: 8.0, align: .Center, style: v.style(ui.Style { bg: .Some(if p.lit == i.to_i64() { hover } else { t.raised }), hover_bg: .Some(hover), radius: 7.0, pad: ui.Insets.xy(9.0, 0.0) }) }) { mut v =>
-                        v.on_click(.Pick(it.send.clone()))
-                        v.describe(if it.checked { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, it.label)
-                        part.text(mut v, "label", it.label, part.style(ink, 13.0))
-                        if it.checked { part.icon(mut v, "mark", .Check, 14.0, ink) }
+            v.stack("menu", ui.Box { h: .Fixed(h), style: s }) { mut v =>
+                v.scroll("list", ui.Box { h: .Fill }) { mut v =>
+                    for i in 0..p.items.len() {
+                        let it = p.items[i]
+                        let ink = if it.danger { t.danger } else { t.ink }
+                        let lit = if it.danger { t.danger.with_alpha(0.12) } else { t.fill }
+                        let hover = if t.dark && !it.danger { look.stepped(t.raised, t.ink, 0.12) } else { lit }
+                        v.row_ix(i, ui.Box { h: .Fixed(ROW), gap: 8.0, align: .Center, style: v.style(ui.Style { bg: .Some(if p.lit == i.to_i64() { hover } else { t.raised }), hover_bg: .Some(hover), radius: 7.0, pad: ui.Insets.xy(9.0, 0.0) }) }) { mut v =>
+                            v.on_click(.Pick(it.send.clone()))
+                            v.describe(if it.checked { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, it.label)
+                            part.text(mut v, "label", it.label, part.style(ink, 13.0))
+                            if it.checked { part.icon(mut v, "mark", .Check, 14.0, ink) }
+                        }
                     }
                 }
             }
-        }
-        // It has the keyboard while it is open, so what opened it does not hear the keys.
-        v.on_input { move e =>
-            match e.kind {
-                .Key { key, .. } => match key { .Escape => .Send(.ClosePopup), .Down => .Send(.Light(1)), .Up => .Send(.Light(-1)), .Enter | .Space => .Send(.PickLit), .Tab => .Send(.ClosePopup), _ => .Take }
-                _ => .Pass
+            // It has the keyboard while it is open, so what opened it does not hear the keys. "place" reaches from the
+            // window's corner, so there this would take the clicks beside the menu.
+            v.on_input { move e =>
+                match e.kind {
+                    .Key { key, .. } => match key { .Escape => .Send(.ClosePopup), .Down => .Send(.Light(1)), .Up => .Send(.Light(-1)), .Enter | .Space => .Send(.PickLit), .Tab => .Send(.ClosePopup), _ => .Take }
+                    _ => .Pass
+                }
             }
         }
     }

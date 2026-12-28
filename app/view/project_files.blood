@@ -122,7 +122,7 @@ fn list(m: app.Model, d: data.Status, project: str, mut v: ui.View<app.Msg>) {
     let local = m.is_local()
     let files = files_of(m, project)
     shell.modal(m, mut v, "Env files for $project", WIDTH) { mut v =>
-        part.prose(m, mut v, "about", "Gitignored files like `.env.local` sync to new checkouts and handoffs without replacing local edits. Repositories using buncargo pull through `buncargo files pull` instead.", 13.0, INNER)
+        part.prose(m, mut v, "about", "Gitignored files like `.env.local` sync to new checkouts without replacing local edits. Repositories using buncargo pull through `buncargo files pull` instead.", 13.0, INNER)
         if local && m.mac { part.para(m, mut v, "hidden", "Env files are hidden in the file picker; press ⌘⇧. to show them.") }
         if d.file_errors.lookup(project) is .Some(why) { part.wrong(m, mut v, "why", "Not syncing: $why") }
         part.tall_card(m, mut v, "files", 320.0) { mut v =>

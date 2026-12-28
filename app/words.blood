@@ -98,15 +98,10 @@ pub fn ago(at: i64, now: i64) -> str {
     let m = round((now - at).to_f64() / 60_000.0)
     if m < 1 { "just now" } else if m < 60 { "$m min ago" } else { "${round(m.to_f64() / 60.0)} h ago" }
 }
-/// T3 Code's compact time: `now`, `21m`, `4h`, `3d`.
+/// A compact time: `now`, `21m`, `4h`, `3d`.
 pub fn since(at: i64, now: i64) -> str {
     let m = (now - at) / MINUTE
     if m < 1 { "now" } else if m < 60 { "${m}m" } else if m < 1440 { "${m / 60}h" } else { "${m / 1440}d" }
-}
-/// How long a thread has been working: `3m`, `1h 53m`.
-pub fn elapsed(at: i64, now: i64) -> str {
-    let m = std.num.max(0i64, (now - at) / MINUTE)
-    if m < 60 { "${m}m" } else { "${m / 60}h ${m % 60}m" }
 }
 /// `in 3 h 47 min`; empty when the window has no reset yet.
 pub fn reset_in(at: Option<i64>, now: i64) -> str {

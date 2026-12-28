@@ -1,13 +1,11 @@
-/// Calls between relay group members (thread handoff and health, docs/internals/relay.md#node-channel). The relay
+/// Calls between relay group members (T3 Code setup, updates and health, docs/internals/relay.md#node-channel). The relay
 /// forwards a call over the WebSocket the target keeps open and stores nothing. Each call and reply is sealed with the
 /// group's key; the authenticated data binds both nodes, the call id and its time, so the relay can neither read, alter,
 /// redirect nor replay one. Group membership is the trust: a member holds every credential already.
 namespace channel
 
-/// Upload chunk size for handoff files, over Tailscale and the relay: one sealed call stays under the relay's limit.
-pub const CHUNK: u64 = 1_048_576
-/// A sealed call or reply as sent.
-const BODY_BYTES: u64 = 2 * CHUNK
+/// The most a sealed call or reply may be as sent: the relay's limit.
+const BODY_BYTES: u64 = 2 * 1_048_576
 /// Base64 turns three bytes into four, so the body limit fits this much plaintext; 4 KiB is left for the header and the
 /// nonce and tag.
 const MAX_PLAIN: u64 = BODY_BYTES * 3 / 4 - 4096
@@ -84,7 +82,7 @@ priv fn refusal(status: u16, body: [u8], node: str) -> kit.Error {
     match status {
         _ if code == "offline" => kit.Error.Call { reason: "$node is not reachable through the relay (offline, or T3 Code is not connected there)", status: 503 }
         _ if code == "timeout" => kit.Error.Call { reason: "$node did not answer through the relay in time", status: 504 }
-        429 => kit.Error.Call { reason: "the relay is rate limiting handoffs; try again in a minute", status }
+        429 => kit.Error.Call { reason: "the relay is rate limiting calls; try again in a minute", status }
         413 => too_large()
         _ => kit.Error.Call { reason: "the relay answered $status", status }
     }
@@ -153,12 +151,12 @@ priv struct Answer { t: str = "res", id: str, body: str }
 /// Answers a call from the socket. An unreadable, stale, replayed or self-addressed one gets an answer the caller can't
 /// open: no oracle for the relay.
 pub fn answer(f: socket.Frame) -> str
-    needs { handoff.All, health.Sampler, lag.Lag, logins.Machine, std.sys.Stdio } { std.json.encode(Answer { id: f.id.clone(), body: sealed_answer(f.body) ?? "" }) }
+    needs { t3.All, health.Sampler, lag.Lag, logins.Machine, std.sys.Stdio } { std.json.encode(Answer { id: f.id.clone(), body: sealed_answer(f.body) ?? "" }) }
 
 priv fn is_uuid(s: str) -> bool {
     s.len() == 36 && s.split("-").len() == 5 && protocol.all(s, 36, { b => b == '-' || protocol.is_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') })
 }
-priv fn sealed_answer(body: str) -> str needs { handoff.All, health.Sampler, lag.Lag, logins.Machine, std.sys.Stdio } fails { kit.Error } {
+priv fn sealed_answer(body: str) -> str needs { t3.All, health.Sampler, lag.Lag, logins.Machine, std.sys.Stdio } fails { kit.Error } {
     let env = std.json.decode<Envelope>(body) catch { std.json.Bad { .. } => fail kit.Error.Unreadable }
     let .Some(g) = group()? else { fail kit.Error.Unreadable }
     let me = store.node_id()?
@@ -185,7 +183,7 @@ priv fn sealed_answer(body: str) -> str needs { handoff.All, health.Sampler, lag
 
 /// Runs an opened call through the peer routes, as the authenticated sender.
 priv fn run(from: str, given: Message) -> (u16, http.ClientHeaders, Vec<u8>)
-    needs { handoff.All, health.Sampler, lag.Lag, logins.Machine, std.sys.Stdio }
+    needs { t3.All, health.Sampler, lag.Lag, logins.Machine, std.sys.Stdio }
 {
     let method = given.meta.method ?? "GET"
     let x = web.call(method, "/peer${given.meta.path ?? "/"}", "", .Channel)
@@ -200,7 +198,7 @@ priv fn run(from: str, given: Message) -> (u16, http.ClientHeaders, Vec<u8>)
     web.into_reply(move x)
 }
 priv fn handled(mut x: web.Exchange) -> bool
-    needs { handoff.All, health.Sampler, lag.Lag, logins.Machine, std.sys.Stdio } fails { kit.Error } { handoff.route(mut x)? || health.route(mut x)? }
+    needs { t3.All, health.Sampler, lag.Lag, logins.Machine, std.sys.Stdio } fails { kit.Error } { sync.shared_route(mut x)? || health.route(mut x)? }
 
 /// The ids of calls answered, and until when each is kept.
 const ANSWERED: store.Slots<i64> = store.Slots.at("channelSeen:")

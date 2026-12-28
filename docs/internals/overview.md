@@ -43,7 +43,7 @@ Everything a user configures is a record in `records`, typed by [`protocol/recor
 
 ## Replicated and node-local state
 
-Records sync, including secrets, to every paired node. The `local` table and the `peers`, `proxy_*`, `handoffs` and `relay_*` tables never sync and are not in backups. Keep a value local when it describes this machine or this daemon's runtime: the node name, admin token, peer tokens, registered checkouts, Claude Desktop logins, cooldowns, session affinity, Codex continuation owners, model snapshots and telemetry. Account policies and quota observations are replicated, and so are token totals: each node publishes its own as `tokens` records, one per day, and folds its days older than 90 into one record per month ([`token_history.blood`](../../daemon/llm/token_history.blood)).
+Records sync, including secrets, to every paired node. The `local` table and the `peers`, `proxy_*` and `relay_*` tables never sync and are not in backups. Keep a value local when it describes this machine or this daemon's runtime: the node name, admin token, peer tokens, registered checkouts, Claude Desktop logins, cooldowns, session affinity, Codex continuation owners, model snapshots and telemetry. Account policies and quota observations are replicated, and so are token totals: each node publishes its own as `tokens` records, one per day, and folds its days older than 90 into one record per month ([`token_history.blood`](../../daemon/llm/token_history.blood)).
 
 ## Versions and old nodes
 

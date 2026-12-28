@@ -100,16 +100,20 @@ pub fn apply(config: str, sessions: Map<str, str>) needs { home.Home, db.Db, std
     })?
 }
 
-/// Why one profile's session does not work here, from the CLI's own status command.
-fn session_problem(account: str, profile: Option<str>) -> Option<str> needs { kit.Machine } fails { kit.Error } {
+/// The sessions the CLI's own status command lists for a profile, or none when its output cannot be read.
+fn sessions_here(profile: Option<str>) -> Option<Vec<std.json.Value>> needs { kit.Machine } fails { kit.Error } {
     let args: Vec<str> = ["login", "status", "--json"]
     if profile is .Some(p) { args.push("--profile"); args.push(p.clone()) }
-    // Output this check cannot read is no telling, so no problem is reported.
     let .Some(r) = programs.infisical(args)? else { return .None }
     let at = r.out.find("{") ?? return .None
     let v = (try std.json.Value.parse(r.out[at..].clone())).ok() ?? return .None
-    if !(v.get_view("sessions") is .Some(.List(_))) { return .None }
-    for s in foreign.items(v, "sessions") {
+    if v.get_view("sessions") is .Some(.List(_)) { .Some(foreign.items(v, "sessions")) } else { .None }
+}
+/// Why one profile's session does not work here.
+fn session_problem(account: str, profile: Option<str>) -> Option<str> needs { kit.Machine } fails { kit.Error } {
+    // Output this check cannot read is no telling, so no problem is reported.
+    let .Some(listed) = sessions_here(profile)? else { return .None }
+    for s in listed {
         if store.str_in(s, "principalType") != .Some("user") { continue }
         let its = if profile is .Some(p) { (store.str_in(s, "profile") ?? p.clone()) == p } else { store.str_in(s, "email") == .Some(account.clone()) }
         if !its { continue }
@@ -128,10 +132,11 @@ fn has_status(version: str) -> bool {
     let v = logins.first("([0-9]+\\.[0-9]+\\.[0-9]+)", version) ?? return false
     update.compare_versions(v, "0.43.86") >= 0
 }
+fn can_tell_status() -> bool needs { kit.Machine } fails { kit.Error } { programs.infisical(["--version"])? is .Some(v) && has_status(v.out) }
 /// Asked of the CLI's own status command, when it has one that never starts a login; never includes a token. A login from
 /// before `sessions` is checked as the CLI's default profile, which it is on this machine.
 pub fn check(account: str, sessions: Option<Map<str, str>>) -> logins.Health needs { kit.Machine } fails { kit.Error } {
-    if !(programs.infisical(["--version"])? is .Some(v) && has_status(v.out)) { return logins.Health {} }
+    if !can_tell_status()? { return logins.Health {} }
     let each: Vec<Option<str>> = if sessions is .Some(s) { s.keys().map({ n => Option.Some(n.clone()) }) } else { [.None] }
     let problems: Vec<str> = []
     let expired: Map<str, str> = Map.new()

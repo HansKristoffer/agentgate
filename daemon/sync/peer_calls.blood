@@ -1,10 +1,10 @@
 /// Daemon-to-daemon calls: over Tailscale with the peer token, or sealed through the relay.
-namespace handoff
+namespace sync
 
 /// How this node reaches another: a direct Tailscale peer, else through the relay, when both are in its group.
-pub enum Way { Tailnet(sync.Peer), Relay }
+pub enum Way { Tailnet(Peer), Relay }
 pub fn way_to(node: str) -> Option<Way> needs { db.Db } fails { kit.Error } {
-    let peers = sync.peers()?
+    let peers = peers()?
     if peers.find_index({ p => p.node == node }) is .Some(i) { return .Some(.Tailnet(peers[i].clone())) }
     if relay.invite()?.is_some() && relay.via(node)?.contains(.Relay) { .Some(.Relay) } else { .None }
 }
@@ -13,7 +13,7 @@ const MAX_ANSWER: u64 = 16 * 1024 * 1024
 struct Answer { status: u16, body: Vec<u8> }
 
 /// One deadline for the headers and the body.
-fn over_tailnet(p: sync.Peer, method: str, path: str, kind: str, body: Vec<u8>, timeout_ms: u64) -> Answer
+fn over_tailnet(p: Peer, method: str, path: str, kind: str, body: Vec<u8>, timeout_ms: u64) -> Answer
     needs { http.Client } fails { kit.Error }
 {
     let req = http.ClientRequest.get("${p.url}/peer$path")
@@ -44,15 +44,18 @@ fn read_whole(mut from: http.BodyHandle, node: str) -> Vec<u8> needs { http.Clie
     }
 }
 
-/// Calls `path`, a route under `/peer`, on another node. A refusal fails `Status` with the peer's status and message, and
-/// nothing else does: whatever else went wrong, the peer may have done what was asked.
-pub fn peer_send(node: str, method: str, path: str, kind: str, body: Vec<u8>, timeout_ms: u64) -> std.json.Value
+/// Calls a peer route on another node, over Tailscale or the relay: `peer_call("b", "POST", "/update", .None, 30_000)`.
+/// A refusal fails `Status` with the peer's status and message, and nothing else does: whatever else went wrong, the peer
+/// may have done what was asked.
+pub fn peer_call(node: str, method: str, path: str, body: Option<str>, timeout_ms: u64) -> std.json.Value
     needs { home.Home, db.Db, http.Client, std.sys.Clock, std.sys.Random } fails { kit.Error }
 {
+    let kind = if body.is_some() { "application/json" } else { "" }
+    let sent: Vec<u8> = std.bytes.of_str(body ?? "")
     let answer = match way_to(node)? {
-        .Some(.Tailnet(p)) => over_tailnet(p, method, path, kind, body, timeout_ms)?
+        .Some(.Tailnet(p)) => over_tailnet(p, method, path, kind, sent, timeout_ms)?
         .Some(.Relay) => {
-            let r = channel.call(node, method, path, kind, body, timeout_ms) catch { e => if e is .Cancelled { fail e } else { fail kit.user(e.shown() ?? "$node is not reachable") } }
+            let r = channel.call(node, method, path, kind, sent, timeout_ms) catch { e => if e is .Cancelled { fail e } else { fail kit.user(e.shown() ?? "$node is not reachable") } }
             Answer { status: r.status, body: r.body }
         }
         .None => fail kit.user("$node is not paired with ${store.node_id()?} over Tailscale or a relay")
@@ -61,13 +64,6 @@ pub fn peer_send(node: str, method: str, path: str, kind: str, body: Vec<u8>, ti
     let data = std.json.Value.parse_bytes(answer.body) ?? std.json.object().finish()
     if answer.status < 200 || answer.status > 299 { fail kit.Error.Status { status: answer.status, message: store.str_in(data, "error") ?? "$node answered ${answer.status}" } }
     data
-}
-/// Calls a peer route on another node, over Tailscale or the relay: `peer_call("b", "POST", "/update", .None, 30_000)`.
-/// Fails with the peer's status and message.
-pub fn peer_call(node: str, method: str, path: str, body: Option<str>, timeout_ms: u64) -> std.json.Value
-    needs { home.Home, db.Db, http.Client, std.sys.Clock, std.sys.Random } fails { kit.Error }
-{
-    peer_send(node, method, path, if body.is_some() { "application/json" } else { "" }, std.bytes.of_str(body ?? ""), timeout_ms)?
 }
 /// The same, with an answer of a known shape: a machine on another version that answers in another fails with a message
 /// naming it.
@@ -80,4 +76,4 @@ pub fn peer_ask<T: std.Json>(node: str, method: str, path: str, body: Option<str
     }
 }
 /// The refusal's status, or 0 when it is not certain that the peer refused.
-pub fn refusal(e: kit.Error) -> u16 { if e is .Status { status, .. } { status } else { 0 } }
+pub fn refusal_status(e: kit.Error) -> u16 { if e is .Status { status, .. } { status } else { 0 } }

@@ -179,49 +179,25 @@ priv fn fills(dir: str) needs { ag.All } fails { kit.Error } {
     fixtures.work()?
     assert filled()?.contains(cargo)
 
-    // A checkout agentgate made gets every later change to the store, but only what it lacks.
-    disk.make("$dir/made")?
-    remember("$dir/made", KEY)?
-    remember("$dir/gone", KEY)?
-    let p = store.get<protocol.Project>(PROJECT)? ?? protocol.Project.new(PROJECT)
-    p.files = .Some([protocol.CheckoutFile { path: "new.env", data: .Some(fixtures.b64("N\n")), updated_at: "2026-10-09T00:00:00.000Z", deleted: .None }])
-    let _ = store.put(p)?
-    sync()?
-    fixtures.work()?
-    assert fixtures.read("$dir/made/new.env") == "N\n" && fixtures.read("$dir/made/.env") == "STORE=1\n" && created()?.keys() == ["$dir/made"]
 }
 
-priv fn hands_over(dir: str) needs { ag.All } fails { kit.Error } {
+priv fn places(dir: str) needs { ag.All } fails { kit.Error } {
     fixtures.prepare(dir)?
     let cwd = "$dir/work"
     fixtures.repo(cwd, [])?
     let _ = fixtures.sh(cwd, ["remote", "add", "origin", "git@github.com:Bliss-Budget/budget-app.git"])?
-    store_at(store_dir(KEY), [Given { path: ".env", data: "STORE\n" }, Given { path: ".env.host", data: "H\n", machine: true }])?
+    assert key(cwd)? == KEY
+    store_at(store_dir(KEY), [Given { path: ".env", data: "STORE\n" }])?
     disk.put("$cwd/.env", "STORE\n")?
-    disk.put("$cwd/new.env", "N\n")?
-    disk.put("$cwd/.env.host", "mine\n")?
-    let listed: Vec<str> = [".env", "new.env", ".env.host", "missing.env", "../x"]
-    assert key(cwd)? == KEY && local_edits(cwd, listed)? == ["new.env"]
-    assert managed(cwd, ["new.env"])? == ["new.env", ".env", ".env.host"]
-    // Replaced only when the checkout's copy has no edits of its own.
-    assert place_edit(KEY, cwd, ".env", b"ARRIVED\n")? && fixtures.read("$cwd/.env") == "ARRIVED\n"
-    assert local_edits(cwd, listed)? == [".env", "new.env"]
+    assert place_edit(KEY, cwd, ".env", b"SAVED\n")? && fixtures.read("$cwd/.env") == "SAVED\n"
     disk.put("$cwd/.env", "MINE\n")?
-    assert !place_edit(KEY, cwd, ".env", b"ARRIVED AGAIN\n")? && fixtures.read("$cwd/.env") == "MINE\n"
+    assert !place_edit(KEY, cwd, ".env", b"SAVED AGAIN\n")? && fixtures.read("$cwd/.env") == "MINE\n"
     assert place_edit(KEY, cwd, "deep/.env", b"NEW\n")? && fixtures.read("$cwd/deep/.env") == "NEW\n"
     disk.link("$cwd/.env", "$cwd/linked.env")?
     assert !place_edit(KEY, cwd, "linked.env", b"NEW\n")?
     // Without an origin the store is this machine's own.
     fixtures.repo("$dir/alone", [])?
     assert key("$dir/alone")? == "local/${kit.sha256_hex("$dir/alone/.git")[0..16]}"
-
-    // With buncargo, its status picks what a handoff carries and its pull fills the checkout.
-    buncargo_in(cwd, "{\"version\":1,\"files\":[{\"path\":\".env\",\"state\":\"local-edits\",\"machine\":false},{\"path\":\"new.env\",\"state\":\"conflict\"},{\"path\":\".env.host\",\"state\":\"local-edits\",\"machine\":true},{\"path\":\"deep/.env\",\"state\":\"in-sync\"},{\"path\":\"gone\",\"state\":\"local-edits\"}]}")?
-    assert local_edits(cwd, [])? == [".env", "new.env"]
-    fill(cwd, KEY, .None)?
-    assert fixtures.read("$cwd/calls.log") == "$dir files status --json\n$dir files pull\n"
-    disk.put("$cwd/status", "TOKEN=secret")?
-    assert fixtures.refusal(try { let _ = local_edits(cwd, [])? }) == "buncargo files status answered in a format agentgate does not know"
 }
 
 priv fn edits(dir: str) needs { ag.All } fails { kit.Error } {
@@ -261,7 +237,7 @@ priv fn edits(dir: str) needs { ag.All } fails { kit.Error } {
     assert shown.contains("\"path\":\".env.local\"") && !shown.contains(fixtures.b64("TOKEN=1\n")) && shown.contains("\"revision\":")
 }
 
-priv enum Case { Locks, ReadsAndWrites, Syncs, TooLarge, Fills, HandsOver, Edits }
+priv enum Case { Locks, ReadsAndWrites, Syncs, TooLarge, Fills, Places, Edits }
 priv fn on_a_machine(c: Case) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Error } {
     let dir = fixtures.temp()?
     let d = db.open(":memory:")?
@@ -273,7 +249,7 @@ priv fn on_a_machine(c: Case) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys
                 .Syncs => syncs(dir)?
                 .TooLarge => too_large(dir)?
                 .Fills => fills(dir)?
-                .HandsOver => hands_over(dir)?
+                .Places => places(dir)?
                 .Edits => edits(dir)?
             } })?
         }
@@ -299,8 +275,8 @@ test "a checkout and each worktree get the repository's files once, and never lo
     provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_a_machine(.Fills)? }
 }
 
-test "a handoff carries local edits and keeps the checkout's own" {
-    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_a_machine(.HandsOver)? }
+test "a saved file replaces a checkout's copy only when that has no edits of its own" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { on_a_machine(.Places)? }
 }
 
 test "a save follows into every checkout without edits of its own" {

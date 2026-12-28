@@ -4,6 +4,7 @@
 namespace store
 
 /// What the app fetches, one topic each, so a change refetches only what moved.
+/// `Threads` is each machine's T3 Code connection, by the name other versions listen for.
 @derive(Copy, Eq, Show)
 pub enum Topic { Status, Desktop, Threads, Activity }
 
@@ -32,12 +33,12 @@ priv struct Hub {
 }
 
 pub shareable service Changes {
-    /// A paired machine's threads changed, which this machine's app shows too.
+    /// A paired machine's T3 Code connection changed, which this machine's app shows too.
     fn from_peer()
     fn snapshot(peer: bool) -> Snapshot
     /// Sum of all local topic counters without allocating a snapshot map.
     fn version() -> u64
-    /// Waits until the token differs from `after`, for at most `ms`. `peer` waits on this machine's own threads, and
+    /// Waits until the token differs from `after`, for at most `ms`. `peer` waits on this machine's own `threads`, and
     /// never counts as an app, or two machines would keep each other polling.
     fn wait(after: str, ms: u64, peer: bool)
     fn app_waiting() -> bool

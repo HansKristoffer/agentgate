@@ -101,7 +101,7 @@ pub fn check(credentials: str) -> Option<str> needs { db.Db, http.Client, flight
     .Some("Google ended the gcloud application-default login; run agentgate logins signin gcloud on a machine with a browser")
 }
 /// `gcloud auth application-default login`, which opens the browser itself on macOS.
-pub fn sign_in(screen: programs.Screen) needs { kit.Machine, work.Queue, logins.Memory } fails { kit.Error } {
+pub fn sign_in(screen: programs.Screen) needs { kit.Machine, work.Queue, logins.Memory, logins.Machine, std.sys.Random } fails { kit.Error } {
     home.live_only("Signing in to Google Cloud")?
     match programs.browser_login("gcloud", ["auth", "application-default", "login"], "(https://accounts\\.google\\.com/\\S+)\\s", screen)? {
         .Some(.SignedIn) => ()

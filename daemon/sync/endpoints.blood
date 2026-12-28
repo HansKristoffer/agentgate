@@ -205,7 +205,7 @@ priv fn failed_request(project: str, serial: u64, id: str, shown: str) -> str ne
 }
 
 /// Answers a client's request from the gateway, in this process: a public request must not borrow loopback's trust.
-pub fn answer(project: str, serial: u64, f: socket.Frame) -> str needs { handoff.All, link.All, Endpoints, skills.Memory } {
+pub fn answer(project: str, serial: u64, f: socket.Frame) -> str needs { skills.All, link.All, web.Sockets, Endpoints } {
     let x = web.call("POST", "/mcp", f.body, .Channel)
     for (name, value) in f.headers.entries() { x.req.headers.set(name, value) ?? () }
     let missing = (try mcp.answer_remote(project, mut x)).ok()

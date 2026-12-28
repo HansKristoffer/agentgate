@@ -195,11 +195,7 @@ pub fn page(m: app.Model, node: str, mut v: ui.View<app.Msg>) {
     let late = at > 0 && age > 20
     let why = m.feed.error(key)
     v.col("top", ui.Box { gap: 10.0 }) { mut v =>
-        v.row("back", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
-            v.on_click(.Machines(.Health("")))
-            part.icon(mut v, "icon", .ArrowLeft, 13.0, t.muted)
-            part.word(mut v, "text", "Back to Machines", ui.Style { hover_color: .Some(t.ink), inherit_hover: true, ..part.style(t.muted, 12.5, ui.FACE_MEDIUM) })
-        }
+        part.back(m, mut v, "Back to Machines", .Machines(.Health("")))
         v.row("head", ui.Box { gap: 16.0 }) { mut v =>
             part.grow(mut v, "name") { mut v =>
                 part.text(mut v, "host", if h is .Some(x) { x.host.clone() } else { node.clone() }, part.style(t.ink, 17.0, ui.FACE_SEMIBOLD))

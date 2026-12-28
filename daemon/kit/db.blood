@@ -24,7 +24,7 @@ priv struct Conn {
     /// Commits of ours that changed something, and the rows changed when the transaction under way began.
     commits: Atomic<u64>
     before: Atomic<i64>
-    /// 0 = idle, 1 = committing non-cache tables (telemetry/handoffs/token_totals), 2 = committing records/local/DDL.
+    /// 0 = idle, 1 = committing non-cache tables (telemetry/token_totals), 2 = committing records/local/DDL.
     committing: Atomic<u64>
     /// Bitmask of tables written inside the current transaction: 1 = records, 2 = local.
     tx_dirty: Atomic<u64>
@@ -128,9 +128,9 @@ priv fn same_file_id(a: Option<std.sys.FileId>, b: Option<std.sys.FileId>) -> bo
 priv fn shut(move m: Mutex<bsqlite.Database>) needs { std.sys.Fs } { bsqlite.Database.close(Mutex.into_inner(move m)) }
 
 /// Tables no cache is kept of.
-const UNCACHED: [str; 10] = [
+const UNCACHED: [str; 9] = [
     "proxy_requests ", "proxy_attempts ", "token_usage ", "cursor_tokens ", "antigravity_tokens ", "token_records ", "peers ", "relay_counters ",
-    "relay_pending ", "handoffs ",
+    "relay_pending ",
 ]
 /// Bitmask of cache tables a statement may mutate: 0 = one of `UNCACHED`, 1 = records, 2 = local, 3 = all.
 priv fn sql_touch(sql: str) -> u64 {

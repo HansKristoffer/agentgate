@@ -156,12 +156,12 @@ pub fn problems(status: Status) -> Vec<Problem> {
     }
     for l in status.logins { login(l, mut out) }
 
-    // Without it a machine neither shares nor receives T3 projects, and its threads can't be handed off.
+    // Without it a machine neither shares nor receives T3 projects.
     let no_t3 = [n.id.clone() for n in status.nodes if n.t3 == .Some(false)]
     if !no_t3.is_empty() {
         out.push(Problem {
             title: "T3 Code isn't connected on ${joined(no_t3)}",
-            detail: "Projects there don't sync with your other machines, and threads there can't be handed off. Connect it from T3 Code → Machines, or run agentgate t3 connect --node ${if no_t3.len() == 1 { no_t3[0].clone() } else { "<node>" }}.",
+            detail: "Projects there don't sync with your other machines. Connect it from Machines → T3 Code, or run agentgate t3 connect --node ${if no_t3.len() == 1 { no_t3[0].clone() } else { "<node>" }}.",
         })
     }
     if status.relay is .Some(r) && (r.push_error.is_some() || r.pull_error.is_some()) {

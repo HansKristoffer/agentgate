@@ -5,13 +5,13 @@ namespace views
 pub fn title(p: app.Page) -> str {
     match p {
         .Overview => "Overview", .Accounts => "Accounts", .Servers => "MCP servers", .Skills => "Skills", .Projects => "Projects",
-        .Machines => "Machines", .T3 => "T3 Code", .Factory => "Factory", .Activity => "Activity", .Settings => "Settings",
+        .Machines => "Machines", .Factory => "Factory", .Activity => "Activity", .Settings => "Settings",
     }
 }
 pub fn icon(p: app.Page) -> look.Icon {
     match p {
         .Overview => .LayoutDashboard, .Accounts => .Users, .Servers => .Boxes, .Skills => .Sparkles, .Projects => .FolderGit2,
-        .Machines => .Monitor, .T3 => .SquareTerminal, .Factory => .Factory, .Activity => .Activity, .Settings => .Settings,
+        .Machines => .Monitor, .Factory => .Factory, .Activity => .Activity, .Settings => .Settings,
     }
 }
 /// The line under a page's title.
@@ -26,8 +26,7 @@ pub fn about(m: app.Model, p: app.Page) -> str {
         .Servers => "Shared MCP servers across your projects and machines"
         .Skills => "Synced skills and global instructions across machines"
         .Projects => "Repository groups, MCP servers, skills and env files"
-        .Machines => "Paired machines, relay sync and shared CLI logins"
-        .T3 => "Active threads across machines and one-click handoffs"
+        .Machines => "Paired machines, T3 Code, relay sync and shared CLI logins"
         .Factory => view.factory.about(m)
         .Activity => if m.status is .Some(d) { "Model requests routed by ${d.node} · prompts and credentials excluded" } else { "Model requests routed by this daemon · prompts and credentials excluded" }
         .Settings => "Coding tools, pool policy, background service and backups"
@@ -57,7 +56,6 @@ pub fn page(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
         .Servers => view.servers.page(m, d, mut v)
         .Skills => view.skills.page(m, d, mut v)
         .Projects => view.projects.page(m, d, mut v)
-        .T3 => view.t3.page(m, d, mut v)
         .Factory => view.factory.page(m, d, mut v)
     }
 }
@@ -70,7 +68,6 @@ pub fn actions(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
         .Machines => view.machines.actions(m, d, mut v)
         .Activity => view.activity.actions(m, d, mut v)
         .Projects => view.projects.actions(m, d, mut v)
-        .T3 => view.t3.actions(m, d, mut v)
         .Factory => view.factory.actions(m, d, mut v)
         _ => ()
     }
@@ -86,7 +83,6 @@ pub fn dialog(m: app.Model, d: data.Status, name: str, mut v: ui.View<app.Msg>) 
         .Activity => view.activity.dialog(m, d, name, mut v)
         .Settings => view.settings.dialog(m, d, name, mut v)
         .Projects => view.projects.dialog(m, d, name, mut v)
-        .T3 => view.t3.dialog(m, d, name, mut v)
         _ => ()
     }
 }
@@ -95,14 +91,14 @@ pub fn dialog(m: app.Model, d: data.Status, name: str, mut v: ui.View<app.Msg>) 
 pub fn reads(m: app.Model) -> Vec<feed.Read> {
     match m.page {
         .Overview => view.overview.reads(m), .Machines => view.machines.reads(m), .Activity => view.activity.reads(m), .Servers => view.servers.reads(m)
-        .Projects => view.projects.reads(m), .T3 => view.t3.reads(m), .Factory => view.factory.reads(m), _ => []
+        .Projects => view.projects.reads(m), .Factory => view.factory.reads(m), _ => []
     }
 }
 /// One of those reads has an answer with new data. False when it could not be read.
 pub fn arrived(mut m: app.Model, key: str, text: str) -> bool {
     match m.page {
         .Overview => view.overview.arrived(mut m, key, text), .Machines => view.machines.arrived(mut m, key, text), .Activity => view.activity.arrived(mut m, key, text)
-        .Servers => view.servers.arrived(mut m, key, text), .Projects => view.projects.arrived(mut m, key, text), .T3 => view.t3.arrived(mut m, key, text)
+        .Servers => view.servers.arrived(mut m, key, text), .Projects => view.projects.arrived(mut m, key, text)
         .Factory => view.factory.arrived(mut m, key, text), _ => true
     }
 }
@@ -119,7 +115,7 @@ pub fn status(mut m: app.Model) {
 pub fn entered(mut m: app.Model) {
     match m.page {
         .Settings => view.settings.entered(mut m), .Servers => view.servers.entered(mut m)
-        .Skills => view.skills.entered(mut m), .T3 => view.t3.entered(mut m), _ => ()
+        .Skills => view.skills.entered(mut m), .Machines => view.t3.entered(mut m), _ => ()
     }
 }
 pub fn left(mut m: app.Model) {
@@ -127,8 +123,8 @@ pub fn left(mut m: app.Model) {
     if m.dialog is .Some(.View(_)) { m.close() }
     m.assign.back = ""
     match m.page {
-        .Accounts => view.accounts.left(mut m), .Machines => view.shell_variables.done(mut m), .Projects => view.projects.left(mut m)
-        .T3 => view.t3.left(mut m), _ => ()
+        .Accounts => view.accounts.left(mut m), .Projects => view.projects.left(mut m)
+        .Machines => { view.shell_variables.done(mut m); view.t3.done(mut m) }, _ => ()
     }
 }
 /// A field under this key has a new value.
@@ -143,8 +139,8 @@ pub fn typed(mut m: app.Model, key: str) {
 pub fn closed(mut m: app.Model, name: str) {
     assign.closed(mut m, name)
     match m.page {
-        .Accounts => view.accounts.closed(mut m, name), .Machines => if name == view.shell_variables.DIALOG { view.shell_variables.done(mut m) }
-        .Projects => view.projects.closed(mut m, name), .T3 => view.t3.closed(mut m, name), _ => ()
+        .Accounts => view.accounts.closed(mut m, name), .Machines => if name == view.shell_variables.DIALOG { view.shell_variables.done(mut m) } else { view.t3.done(mut m) }
+        .Projects => view.projects.closed(mut m, name), _ => ()
     }
 }
 /// The app connects to another daemon.
@@ -159,7 +155,8 @@ pub fn forget(mut m: app.Model) {
     m.skills = view.skills.State {}
     view.shell_variables.done(mut m)
     m.projects = view.projects.State {}
-    view.t3.forget(mut m)
+    view.t3.done(mut m)
+    m.t3 = view.t3.State {}
     m.factory = view.factory.State {}
 }
 /// An item of the menu bar item's menu was chosen.

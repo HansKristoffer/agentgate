@@ -167,81 +167,62 @@ test "another machine serves an endpoint once the daemon agreed, else the choice
 
 // T3 Code
 
-fn thread_of(id: str, node: str, more: str) -> str { "{\"id\":\"$id\",\"title\":\"$id\",\"project\":\"p\",\"branch\":null,\"worktree\":false,\"running\":false,\"claude\":true,\"updatedAt\":\"x\",\"lastActivity\":\"2026-12-24T01:00:00.000Z\",\"node\":\"$node\"$more}" }
-fn node_of(id: str, server: bool, t3: str, threads: str) -> str { "{\"node\":\"$id\",\"server\":$server,\"online\":true,\"t3\":$t3,\"threads\":[$threads],\"jobs\":[]}" }
-const T3_UP: str = "{\"connected\":true,\"url\":\"http://127.0.0.1:3773\"}"
-fn job_of(status: str, step: str, at: i64) -> str { "{\"id\":\"h1\",\"role\":\"source\",\"node\":\"laptop\",\"from\":\"laptop\",\"to\":\"server\",\"thread\":\"one\",\"step\":\"$step\",\"status\":\"$status\",\"warnings\":[\"a file stayed\"],\"timings\":[{\"step\":\"send\",\"node\":\"laptop\",\"ms\":1250},{\"step\":\"import\",\"node\":\"server\",\"ms\":400},{\"step\":\"new\",\"node\":\"server\",\"ms\":4}],\"createdAt\":1,\"updatedAt\":$at}" }
-fn t3_page(threads: str) -> Desk {
-    let d = opened(.T3, "")
-    assert says(d, "Loading threads…") && answer(mut d, "threads", threads) == 1
+fn t3_of(node: str, more: str) -> str { "{\"node\":\"$node\"$more}" }
+const T3_UP: str = ",\"t3\":{\"connected\":true,\"url\":\"http://127.0.0.1:3773\",\"expiresAt\":1}"
+const T3_OFF: str = ",\"t3\":{\"connected\":false}"
+fn with_t3(nodes: str) -> Desk {
+    let d = opened(.Machines, "")
+    assert says(d, "Loading connections…") && answer(mut d, "t3", nodes) == 1
     d
 }
-fn both() -> str { "[${node_of("laptop", false, T3_UP, thread_of("one", "laptop", ""))},${node_of("server", true, T3_UP, thread_of("two", "server", ",\"snoozedUntil\":\"9999-12-31T23:59:59.000Z\""))}]" }
-
-test "a thread moves to the server, and is followed until it runs there" {
-    let d = t3_page(both())
-    assert says(d, "To server") && says(d, "Snoozed 1") && !says(d, "To here") && press(mut d, "Snoozed 1") && says(d, "To here") && says(d, "Snoozed")
-    assert press(mut d, "To server")
-    assert sent(finish(mut d, .Ok("{\"handoffId\":\"h1\",\"node\":\"laptop\",\"to\":\"server\"}"))) == "handoff {\"threadId\":\"one\",\"node\":\"laptop\",\"to\":\"server\"}"
-    assert says(d, "Handing one to server")
-    assert answer(mut d, "handoff:h1", job_of("running", "package", NOW)) == 1
-    assert says(d, "laptop → server · Packing code and session · Preparing server") && says(d, "Moving")
-    // Another daemon, and back: it is still followed.
-    send(mut d, .Connected(data.Connection { url: "http://server:7878", token: .None }))
-    assert !says(d, "Moving") && !view.t3.reads(d.m).any({ r => r.key == "handoff:h1" })
-    send(mut d, .Connected(data.Connection { url: "http://127.0.0.1:7878", token: .None }))
-    assert answer(mut d, "status", world("")) > 0 && answer(mut d, "threads", both()) > 0
-    assert answer(mut d, "handoff:h1", job_of("imported", "finish", NOW)) == 1
-    assert says(d, "laptop → server · Running on server · just now") && says(d, "Send 1.3 s · Import on server 0.4 s") && says(d, "a file stayed")
-    assert !view.t3.reads(d.m).any({ r => r.key == "handoff:h1" })
-    d.m.now += 61_000
-    send(mut d, .Tick)
-    assert !says(d, "a file stayed")
+/// Clicks the "⋯" of a machine's T3 Code row.
+fn open_menu(mut d: Desk, node: str) -> bool {
+    let id = in_card(["page:Machines:", "scroll", "page", "view", "groups", "t3", "rows", node.clone(), "T3 Code on $node"])
+    let at = d.w.rect_of(id) ?? return false
+    let (x, y) = (at.x + 16.0, at.y + 16.0)
+    input(mut d, .Move { x, y })
+    input(mut d, .Down { x, y })
+    input(mut d, .Up { x, y })
+    d.m.popup is .Some(_)
 }
-test "a handoff that waits for its destination can be given up" {
-    let d = t3_page(std.text.replace(both(), "\"jobs\":[]", "\"jobs\":[${job_of("running", "await", NOW)}]"))
-    assert says(d, "laptop → server · Importing on server") && press(mut d, "Cancel")
-    assert sent(finish(mut d, .Ok("{\"aborted\":true,\"message\":\"Stopped; the thread stays here\"}"))) == "handoffs cancel {\"id\":\"h1\",\"node\":\"laptop\"}" && says(d, "Stopped; the thread stays here")
+test "Machines shows each machine's T3 Code, and one that can't be reached or listed says why" {
+    let d = with_t3("[${t3_of("laptop", T3_UP)},${t3_of("server", ",\"error\":\"offline\"")}]")
+    assert says(d, "Connected") && says(d, "offline") && !says(d, "Connect T3 Code") && says(d, "Keep projects in sync")
+    assert answer(mut d, "folders", "{\"worktreesDir\":\"/w\",\"cloneDir\":\"/c\"}") == 1
+    assert says(d, "Worktrees in /w · synced projects cloned into /c")
+    assert press(mut d, "Keep projects in sync") && sent(finish(mut d, .Ok("{\"on\":true}"))) == "t3 sync {\"on\":true}"
+    d.m.feed.reload("t3")
+    assert answer(mut d, "t3", "[{\"node\":1}]") == 1 && says(d, "offline")
 }
-test "a thread's button says why it can't move" {
-    let d = t3_page(both())
-    let views = d.m.t3.nodes.clone() ?? []
-    let t = views[0].threads[0].clone()
-    let up = view.t3.targets(views, "laptop")
-    assert view.t3.offer(t, up, "laptop", false) is .Some(o) && !o.here && o.to == "server" && o.reason.is_empty()
-    assert view.t3.offer(t, up, "laptop", true) is .Some(o) && o.reason == "A handoff of this thread is already running"
-    assert view.t3.offer(data.Thread { claude: false, ..t.clone() }, up, "laptop", false) is .Some(o) && o.reason == "Only Claude Code and Codex threads can be handed off"
-    assert view.t3.offer(t, up, "server", false) is .Some(o) && o.here && o.reason == ""
-    let down: Vec<view.t3.Target> = [view.t3.Target { node: "a", server: true, reason: "offline" }, view.t3.Target { node: "b", server: true, reason: "no T3" }]
-    assert view.t3.offer(t, down, "laptop", false) is .Some(o) && o.reason == "a: offline; b: no T3"
-    let none: Vec<view.t3.Target> = [view.t3.Target { node: "mini", server: false, reason: "" }]
-    assert view.t3.offer(t, none, "laptop", false) is .None
-}
-test "a listing this app can't read is named, and keeps what was shown" {
-    let d = t3_page(both())
-    d.m.feed.reload("threads")
-    assert answer(mut d, "threads", "[{\"node\":1}]") == 1
-    assert says(d, "A machine returned incompatible thread data. Update Agentgate on every machine.") && says(d, "one")
-}
-test "a T3 Code that can't make its own link is connected with a pasted one, and no link outlives the dialog" {
-    let d = t3_page("[${node_of("laptop", false, "{\"connected\":false}", "")}]")
-    assert says(d, "Connect T3 Code on this machine to see its threads") && press(mut d, "Connect T3 Code") && press(mut d, "Connect T3 Code")
+test "a T3 Code that can't make its own link is connected with a pasted one" {
+    let d = with_t3("[${t3_of("laptop", T3_OFF)}]")
+    assert says(d, "Not connected") && press(mut d, "Connect T3 Code")
     assert sent(finish(mut d, .Err("Too old"))) == "t3 connect {\"node\":\"laptop\",\"connect\":{\"create\":true}}"
     assert says(d, "Too old") && says(d, "Paste it below within five minutes")
     send(mut d, .Input { key: "t3.link", value: "http://127.0.0.1:3773/pair#token=abc" })
-    send(mut d, .T3(.Machines(.Pair { node: "laptop", tailscale: true })))
-    assert sent(finish(mut d, .Ok("{\"url\":\"http://x/pair#token=def\",\"expiresAt\":\"2026-12-24T02:05:00.000Z\",\"notes\":[\"Only here.\"]}"))) == "t3 pair {\"node\":\"laptop\",\"tailscale\":true}"
-    assert says(d, "Pairing link for laptop") && says(d, "Only here.")
-    again(mut d, "")
     assert press(mut d, "Connect")
     assert sent(finish(mut d, .Ok("{\"connected\":true}"))) == "t3 connect {\"node\":\"laptop\",\"connect\":{\"pairingUrl\":\"http://127.0.0.1:3773/pair#token=abc\"}}"
-    assert d.m.dialog is .None && !holds(d, "token=") && d.m.t3.machines.is_empty()
+    assert d.m.dialog is .None && !holds(d, "token=") && !view.t3.has_link(d.m)
 }
-test "opening the page catches T3 Code up with other machines' projects, once" {
+test "a pairing link for a T3 Code client is shown once, and gone with its dialog" {
+    let d = with_t3("[${t3_of("laptop", T3_UP)}]")
+    let made = "{\"url\":\"http://x/pair#token=def\",\"expiresAt\":\"2026-12-24T02:05:00.000Z\",\"notes\":[\"Only here.\"]}"
+    assert open_menu(mut d, "laptop") && press(mut d, "Create pairing link over Tailscale")
+    assert sent(finish(mut d, .Ok(made.clone()))) == "t3 pair {\"node\":\"laptop\",\"tailscale\":true}"
+    assert says(d, "Pairing link for laptop") && says(d, "Only here.") && says(d, "http://x/pair#token=def")
+    send(mut d, .CloseDialog)
+    assert !holds(d, "token=") && !view.t3.has_link(d.m)
+    // One that arrives after the user left the page is dropped.
+    assert open_menu(mut d, "laptop") && press(mut d, "Create pairing link")
+    send(mut d, .Go(.Settings))
+    let _ = finish(mut d, .Ok(made))
+    assert d.m.dialog is .None && !view.t3.has_link(d.m)
+}
+test "opening Machines catches T3 Code up with other machines' projects, once" {
     let d = desk()
     let text = std.text.replace(world(""), "\"settings\":{}", "\"settings\":{\"t3ProjectSync\":true}")
     assert answer(mut d, "status", text) == 1
-    send(mut d, .Go(.T3))
+    send(mut d, .Go(.Machines))
     d.m.feed.reload("status")
     let _ = answer(mut d, "status", text)
     assert d.m.tasks.count({ t => t.job is .Op(o) && o.name == "t3 sync" && o.input == "{}" }) == 1
@@ -267,13 +248,20 @@ test "the Factory shows what waits for the user, and how to set it up where ther
     app.read_due(mut d.m)
     let tasks = std.mem.replace(mut d.m.tasks, [])
     for t in tasks { if t.kind is .Read(key) && key.starts_with("factory:") { send(mut d, .Heard(.Done { kind: t.kind.clone(), generation: t.generation, result: .Err("Factory is not reachable at http://127.0.0.1:4440") })) } }
-    assert says(d, "Factory is not reachable on laptop") && says(d, "Set up Factory on laptop") && press(mut d, "Retry")
+    assert !says(d, "Intake") && says(d, "Factory is not reachable on laptop") && says(d, "Set up Factory on laptop") && press(mut d, "Retry")
     assert answer(mut d, "factory:health:http://127.0.0.1:4440", "{\"ok\":true,\"version\":\"1.2.3\"}") == 1
-    assert says(d, "Open in your browser") && says(d, "New issue")
+    assert says(d, "Open Factory in your browser") && says(d, "New issue")
     assert answer(mut d, "factory:board:http://127.0.0.1:4440", "{\"issues\":[{\"id\":\"a\",\"title\":\"Fix it\",\"repo\":\"o/r\",\"needsYou\":true,\"derived\":{\"label\":\"Review plan\",\"detail\":null,\"tone\":\"warn\"},\"threadLink\":null},{\"id\":\"b\",\"title\":\"Later\",\"repo\":\"o/s\"}],\"repos\":[\"o/r\",\"o/s\"]}") == 1
     assert says(d, "Fix it") && says(d, "Review plan") && says(d, "Later") && view.factory.waiting(d.m) == 1
     send(mut d, .Input { key: "factory.repo", value: "o/s" })
     assert !says(d, "Fix it") && says(d, "Nothing waits for you")
+    // Its pages are in the sidebar while it shows, and open in the browser.
+    for title in ["Board", "Dashboard", "Intake", "Done", "Settings"] { assert place(d, title) is .Some(at) && at.x < 240.0 }
+    assert press(mut d, "Board") && d.m.tasks.all({ t => !(t.job is .Browse(_)) })
+    assert press(mut d, "Intake") && finish(mut d, .Ok("")) == work.Job.Browse("http://127.0.0.1:4440/#/intake")
+    send(mut d, .Go(.Machines))
+    assert !says(d, "Intake")
+    send(mut d, .Go(.Factory))
     // Another machine starts over, and is remembered.
     send(mut d, .Input { key: "factory.machine", value: "server" })
     assert d.m.memory.factory_machine == "server" && says(d, "server has no Tailscale address. Connect both machines to Tailscale to open its Factory directly.") && view.factory.waiting(d.m) == 0

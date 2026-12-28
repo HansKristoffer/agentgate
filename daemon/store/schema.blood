@@ -14,7 +14,6 @@ const SCHEMA: [str; 27] = [
     "create index if not exists token_records_record on token_records(record)",
     "create index if not exists token_records_cursor on token_records(hour) where provider = 'cursor'",
     "create table if not exists local (key text primary key, value text)",
-    "create table if not exists handoffs (id text not null, role text not null, thread text not null, target text not null, step text not null, state text not null, error text, created_at integer not null, updated_at integer not null, primary key (role, id))",
     "create table if not exists proxy_requests (seq integer primary key autoincrement, id text unique not null, at integer not null, provider text not null, account text not null, model text not null, outcome text not null, failure text, bytes integer not null, data text not null)",
     "create table if not exists proxy_attempts (id text primary key, request_id text not null, number integer not null, bytes integer not null, data text not null)",
     "create index if not exists proxy_requests_time on proxy_requests(at)",
@@ -28,10 +27,12 @@ const SCHEMA: [str; 27] = [
     "drop table if exists factory_events",
     "drop table if exists factory_writebacks",
     "drop table if exists session_usage",
+    "drop table if exists handoffs",
     // Separate equalities use the primary key index instead of scanning every multi-megabyte skill row.
     "delete from records where kind = 'secret'",
     "delete from records where kind = 'factoryFolder'",
-    "delete from local where key in ('factoryFolder', 't3:knownRepos', 'tokens:antigravityPublished') or key glob 'factory:*'",
+    // The last glob is the session, stash, head and left keys of thread handoffs; their folders' keys are still used.
+    "delete from local where key in ('factoryFolder', 't3:knownRepos', 'tokens:antigravityPublished', 'checkoutFiles:checkouts') or key glob 'factory:*' or key glob 'handoff:[shl]*'",
 ]
 
 /// The first node protocol that keeps project groups: a store last opened by an older version lacks the ones it skipped.
@@ -55,7 +56,7 @@ priv fn is_current() -> bool needs { db.Db } fails { kit.Error } {
     if db.Db.query("select 1 from local_seq", [])?.is_empty() { return false }
     if !db.Db.query("select 1 from records where kind = 'secret' limit 1", [])?.is_empty() { return false }
     if !db.Db.query("select 1 from records where kind = 'factoryFolder' limit 1", [])?.is_empty() { return false }
-    if !db.Db.query("select 1 from local where key in ('factoryFolder', 't3:knownRepos', 'tokens:antigravityPublished') or key glob 'factory:*' limit 1", [])?.is_empty() { return false }
+    if !db.Db.query("select 1 from local where key in ('factoryFolder', 't3:knownRepos', 'tokens:antigravityPublished', 'checkoutFiles:checkouts') or key glob 'factory:*' or key glob 'handoff:[shl]*' limit 1", [])?.is_empty() { return false }
     let behind = !(get<protocol.Node>(node_id()?)? is .Some(n) && (n.protocol ?? 0) >= PROJECT_GROUP_PROTOCOL)
     if behind && REREAD.get()? is .None && !db.Db.query("select 1 from peers where cursor > 0 limit 1", [])?.is_empty() { return false }
     true

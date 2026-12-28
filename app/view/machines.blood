@@ -1,5 +1,5 @@
-/// The paired machines: pairing and removing them, the logins they share, the relay between them, and one machine's
-/// health (`view.machine_health`).
+/// The paired machines: pairing and removing them, their T3 Code (`view.t3`), the logins they share, the relay between
+/// them, and one machine's health (`view.machine_health`).
 namespace view.machines
 
 /// A join command on show. `known` are the machines there were then, so the one that joins can be told apart.
@@ -43,12 +43,12 @@ const HEALTH: str = "machines.health"
 pub fn reads(m: app.Model) -> Vec<feed.Read> {
     let node = m.machines.health.clone()
     if !node.is_empty() { return [feed.Read { key: "health:$node", job: work.op("health", [work.s("node", node)]), every: 5_000 }] }
-    [feed.Read { key: "folders", job: work.op("t3 dirs", []), every: 300_000, fresh: 60_000 }]
+    [feed.Read { key: "folders", job: work.op("t3 dirs", []), every: 300_000, fresh: 60_000 }, view.t3.read()]
 }
 pub fn arrived(mut m: app.Model, key: str, text: str) -> bool {
     if key == "folders" { m.machines.folders = .Some(std.json.decode<Folders>(text) ?? return false) }
     if key.starts_with("health:") { m.machines.samples.insert(key[7..].clone(), std.json.decode<data.Health>(text) ?? return false) }
-    true
+    view.t3.arrived(mut m, key, text)
 }
 pub fn typed(mut m: app.Model, key: str) { if key == HEALTH { m.machines.health = m.val(HEALTH) } }
 pub fn status(mut m: app.Model) {
@@ -140,14 +140,17 @@ pub fn page(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
         part.card(m, mut v, "list") { mut v => for n in d.nodes { machine(m, d, n, old.contains(n.id), mut v) } }
         part.foot(m, mut v, "foot", "Each machine serves its own agents and keeps working offline. Always-on machines refresh tokens while your laptop is away.")
     }
+    view.t3.group(m, d, mut v)
     logins(m, d, mut v)
     view.shell_variables.group(m, d, mut v)
     if d.relay is .Some(r) { relay(m, r, mut v) }
-    if m.machines.folders is .Some(f) {
-        part.panel_with(m, mut v, "folders", "Handoff folders", "Where threads handed to ${d.node} place worktrees and cloned repositories", { mut v => part.button(m, mut v, "change", "Change", part.Button {}, .Machines(.EditFolders)) }) { mut v =>
-            part.item(m, mut v, "worktrees") { mut v => part.label(m, mut v, "Worktrees", f.worktrees_dir) }
-            part.item(m, mut v, "clones") { mut v => part.label(m, mut v, "Clones", f.clone_dir) }
-        }
+}
+/// The row about this machine's folders, in T3 Code's group.
+pub fn folders(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
+    let f = m.machines.folders.clone() ?? return
+    part.item(m, mut v, "folders") { mut v =>
+        part.label(m, mut v, "Folders on ${d.node}", "Worktrees in ${f.worktrees_dir} · synced projects cloned into ${f.clone_dir}")
+        part.button(m, mut v, "change", "Change", part.Button {}, .Machines(.EditFolders))
     }
 }
 
@@ -182,6 +185,7 @@ fn machine(m: app.Model, d: data.Status, n: data.Node, old: bool, mut v: ui.View
         if state == "installing" || state == "restarting" || m.is_pending("update:${n.id}") { part.working(m, mut v, "update", if state == "restarting" { "Restarting on $version" } else { "Installing update" }) }
         else if state == "installed" { part.word(mut v, "update", "Restart Agentgate on ${n.id} to use $version", part.style(m.look.muted, 12.0)) }
         else if old { part.button(m, mut v, "update", if state == "failed" { "Retry update" } else { "Update" }, part.Button {}, .Act(app.Act { job: work.op("nodes update", [work.s("node", n.id)]), key: "update:${n.id}", then: [.Machines(.Updated(n.id.clone()))] })) }
+        if n.online || own { part.icon_button(m, mut v, "health", "Show health of ${n.id}", .Activity, part.Button { kind: .Ghost }, .Machines(.Health(n.id.clone()))) }
         part.menu(m, mut v, "More for ${n.id}") { => machine_menu(m, d, n, by_relay) }
     }
 }
@@ -190,7 +194,6 @@ fn machine_menu(m: app.Model, d: data.Status, n: data.Node, by_relay: bool) -> V
     let here = n.online || id == d.node
     let routed = n.routing is .Some(r) && r.claude && r.codex
     let items: Vec<app.Item> = []
-    if here { items.push(app.Item { label: "Show health", send: [.Machines(.Health(id.clone()))] }) }
     let always = app.Act {
         job: work.op("nodes always-on", [work.s("node", id), work.b("on", !n.always_on)]), key: "always-on:$id"
         say: if n.always_on { "$id is no longer always on" } else { "$id is always on: it takes care of token refreshes while your other machines are away" }
@@ -276,6 +279,9 @@ fn login_state(m: app.Model, d: data.Status, k: data.LoginKind, l: data.SharedLo
     let expired: u64 = if l.profiles is .Some(ps) { ps.count({ p => p.problem is .Some(_) }) } else { 0 }
     let why = l.error.clone() ?? (if l.profiles is .Some(_) { "" } else { broken.clone() })
     let signs_in = k.signs_in && l.profiles is .None
+    // Nothing to share again until a new sign-in, which shares itself. Other tools are signed in outside the app, so
+    // sharing is how they are fixed; an Infisical profile that still works can be shared while another has expired.
+    let ended = k.signs_in && !broken.is_empty() && (if l.profiles is .Some(ps) { ps.all({ p => p.problem is .Some(_) }) } else { true })
     let sign = app.Msg.Act(sign_in(k.id, "", false))
     let agy = k.id == "antigravity"
     let state = if from_here { if trouble { "Needs attention" } else { "Shared from this machine" } } else if !l.signed_in { "Not signed in here" } else if !broken.is_empty() { "Not working here" } else if trouble { "Needs attention" } else { "Signed in here" }
@@ -297,7 +303,7 @@ fn login_state(m: app.Model, d: data.Status, k: data.LoginKind, l: data.SharedLo
         part.button(m, mut v, "use", "Switch", part.Button {}, .Act(app.Act {
             job: work.op("logins use antigravity", [work.s("account", l.account)]), say: "Switched to ${l.account} for new sessions"
         }))
-    } else if !agy && from_here { part.button(m, mut v, "share", "Share again", part.Button { off }, share.clone()) }
+    } else if !agy && from_here && !ended { part.button(m, mut v, "share", "Share again", part.Button { off }, share.clone()) }
     if l.inactive && off { return }
     part.menu(m, mut v, if agy { "More for ${l.account}" } else { "More for ${k.name}" }) { =>
         let items: Vec<app.Item> = []
@@ -456,6 +462,7 @@ fn save(op: str, move fields: Vec<(str, std.json.Value)>, say: str) -> Vec<app.M
 
 pub fn dialog(m: app.Model, d: data.Status, name: str, mut v: ui.View<app.Msg>) {
     match name {
+        _ if name == view.t3.DIALOG => view.t3.dialog(m, d, mut v)
         "shell-variables" => view.shell_variables.dialog(m, mut v)
         "pair" => pair(m, mut v)
         "command" => if m.machines.shown is .Some(s) { command(m, s, mut v) }
@@ -469,11 +476,11 @@ pub fn dialog(m: app.Model, d: data.Status, name: str, mut v: ui.View<app.Msg>) 
             v.row("clear", ui.Box { justify: .End }) { mut v => part.button(m, mut v, "button", "Clear", part.Button {}, .All(save("relay key", [work.v("key", .Null)], "Relay service key cleared"))) }
             shell.submit(m, mut v, "Save", ["relay.key"], save("relay key", [work.s("key", m.val("relay.key").trim())], "Relay service key saved"))
         }
-        "folders" => shell.modal(m, mut v, "Handoff folders on ${d.node}", WIDTH) { mut v =>
-            part.field(m, mut v, "folders.worktrees", "Worktrees", "", "")
-            part.field(m, mut v, "folders.clones", "Clones", "", "")
+        "folders" => shell.modal(m, mut v, "T3 Code folders on ${d.node}", WIDTH) { mut v =>
+            part.field(m, mut v, "folders.worktrees", "Worktrees", "Where T3 Code there makes worktrees. Agentgate gives new ones their skills and env files.", "")
+            part.field(m, mut v, "folders.clones", "Clones", "Where projects from your other machines are cloned", "")
             let fields: Vec<(str, std.json.Value)> = [work.s("worktrees", m.val("folders.worktrees").trim()), work.s("clones", m.val("folders.clones").trim())]
-            let act = app.Act { job: work.op("t3 dirs", fields), say: "Handoff folders saved", then: [.CloseDialog, .Reload("folders")] }
+            let act = app.Act { job: work.op("t3 dirs", fields), say: "Folders saved", then: [.CloseDialog, .Reload("folders")] }
             shell.submit(m, mut v, "Save", ["folders.worktrees", "folders.clones"], [.Act(act)])
         }
         "infisical" => shell.modal(m, mut v, "Add an Infisical sign-in", WIDTH) { mut v =>

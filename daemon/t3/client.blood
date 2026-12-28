@@ -1,0 +1,151 @@
+/// A minimal client for the T3 Code server on this machine (loopback HTTP and its Effect RPC WebSocket). Talks to
+/// unmodified upstream T3 Code; the shapes below are the fields of its contracts we use.
+namespace t3
+
+/// What it takes to reach the T3 Code here: its socket and its files.
+pub bundle Reach = { web.Sockets, home.Home, http.Client, http.HostLookup, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+
+/// T3's ORCHESTRATION_PROTOCOL_VERSION. It changed once in T3's history; a mismatch fails loudly.
+const PROTOCOL: str = "2"
+/// Bearer tokens live 30 days with no refresh token; ask for a new pairing a few days ahead.
+const REPAIR_AHEAD: i64 = 3 * 86_400_000
+
+// What T3 Code answers with
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Project {
+    pub id: str
+    pub title: str
+    pub workspace_root: str
+}
+@derive(std.Json)
+pub struct Shell { pub projects: Vec<Project> }
+// The connection
+
+pub struct Client { pub url: str, priv token: str, pub node: str }
+
+fn Client.request(c: Client, move req: http.ClientRequest, path: str) -> str needs { http.Client } fails { kit.Error } {
+    let sent = req.with_timeout(web.within(30_000)).with_max_response_bytes(64 * 1024 * 1024)
+    sent.headers.set("Authorization", "Bearer ${c.token}") ?? ()
+    sent.headers.set("x-t3-orchestration-protocol", PROTOCOL) ?? ()
+    let r = web.fetch(sent) catch {
+        kit.Error.Cancelled => fail kit.Error.Cancelled
+        _ => fail kit.user("T3 Code on ${c.node} is not reachable at ${c.url}")
+    }
+    let text = std.text.from_utf8_lossy(r.body)
+    if r.status == 426 || text.contains("orchestration_protocol_incompatible") { fail kit.user("T3 Code on ${c.node} uses a newer protocol; update agentgate") }
+    if r.status == 401 || r.status == 403 { fail kit.user("T3 Code on ${c.node} rejected agentgate's token; pair it again") }
+    if !r.is_ok() { fail kit.user("T3 Code on ${c.node} answered ${r.status} for $path") }
+    text
+}
+fn Client.get<T: std.Json>(c: Client, path: str) -> T needs { http.Client } fails { kit.Error } {
+    let text = c.request(http.ClientRequest.get("${c.url}$path"), path)?
+    std.json.decode<T>(text) catch { _ => fail kit.user("T3 Code on ${c.node} sent an unreadable answer for $path") }
+}
+
+/// Omits idle subagents and older settled threads (ignored by older T3 servers): shrinks large histories by ~20x.
+pub fn Client.shell(c: Client) -> Shell
+    needs { http.Client } fails { kit.Error } { c.get<Shell>("/api/orchestration/shell?omitIdleSubagents=1&omitOlderSettled=1")? }
+
+/// One short-lived WebSocket for a batch of RPC calls.
+pub linear struct Rpc { priv conn: http.WsConn, priv node: str, priv next: u64 }
+
+@derive(std.Json)
+struct Ticket { ticket: str }
+/// A WebSocket to T3's Effect RPC endpoint, opened with a single-use ticket.
+fn Client.open(c: Client) -> Rpc
+    needs { web.Sockets, http.Client, http.HostLookup, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { kit.Error }
+{
+    let answer = c.request(http.ClientRequest.post("${c.url}/api/auth/websocket-ticket"), "/api/auth/websocket-ticket")?
+    let t = std.json.decode<Ticket>(answer) catch { _ => fail kit.user("T3 Code on ${c.node} sent an unreadable answer for /api/auth/websocket-ticket") }
+    let query = web.query([("wsTicket", t.ticket), ("orchestrationProtocol", PROTOCOL)])
+    let url = "ws${std.text.strip_prefix(c.url, "http") ?? c.url}/ws?$query"
+    let big: u64 = 256 * 1024 * 1024
+    let config = http.WsDialConfig { allow_insecure: true, allow_private_ips: true, client: http.WsClientConfig { max_frame_bytes: big, max_message_bytes: big } }
+    let conn = http.WsConn.connect(url, [], .None, config) catch { e => {
+        if std.tasks.scope_cancelled() { fail kit.Error.Cancelled }
+        // An upgrade refused for the protocol shows up only on an HTTP read.
+        let _ = c.shell()?
+        fail kit.user("T3 Code on ${c.node} ${if is_late(e) { "did not open a WebSocket" } else { "refused the WebSocket" }}")
+    } }
+    Rpc { conn: move conn, node: c.node.clone(), next: 0 }
+}
+fn is_late(e: http.WsConnError) -> bool { e is .Transport(.Timeout) }
+fn close(move r: Rpc) needs { web.Sockets, std.sys.Clock, std.sys.Random } {
+    let Rpc { conn, .. } = move r
+    http.WsConn.close(move conn, http.WsClose.normal(), 1000)
+}
+
+/// Runs `body` with a WebSocket of its own.
+@inline
+pub fn Client.rpc<T>(c: Client, body: (mut Rpc) -> T from { body } fails E) -> T
+    needs { web.Sockets, http.Client, http.HostLookup, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { kit.Error, E }
+{
+    let r = open(c)?
+    defer close(move r)
+    body(mut r)?
+}
+
+@derive(std.Json)
+struct Exit { _tag: str, @std.Json(raw: true) value: str = "null", @std.Json(raw: true) cause: str = "null" }
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Frame { @std.Json(rename: "_tag") tag: str, request_id: Option<str>, exit: Option<Exit> }
+
+const ANSWER_NS: u64 = 120_000_000_000
+/// Calls a method with JSON text as its payload.
+pub fn Rpc.call<T: std.Json>(mut r: Rpc, method: str, payload: str) -> T
+    needs { web.Sockets, std.sys.Clock, std.sys.Random } fails { kit.Error }
+{
+    r.next += 1
+    let id = "${r.next}"
+    let until = std.sys.Clock.now() + ANSWER_NS
+    r.send("{\"_tag\":\"Request\",\"id\":\"$id\",\"tag\":${std.json.encode<str>(method)},\"payload\":$payload,\"headers\":[]}", until)?
+    loop {
+        let event = r.conn.next_event(until) catch { e => {
+            if std.tasks.scope_cancelled() { fail kit.Error.Cancelled }
+            fail kit.user("T3 Code on ${r.node} ${if is_late(e) { "did not answer $method" } else { "closed the WebSocket" }}")
+        } }
+        match event {
+            .Some(.Message(.Text(text))) => {
+                // Anything else is not an RPC frame.
+                let f = std.json.decode<Frame>(text) ?? continue
+                if f.tag == "Ping" { r.send("{\"_tag\":\"Pong\"}", until)?; continue }
+                if f.tag != "Exit" || f.request_id != .Some(id.clone()) { continue }
+                let exit = f.exit ?? continue
+                if exit._tag != "Success" { fail failure(r.node, exit.cause) }
+                return std.json.decode<T>(exit.value) catch { b => fail kit.user("T3 Code on ${r.node} answered $method in a form agentgate cannot read (${b.path() ?? "the answer"})") }
+            }
+            .None | .Some(.Closed(_)) => fail kit.user("T3 Code on ${r.node} closed the WebSocket")
+            _ => ()
+        }
+    }
+}
+fn Rpc.send(mut r: Rpc, text: str, until: u64) needs { web.Sockets, std.sys.Clock, std.sys.Random } fails { kit.Error } {
+    r.conn.send_text(text, until) catch { _ => {
+        if std.tasks.scope_cancelled() { fail kit.Error.Cancelled }
+        fail kit.user("T3 Code on ${r.node} closed the WebSocket")
+    } }
+}
+
+/// T3 Code refused a call because agentgate's token lacks a permission. Newer T3 Code splits permissions finer (in
+/// October 2026 cloning moved to `source-control:write`) and never widens a token it issued, so only a new pairing helps.
+pub fn is_denied(e: kit.Error) -> bool { e.refused() == 403 }
+
+/// Effect RPC failures carry a cause list of `{ _tag: "Fail", error }` / `{ _tag: "Die", defect }`.
+fn failure(node: str, cause: str) -> kit.Error {
+    let v = std.json.Value.parse(cause) ?? .Null
+    let causes: Vec<std.json.Value> = if v is .List(items) { [items.get(i).clone() for i in 0..items.len()] } else { [v] }
+    let said: Vec<str> = []
+    for c in causes {
+        let e: std.json.Value = c.get("error") ?? (c.get("defect") ?? c.clone())
+        if store.str_in(e, "_tag") == .Some("EnvironmentAuthorizationError") {
+            let permission = store.str_in(e, "requiredPermission") ?? (store.str_in(e, "requiredScope") ?? "unknown")
+            return kit.Error.Call { status: 403, reason: "T3 Code on $node has not given agentgate the $permission permission; pair it again: Connect T3 Code on the Machines page, or agentgate t3 connect on $node" }
+        }
+        said.push(if e is .Str(s) { s.clone() } else { store.str_in(e, "message") ?? (store.str_in(e, "_tag") ?? "request failed") })
+    }
+    let why = std.text.join(said, "; ")
+    kit.user("T3 Code on $node: ${if why.is_empty() { "request failed" } else { why }}")
+}

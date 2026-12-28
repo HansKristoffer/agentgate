@@ -111,7 +111,7 @@ Most code changes do not need a documentation change. Agents can read the code.
 
 ## Where code lives
 
-- `daemon/` is the `agentgate` program (daemon, CLI and `agentgate mcp`). `kit/` has `kit.Error`, `web` (HTTP server and sharded client), `proc`, `files`, `home`, `db`, `kit.Crew`. `protocol/` has record types and rules. `store/` has records, merge, change feed and backups. `ops/` has the `@derive(ops.Family)` framework and CLI word parser. `app/` has `work`, `cli`, `areas`, `status` and the daemon loop. One folder per area (`llm/`, `mcp/` including `mcp/shim/`, `projects/`, `sync/`, `skills/`, `logins/`, `handoff/`, `setup/`).
+- `daemon/` is the `agentgate` program (daemon, CLI and `agentgate mcp`). `kit/` has `kit.Error`, `web` (HTTP server and sharded client), `proc`, `files`, `home`, `db`, `kit.Crew`. `protocol/` has record types and rules. `store/` has records, merge, change feed and backups. `ops/` has the `@derive(ops.Family)` framework and CLI word parser. `app/` has `work`, `cli`, `areas`, `status` and the daemon loop. One folder per area (`llm/`, `mcp/` including `mcp/shim/`, `projects/`, `sync/`, `skills/`, `logins/`, `t3/`, `setup/`).
 - `app/` is the native Blood desktop app (macOS release; tests also compile on Linux with `scripts/linux-app.sh`).
 - `relay/` is the Cloudflare Worker and Durable Object relay. Every decision is Blood compiled to WebAssembly (`relay/build.sh` → `dist/relay.wasm`); `relay/worker/shell.js` is the thin JavaScript Cloudflare requires (`relay/worker/shell.test.ts` fuzzes it).
 - `apps/site/` is the static Astro landing page.

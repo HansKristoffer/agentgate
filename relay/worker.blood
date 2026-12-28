@@ -104,7 +104,7 @@ fn to_endpoint(e: core.Event, op: str, key: str) -> core.Next {
     if op == "connect" { add(mut headers, "x-agentgate-node", h.node) }
     .Pass { object: "ENDPOINTS", name: key.clone(), limit: g.ip, limited: limited(), headers: .Some(headers), request: .None, max: .None, over: .None }
 }
-/// Node channel: group members call each other (thread handoff). Same token and deployment key as sync.
+/// Node channel: group members call each other (T3 Code setup, updates, health). Same token and deployment key as sync.
 fn to_channel(e: core.Event, op: str, group: str, node: str) -> core.Next {
     let g = match gate(e, true, .Some(group.clone())) { .Ok(g) => g.clone(), .Err(n) => return n.clone() }
     let headers: Vec<Vec<str>> = [

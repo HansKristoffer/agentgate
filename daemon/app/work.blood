@@ -71,11 +71,6 @@ pub enum Work {
     NoteStaleShells
     PollDesktop
 
-    ResumeHandoffs
-    TrimHandoffs
-    Handoff { side: handoff.Side, id: str }
-    HandoffHeadStart { id: str }
-    HandoffSetup { id: str }
     SyncT3Projects
     PublishT3
 
@@ -145,12 +140,7 @@ pub fn Work.run(w: Work) needs { ag.All } fails { kit.Error } {
         .NoteStaleShells => shell_vars.note_stale()?
         .PollDesktop => desktop.poll()?
 
-        .ResumeHandoffs => handoff.tick()
-        .TrimHandoffs => handoff.trim()
-        .Handoff { side, id } => handoff.run(side, id)
-        .HandoffHeadStart(id) => handoff.guarded("head start", try handoff.source.head_start(id))
-        .HandoffSetup(id) => handoff.guarded("setup", try handoff.destination.run_setup(id))
-        .SyncT3Projects => handoff.guarded("projects", try handoff.projects.sync())
+        .SyncT3Projects => t3.projects.sync()?
         .PublishT3 => t3.publish()?
 
         .Update => { let _ = update.update_here()? }
@@ -166,12 +156,12 @@ pub enum Ending {
     Finish
     /// Its calls and child processes are cut off: long work that the next start does again.
     Cut
-    /// It gets 15 s: a handoff step that outlasts them resumes on the next start.
+    /// It gets 15 s to note what it started in T3 Code; the next start does what is left.
     Resume
 }
 pub fn Work.ending(w: Work) -> Ending {
     match w {
-        .ResumeHandoffs | .TrimHandoffs | .Handoff { .. } | .HandoffHeadStart(_) | .HandoffSetup(_) | .SyncT3Projects => .Resume
+        .SyncT3Projects => .Resume
         .SyncSkillRepos | .UpdateSkills | .PollQuota | .PollCursor | .CollectAntigravity | .PublishTokens | .RelaySync | .RelayPush | .RelayPull
             | .EndpointSocket(_) | .ReconcileChannel | .ChannelSocket | .ChannelPoke(_) | .SyncAll | .SyncPull(_) | .FollowPeers | .Follow(_)
             | .SyncPoked(_) | .SyncPoke(_) | .HealthSample | .HealthDocker | .SignIn(_) | .SignInOwnClaude(_) | .Update => .Cut
@@ -215,9 +205,7 @@ pub fn timers() -> Vec<Timer> {
         Timer { work: .CheckOwnClaude, every_ms: 30 * SECOND, real: true },
         Timer { work: .NoteStaleShells, every_ms: MINUTE, real: true },
         Timer { work: .PollDesktop, every_ms: 2 * SECOND },
-        Timer { work: .ResumeHandoffs, every_ms: 5 * SECOND },
         Timer { work: .SyncT3Projects, every_ms: 30 * SECOND },
-        Timer { work: .TrimHandoffs, every_ms: 60 * MINUTE },
         Timer { work: .PublishT3, every_ms: 30 * SECOND },
     ]
 }

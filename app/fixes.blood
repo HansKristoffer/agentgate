@@ -84,12 +84,12 @@ pub fn problems(d: data.Status) -> Vec<Problem> {
         else if n.online && n.sync_error is .Some(e) { out.push(Problem { key: "sync:${n.id}", page: .Machines, title: "${n.id} isn't syncing", detail: e.clone() }) }
     }
     for l in d.logins { login(l, mut out) }
-    // Without it a machine neither shares nor receives T3 projects, and its threads can't be handed off.
+    // Without it a machine neither shares nor receives T3 projects.
     let no_t3 = [n.id.clone() for n in d.nodes if n.t3 == .Some(false)]
     if !no_t3.is_empty() {
         out.push(Problem {
-            key: "t3", page: .T3, title: "T3 Code isn't connected on ${words.joined(no_t3)}",
-            detail: "Projects there don't sync with your other machines, and threads there can't be handed off. Connect it from T3 Code → Machines, or run agentgate t3 connect --node ${if no_t3.len() == 1 { no_t3[0].clone() } else { "<node>" }}.",
+            key: "t3", page: .Machines, title: "T3 Code isn't connected on ${words.joined(no_t3)}",
+            detail: "Projects there don't sync with your other machines. Connect it from Machines → T3 Code, or run agentgate t3 connect --node ${if no_t3.len() == 1 { no_t3[0].clone() } else { "<node>" }}.",
         })
     }
     if d.relay is .Some(r) {

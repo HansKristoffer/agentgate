@@ -208,7 +208,10 @@ test "a settings draft survives a change made elsewhere, and is saved with its o
 }
 test "filters apply once the typing stops, and older requests hold the list" {
     let d = loaded(two(), "")
-    send(mut d, .Go(.Activity))
+    // It is under Settings, not in the sidebar.
+    assert !says(d, "Activity")
+    send(mut d, .Go(.Settings))
+    assert press(mut d, "Activity") && d.m.page is .Activity && press(mut d, "Back to Settings") && d.m.page is .Settings && press(mut d, "Activity")
     let row = "{\"id\":\"q1\",\"at\":$NOW,\"provider\":\"claude\",\"routedModel\":\"opus\",\"account\":\"work\",\"outcome\":\"success\",\"attempts\":1}"
     assert answer(mut d, "activity?", "{\"requests\":[$row],\"nextCursor\":\"9\",\"cursorReset\":false}") == 1
     assert says(d, "opus · work")
@@ -248,4 +251,78 @@ test "what must be fixed is listed with where to fix it" {
     d.m.feed.reload("status")
     let _ = answer(mut d, "status", "${text[0..text.len() - 1]},\"x\":1}")
     assert d.m.asks.count({ a => a is .Notify { .. } }) == 1
+}
+
+test "a click outside an open menu closes it and does nothing else" {
+    for (x, y) in [(600.0f32, 700.0f32), (600.0f32, 300.0f32), (100.0f32, 80.0f32), (1000.0f32, 40.0f32)] {
+        let d = loaded(two(), "")
+        send(mut d, .Go(.Machines))
+        send(mut d, .Popup(app.Popup { key: "More for server", at: ui.Rect { x: 900.0, y: 300.0, w: 32.0, h: 32.0 }, items: [app.Item { label: "Rename", send: [] }], from: ui.Id.none() }))
+        assert says(d, "Rename")
+        input(mut d, .Move { x, y })
+        input(mut d, .Down { x, y })
+        input(mut d, .Up { x, y })
+        assert d.m.popup is .None && d.m.page is .Machines
+    }
+}
+test "an open menu takes its own clicks and the keyboard" {
+    let d = loaded(two(), "")
+    let list = app.Popup { key: "x", at: ui.Rect { x: 900.0, y: 300.0, w: 32.0, h: 32.0 }, items: [app.Item { label: "First", send: [.Go(.Skills)] }, app.Item { label: "Second", send: [.Go(.Machines)] }] }
+    send(mut d, .Popup(list.clone()))
+    assert place(d, "First") is .Some(a) && place(d, "Second") is .Some(b) && b.y - a.y == 30.0
+    assert press(mut d, "Second") && d.m.popup is .None && d.m.page is .Machines
+    send(mut d, .Popup(list.clone()))
+    // As `app.run` does: the menu can only have the keyboard once it was drawn.
+    d.m.focus = .Some(shell.popup_id())
+    send(mut d, .All([]))
+    assert d.w.focused() == shell.popup_id()
+    key(mut d, .Down)
+    key(mut d, .Enter)
+    assert d.m.popup is .None && d.m.page is .Skills
+}
+/// What is in the window's card under these names.
+fn in_card(names: Vec<str>) -> ui.Id {
+    let at = ui.key("window").child("main").child("frame").child("card")
+    for k in names { at = at.child(k) }
+    at
+}
+test "a page fades at its edges only over what is scrolled there, and the fades let the pointer through" {
+    let d = loaded(two(), "")
+    send(mut d, .Go(.Settings))
+    let (scroll, page) = (in_card(["page:Settings:", "scroll"]), in_card(["page:Settings:", "scroll", "page"]))
+    let .Some(top) = d.w.rect_of(in_card(["page:Settings:", "fades", "top"])) else { assert false; return }
+    let .Some(low) = d.w.rect_of(in_card(["page:Settings:", "fades", "bottom"])) else { assert false; return }
+    let .Some(view) = d.w.rect_of(scroll) else { assert false; return }
+    assert top.y == view.y && low.bottom() == view.bottom() && top.w == view.w
+    assert d.w.rect_of(page) is .Some(p) && p.y == top.bottom() && p.bottom() > view.bottom()
+    // The wheel works on a fade, and at the end the last thing is clear of the lower one.
+    input(mut d, .Wheel { x: 600.0, y: top.y + 5.0, dy: 40.0 })
+    assert d.w.scroll_of(scroll) == 40.0 && d.w.rect_of(page) is .Some(p) && p.y < top.y
+    input(mut d, .Wheel { x: 600.0, y: low.y + 5.0, dy: 100_000.0 })
+    assert d.w.rect_of(page) is .Some(p) && std.f32.abs(p.bottom() - low.y) < 1.0
+    // So does a click: the row about Activity, brought under the upper fade.
+    input(mut d, .Wheel { x: 600.0, y: 400.0, dy: -100_000.0 })
+    let at = place(d, "Activity") ?? ui.Rect.zero()
+    input(mut d, .Wheel { x: 600.0, y: 400.0, dy: at.y - top.y - 4.0 })
+    assert place(d, "Activity") is .Some(p) && p.y < top.bottom() && press(mut d, "Activity") && d.m.page is .Activity
+}
+/// The health button on a machine's row.
+fn health_button(d: Desk, node: str) -> Option<ui.Rect> {
+    d.w.rect_of(in_card(["page:Machines:", "scroll", "page", "view", "groups", "machines", "list", node.clone(), "health"]))
+}
+test "a machine's health opens from its row, only while it is online" {
+    let d = loaded(two(), "")
+    send(mut d, .Go(.Machines))
+    assert health_button(d, "laptop") is .Some(_)
+    let .Some(at) = health_button(d, "server") else { assert false; return }
+    let (x, y) = (at.x + 16.0, at.y + 16.0)
+    input(mut d, .Move { x, y })
+    input(mut d, .Down { x, y })
+    input(mut d, .Up { x, y })
+    assert d.m.machines.health == "server" && says(d, "Back to Machines")
+    let off = loaded(two(), "")
+    off.m.feed.reload("status")
+    assert answer(mut off, "status", std.text.replace(status(two(), ""), "\"id\":\"server\",\"online\":true", "\"id\":\"server\",\"online\":false")) == 1
+    send(mut off, .Go(.Machines))
+    assert health_button(off, "server") is .None && health_button(off, "laptop") is .Some(_)
 }
