@@ -9,6 +9,16 @@ test "simlock panel stays hidden when no machine runs simlock" {
     assert !says(d, "Simlock")
 }
 
+fn open_simlock_menu(mut d: Desk, node: str) -> bool {
+    let id = in_card(["page:Machines:", "scroll", "page", "view", "groups", "simlock", "rows", node.clone(), "Join options for $node"])
+    let at = d.w.rect_of(id) ?? return false
+    let (x, y) = (at.x + 16.0, at.y + 16.0)
+    input(mut d, .Move { x, y })
+    input(mut d, .Down { x, y })
+    input(mut d, .Up { x, y })
+    d.m.popup is .Some(_)
+}
+
 test "simlock panel shows fleet, opens dashboard, copies console token, and joins unjoined machines" {
     let sl_summary = ",\"simlock\":{\"active\":true,\"gatewayNode\":\"server\",\"consoleUrl\":\"https://srv.ts.net:4700\",\"leases\":1,\"queueDepth\":0,\"workersConnected\":2,\"workersTotal\":2,\"alerts\":[]}"
     let d = loaded(two(), sl_summary)
@@ -16,10 +26,10 @@ test "simlock panel shows fleet, opens dashboard, copies console token, and join
     assert answer(mut d, "simlock", SIMLOCK_NODES_JSON) == 1
     assert says(d, "Simlock") && says(d, "Open dashboard") && says(d, "Copy token") && says(d, "Gateway") && says(d, "Join")
 
-    // Clicking Copy token mints an operator token and puts it on the clipboard without keeping it in Model.reply.
+    // Clicking Copy token mints an operator token with snake_case `expires_in` and puts it on the clipboard without keeping it in Model.reply.
     assert press(mut d, "Copy token")
     let job = finish(mut d, .Ok("{\"secret\":\"slk_copy_test_123\",\"url\":\"https://srv.ts.net:4700\",\"role\":\"operator\"}"))
-    assert job is .Op(op) && op.name == "simlock token"
+    assert job is .Op(op) && op.name == "simlock token" && op.input.contains("\"expires_in\":\"7d\"") && !op.input.contains("expiresIn")
     assert d.m.asks.any({ a => a is .Copy(s) && s == "slk_copy_test_123" })
     assert d.m.reply.is_empty() && says(d, "Console token copied (expires in 7 days)")
 
@@ -28,6 +38,16 @@ test "simlock panel shows fleet, opens dashboard, copies console token, and join
     let join_job = finish(mut d, .Ok("{\"node\":\"laptop\",\"gateway\":\"server\",\"phonesOnly\":false}"))
     assert join_job is .Op(op) && op.name == "simlock join"
     assert says(d, "laptop joined Simlock")
+
+    // Join phones-only menu item sends snake_case `phones_only`.
+    let d2 = loaded(two(), sl_summary)
+    d2.m.window.h = 1200.0
+    send(mut d2, .Go(.Machines))
+    assert answer(mut d2, "simlock", SIMLOCK_NODES_JSON) == 1
+    assert open_simlock_menu(mut d2, "laptop")
+    assert press(mut d2, "Join phones-only")
+    let phones_job = finish(mut d2, .Ok("{\"node\":\"laptop\",\"gateway\":\"server\",\"phonesOnly\":true}"))
+    assert phones_job is .Op(op) && op.name == "simlock join" && op.input.contains("\"phones_only\":true") && !op.input.contains("phonesOnly")
 }
 
 test "simlock alerts show in Overview Needs attention and navigate to Machines" {
