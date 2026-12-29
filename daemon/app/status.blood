@@ -20,6 +20,7 @@ pub struct Status {
     @std.Json(omit_empty: true) pub relay: Option<relay.Status>
     pub logins: Vec<logins.Listed>
     pub shell_vars: shell_vars.Status
+    @std.Json(omit_empty: true) pub simlock: Option<simlock.Summary> = .None
 }
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
@@ -46,7 +47,7 @@ pub struct Node {
 pub struct Detected { @std.Json(flatten: true) pub who: provider.Detected, pub provider: protocol.Provider, pub source: str }
 
 pub fn read() -> Status
-    needs { kit.Machine, store.Writes, cooldown.Timers, lag.Lag, logins.Machine, logins.Memory, remote.Endpoints, skills.Memory } fails { kit.Error }
+    needs { kit.Machine, store.Writes, cooldown.Timers, lag.Lag, logins.Machine, logins.Memory, remote.Endpoints, simlock.Memory, skills.Memory } fails { kit.Error }
 {
     let own = claude_local.login()?
     let all_accounts = store.list<protocol.Account>()?
@@ -59,6 +60,7 @@ pub fn read() -> Status
         node: store.node_id()?, nodes: nodes()?, settings: store.settings()?, settings_revision: store.revision(.Setting, "settings")?,
         accounts: accounts_of(all_accounts)?, unknown_quota: pool.unknown_quota()?, detected: detected(own.is_some(), all_accounts), local_claude_login: own,
         servers: servers.statuses()?, library: skills.status()?, relay: relay.status()?, logins: logins.list()?, shell_vars: shell_vars.status()?,
+        simlock: simlock.Memory.snapshot(),
     }
 }
 pub fn accounts() -> Vec<pool.AccountStatus>

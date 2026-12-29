@@ -11,7 +11,7 @@ priv fn caller(r: web.Request) -> Option<Peer> needs { db.Db } fails { kit.Error
 /// Answers `/peer/*` for a machine that shows its peer token: this module's own routes, then the shared ones and health.
 /// False for a path none of them has.
 pub fn route(mut x: web.Exchange) -> bool
-    needs { t3.All, store.Changes, health.Sampler, lag.Lag, logins.Machine, std.sys.Stdio } fails { kit.Error }
+    needs { t3.All, simlock.Memory, store.Changes, health.Sampler, lag.Lag, logins.Machine, std.sys.Stdio } fails { kit.Error }
 {
     if !x.req.path.starts_with("/peer/") { return false }
     let asked = "${x.req.method} ${x.req.path}"

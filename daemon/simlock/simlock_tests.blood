@@ -1,0 +1,187 @@
+namespace simlock
+
+const SAMPLE_SERVE: str = "{\"Web\":{\"t3-worker.tail230528.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://127.0.0.1:3773\"}}},\"t3-worker.tail230528.ts.net:4700\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://127.0.0.1:4700\"}}}}}"
+const SAMPLE_GW: str = "{\"devices\":[{\"id\":\"dev_1\",\"spec\":{\"physical\":true,\"platform\":\"ios\",\"model\":\"iPhone 18 Pro\",\"osVersion\":\"27.3\"},\"state\":\"absent\",\"physical\":true,\"driverDeviceId\":\"00008160\",\"absentReason\":\"locked\"},{\"id\":\"dev_2\",\"spec\":{\"physical\":false,\"platform\":\"android\",\"model\":\"Pixel 8\",\"osVersion\":\"34\"},\"state\":\"deleted\",\"physical\":false}],\"leases\":[{\"id\":\"lse_1\"}],\"capacity\":{\"ios\":{\"running\":1,\"maxRunning\":3,\"used\":1,\"limit\":4},\"android\":{\"running\":0,\"maxRunning\":4,\"used\":0,\"limit\":6}},\"daemon\":{\"health\":\"running\",\"mode\":\"gateway\",\"consoleUrl\":\"http://127.0.0.1:4700/\",\"version\":\"0.13.0\"},\"queueDepth\":2,\"physicalQueueDepth\":1,\"workers\":[{\"id\":\"w1\",\"label\":\"t3-worker\",\"connection\":\"connected\"},{\"id\":\"w2\",\"label\":\"mac-mini\",\"connection\":\"disconnected\"}]}"
+const SAMPLE_WK: str = "{\"devices\":[{\"id\":\"dev_1\",\"spec\":{\"physical\":true,\"platform\":\"ios\",\"model\":\"iPhone 18 Pro\",\"osVersion\":\"27.3\"},\"state\":\"ready\",\"physical\":true,\"driverDeviceId\":\"00008160\"}],\"leases\":[],\"capacity\":{\"ios\":{\"running\":0,\"maxRunning\":0,\"used\":0,\"limit\":0},\"android\":{\"running\":0,\"maxRunning\":0,\"used\":0,\"limit\":0}},\"daemon\":{\"health\":\"running\",\"mode\":\"worker\",\"version\":\"0.13.0\"},\"gateway\":{\"state\":\"connected\"}}"
+
+test "tailscale serve URL matching and ws conversion work across ports and subpaths" {
+    assert extract_tailscale_serve_url(SAMPLE_SERVE, "http://127.0.0.1:4700/") == .Some("https://t3-worker.tail230528.ts.net:4700")
+    assert extract_tailscale_serve_url(SAMPLE_SERVE, "http://127.0.0.1:3773") == .Some("https://t3-worker.tail230528.ts.net")
+    assert extract_tailscale_serve_url(SAMPLE_SERVE, "http://127.0.0.1:9999") is .None
+    let subpath = "{\"Web\":{\"srv.ts.net:443\":{\"Handlers\":{\"/simlock\":{\"Proxy\":\"http://localhost:4700\"}}}}}"
+    assert extract_tailscale_serve_url(subpath, "http://127.0.0.1:4700") == .Some("https://srv.ts.net/simlock")
+    assert to_ws_url("https://t3-worker.tail230528.ts.net:4700/") == .Some("wss://t3-worker.tail230528.ts.net:4700")
+    assert is_loopback_url("http://127.0.0.1:4700") && is_loopback_url("http://localhost:4700") && !is_loopback_url("https://t3-worker.tail230528.ts.net:4700")
+}
+
+test "gateway, worker, doctor and token outputs parse cleanly" {
+    let .Some(gw) = parse_gateway_status(SAMPLE_GW, .Some(SAMPLE_SERVE)) else { assert false; return }
+    assert gw.running && gw.version == .Some("0.13.0")
+    assert gw.console_url == .Some("https://t3-worker.tail230528.ts.net:4700")
+    assert gw.join_url == .Some("wss://t3-worker.tail230528.ts.net:4700")
+    assert gw.leases == 1 && gw.queue_depth == 3 && gw.workers_connected == 1 && gw.workers_total == 2
+    assert gw.ios.running == 1 && gw.ios.max_running == 3 && gw.android.limit == 6
+
+    // Loopback-only gateway has a console URL for local use, but no remote join URL.
+    let .Some(local_gw) = parse_gateway_status(SAMPLE_GW, .None) else { assert false; return }
+    assert local_gw.console_url == .Some("http://127.0.0.1:4700") && local_gw.join_url is .None
+
+    let cfg = "{\"ios\":{\"virtualDevices\":false},\"android\":{\"virtualDevices\":false}}"
+    let .Some(wk) = parse_worker_status(SAMPLE_WK, .Some(cfg)) else { assert false; return }
+    assert wk.running && wk.phones_only && wk.gateway_state == .Some("connected")
+    assert wk.phones.len() == 1 && wk.phones[0].model == "iPhone 18 Pro" && wk.phones[0].state == "ready"
+
+    let noisy_doctor = "Warning [node-lacks-security-fixes] upgrade node\n{\"findings\":[{\"kind\":\"node-lacks-security-fixes\",\"message\":\"old node\"},{\"kind\":\"android-adb-missing\",\"message\":\"adb not found\"}]}"
+    assert parse_doctor_findings(noisy_doctor, false).len() == 2
+    let filtered = parse_doctor_findings(noisy_doctor, true)
+    assert filtered.len() == 1 && filtered[0].kind == "node-lacks-security-fixes"
+
+    let .Some((sec, exp)) = parse_token_response("{\"secret\":\"slk_test-token-123\",\"token\":{\"expiresAt\":1800000000000}}") else { assert false; return }
+    assert sec == "slk_test-token-123" && exp == .Some(1800000000000)
+    assert proc.redact("failed with slk_secret_Token-123 in output") == "failed with [redacted] in output"
+}
+
+test "summarize hides inactive fleets and surfaces only actionable alerts" {
+    let nodes: Vec<protocol.Node> = [protocol.Node { id: "server", always_on: true }, protocol.Node { id: "mac-mini", always_on: true }, protocol.Node { id: "laptop" }]
+    let empty: Vec<OnNode> = [OnNode { node: "server", simlock: .Some(NodeState { installed: true }) }]
+    assert summarize(empty, nodes) is .None
+
+    let healthy: Vec<OnNode> = [
+        OnNode {
+            node: "server",
+            simlock: .Some(NodeState {
+                installed: true,
+                gateway: .Some(GatewayState { running: true, console_url: .Some("https://srv.ts.net:4700"), leases: 1, workers_connected: 2, workers_total: 2 }),
+                worker: .Some(WorkerState { running: true, gateway_state: .Some("connected") }),
+            }),
+        },
+        OnNode {
+            node: "laptop",
+            // A stopped worker on a non-always-on laptop is not an error alert.
+            simlock: .Some(NodeState { installed: true, worker: .Some(WorkerState { running: false, phones_only: true }) }),
+        },
+    ]
+    let .Some(ok) = summarize(healthy, nodes) else { assert false; return }
+    assert ok.active && ok.gateway_node == .Some("server") && ok.console_url == .Some("https://srv.ts.net:4700") && ok.alerts.is_empty()
+
+    let broken: Vec<OnNode> = [
+        OnNode {
+            node: "server",
+            simlock: .Some(NodeState {
+                installed: true,
+                gateway: .Some(GatewayState {
+                    running: true,
+                    findings: [Finding { kind: "node-lacks-security-fixes", message: "old node" }],
+                }),
+                worker: .Some(WorkerState {
+                    running: true,
+                    gateway_state: .Some("connected"),
+                    // Duplicate finding on the same host should only alert once.
+                    findings: [Finding { kind: "node-lacks-security-fixes", message: "old node" }],
+                }),
+            }),
+        },
+        OnNode {
+            node: "mac-mini",
+            simlock: .Some(NodeState {
+                installed: true,
+                worker: .Some(WorkerState {
+                    running: true,
+                    gateway_state: .Some("refused"),
+                    quarantined: ["iPhone 17"],
+                }),
+            }),
+        },
+    ]
+    let .Some(bad) = summarize(broken, nodes) else { assert false; return }
+    assert bad.alerts.len() == 3
+    assert bad.alerts[0].title == "Simlock gateway issue on server: node-lacks-security-fixes"
+    assert bad.alerts[1].title == "Simlock worker on mac-mini isn't connected to the gateway"
+    assert bad.alerts[2].title == "Simlock device quarantined on mac-mini"
+}
+
+fn fake_simlock(dir: str, body: str) needs { std.sys.Fs, std.sys.Random } fails { kit.Error } {
+    files.write("$dir/bin/simlock", "#!/bin/sh\n$body\n", 0x1ed)?
+}
+fn fake_tailscale(dir: str, body: str) needs { std.sys.Fs, std.sys.Random } fails { kit.Error } {
+    files.write("$dir/bin/tailscale", "#!/bin/sh\n$body\n", 0x1ed)?
+}
+
+fn run_cli_and_join(dir: str) needs { ag.All, control.All, http.ClientStubCtrl, std.sys.Clock.TestControl } fails { kit.Error } {
+    std.sys.Clock.Test.advance(std.time.millis(1_798_080_000_000))
+    let _ = store.put(protocol.Node { id: "a", always_on: true })?
+    let _ = store.put(protocol.Node { id: "b" })?
+    files.write("$dir/.simlock/gateway/config.json", "{}")?
+    fake_tailscale(dir, "printf '%s' '$SAMPLE_SERVE'")?
+    let script = std.text.join([
+        "case \"$$1 $$2 $$3\" in",
+        "  \"--gateway status --json\") printf '%s' '{\"devices\":[],\"leases\":[],\"capacity\":{\"ios\":{\"running\":0,\"maxRunning\":3,\"used\":0,\"limit\":4},\"android\":{\"running\":0,\"maxRunning\":4,\"used\":0,\"limit\":6}},\"daemon\":{\"health\":\"running\",\"mode\":\"gateway\",\"consoleUrl\":\"http://127.0.0.1:4700/\",\"version\":\"0.13.0\"},\"queueDepth\":0,\"physicalQueueDepth\":0,\"workers\":[{\"id\":\"w1\",\"label\":\"a\",\"connection\":\"connected\"}]}' ;;",
+        "  \"--gateway doctor \") printf '%s' '{\"findings\":[],\"sources\":[]}' ;;",
+        "  \"--gateway token create\") echo \"$$@\" > \"$dir/token.args\"; printf '%s' '{\"secret\":\"slk_super_secret_value\",\"token\":{\"id\":\"tok_1\",\"role\":\"operator\",\"expiresAt\":1800000000000}}' ;;",
+        "  \"setup --as worker\") echo \"$$@\" > \"$dir/join.args\"; cat > \"$dir/join.stdin\"; printf '%s' '{\"as\":\"worker\"}' ;;",
+        "  \"--local config set\") echo \"$$@\" >> \"$dir/config.args\" ;;",
+        "  \"--local daemon install\") echo \"$$@\" >> \"$dir/config.args\" ;;",
+        "  *) echo \"unexpected args: $$@\" >&2; exit 1 ;;",
+        "esac",
+    ], "\n")
+    fake_simlock(dir, script)?
+
+    // Token minting returns secret to local caller and never stores it in status.
+    let tok = control.Simlock.token(.Some("a"), .Some("operator"), .Some("7d"))?
+    assert tok.secret == "slk_super_secret_value" && tok.url == "https://t3-worker.tail230528.ts.net:4700" && tok.role == "operator"
+    assert !std.json.encode(status.read()?).contains("slk_super_secret_value")
+
+    // Invalid token role is refused before running simlock.
+    assert (try control.Simlock.token(.Some("a"), .Some("worker"), .None)) is .Err(.Invalid { .. })
+
+    // Local join pipes the minted secret on stdin and configures phones-only settings when requested.
+    let joined = join_here(JoinAsk { join_url: "wss://t3-worker.tail230528.ts.net:4700", token: "slk_join_secret_99", label: "macbook", phones_only: true })?
+    assert joined.installed
+    assert files.text("$dir/join.stdin") == .Some("slk_join_secret_99")
+    let cfg_calls = files.text("$dir/config.args") ?? ""
+    assert cfg_calls.contains("ios.virtualDevices false") && cfg_calls.contains("android.virtualDevices false") && cfg_calls.contains("--local daemon install")
+
+    // Remote join over peer channel mints a worker token and posts JoinAsk to the target peer.
+    let _ = db.Db.run("insert into peers values ('b', 'http://b', 'tok', 0, ?)", [store.int(kit.now())])?
+    http.ClientStubCtrl.on_get("/peer/simlock", 200, "{\"simlock\":{\"installed\":true}}")
+    http.ClientStubCtrl.on_post("/peer/simlock/join", 200, "{\"installed\":true,\"worker\":{\"running\":true,\"gatewayState\":\"connected\",\"phonesOnly\":true}}")
+    let res = control.Simlock.join("b", .Some("a"), .Some(true))?
+    assert res == JoinResult { node: "b", gateway: "a", phones_only: true }
+    let reqs = http.ClientStubCtrl.requests()
+    assert reqs.any({ r => r.url.ends_with("/peer/simlock/join") })
+
+    // Peer GET /peer/simlock answers with this machine's state and zero secrets.
+    let x = web.call("GET", "/peer/simlock", "", .Channel)
+    let known = try sync.shared_route(mut x)
+    let (code, _, body) = web.into_reply(move x)
+    let text = std.text.from_utf8_lossy(body)
+    assert known == .Ok(true) && code == 200 && text.contains("t3-worker.tail230528.ts.net:4700") && !text.contains("slk_")
+
+    // Control API and CLI formatting work cleanly.
+    let answered = cli.answered("simlock machines", "{}")?
+    assert answered.contains("t3-worker.tail230528.ts.net:4700") && !answered.contains("slk_")
+    assert cli.typed("simlock status")? == "failed: agentgate is not running (agentgate serve or service start)"
+    assert cli.simlock_node_line(OnNode { node: "a", simlock: .Some(state()) }) == "gateway"
+}
+
+test "simlock operations, peer routes and CLI work without leaking secrets" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()) } {
+        let dir = t3.testing.folder()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        files.make_dirs("$dir/bin")?
+        let env: Map<str, str> = Map.new()
+        env.insert("PATH", "$dir/bin:/usr/bin:/bin")
+        env.insert("HOME", dir.clone())
+        env.insert("SIMLOCK_HOME", "$dir/.simlock")
+        let cfg = home.Config {
+            dir: "$dir/ag", user: dir.clone(), hostname: "a", port: 0, dev: true, exe: "/opt/agentgate", build: "test",
+            env,
+        }
+        let d = db.open(":memory:")?
+        provide { std.sys.Clock.Test, home.Home.Of(move cfg), db.Db.Live(move d), store.Changes.Live("t"), work.Queue.Live(true), ag.Fresh, control.Live } {
+            store.prepare()?
+            let _ = store.this_node().put("a")?
+            provide { ops.Wire.Daemon } { run_cli_and_join(dir)? }
+        }
+    }
+}

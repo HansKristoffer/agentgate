@@ -1,0 +1,39 @@
+namespace app_tests
+
+const SIMLOCK_NODES_JSON: str = "[{\"node\":\"server\",\"simlock\":{\"installed\":true,\"gateway\":{\"running\":true,\"consoleUrl\":\"https://srv.ts.net:4700\",\"joinUrl\":\"wss://srv.ts.net:4700\",\"leases\":1,\"queueDepth\":0,\"workersConnected\":2,\"workersTotal\":2,\"ios\":{\"running\":0,\"maxRunning\":3,\"used\":0,\"limit\":4},\"android\":{\"running\":1,\"maxRunning\":4,\"used\":1,\"limit\":6}},\"worker\":{\"running\":true,\"gatewayState\":\"connected\",\"android\":{\"running\":1,\"maxRunning\":4,\"used\":1,\"limit\":6}}}},{\"node\":\"laptop\",\"simlock\":{\"installed\":true}}]"
+
+test "simlock panel stays hidden when no machine runs simlock" {
+    let d = loaded(two(), "")
+    send(mut d, .Go(.Machines))
+    assert answer(mut d, "simlock", "[{\"node\":\"laptop\",\"simlock\":{\"installed\":false}},{\"node\":\"server\",\"simlock\":{\"installed\":false}}]") == 1
+    assert !says(d, "Simlock")
+}
+
+test "simlock panel shows fleet, opens dashboard, copies console token, and joins unjoined machines" {
+    let sl_summary = ",\"simlock\":{\"active\":true,\"gatewayNode\":\"server\",\"consoleUrl\":\"https://srv.ts.net:4700\",\"leases\":1,\"queueDepth\":0,\"workersConnected\":2,\"workersTotal\":2,\"alerts\":[]}"
+    let d = loaded(two(), sl_summary)
+    send(mut d, .Go(.Machines))
+    assert answer(mut d, "simlock", SIMLOCK_NODES_JSON) == 1
+    assert says(d, "Simlock") && says(d, "Open dashboard") && says(d, "Copy token") && says(d, "Gateway") && says(d, "Join")
+
+    // Clicking Copy token mints an operator token and puts it on the clipboard without keeping it in Model.reply.
+    assert press(mut d, "Copy token")
+    let job = finish(mut d, .Ok("{\"secret\":\"slk_copy_test_123\",\"url\":\"https://srv.ts.net:4700\",\"role\":\"operator\"}"))
+    assert job is .Op(op) && op.name == "simlock token"
+    assert d.m.asks.any({ a => a is .Copy(s) && s == "slk_copy_test_123" })
+    assert d.m.reply.is_empty() && says(d, "Console token copied (expires in 7 days)")
+
+    // Clicking Join sends simlock join for the unjoined machine.
+    assert press(mut d, "Join")
+    let join_job = finish(mut d, .Ok("{\"node\":\"laptop\",\"gateway\":\"server\",\"phonesOnly\":false}"))
+    assert join_job is .Op(op) && op.name == "simlock join"
+    assert says(d, "laptop joined Simlock")
+}
+
+test "simlock alerts show in Overview Needs attention and navigate to Machines" {
+    let sl_alert = ",\"simlock\":{\"active\":true,\"gatewayNode\":\"server\",\"alerts\":[{\"key\":\"worker-down:mac-mini\",\"node\":\"mac-mini\",\"title\":\"Simlock worker isn't running on mac-mini\",\"detail\":\"Start it with simlock daemon start.\"}]}"
+    let d = loaded(two(), sl_alert)
+    assert says(d, "Needs attention") && says(d, "Simlock worker isn't running on mac-mini")
+    assert press(mut d, "Machines")
+    assert d.m.page == .Machines
+}

@@ -96,6 +96,11 @@ pub fn problems(d: data.Status) -> Vec<Problem> {
         let why = r.push_error.clone() ?? (r.pull_error.clone() ?? "")
         if !why.is_empty() { out.push(Problem { key: "relay", page: .Machines, title: "The relay isn't syncing", detail: why }) }
     }
+    if d.simlock is .Some(sl) && sl.active {
+        for a in sl.alerts {
+            out.push(Problem { key: "simlock:${a.key}", page: .Machines, title: a.title.clone(), detail: a.detail.clone() })
+        }
+    }
     out
 }
 

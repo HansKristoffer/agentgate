@@ -43,12 +43,12 @@ const HEALTH: str = "machines.health"
 pub fn reads(m: app.Model) -> Vec<feed.Read> {
     let node = m.machines.health.clone()
     if !node.is_empty() { return [feed.Read { key: "health:$node", job: work.op("health", [work.s("node", node)]), every: 5_000 }] }
-    [feed.Read { key: "folders", job: work.op("t3 dirs", []), every: 300_000, fresh: 60_000 }, view.t3.read()]
+    [feed.Read { key: "folders", job: work.op("t3 dirs", []), every: 300_000, fresh: 60_000 }, view.t3.read(), view.simlock.read()]
 }
 pub fn arrived(mut m: app.Model, key: str, text: str) -> bool {
     if key == "folders" { m.machines.folders = .Some(std.json.decode<Folders>(text) ?? return false) }
     if key.starts_with("health:") { m.machines.samples.insert(key[7..].clone(), std.json.decode<data.Health>(text) ?? return false) }
-    view.t3.arrived(mut m, key, text)
+    view.t3.arrived(mut m, key, text) && view.simlock.arrived(mut m, key, text)
 }
 pub fn typed(mut m: app.Model, key: str) { if key == HEALTH { m.machines.health = m.val(HEALTH) } }
 pub fn status(mut m: app.Model) {
@@ -141,6 +141,7 @@ pub fn page(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
         part.foot(m, mut v, "foot", "Each machine serves its own agents and keeps working offline. Always-on machines refresh tokens while your laptop is away.")
     }
     view.t3.group(m, d, mut v)
+    view.simlock.group(m, d, mut v)
     logins(m, d, mut v)
     view.shell_variables.group(m, d, mut v)
     if d.relay is .Some(r) { relay(m, r, mut v) }

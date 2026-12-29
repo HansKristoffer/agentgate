@@ -1,0 +1,182 @@
+/// Simlock fleet panel on the Machines page: gateway overview, dashboard link, console token copy, per-machine workers,
+/// enrolled physical phones, and remote worker join. Hidden when no paired machine has Simlock configured.
+namespace view.simlock
+
+pub struct State {
+    nodes: Option<Vec<data.SimlockNode>> = .None
+}
+pub enum Msg { Copied, Joined(str) }
+
+const NODES: str = "simlock"
+
+pub fn read() -> feed.Read { feed.Read { key: NODES, job: work.op("simlock machines", []), topics: [.Status], every: 15_000, fresh: 5_000 } }
+pub fn arrived(mut m: app.Model, key: str, text: str) -> bool {
+    if key == NODES { m.simlock.nodes = .Some(std.json.decode<Vec<data.SimlockNode>>(text) ?? return false) }
+    true
+}
+
+pub fn update(mut m: app.Model, move msg: Msg) {
+    match msg {
+        .Copied => {
+            let secret = work.text_of(m.reply, "secret")
+            if secret.is_empty() { m.wrong(app.UNREADABLE); return }
+            m.asks.push(.Copy(secret))
+            m.say("Console token copied (expires in 7 days)")
+        }
+        .Joined(node) => {
+            m.say("$node joined Simlock")
+            m.feed.reload(NODES)
+        }
+    }
+}
+
+fn active(m: app.Model, d: data.Status) -> bool {
+    if d.simlock is .Some(s) && s.active { return true }
+    if m.simlock.nodes is .Some(all) {
+        return all.any({ x => x.simlock is .Some(s) && (s.gateway is .Some(_) || s.worker is .Some(_)) })
+    }
+    false
+}
+
+/// The gateway node and its state, when one is configured in the fleet.
+fn gateway_of(m: app.Model) -> Option<(str, data.SimlockGateway)> {
+    let all = m.simlock.nodes.clone() ?? return .None
+    for x in all {
+        if x.simlock is .Some(s) && s.gateway is .Some(gw) && gw.running { return .Some((x.node.clone(), gw.clone())) }
+    }
+    for x in all {
+        if x.simlock is .Some(s) && s.gateway is .Some(gw) { return .Some((x.node.clone(), gw.clone())) }
+    }
+    .None
+}
+
+pub fn group(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
+    if !active(m, d) { return }
+    let gw = gateway_of(m)
+    let console_url: Option<str> = if gw is .Some((_, g)) && g.console_url is .Some(u) { .Some(u.clone()) }
+        else if d.simlock is .Some(s) { s.console_url.clone() } else { .None }
+    let gw_node: Option<str> = if gw is .Some((n, _)) { .Some(n.clone()) }
+        else if d.simlock is .Some(s) { s.gateway_node.clone() } else { .None }
+    let gw_running = if gw is .Some((_, g)) { g.running } else { d.simlock is .Some(s) && s.active }
+    let can_join = m.is_local() && gw is .Some((_, g)) && g.running && g.join_url is .Some(_)
+
+    let subtitle = if gw is .Some((n, g)) {
+        let state = if g.running { "Gateway on $n" } else { "Gateway stopped on $n" }
+        let slots = words.dotted([
+            if g.ios.limit > 0 { "iOS ${g.ios.running}/${g.ios.max_running}" } else { "" },
+            if g.android.limit > 0 { "Android ${g.android.running}/${g.android.max_running}" } else { "" },
+        ])
+        words.dotted([state, "${words.count(g.leases.to_u64(), "lease", "leases")}", if g.queue_depth > 0 { "${g.queue_depth} queued" } else { "" }, slots])
+    } else if d.simlock is .Some(s) {
+        words.dotted([
+            if s.gateway_node is .Some(n) { "Gateway on $n" } else { "Simulator fleet" },
+            "${s.workers_connected}/${s.workers_total} workers",
+            "${words.count(s.leases.to_u64(), "lease", "leases")}",
+        ])
+    } else { "Simulator and physical device fleet across paired machines" }
+
+    part.panel_with(m, mut v, "simlock", "Simlock", subtitle, { mut v =>
+        if console_url is .Some(u) {
+            part.button(m, mut v, "dashboard", "Open dashboard", part.Button { icon: .Some(.ExternalLink), trailing: true }, .Browse(u))
+        }
+        if gw_node is .Some(n) && gw_running {
+            let key = "simlock-token:$n"
+            let job = work.op("simlock token", [work.s("node", n), work.s("role", "operator"), work.s("expiresIn", "7d")])
+            part.button(m, mut v, "token", "Copy token", part.Button { icon: .Some(.Copy), off: !m.is_local(), pending: key.clone() }, .Act(app.Act { job, key, quiet: true, then: [.Simlock(.Copied)] }))
+            if !m.is_local() { part.tip(m, mut v, "Copy a console token from the app on ${d.node}; a remote connection can't mint tokens") }
+        }
+    }) { mut v =>
+        let why = m.feed.error(NODES)
+        if !why.is_empty() { part.item_wrong(m, mut v, "why", why) }
+        let all = m.simlock.nodes.clone() ?? []
+        if m.simlock.nodes is .None && why.is_empty() { part.item(m, mut v, "loading") { mut v => part.small(m, mut v, "text", "Loading Simlock fleet…") } }
+        for x in all { machine(m, d, x, gw_node, can_join, mut v) }
+    }
+}
+
+fn join_act(node: str, gw_node: Option<str>, phones_only: bool) -> app.Msg {
+    let fields: Vec<(str, std.json.Value)> = [work.s("node", node)]
+    if gw_node is .Some(g) { fields.push(work.s("gateway", g)) }
+    if phones_only { fields.push(work.b("phonesOnly", true)) }
+    let key = "simlock-join:$node"
+    .Act(app.Act { job: work.op("simlock join", fields), key, then: [.Simlock(.Joined(node.clone()))] })
+}
+
+fn role_text(s: data.SimlockState) -> str {
+    let has_gw = s.gateway is .Some(_)
+    let has_wk = s.worker is .Some(_)
+    if has_gw && has_wk { "Gateway + Worker" }
+    else if has_gw { "Gateway" }
+    else if s.worker is .Some(w) && w.phones_only { "Phones only" }
+    else if has_wk { "Worker" }
+    else if s.installed { "Not joined" }
+    else { "Not installed" }
+}
+
+fn details_text(x: data.SimlockNode) -> str {
+    if x.error is .Some(e) { return e.clone() }
+    let .Some(s) = x.simlock else { return "Not installed" }
+    let parts: Vec<str> = [role_text(s)]
+    if s.gateway is .Some(g) && !g.running { parts.push("Gateway stopped") }
+    if s.worker is .Some(w) {
+        if !w.running { parts.push("Stopped") }
+        else if w.gateway_state is .Some(gs) && gs != "connected" { parts.push("Gateway $gs") }
+        if w.ios.limit > 0 { parts.push("iOS ${w.ios.running}/${w.ios.max_running}") }
+        if w.android.limit > 0 { parts.push("Android ${w.android.running}/${w.android.max_running}") }
+        for p in w.phones {
+            let ps = if p.absent_reason is .Some(r) { "${p.state} ($r)" } else { p.state.clone() }
+            parts.push("${p.model} ($ps)")
+        }
+    }
+    words.dotted(parts)
+}
+
+fn findings_text(s: data.SimlockState) -> str {
+    let msgs: Vec<str> = []
+    if s.gateway is .Some(g) { for f in g.findings { msgs.push(f.message.clone()) } }
+    if s.worker is .Some(w) {
+        for f in w.findings {
+            if !msgs.contains(f.message) { msgs.push(f.message.clone()) }
+        }
+    }
+    if msgs.is_empty() { "" } else { std.text.join(msgs, "; ") }
+}
+
+fn machine(m: app.Model, d: data.Status, x: data.SimlockNode, gw_node: Option<str>, can_join: bool, mut v: ui.View<app.Msg>) {
+    let node = x.node.clone()
+    let has_gw = x.simlock is .Some(s) && s.gateway is .Some(_)
+    let has_wk = x.simlock is .Some(s) && s.worker is .Some(_)
+    let joined = x.simlock is .Some(s) && s.worker is .Some(w) && w.running && (w.gateway_state == .Some("connected") || has_gw)
+    let gw_up = x.simlock is .Some(s) && s.gateway is .Some(g) && g.running
+    let healthy = x.error is .None && (joined || (has_gw && gw_up && !has_wk))
+    let issue = if x.simlock is .Some(s) { findings_text(s) } else { "" }
+
+    part.item(m, mut v, node) { mut v =>
+        part.machine_tile(m, mut v, .Layers)
+        part.grow(mut v, "about") { mut v =>
+            part.line(mut v, "name") { mut v =>
+                if has_gw || has_wk {
+                    part.dot(m, mut v, "dot", if healthy { .Good } else { .Bad }, if healthy { "Connected" } else { "Issue" })
+                }
+                part.word(mut v, "id", node, part.style(m.look.ink, 13.0, ui.FACE_MEDIUM))
+                if node == d.node { part.badge(m, mut v, "own", "This machine") }
+                if has_gw { part.badge(m, mut v, "gw", "Gateway", if gw_up { .Good } else { .Bad }) }
+                if x.simlock is .Some(s) && s.worker is .Some(w) && w.phones_only { part.badge(m, mut v, "phones", "Phones only") }
+            }
+            part.small(m, mut v, "state", details_text(x))
+            if !issue.is_empty() { part.wrong(m, mut v, "issue", issue) }
+        }
+        if healthy {
+            part.badge(m, mut v, "up", "Connected", .Good)
+        } else if x.error is .None && !has_wk && gw_node is .Some(_) {
+            let key = "simlock-join:$node"
+            part.button(m, mut v, "join", "Join", part.Button { off: !can_join, pending: key.clone() }, join_act(node, gw_node, false))
+            if can_join {
+                part.menu(m, mut v, "Join options for $node") { => [
+                    app.Item { label: "Join as worker", send: [join_act(node, gw_node, false)] },
+                    app.Item { label: "Join phones-only", send: [join_act(node, gw_node, true)] },
+                ] }
+            }
+        }
+    }
+}

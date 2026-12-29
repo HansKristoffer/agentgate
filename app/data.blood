@@ -332,6 +332,92 @@ pub struct ShellSetup {
 @derive(Eq, std.Json)
 pub struct ShellVars { pub vars: Vec<ShellVar>, pub setup: ShellSetup }
 
+// Simlock
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SimlockCapacity {
+    pub running: i64 = 0
+    pub max_running: i64 = 0
+    pub used: i64 = 0
+    pub limit: i64 = 0
+}
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SimlockPhone {
+    pub id: str
+    pub platform: str
+    pub model: str
+    pub os_version: str = ""
+    pub state: str
+    @std.Json(omit_empty: true) pub absent_reason: Option<str> = .None
+}
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SimlockFinding {
+    pub kind: str
+    pub message: str
+    @std.Json(omit_empty: true) pub remedy: Option<str> = .None
+}
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SimlockGateway {
+    pub running: bool
+    @std.Json(omit_empty: true) pub version: Option<str> = .None
+    @std.Json(omit_empty: true) pub console_url: Option<str> = .None
+    @std.Json(omit_empty: true) pub join_url: Option<str> = .None
+    pub leases: i64 = 0
+    pub queue_depth: i64 = 0
+    pub workers_connected: i64 = 0
+    pub workers_total: i64 = 0
+    pub ios: SimlockCapacity = SimlockCapacity {}
+    pub android: SimlockCapacity = SimlockCapacity {}
+    pub quarantined: Vec<str> = []
+    pub findings: Vec<SimlockFinding> = []
+}
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SimlockWorker {
+    pub running: bool
+    @std.Json(omit_empty: true) pub version: Option<str> = .None
+    @std.Json(omit_empty: true) pub gateway_state: Option<str> = .None
+    pub ios: SimlockCapacity = SimlockCapacity {}
+    pub android: SimlockCapacity = SimlockCapacity {}
+    pub phones_only: bool = false
+    pub phones: Vec<SimlockPhone> = []
+    pub quarantined: Vec<str> = []
+    pub findings: Vec<SimlockFinding> = []
+}
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SimlockState {
+    pub installed: bool = false
+    @std.Json(omit_empty: true) pub gateway: Option<SimlockGateway> = .None
+    @std.Json(omit_empty: true) pub worker: Option<SimlockWorker> = .None
+}
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SimlockNode {
+    pub node: str
+    @std.Json(omit_empty: true) pub simlock: Option<SimlockState> = .None
+    @std.Json(omit_empty: true) pub error: Option<str> = .None
+}
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SimlockAlert { pub key: str = "", pub node: str = "", pub title: str, pub detail: str = "" }
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SimlockSummary {
+    pub active: bool = false
+    @std.Json(omit_empty: true) pub gateway_node: Option<str> = .None
+    @std.Json(omit_empty: true) pub console_url: Option<str> = .None
+    pub leases: i64 = 0
+    pub queue_depth: i64 = 0
+    pub workers_connected: i64 = 0
+    pub workers_total: i64 = 0
+    pub alerts: Vec<SimlockAlert> = []
+}
+
 // Settings and the daemon
 
 @derive(Eq, std.Json)
@@ -382,6 +468,7 @@ pub struct Status {
     pub daemon: Daemon
     pub logins: Vec<SharedLogin>
     @std.Json(omit_empty: true) pub shell_vars: Option<ShellVars>
+    @std.Json(omit_empty: true) pub simlock: Option<SimlockSummary> = .None
 }
 pub fn Status.account(d: Status, id: str) -> Option<AccountStatus> { d.accounts.find({ a => a.account.id == id }) }
 /// The account's label, or its id when it is gone.

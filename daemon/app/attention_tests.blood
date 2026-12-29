@@ -26,3 +26,10 @@ test "the block has one line per problem, and nothing when all is well" {
     assert lines(status("\"accounts\":[${account("work", ",\"refreshError\":\"invalid_grant\"")}]")?) == ["", "needs attention", "  work couldn't refresh its login: invalid_grant"]
     assert lines(status("\"accounts\":[${account("work", "")}],\"localClaudeLogin\":{\"state\":\"signing-in\"}")?).is_empty()
 }
+
+test "simlock alerts surface only when simlock is active and has problems" {
+    assert titles("\"simlock\":{\"active\":false,\"alerts\":[{\"title\":\"ignored\"}]}")?.is_empty()
+    assert titles("\"simlock\":{\"active\":true,\"alerts\":[]}")?.is_empty()
+    let sl = "\"simlock\":{\"active\":true,\"alerts\":[{\"key\":\"k1\",\"node\":\"mac-mini\",\"title\":\"Simlock worker on mac-mini isn't connected to the gateway\",\"detail\":\"Gateway status: refused.\"}]}"
+    assert titles(sl)? == ["Simlock worker on mac-mini isn't connected to the gateway"]
+}

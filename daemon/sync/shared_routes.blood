@@ -16,7 +16,7 @@ struct Switch { on: bool }
 pub struct PairAsk { @std.Json(omit_empty: true) pub tailscale: Option<bool> }
 
 /// Answers a peer route. False for a path it does not have.
-pub fn shared_route(mut x: web.Exchange) -> bool needs { t3.All, logins.Machine, std.sys.Stdio } fails { kit.Error } {
+pub fn shared_route(mut x: web.Exchange) -> bool needs { t3.All, simlock.Memory, logins.Machine, std.sys.Stdio } fails { kit.Error } {
     match try answer_shared(x.req) {
         .Ok(.None) => return false
         .Ok(.Some(text)) => x.json(200, text)
@@ -31,10 +31,13 @@ pub fn shared_route(mut x: web.Exchange) -> bool needs { t3.All, logins.Machine,
 }
 
 /// The JSON a peer gets, or none for a path that is not here.
-fn answer_shared(r: web.Request) -> Option<str> needs { t3.All, logins.Machine, std.sys.Stdio } fails { kit.Error } {
+fn answer_shared(r: web.Request) -> Option<str> needs { t3.All, simlock.Memory, logins.Machine, std.sys.Stdio } fails { kit.Error } {
     let path = std.text.strip_prefix(r.path, "/peer") ?? r.path.clone()
     .Some(match "${r.method} $path" {
         "GET /threads" => t3.told_to_peer()?
+        "GET /simlock" => simlock.told_to_peer()
+        "POST /simlock/token" => std.json.encode(simlock.mint_token_here(body<simlock.TokenAsk>(r)?)?)
+        "POST /simlock/join" => std.json.encode(simlock.join_here(body<simlock.JoinAsk>(r)?)?)
         // Set up from another machine: it forwards the pairing link created in this machine's T3 Code, or asks for one.
         "POST /t3/connect" => std.json.encode(t3.connect_with(body<t3.Connect>(r)?)?)
         "POST /t3/pairing-link" => std.json.encode(t3.create_pairing_link(body<PairAsk>(r)?.tailscale ?? false)?)

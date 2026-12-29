@@ -1,0 +1,507 @@
+/// Local Simlock inspection, token minting and worker joining.
+namespace simlock
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct PlatformCapacity {
+    pub running: u64 = 0
+    pub max_running: u64 = 0
+    pub used: u64 = 0
+    pub limit: u64 = 0
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Phone {
+    pub id: str
+    pub platform: str
+    pub model: str
+    pub os_version: str = ""
+    pub state: str
+    @std.Json(omit_empty: true) pub absent_reason: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Finding {
+    pub kind: str
+    pub message: str
+    @std.Json(omit_empty: true) pub remedy: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct GatewayState {
+    pub running: bool
+    @std.Json(omit_empty: true) pub version: Option<str> = .None
+    @std.Json(omit_empty: true) pub console_url: Option<str> = .None
+    @std.Json(omit_empty: true) pub join_url: Option<str> = .None
+    pub leases: u64 = 0
+    pub queue_depth: u64 = 0
+    pub workers_connected: u64 = 0
+    pub workers_total: u64 = 0
+    pub ios: PlatformCapacity = PlatformCapacity {}
+    pub android: PlatformCapacity = PlatformCapacity {}
+    pub quarantined: Vec<str> = []
+    pub findings: Vec<Finding> = []
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct WorkerState {
+    pub running: bool
+    @std.Json(omit_empty: true) pub version: Option<str> = .None
+    @std.Json(omit_empty: true) pub gateway_state: Option<str> = .None
+    pub ios: PlatformCapacity = PlatformCapacity {}
+    pub android: PlatformCapacity = PlatformCapacity {}
+    pub phones_only: bool = false
+    pub phones: Vec<Phone> = []
+    pub quarantined: Vec<str> = []
+    pub findings: Vec<Finding> = []
+}
+
+/// Never holds any Simlock token secret.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct NodeState {
+    pub installed: bool = false
+    @std.Json(omit_empty: true) pub gateway: Option<GatewayState> = .None
+    @std.Json(omit_empty: true) pub worker: Option<WorkerState> = .None
+}
+pub fn NodeState.active(s: NodeState) -> bool { s.gateway.is_some() || s.worker.is_some() }
+
+/// Returned only to the local caller that asked for a console token; never stored or logged.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ConsoleToken {
+    pub secret: str
+    pub url: str
+    pub role: str
+    @std.Json(omit_empty: true) pub expires_at: Option<i64> = .None
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct TokenAsk {
+    pub role: str
+    pub label: str
+    @std.Json(omit_empty: true) pub expires_in: Option<str> = .None
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct JoinAsk {
+    pub join_url: str
+    pub token: str
+    pub label: str
+    pub phones_only: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct JoinResult {
+    pub node: str
+    pub gateway: str
+    pub phones_only: bool = false
+}
+
+// Paths & binaries
+
+/// Simlock's home folder (`SIMLOCK_HOME` or `~/.simlock`).
+pub fn folder() -> str needs { home.Home } {
+    let set = home.env("SIMLOCK_HOME") ?? ""
+    if set.is_empty() { home.under(".simlock") } else { set }
+}
+
+/// The `simlock` CLI on PATH, or in common user/Homebrew global folders when a daemon's PATH is minimal.
+pub fn program() -> Option<str> needs { home.Home, std.sys.Fs } {
+    if proc.which("simlock") is .Some(p) { return .Some(p) }
+    for path in [home.under(".npm-global/bin/simlock"), "/opt/homebrew/bin/simlock", "/usr/local/bin/simlock", home.under(".local/bin/simlock")] {
+        if files.exists(path) { return .Some(path.clone()) }
+    }
+    .None
+}
+
+fn tailscale_bin() -> Option<str> needs { home.Home, std.sys.Fs } {
+    if proc.which("tailscale") is .Some(p) { return .Some(p) }
+    let mac = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
+    if files.exists(mac) { .Some(mac) } else { .None }
+}
+
+/// Extra PATH dirs so `simlock` (a Node script) finds `node` and `agent-device` even under a stripped service PATH.
+fn simlock_env(bin: str) -> Vec<(str, str)> needs { home.Home } {
+    let parts: Vec<str> = []
+    if (try std.path.parent(bin)) is .Ok(dir) && !dir.is_empty() { parts.push(dir.clone()) }
+    for extra in [home.under(".npm-global/bin"), "/opt/homebrew/opt/node@24/bin", "/opt/homebrew/bin", "/usr/local/bin", home.under(".local/bin")] {
+        if !parts.contains(extra) { parts.push(extra.clone()) }
+    }
+    let cur = home.env("PATH") ?? ""
+    if !cur.is_empty() { parts.push(cur) }
+    [("PATH", std.text.join(parts, ":"))]
+}
+
+// Pure JSON & URL parsers
+
+fn json_u64(v: std.json.Value, key: str) -> u64 {
+    if v.get_view(key) is .Some(val) { val.as_u64() ?? 0 } else { 0 }
+}
+fn json_i64(v: std.json.Value, key: str) -> Option<i64> {
+    if v.get_view(key) is .Some(val) { val.as_i64() } else { .None }
+}
+fn json_str(v: std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(val) && val.as_str() is .Some(s) && !s.is_empty() { .Some(s) } else { .None }
+}
+fn json_bool(v: std.json.Value, key: str) -> Option<bool> {
+    if v.get_view(key) is .Some(val) { val.as_bool() } else { .None }
+}
+
+/// Locates and parses the JSON object in command output that may carry leading warning lines.
+pub fn parse_json_object(raw: str) -> Option<std.json.Value> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .None }
+    if (try std.json.Value.parse(trimmed)) is .Ok(v) && v.is_object() { return .Some(v) }
+    for line in raw.lines() {
+        let l = line.trim()
+        if l.starts_with("{") && (try std.json.Value.parse(l)) is .Ok(v) && v.is_object() { return .Some(v) }
+    }
+    if (try std.text.find(raw, "{")) is .Ok(i) {
+        if (try std.json.Value.parse(raw[i..].trim())) is .Ok(v) && v.is_object() { return .Some(v) }
+    }
+    .None
+}
+
+fn parse_capacity(v: std.json.Value, platform: str) -> PlatformCapacity {
+    let .Some(cap) = v.get_view("capacity") else { return PlatformCapacity {} }
+    let .Some(p) = cap.get_view(platform) else { return PlatformCapacity {} }
+    PlatformCapacity {
+        running: json_u64(p, "running"),
+        max_running: json_u64(p, "maxRunning"),
+        used: json_u64(p, "used"),
+        limit: json_u64(p, "limit"),
+    }
+}
+
+fn parse_devices(v: std.json.Value) -> (Vec<Phone>, Vec<str>) {
+    let phones: Vec<Phone> = []
+    let quarantined: Vec<str> = []
+    let .Some(.List(list)) = v.get_view("devices") else { return (phones, quarantined) }
+    for i in 0..list.len() {
+        let d = list.get(i)
+        let state = json_str(d, "state") ?? ""
+        if state == "deleted" { continue }
+        let spec = d.get_view("spec")
+        let model = if spec is .Some(s) { json_str(s, "model") ?? "" } else { "" }
+        let platform = if spec is .Some(s) { json_str(s, "platform") ?? "" } else { "" }
+        let os_version = if spec is .Some(s) { json_str(s, "osVersion") ?? "" } else { "" }
+        let id = json_str(d, "driverDeviceId") ?? (json_str(d, "id") ?? "")
+        if state == "quarantined" {
+            let label = if !model.is_empty() { model.clone() } else { id.clone() }
+            if !label.is_empty() { quarantined.push(label) }
+        }
+        let physical = json_bool(d, "physical") ?? (if spec is .Some(s) { json_bool(s, "physical") ?? false } else { false })
+        if physical {
+            let presence_reason: Option<str> = if d.get_view("presence") is .Some(pr) { json_str(pr, "reason") } else { .None }
+            let absent_reason: Option<str> = if json_str(d, "absentReason") is .Some(r) { .Some(r) } else { presence_reason }
+            phones.push(Phone { id, platform, model, os_version, state, absent_reason })
+        }
+    }
+    (phones, quarantined)
+}
+
+/// True when `config.json` explicitly disables both virtual iOS and virtual Android devices.
+pub fn is_phones_only_config(config_json: str) -> bool {
+    let .Some(v) = parse_json_object(config_json) else { return false }
+    let ios_off = v.get_view("ios") is .Some(ios) && json_bool(ios, "virtualDevices") == .Some(false)
+    let android_off = v.get_view("android") is .Some(and) && json_bool(and, "virtualDevices") == .Some(false)
+    ios_off && android_off
+}
+
+/// True when `config.json` disables Android virtual devices (so missing `adb` findings on an iOS-only Mac are skipped).
+pub fn is_android_disabled_config(config_json: str) -> bool {
+    let .Some(v) = parse_json_object(config_json) else { return false }
+    v.get_view("android") is .Some(and) && json_bool(and, "virtualDevices") == .Some(false)
+}
+
+/// Port number from a URL like `http://127.0.0.1:4700/`, or none.
+fn url_port(url: str) -> Option<str> {
+    let rest = std.text.strip_prefix(url, "https://") ?? (std.text.strip_prefix(url, "http://") ?? url.clone())
+    let host_port = rest.split("/")[0].clone()
+    let parts = host_port.split(":")
+    if parts.len() == 2 && !parts[1].is_empty() { .Some(parts[1].clone()) } else { .None }
+}
+
+pub fn is_loopback_url(url: str) -> bool {
+    let rest = std.text.strip_prefix(url, "https://")
+        ?? (std.text.strip_prefix(url, "http://")
+        ?? (std.text.strip_prefix(url, "wss://")
+        ?? (std.text.strip_prefix(url, "ws://") ?? url.clone())))
+    let host = rest.split("/")[0].split(":")[0].clone()
+    host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]"
+}
+
+/// Converts an `https://` or `http://` gateway URL to a `wss://` or `ws://` worker uplink URL.
+pub fn to_ws_url(url: str) -> Option<str> {
+    let clean = std.text.strip_suffix(url.trim(), "/") ?? url.trim().clone()
+    if (try std.text.strip_prefix(clean, "https://")) is .Ok(rest) { return .Some("wss://$rest") }
+    if (try std.text.strip_prefix(clean, "http://")) is .Ok(rest) { return .Some("ws://$rest") }
+    if clean.starts_with("wss://") || clean.starts_with("ws://") { return .Some(clean) }
+    .None
+}
+
+/// Matches a `tailscale serve status --json` HTTPS proxy targeting the gateway's local loopback port.
+pub fn extract_tailscale_serve_url(serve_json: str, local_url: str) -> Option<str> {
+    let port = url_port(local_url) ?? "4700"
+    let .Some(root) = parse_json_object(serve_json) else { return .None }
+    let .Some(.Object { keys: web_keys, values: web_vals }) = root.get_view("Web") else { return .None }
+    let target_ip = "127.0.0.1:$port"
+    let target_local = "localhost:$port"
+    for i in 0..web_keys.len() {
+        let host_port = web_keys[i].clone()
+        let entry = web_vals[i].clone()
+        let .Some(.Object { keys: h_keys, values: h_vals }) = entry.get_view("Handlers") else { continue }
+        for j in 0..h_keys.len() {
+            let path = h_keys[j].clone()
+            let handler = h_vals[j].clone()
+            let proxy = json_str(handler, "Proxy") ?? ""
+            if !proxy.contains(target_ip) && !proxy.contains(target_local) { continue }
+            let authority = std.text.strip_suffix(host_port, ":443") ?? host_port.clone()
+            let suffix = if path == "/" || path.is_empty() { "" } else { path.clone() }
+            return .Some("https://$authority$suffix")
+        }
+    }
+    .None
+}
+
+pub fn parse_gateway_status(raw: str, serve_json: Option<str>) -> Option<GatewayState> {
+    let v = parse_json_object(raw)?
+    let daemon = v.get_view("daemon")?
+    let health = json_str(daemon, "health") ?? ""
+    let running = health == "running" || health == "starting"
+    let local_console = json_str(daemon, "consoleUrl")
+    let trimmed_local: Option<str> = if local_console is .Some(u) { .Some((std.text.strip_suffix(u, "/") ?? u).clone()) } else { .None }
+    let public_url: Option<str> = if serve_json is .Some(sj) { extract_tailscale_serve_url(sj, trimmed_local ?? "http://127.0.0.1:4700") } else { .None }
+    let console_url: Option<str> = if public_url is .Some(u) { .Some(u.clone()) } else { trimmed_local.clone() }
+    let join_url: Option<str> = if console_url is .Some(u) && !is_loopback_url(u) { to_ws_url(u) } else { .None }
+    let leases = if v.get_view("leases") is .Some(.List(ls)) { ls.len() } else { 0 }
+    let queue_depth = json_u64(v, "queueDepth") + json_u64(v, "physicalQueueDepth")
+    let workers_connected: u64 = 0
+    let workers_total: u64 = 0
+    if v.get_view("workers") is .Some(.List(ws)) {
+        workers_total = ws.len()
+        for i in 0..ws.len() {
+            if json_str(ws.get(i), "connection") == .Some("connected") { workers_connected += 1 }
+        }
+    }
+    let (_, quarantined) = parse_devices(v)
+    .Some(GatewayState {
+        running,
+        version: json_str(daemon, "version"),
+        console_url,
+        join_url,
+        leases,
+        queue_depth,
+        workers_connected,
+        workers_total,
+        ios: parse_capacity(v, "ios"),
+        android: parse_capacity(v, "android"),
+        quarantined,
+    })
+}
+
+pub fn parse_worker_status(raw: str, config_json: Option<str>) -> Option<WorkerState> {
+    let v = parse_json_object(raw)?
+    let daemon = v.get_view("daemon")?
+    let health = json_str(daemon, "health") ?? ""
+    let running = health == "running" || health == "starting"
+    let gateway_state: Option<str> = if v.get_view("gateway") is .Some(gw) { json_str(gw, "state") } else { .None }
+    let (phones, quarantined) = parse_devices(v)
+    let phones_only = if config_json is .Some(cfg) { is_phones_only_config(cfg) } else { false }
+    .Some(WorkerState {
+        running,
+        version: json_str(daemon, "version"),
+        gateway_state,
+        ios: parse_capacity(v, "ios"),
+        android: parse_capacity(v, "android"),
+        phones_only,
+        phones,
+        quarantined,
+    })
+}
+
+pub fn parse_doctor_findings(raw: str, skip_android_missing: bool = false) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    let .Some(v) = parse_json_object(raw) else { return out }
+    let .Some(.List(list)) = v.get_view("findings") else { return out }
+    for i in 0..list.len() {
+        let f = list.get(i)
+        let kind = json_str(f, "kind") ?? ""
+        let message = json_str(f, "message") ?? ""
+        if kind.is_empty() && message.is_empty() { continue }
+        if skip_android_missing && is_android_tool_finding(kind, message) { continue }
+        out.push(Finding { kind, message, remedy: json_str(f, "remedy") })
+    }
+    out
+}
+
+fn is_android_tool_finding(kind: str, message: str) -> bool {
+    let low_k = std.text.lower(kind)
+    let low_m = std.text.lower(message)
+    (low_k.contains("android") || low_k.contains("adb"))
+        && (low_m.contains("missing") || low_m.contains("not found") || low_m.contains("unavailable"))
+}
+
+pub fn parse_token_response(raw: str) -> Option<(str, Option<i64>)> {
+    let v = parse_json_object(raw)?
+    let secret = json_str(v, "secret")?
+    let expires_at: Option<i64> = if v.get_view("token") is .Some(t) { json_i64(t, "expiresAt") } else { .None }
+    .Some((secret, expires_at))
+}
+
+// Local probes & actions
+
+fn run_simlock(bin: str, args: Vec<str>, timeout_ms: u64, input: str = "") -> proc.Result needs { kit.Machine } fails { kit.Error } {
+    let argv: Vec<str> = [bin.clone()]
+    argv.append_cloned(args)
+    proc.run(argv, proc.Options { timeout_ms, env: simlock_env(bin), input: input.clone(), max_output: 2 * 1024 * 1024 })?
+}
+
+fn probe_tailscale_serve() -> Option<str> needs { kit.Machine } {
+    let bin = tailscale_bin()?
+    let r = proc.run([bin, "serve", "status", "--json"], proc.Options { timeout_ms: 3_000, max_output: 262_144 }) catch { _ => return .None }
+    if r.ok { .Some(r.out) } else { .None }
+}
+
+/// Probes Simlock on this machine without blocking when Simlock is not installed.
+pub fn probe_local() -> NodeState needs { kit.Machine } {
+    let dir = folder()
+    let has_gw_files = files.exists("$dir/gateway/daemon.sock") || files.exists("$dir/gateway/config.json")
+    let has_wk_files = files.exists("$dir/daemon.sock") || files.exists("$dir/config.json")
+    let bin = program()
+    if bin is .None {
+        return NodeState {
+            installed: false,
+            gateway: if has_gw_files { .Some(GatewayState { running: false }) } else { .None },
+            worker: if has_wk_files { .Some(WorkerState { running: false }) } else { .None },
+        }
+    }
+    let sim = bin ?? ""
+    if !has_gw_files && !has_wk_files { return NodeState { installed: true } }
+
+    let gateway: Option<GatewayState> = if has_gw_files {
+        let serve_json = probe_tailscale_serve()
+        let st = try run_simlock(sim, ["--gateway", "status", "--json"], 5_000)
+        let parsed: Option<GatewayState> = if st is .Ok(r) && r.ok { parse_gateway_status(r.out, serve_json) } else { .None }
+        let gw = parsed ?? GatewayState { running: false }
+        if gw.running {
+            let doc = try run_simlock(sim, ["--gateway", "doctor"], 8_000)
+            if doc is .Ok(r) { gw.findings = parse_doctor_findings(r.out) }
+        }
+        .Some(gw)
+    } else { .None }
+
+    let worker: Option<WorkerState> = if has_wk_files {
+        let cfg = files.text("$dir/config.json")
+        let st = try run_simlock(sim, ["--local", "status", "--json"], 5_000)
+        let parsed: Option<WorkerState> = if st is .Ok(r) && r.ok { parse_worker_status(r.out, cfg) } else { .None }
+        let wk = parsed ?? WorkerState { running: false, phones_only: if cfg is .Some(c) { is_phones_only_config(c) } else { false } }
+        if wk.running {
+            let skip_android = if cfg is .Some(c) { is_android_disabled_config(c) } else { false }
+            let doc = try run_simlock(sim, ["--local", "doctor"], 8_000)
+            if doc is .Ok(r) { wk.findings = parse_doctor_findings(r.out, skip_android) }
+        }
+        .Some(wk)
+    } else { .None }
+
+    NodeState { installed: true, gateway, worker }
+}
+
+/// Cached local state, refreshed every few seconds.
+pub fn state() -> NodeState needs { kit.Machine, Memory } {
+    if Memory.local() is .Some(s) { return s }
+    let s = probe_local()
+    Memory.set_local(s)
+    s
+}
+
+/// Validates a token role accepted by `simlock --gateway token create`.
+pub fn valid_role(role: str) -> bool { role == "operator" || role == "viewer" || role == "worker" }
+
+/// Validates an expiry duration like `7d`, `24h`, `90d`.
+pub fn valid_duration(d: str) -> bool {
+    if d.len() < 2 || d.len() > 16 { return false }
+    let unit = d.byte(d.len() - 1)
+    if unit != 's' && unit != 'm' && unit != 'h' && unit != 'd' { return false }
+    protocol.all(d[0..d.len() - 1], 15, { b => protocol.is_digit(b) })
+}
+
+/// Mints a token on this machine's Simlock gateway. Never includes stdout or secret in errors.
+pub fn mint_token_here(ask: TokenAsk) -> ConsoleToken needs { kit.Machine, db.Db, Memory } fails { kit.Error } {
+    let node = store.node_id()?
+    if !valid_role(ask.role) { fail protocol.bad("role", "must be operator, viewer, or worker") }
+    if ask.label.is_empty() || ask.label.len() > 128 { fail protocol.bad("label", "must be 1 to 128 characters") }
+    if ask.expires_in is .Some(d) && !valid_duration(d) { fail protocol.bad("expiresIn", "expected a duration like 7d or 24h") }
+    let sim = program() ?? fail kit.user("Simlock is not installed on $node")
+    let args: Vec<str> = ["--gateway", "token", "create", "--role", ask.role.clone(), "--label", ask.label.clone()]
+    if ask.expires_in is .Some(d) && ask.role != "worker" {
+        args.push("--expires-in")
+        args.push(d.clone())
+    }
+    let r = run_simlock(sim, args, 15_000)?
+    // stdout holds the secret; only stderr may go into an error message.
+    if !r.ok {
+        let why = proc.output_line(r.err)
+        fail kit.user("simlock token create failed on $node${if !why.is_empty() { ": $why" } else if r.timed_out { ": timed out" } else { "" }}")
+    }
+    let (secret, expires_at) = parse_token_response(r.out)
+        ?? fail kit.user("simlock token create on $node returned no secret")
+    let cur = state()
+    let url = if cur.gateway is .Some(gw) { gw.console_url.clone() ?? "http://127.0.0.1:4700" } else { "http://127.0.0.1:4700" }
+    ConsoleToken { secret, url, role: ask.role.clone(), expires_at }
+}
+
+/// Joins this machine as a Simlock worker to `ask.join_url`, piping `ask.token` on stdin.
+pub fn join_here(ask: JoinAsk) -> NodeState needs { kit.Machine, db.Db, Memory } fails { kit.Error } {
+    let node = store.node_id()?
+    if !ask.join_url.starts_with("wss://") && !ask.join_url.starts_with("ws://") {
+        fail protocol.bad("joinUrl", "must start with wss:// or ws://")
+    }
+    if ask.token.is_empty() { fail protocol.bad("token", "required") }
+    if ask.label.is_empty() || ask.label.len() > 128 { fail protocol.bad("label", "must be 1 to 128 characters") }
+    let sim = program() ?? fail kit.user("Simlock is not installed on $node; install it first with npm i -g simlock")
+    let r = run_simlock(sim, [
+        "setup", "--as", "worker",
+        "--join", ask.join_url.clone(),
+        "--join-token-file", "-",
+        "--label", ask.label.clone(),
+        "--start-at-login",
+        "--json",
+    ], 60_000, ask.token)?
+    if !r.ok {
+        let why = proc.output_line(r.err)
+        let fallback = if why.is_empty() { proc.output_line(r.out) } else { why }
+        fail kit.user("simlock setup failed on $node${if !fallback.is_empty() { ": $fallback" } else if r.timed_out { ": timed out" } else { "" }}")
+    }
+    if ask.phones_only {
+        for (k, v) in [
+            ("ios.virtualDevices", "false"),
+            ("android.virtualDevices", "false"),
+            ("capabilities.agent-device.enabled", "true"),
+            ("capabilities.input.enabled", "true"),
+            ("capabilities.stream.enabled", "true"),
+            ("capabilities.tunnel.enabled", "true"),
+        ] {
+            let set_r = run_simlock(sim, ["--local", "config", "set", k.clone(), v.clone()], 10_000)?
+            if !set_r.ok {
+                let why = proc.output_line(set_r.err)
+                fail kit.user("simlock config set $k failed on $node${if !why.is_empty() { ": $why" } else { "" }}")
+            }
+        }
+        let inst_r = run_simlock(sim, ["--local", "daemon", "install"], 30_000)?
+        if !inst_r.ok {
+            let why = proc.output_line(inst_r.err)
+            fail kit.user("simlock daemon install failed on $node${if !why.is_empty() { ": $why" } else { "" }}")
+        }
+    }
+    Memory.forget_local()
+    state()
+}

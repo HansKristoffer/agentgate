@@ -14,7 +14,7 @@ pub fn local_only(x: web.Exchange) fails { kit.Error } {
 
 /// Answers a path of these, or returns false.
 pub fn route(mut x: web.Exchange) -> bool
-    needs { control.All, kit.Machine, store.Writes, web.Sockets, store.Changes, cooldown.Timers, lag.Lag, logins.Machine, logins.Memory, remote.Endpoints, skills.Memory } fails { kit.Error }
+    needs { control.All, kit.Machine, store.Writes, web.Sockets, store.Changes, cooldown.Timers, lag.Lag, logins.Machine, logins.Memory, remote.Endpoints, simlock.Memory, skills.Memory } fails { kit.Error }
 {
     if x.req.method == "POST" && web.matches("/api/ops/:name", x.req.path) is .Some(m) {
         let f = cli.op_named(m[0]) ?? fail kit.not_found("operation")
