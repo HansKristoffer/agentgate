@@ -157,6 +157,7 @@ pub fn forget(mut m: app.Model) {
     m.projects = view.projects.State {}
     view.t3.done(mut m)
     m.t3 = view.t3.State {}
+    m.simlock = view.simlock.State {}
     m.factory = view.factory.State {}
 }
 /// An item of the menu bar item's menu was chosen.

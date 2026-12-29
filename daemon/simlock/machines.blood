@@ -1,0 +1,177 @@
+/// Simlock fleet state across all paired machines, plus the cached summary for `/api/status` and `attention`.
+namespace simlock
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct OnNode {
+    pub node: str
+    @std.Json(omit_empty: true) pub simlock: Option<NodeState> = .None
+    /// Why this machine did not answer.
+    @std.Json(omit_empty: true) pub error: Option<str> = .None
+}
+
+/// What a peer answers for `GET /peer/simlock`.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Told {
+    @std.Json(omit_empty: true) pub simlock: Option<NodeState> = .None
+    @std.Json(omit_empty: true) pub error: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Alert {
+    pub key: str
+    pub node: str
+    pub title: str
+    pub detail: str = ""
+}
+
+/// Compact cached snapshot included in `/api/status` so `Overview` and `agentgate status` never wait on subprocesses.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Summary {
+    pub active: bool = false
+    @std.Json(omit_empty: true) pub gateway_node: Option<str> = .None
+    @std.Json(omit_empty: true) pub console_url: Option<str> = .None
+    pub leases: u64 = 0
+    pub queue_depth: u64 = 0
+    pub workers_connected: u64 = 0
+    pub workers_total: u64 = 0
+    pub alerts: Vec<Alert> = []
+}
+
+/// Answers `GET /peer/simlock`.
+pub fn told_to_peer() -> str needs { kit.Machine, Memory } { std.json.encode(Told { simlock: .Some(state()) }) }
+
+fn on_node(node: str) -> OnNode needs { kit.Machine, db.Db, http.Client, Memory, std.sys.Random } {
+    let told = try {
+        if node == store.node_id()? { Told { simlock: .Some(state()) } } else { told_by(node)? }
+    } catch { e => Told { error: .Some(e.logged()) } }
+    OnNode { node: node.clone(), simlock: told.simlock, error: told.error }
+}
+
+fn told_by(node: str) -> Told needs { home.Home, db.Db, http.Client, Memory, std.sys.Clock, std.sys.Random } fails { kit.Error } {
+    if sync.way_to(node)? is .None { fail kit.user("not paired with this machine over Tailscale or a relay") }
+    if !sync.is_online(node)? { fail kit.user("offline") }
+    if Memory.told(node) is .Some(told) { return told }
+    let told = sync.peer_ask<Told>(node, "GET", "/simlock", .None, 8_000) catch { e => Told { error: .Some(e.logged()) } }
+    Memory.set_told(node, told)
+    told
+}
+
+/// Every paired machine's Simlock state, asked in parallel, also refreshing the cached status summary.
+pub fn on_nodes() -> Vec<OnNode>
+    needs { kit.Machine, db.Db, http.Client, Memory, std.sys.Random, std.tasks.Tasks } fails { kit.Error }
+{
+    let nodes = store.list<protocol.Node>()?
+    let out = scope {
+        let asked = Vec.new_linear<std.tasks.Task<OnNode, std.tasks.NoError>>()
+        for i in 0..nodes.len() { asked.push_linear(fork { on_node(nodes[i].id) }) }
+        let res: Vec<OnNode> = []
+        Vec.drain_with(move asked) { move t => res.push(std.tasks.Task.join_ok(move t)) }
+        res
+    }
+    Memory.set_snapshot(summarize(out, nodes))
+    out
+}
+
+/// Background poll so `/api/status` and `Overview → Needs attention` stay fresh without blocking HTTP handlers.
+pub fn poll() needs { kit.Machine, db.Db, http.Client, Memory, std.sys.Random, std.tasks.Tasks } {
+    Memory.forget_local()
+    let _ = try on_nodes()
+}
+
+/// Builds the compact fleet summary and actionable alerts. None when no paired machine has Simlock configured.
+pub fn summarize(all: Vec<OnNode>, nodes: Vec<protocol.Node>) -> Option<Summary> {
+    let any_active = all.any({ x => x.simlock is .Some(s) && s.active() })
+    if !any_active { return .None }
+
+    let gateway_node: Option<str> = .None
+    let console_url: Option<str> = .None
+    let leases: u64 = 0
+    let queue_depth: u64 = 0
+    let workers_connected: u64 = 0
+    let workers_total: u64 = 0
+    let alerts: Vec<Alert> = []
+
+    for x in all {
+        let .Some(s) = x.simlock else { continue }
+        let always_on = nodes.find({ n => n.id == x.node }) is .Some(n) && n.always_on
+
+        if s.gateway is .Some(gw) {
+            if gateway_node.is_none() || gw.running {
+                gateway_node = .Some(x.node.clone())
+                console_url = gw.console_url.clone()
+                leases = gw.leases
+                queue_depth = gw.queue_depth
+                workers_connected = gw.workers_connected
+                workers_total = gw.workers_total
+            }
+            if !gw.running {
+                alerts.push(Alert {
+                    key: "gateway-down:${x.node}",
+                    node: x.node.clone(),
+                    title: "Simlock gateway isn't running on ${x.node}",
+                    detail: "Start it with simlock --gateway daemon start on ${x.node}.",
+                })
+            }
+            for f in gw.findings {
+                alerts.push(Alert {
+                    key: "gw-finding:${x.node}:${f.kind}",
+                    node: x.node.clone(),
+                    title: "Simlock gateway issue on ${x.node}: ${f.kind}",
+                    detail: f.message.clone(),
+                })
+            }
+            if !gw.quarantined.is_empty() {
+                alerts.push(Alert {
+                    key: "gw-quarantined:${x.node}",
+                    node: x.node.clone(),
+                    title: "Simlock device quarantined",
+                    detail: "${std.text.join(gw.quarantined, ", ")} failed cleanup; check Machines → Simlock.",
+                })
+            }
+        }
+
+        if s.worker is .Some(wk) {
+            if !wk.running {
+                if always_on || s.gateway is .Some(_) {
+                    alerts.push(Alert {
+                        key: "worker-down:${x.node}",
+                        node: x.node.clone(),
+                        title: "Simlock worker isn't running on ${x.node}",
+                        detail: "Start it with simlock daemon start on ${x.node}.",
+                    })
+                }
+            } else if wk.gateway_state is .Some(gs) && gs != "connected" {
+                alerts.push(Alert {
+                    key: "worker-gateway:${x.node}",
+                    node: x.node.clone(),
+                    title: "Simlock worker on ${x.node} isn't connected to the gateway",
+                    detail: "Gateway status: $gs.",
+                })
+            }
+            for f in wk.findings {
+                // Skip duplicates already emitted for the gateway on the same host (e.g. same Node warning).
+                if s.gateway is .Some(gw) && gw.findings.any({ gf => gf.kind == f.kind }) { continue }
+                alerts.push(Alert {
+                    key: "wk-finding:${x.node}:${f.kind}",
+                    node: x.node.clone(),
+                    title: "Simlock issue on ${x.node}: ${f.kind}",
+                    detail: f.message.clone(),
+                })
+            }
+            if !wk.quarantined.is_empty() && !(s.gateway is .Some(gw) && !gw.quarantined.is_empty()) {
+                alerts.push(Alert {
+                    key: "wk-quarantined:${x.node}",
+                    node: x.node.clone(),
+                    title: "Simlock device quarantined on ${x.node}",
+                    detail: "${std.text.join(wk.quarantined, ", ")} failed cleanup.",
+                })
+            }
+        }
+    }
+
+    .Some(Summary { active: true, gateway_node, console_url, leases, queue_depth, workers_connected, workers_total, alerts })
+}

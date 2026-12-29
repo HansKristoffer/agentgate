@@ -1,0 +1,69 @@
+/// What this run of the daemon knows of Simlock on this machine and on its peers.
+namespace simlock
+
+/// What asking other machines, minting tokens and joining workers take.
+pub bundle All = {
+    store.Writes, kit.Machine, web.Sockets, work.Queue, http.Client, Memory,
+    std.sys.Random, std.tasks.Tasks
+}
+
+priv struct KeptTold { told: Told, until_ns: u64 }
+priv struct KeptLocal { state: NodeState, until_ns: u64 }
+/// Peer answers stay fresh for a couple of seconds while the Machines page or CLI asks.
+const TOLD_NS: u64 = 2_000_000_000
+/// Local CLI probes are reused briefly so rapid calls do not spawn simlock repeatedly.
+const LOCAL_NS: u64 = 5_000_000_000
+
+priv struct Store {
+    told: Map<str, KeptTold>
+    local: Option<KeptLocal> = .None
+    snapshot: Option<Summary> = .None
+}
+priv fn empty_store() -> Mutex<Store> { Mutex.new(Store { told: Map.new() }) }
+
+pub shareable service Memory {
+    /// What another machine told of its Simlock a moment ago.
+    fn told(node: str) -> Option<Told>
+    fn set_told(node: str, told: Told)
+    fn forget_told(node: str)
+    /// This machine's own Simlock state, cached briefly.
+    fn local() -> Option<NodeState>
+    fn set_local(state: NodeState)
+    fn forget_local()
+    /// The latest fleet summary for `/api/status` and `attention`, never blocking a status read.
+    fn snapshot() -> Option<Summary>
+    fn set_snapshot(summary: Option<Summary>)
+}
+
+pub layer Memory.Live: Memory needs { std.sys.Clock } {
+    let kept: Mutex<Store> = empty_store()
+
+    fn told(node: str) -> Option<Told> {
+        let now = std.sys.Clock.now()
+        kept.with { mut s => if s.told.get_view(node) is .Some(x) && x.until_ns > now { .Some(x.told.clone()) } else { .None } }
+    }
+    fn set_told(node: str, told: Told) {
+        let until_ns = std.sys.Clock.now() + TOLD_NS
+        kept.with { mut s => s.told.insert(node.clone(), KeptTold { told: told.clone(), until_ns }) }
+    }
+    fn forget_told(node: str) {
+        kept.with { mut s => let _ = s.told.remove(node) }
+    }
+    fn local() -> Option<NodeState> {
+        let now = std.sys.Clock.now()
+        kept.with { mut s => if s.local is .Some(x) && x.until_ns > now { .Some(x.state.clone()) } else { .None } }
+    }
+    fn set_local(state: NodeState) {
+        let until_ns = std.sys.Clock.now() + LOCAL_NS
+        kept.with { mut s => s.local = .Some(KeptLocal { state: state.clone(), until_ns }) }
+    }
+    fn forget_local() {
+        kept.with { mut s => s.local = .None }
+    }
+    fn snapshot() -> Option<Summary> {
+        kept.with { s => s.snapshot.clone() }
+    }
+    fn set_snapshot(summary: Option<Summary>) {
+        kept.with { mut s => s.snapshot = summary.clone() }
+    }
+}

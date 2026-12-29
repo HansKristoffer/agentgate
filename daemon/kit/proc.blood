@@ -198,7 +198,7 @@ pub fn ansi_free(text: str) -> str {
 
 fn is_word(b: u8) -> bool { (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_' }
 
-/// Takes out what looks like a GitHub token or a URL's credentials.
+/// Takes out what looks like a GitHub token, a Simlock token or a URL's credentials.
 pub fn redact(text: str) -> str {
     let b = std.bytes.of_str(text)
     let out = std.bytes.Bytes.new()
@@ -207,9 +207,10 @@ pub fn redact(text: str) -> str {
         let boundary = i == 0 || !is_word(b[i - 1])
         let rest = b.view_of()[i..]
         let token = boundary && ((rest.len() > 4 && rest[0] == 'g' && rest[1] == 'h' && rest[2] >= 'a' && rest[2] <= 'z' && rest[3] == '_' && is_word(rest[4]))
-            || std.bytes.starts_with(rest, b"github_pat_"))
+            || std.bytes.starts_with(rest, b"github_pat_")
+            || (std.bytes.starts_with(rest, b"slk_") && rest.len() > 4 && (is_word(rest[4]) || rest[4] == '-')))
         if token {
-            while i < b.len() && is_word(b[i]) { i += 1 }
+            while i < b.len() && (is_word(b[i]) || b[i] == '-') { i += 1 }
             out.push_str("[redacted]")
         } else if std.bytes.starts_with(rest, b"://") {
             out.push_str("://")

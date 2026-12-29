@@ -11,7 +11,7 @@ pub bundle State = {
     flights.Flights, cooldown.Timers, routing.Sessions, telemetry.Meter, token_history.Totals, sign_in.Attempts,
     stdio.Spawner, link.Links, google.Tokens, mcp.Sessions,
     sync.Memory, relay.Turns, channel.Link, remote.Endpoints, health.Sampler,
-    skills.Memory, logins.Memory, logins.Machine, desktop.App, t3.Memory
+    skills.Memory, logins.Memory, logins.Machine, desktop.App, t3.Memory, simlock.Memory
 }
 /// Their layers, which `main` and tests provide as one.
 pub bundle Fresh = {
@@ -19,5 +19,5 @@ pub bundle Fresh = {
     flights.Flights.Live, cooldown.Timers.Live, routing.Sessions.Live, telemetry.Meter.Live, token_history.Totals.Live, sign_in.Attempts.Live,
     stdio.Spawner.Live, link.Links.Live, google.Tokens.Live, mcp.Sessions.Live,
     sync.Memory.Live, relay.Turns.Live, channel.Link.Live, remote.Endpoints.Live, health.Sampler.Live,
-    skills.Memory.Live, logins.Memory.Live, logins.Machine.Here, desktop.App.Live, t3.Memory.Live
+    skills.Memory.Live, logins.Memory.Live, logins.Machine.Here, desktop.App.Live, t3.Memory.Live, simlock.Memory.Live
 }

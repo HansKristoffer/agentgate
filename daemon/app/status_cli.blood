@@ -128,6 +128,10 @@ pub fn show_status()
     if relay.status()? is .Some(r) { out.append_move(relay_lines(r)) }
     out.push("")
     out.push("T3 Code: ${t3_line(t3.state()?)}")
+    if told is .Some(s) && s.simlock is .Some(sl) && sl.active {
+        let where = if sl.console_url is .Some(u) { " · $u" } else { "" }
+        out.push("Simlock: ${sl.workers_connected}/${sl.workers_total} workers · ${sl.leases} lease(s)$where")
+    }
     out.append_move(tool_lines()?)
     out.push("")
     out.push("daemon: ${if up { "running at ${home.local_url()}" } else { "not running (agentgate service start)" }}")

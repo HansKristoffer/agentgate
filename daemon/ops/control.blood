@@ -2,13 +2,13 @@
 namespace control
 
 pub bundle All = {
-    Accounts, ClaudeCode, Desktop, Env, Logins, Nodes, Projects, Servers, Skills, System, T3
+    Accounts, ClaudeCode, Desktop, Env, Logins, Nodes, Projects, Servers, Simlock, Skills, System, T3
 }
 pub bundle Live = {
     Accounts.Live, ClaudeCode.Live, Desktop.Live, Env.Live, Logins.Live, Nodes.Live, Projects.Live, Servers.Live,
-    Skills.Live, System.Live, T3.Live
+    Simlock.Live, Skills.Live, System.Live, T3.Live
 }
 pub bundle Remote = {
     Accounts.Remote, ClaudeCode.Remote, Desktop.Remote, Env.Remote, Logins.Remote, Nodes.Remote, Projects.Remote,
-    Servers.Remote, Skills.Remote, System.Remote, T3.Remote
+    Servers.Remote, Simlock.Remote, Skills.Remote, System.Remote, T3.Remote
 }

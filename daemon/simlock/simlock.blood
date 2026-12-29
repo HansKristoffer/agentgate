@@ -1,0 +1,167 @@
+/// Simlock fleet operations (`control.Simlock`) and CLI (`agentgate simlock ...`).
+namespace control
+
+@derive(ops.Family)
+pub shareable service Simlock {
+    /// each paired machine's Simlock gateway and worker state
+    @ops.op(usage: "simlock machines", app: true, daemon: true)
+    fn machines() -> Vec<simlock.OnNode> fails { kit.Error }
+
+    /// create a short-lived Simlock console token on the gateway machine
+    @ops.op(usage: "simlock token", app: true, local: true)
+    fn token(node: Option<str>, role: Option<str>, expires_in: Option<str>) -> simlock.ConsoleToken fails { kit.Error }
+
+    /// join a paired machine as a Simlock worker to the fleet gateway
+    @ops.op(usage: "simlock join", app: true, local: true)
+    fn join(node: str, gateway: Option<str>, phones_only: Option<bool>) -> simlock.JoinResult fails { kit.Error }
+}
+
+pub layer Simlock.Live: Simlock needs { simlock.All } {
+    fn machines() -> Vec<simlock.OnNode> fails { kit.Error } { simlock.on_nodes()? }
+
+    fn token(node: Option<str>, role: Option<str>, expires_in: Option<str>) -> simlock.ConsoleToken fails { kit.Error } {
+        let gw_node = pick_gateway(node)?
+        let chosen_role = role ?? "operator"
+        if chosen_role != "operator" && chosen_role != "viewer" {
+            fail protocol.bad("role", "console token role must be operator or viewer")
+        }
+        let ask = simlock.TokenAsk {
+            role: chosen_role.clone(),
+            label: "agentgate-console",
+            expires_in: .Some((expires_in ?? "7d").clone()),
+        }
+        mint_on(gw_node, ask)?
+    }
+
+    fn join(node: str, gateway: Option<str>, phones_only: Option<bool>) -> simlock.JoinResult fails { kit.Error } {
+        protocol.len(node, 1, 512, "node")?
+        let gw_node = pick_gateway(gateway)?
+        let all = simlock.on_nodes()?
+        let gw_entry = all.find({ x => x.node == gw_node })
+            ?? fail kit.user("Simlock gateway machine $gw_node was not found")
+        let gw_opt: Option<simlock.GatewayState> = if gw_entry.simlock is .Some(s) { s.gateway.clone() } else { .None }
+        let gw_state = gw_opt ?? fail kit.user("Simlock gateway is not set up on $gw_node")
+        if !gw_state.running { fail kit.user("Simlock gateway is not running on $gw_node") }
+
+        let join_url = if node == gw_node {
+            simlock.to_ws_url(gw_state.console_url ?? "http://127.0.0.1:4700") ?? "ws://127.0.0.1:4700"
+        } else {
+            gw_state.join_url ?? fail kit.user("Simlock gateway on $gw_node is only reachable on loopback; expose it over HTTPS first (e.g. tailscale serve --bg --https=4700 http://127.0.0.1:4700)")
+        }
+
+        let minted = mint_on(gw_node, simlock.TokenAsk { role: "worker", label: node.clone() })?
+        let ask = simlock.JoinAsk { join_url, token: minted.secret, label: node.clone(), phones_only: phones_only ?? false }
+        let me = store.node_id()?
+        if node == me {
+            let _ = simlock.join_here(ask)?
+        } else {
+            if !work.Queue.is_daemon() { fail kit.user("agentgate is not running (agentgate serve or service start)") }
+            let _ = sync.peer_ask<simlock.NodeState>(node, "POST", "/simlock/join", .Some(std.json.encode(ask)), 120_000)?
+        }
+        simlock.Memory.forget_told(node)
+        simlock.Memory.forget_told(gw_node)
+        simlock.Memory.forget_local()
+        let _ = try simlock.on_nodes()
+        simlock.JoinResult { node: node.clone(), gateway: gw_node, phones_only: phones_only ?? false }
+    }
+}
+
+priv fn mint_on(gw_node: str, ask: simlock.TokenAsk) -> simlock.ConsoleToken needs { simlock.All } fails { kit.Error } {
+    if gw_node == store.node_id()? { return simlock.mint_token_here(ask)? }
+    if !work.Queue.is_daemon() { fail kit.user("agentgate is not running (agentgate serve or service start)") }
+    sync.peer_ask<simlock.ConsoleToken>(gw_node, "POST", "/simlock/token", .Some(std.json.encode(ask)), 30_000)?
+}
+
+priv fn pick_gateway(given: Option<str>) -> str needs { simlock.All } fails { kit.Error } {
+    protocol.opt_len(given, 1, 512, "node")?
+    if given is .Some(n) && !n.is_empty() { return n.clone() }
+    let all = simlock.on_nodes()?
+    let gws = [x.node.clone() for x in all if x.simlock is .Some(s) && s.gateway is .Some(g) && g.running]
+    if gws.is_empty() {
+        let any_gw = [x.node.clone() for x in all if x.simlock is .Some(s) && s.gateway is .Some(_)]
+        if any_gw.len() == 1 { return any_gw[0].clone() }
+        fail kit.user("no Simlock gateway is running on any paired machine")
+    }
+    if gws.len() > 1 { fail kit.user("several machines run a Simlock gateway (${std.text.join(gws, ", ")}); pass --gateway <node>") }
+    gws[0].clone()
+}
+
+// At the terminal
+
+namespace cli
+
+pub fn simlock_commands() -> Vec<ops.Command> {
+    [
+        ops.Command {
+            name: "simlock"
+            help: [
+                ("simlock [status|machines]", "Simlock gateway, workers, phones and dashboard URL across paired machines"),
+                ("simlock token [--node <gateway>] [--role operator|viewer] [--expires-in 7d]", "create a short-lived token for the Simlock web console"),
+                ("simlock join <node> [--gateway <gateway>] [--phones-only]", "join a paired machine to the Simlock gateway"),
+            ]
+            flags: [
+                ops.Flag { name: "node" },
+                ops.Flag { name: "gateway" },
+                ops.Flag { name: "role" },
+                ops.Flag { name: "expires-in" },
+                ops.Flag { name: "phones-only", takes_value: false },
+            ]
+            subs: ["status", "machines", "token", "join"]
+        },
+    ]
+}
+
+/// `agentgate simlock ...`
+pub fn simlock_command(w: ops.Words) needs { control.Simlock, std.sys.Stdio } fails { kit.Error } {
+    match w.args.get_cloned(0) ?? "status" {
+        "token" => {
+            let t = control.Simlock.token(w.value("node"), w.value("role"), w.value("expires-in"))?
+            say(t.secret)
+            say("console: ${t.url} (role: ${t.role})")
+        }
+        "join" => {
+            let target = w.args.get_cloned(1) ?? fail kit.user("usage: agentgate simlock join <node> [--gateway <gateway>] [--phones-only]")
+            let r = control.Simlock.join(target, w.value("gateway"), if w.has("phones-only") { .Some(true) } else { .None })?
+            say("joined ${r.node} to Simlock gateway on ${r.gateway}${if r.phones_only { " (phones only)" } else { "" }}")
+        }
+        _ => {
+            let all = control.Simlock.machines()?
+            let active = all.any({ x => x.simlock is .Some(s) && s.active() })
+            if !active {
+                say("Simlock is not configured on any paired machine.")
+                return
+            }
+            for x in all {
+                if x.simlock is .Some(s) && s.gateway is .Some(gw) {
+                    let url = gw.console_url ?? "http://127.0.0.1:4700"
+                    say("Simlock gateway on ${x.node}: ${if gw.running { "running" } else { "stopped" }} · ${gw.leases} lease(s) · ${gw.queue_depth} queued · dashboard $url")
+                }
+            }
+            for x in all {
+                say("${pad(x.node, 24)} ${simlock_node_line(x)}")
+            }
+        }
+    }
+}
+
+pub fn simlock_node_line(x: simlock.OnNode) -> str {
+    if x.error is .Some(e) { return e.clone() }
+    let .Some(s) = x.simlock else { return "not installed" }
+    let parts: Vec<str> = []
+    if s.gateway is .Some(gw) {
+        parts.push(if gw.running { "gateway" } else { "gateway stopped" })
+    }
+    if s.worker is .Some(wk) {
+        let role = if wk.phones_only { "phones only" } else { "worker" }
+        let state = if !wk.running { "stopped" } else if wk.gateway_state is .Some(gs) { gs.clone() } else { "running" }
+        parts.push("$role ($state)")
+        if wk.ios.limit > 0 { parts.push("iOS ${wk.ios.running}/${wk.ios.max_running}") }
+        if wk.android.limit > 0 { parts.push("Android ${wk.android.running}/${wk.android.max_running}") }
+        for p in wk.phones {
+            let ps = if p.absent_reason is .Some(r) { "${p.state} ($r)" } else { p.state.clone() }
+            parts.push("${p.model}: $ps")
+        }
+        if !wk.findings.is_empty() { parts.push("${wk.findings.len()} doctor finding(s)") }
+    }
+    if parts.is_empty() { if s.installed { "installed, not joined" } else { "not installed" } } else { std.text.join(parts, " · ") }
+}

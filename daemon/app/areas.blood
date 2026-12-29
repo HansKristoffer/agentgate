@@ -5,10 +5,10 @@ namespace areas
 // Control operations and CLI commands: one variant per family, and its line in each `match` below.
 
 @derive(Copy, Eq)
-pub enum Family { Accounts, ClaudeCode, Desktop, Env, Logins, Nodes, Projects, Servers, Skills, System, T3 }
+pub enum Family { Accounts, ClaudeCode, Desktop, Env, Logins, Nodes, Projects, Servers, Simlock, Skills, System, T3 }
 /// In the order `agentgate help` lists their commands, and then their operations.
-pub const FAMILIES: [Family; 11] = [
-    Family.System, Family.Accounts, Family.Logins, Family.Servers, Family.Skills, Family.Projects, Family.Nodes, Family.T3, Family.Desktop,
+pub const FAMILIES: [Family; 12] = [
+    Family.System, Family.Accounts, Family.Logins, Family.Servers, Family.Skills, Family.Projects, Family.Nodes, Family.T3, Family.Simlock, Family.Desktop,
     Family.Env, Family.ClaudeCode,
 ]
 
@@ -22,6 +22,7 @@ pub fn Family.operations(f: Family) -> Vec<ops.Operation> {
         .Nodes => control.Nodes.operations()
         .Projects => control.Projects.operations()
         .Servers => control.Servers.operations()
+        .Simlock => control.Simlock.operations()
         .Skills => control.Skills.operations()
         .System => control.System.operations()
         .T3 => control.T3.operations()
@@ -38,6 +39,7 @@ pub fn Family.answer(f: Family, name: str, input: std.json.Value) -> Option<std.
         .Nodes => control.Nodes.answer(name, input)?
         .Projects => control.Projects.answer(name, input)?
         .Servers => control.Servers.answer(name, input)?
+        .Simlock => control.Simlock.answer(name, input)?
         .Skills => control.Skills.answer(name, input)?
         .System => control.System.answer(name, input)?
         .T3 => control.T3.answer(name, input)?
@@ -54,7 +56,7 @@ pub fn Family.typed(f: Family, name: str, args: Vec<str>) -> u8 needs { cli.All 
         .Servers => cli.servers(name, args)?
         .Skills => cli.skills(name, args)?
         // The CLI's own commands call these.
-        .Desktop | .Logins | .System | .T3 => fail ops.usage()
+        .Desktop | .Logins | .Simlock | .System | .T3 => fail ops.usage()
     }
 }
 pub fn Family.commands(f: Family) -> Vec<ops.Command> {
@@ -65,6 +67,7 @@ pub fn Family.commands(f: Family) -> Vec<ops.Command> {
         .Nodes => ops.nodes.commands()
         .Projects => cli.project_commands()
         .Servers => cli.mcp_commands()
+        .Simlock => cli.simlock_commands()
         .Skills => cli.skill_commands()
         .System => ops.system.commands()
         .T3 => cli.t3_commands()
@@ -79,6 +82,7 @@ pub fn Family.command(f: Family, name: str, words: ops.Words) -> u8 needs { cli.
         .Nodes => ops.nodes.command(name, words)?
         .Projects => cli.project_command(name, words)?
         .Servers => cli.mcp(words)?
+        .Simlock => { cli.simlock_command(words)?; 0 }
         .Skills => cli.skill_command(name, words)?
         .System => ops.system.command(name, words)?
         .T3 => { cli.t3_command(words)?; 0 }

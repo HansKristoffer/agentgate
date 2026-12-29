@@ -21,6 +21,7 @@ pub struct Status {
     @std.Json(omit_empty: true) pub shell_vars: Option<ShellVars>
     @std.Json(default: true) pub logins: Vec<Login>
     @std.Json(omit_empty: true) pub relay: Option<Relay>
+    @std.Json(omit_empty: true) pub simlock: Option<Simlock>
 }
 @derive(std.Json)
 pub struct Daemon { @std.Json(omit_empty: true) pub lag: Option<lag.Reading> }
@@ -87,6 +88,21 @@ pub struct Profile { pub name: str, @std.Json(omit_empty: true) pub problem: Opt
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
 pub struct Relay { @std.Json(omit_empty: true) pub push_error: Option<str>, @std.Json(omit_empty: true) pub pull_error: Option<str> }
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Simlock {
+    pub active: bool = false
+    @std.Json(omit_empty: true) pub gateway_node: Option<str>
+    @std.Json(omit_empty: true) pub console_url: Option<str>
+    pub leases: u64 = 0
+    pub queue_depth: u64 = 0
+    pub workers_connected: u64 = 0
+    pub workers_total: u64 = 0
+    @std.Json(default: true) pub alerts: Vec<SimlockAlert>
+}
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SimlockAlert { pub key: str = "", pub node: str = "", pub title: str, pub detail: str = "" }
 
 /// What a newer daemon says in a way this version does not know reads as absent, and leaves the rest readable.
 fn known<T: std.Json>(v: Option<std.json.Value>) -> Option<T> {
@@ -166,6 +182,9 @@ pub fn problems(status: Status) -> Vec<Problem> {
     }
     if status.relay is .Some(r) && (r.push_error.is_some() || r.pull_error.is_some()) {
         out.push(Problem { title: "The relay isn't syncing", detail: r.push_error.clone() ?? (r.pull_error.clone() ?? "") })
+    }
+    if status.simlock is .Some(sl) && sl.active {
+        for a in sl.alerts { out.push(Problem { title: a.title.clone(), detail: a.detail.clone() }) }
     }
     out
 }

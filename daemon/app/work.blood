@@ -73,6 +73,7 @@ pub enum Work {
 
     SyncT3Projects
     PublishT3
+    PollSimlock
 
     Update
     Restart
@@ -142,6 +143,7 @@ pub fn Work.run(w: Work) needs { ag.All } fails { kit.Error } {
 
         .SyncT3Projects => t3.projects.sync()?
         .PublishT3 => t3.publish()?
+        .PollSimlock => simlock.poll()
 
         .Update => { let _ = update.update_here()? }
         .Restart => std.sys.Process.kill(std.sys.Process.pid().to_u64(), std.sys.Signal.Term.number()) catch { _ => fail kit.Error.Internal("could not restart") }
@@ -164,7 +166,7 @@ pub fn Work.ending(w: Work) -> Ending {
         .SyncT3Projects => .Resume
         .SyncSkillRepos | .UpdateSkills | .PollQuota | .PollCursor | .CollectAntigravity | .PublishTokens | .RelaySync | .RelayPush | .RelayPull
             | .EndpointSocket(_) | .ReconcileChannel | .ChannelSocket | .ChannelPoke(_) | .SyncAll | .SyncPull(_) | .FollowPeers | .Follow(_)
-            | .SyncPoked(_) | .SyncPoke(_) | .HealthSample | .HealthDocker | .SignIn(_) | .SignInOwnClaude(_) | .Update => .Cut
+            | .SyncPoked(_) | .SyncPoke(_) | .HealthSample | .HealthDocker | .PollSimlock | .SignIn(_) | .SignInOwnClaude(_) | .Update => .Cut
         .KeepSetup | .RotateLogs | .RefreshLogins | .AnswerRefreshRequests | .FlushTelemetry | .CloseMeter | .MaintainMcp | .McpLink(_) | .McpPipes | .McpCancel { .. }
             | .McpLeave(_) | .McpLook(_) | .McpCheckout { .. } | .SyncTurn | .ReconcileEndpoints | .EndpointPut(_) | .EndpointDeletions | .LinkSkills(_)
             | .WatchSkills | .SyncCheckouts(_) | .FillCheckout(_) | .LookAtWorktree { .. } | .SyncLogins | .LoginsChanged | .BindCheckouts
@@ -207,6 +209,7 @@ pub fn timers() -> Vec<Timer> {
         Timer { work: .PollDesktop, every_ms: 2 * SECOND },
         Timer { work: .SyncT3Projects, every_ms: 30 * SECOND },
         Timer { work: .PublishT3, every_ms: 30 * SECOND },
+        Timer { work: .PollSimlock, every_ms: MINUTE },
     ]
 }
 

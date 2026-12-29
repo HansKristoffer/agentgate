@@ -50,6 +50,7 @@ pub enum Msg {
     ShellVars(view.shell_variables.Msg)
     Projects(view.projects.Msg)
     T3(view.t3.Msg)
+    Simlock(view.simlock.Msg)
     Factory(view.factory.Msg)
 
     // The window's own.
@@ -184,6 +185,7 @@ pub struct Model {
     pub shell_vars: view.shell_variables.State = view.shell_variables.State {}
     pub projects: view.projects.State = view.projects.State {}
     pub t3: view.t3.State = view.t3.State {}
+    pub simlock: view.simlock.State = view.simlock.State {}
     pub factory: view.factory.State = view.factory.State {}
 }
 
@@ -453,6 +455,7 @@ pub fn update(mut m: Model, move msg: Msg) {
         .ShellVars(it) => view.shell_variables.update(mut m, it)
         .Projects(it) => view.projects.update(mut m, it)
         .T3(it) => view.t3.update(mut m, it)
+        .Simlock(it) => view.simlock.update(mut m, it)
         .Factory(it) => view.factory.update(mut m, it)
     }
 }
