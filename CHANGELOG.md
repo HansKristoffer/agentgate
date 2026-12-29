@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.63.0](https://github.com/HansKristoffer/agentgate/compare/v0.62.3...v0.63.0) (2026-12-29)
+
+
+### Features
+
+* **simlock:** show fleet status, alerts, and remote worker join ([#291](https://github.com/HansKristoffer/agentgate/issues/291)) ([17582c9](https://github.com/HansKristoffer/agentgate/commit/17582c960cbe11de61c541d3a1997025084826fb))
+
+
+### Bug Fixes
+
+* **logins:** the fullest of several Antigravity limits for the same models and period counts ([#289](https://github.com/HansKristoffer/agentgate/issues/289)) ([50015a5](https://github.com/HansKristoffer/agentgate/commit/50015a50d866d8dcf3f8a59e4a9c4d1362718766))
+
 ## [0.62.3](https://github.com/HansKristoffer/agentgate/compare/v0.62.2...v0.62.3) (2026-12-28)
 
 
