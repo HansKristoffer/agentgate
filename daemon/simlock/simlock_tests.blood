@@ -31,8 +31,8 @@ test "gateway, worker, doctor and token outputs parse cleanly" {
     assert wk.running && wk.phones_only && wk.gateway_state == .Some("connected")
     assert wk.phones.len() == 1 && wk.phones[0].model == "iPhone 18 Pro" && wk.phones[0].state == "ready"
 
-    let noisy_doctor = "Warning [node-lacks-security-fixes] upgrade node\n{\"findings\":[{\"kind\":\"node-lacks-security-fixes\",\"message\":\"old node\"},{\"kind\":\"android-adb-missing\",\"message\":\"adb not found\"}]}"
-    assert parse_doctor_findings(noisy_doctor, false).len() == 2
+    let noisy_doctor = "Warning [node-lacks-security-fixes] upgrade node\n{\"findings\":[{\"kind\":\"node-lacks-security-fixes\",\"message\":\"old node\"},{\"kind\":\"android-adb-missing\",\"message\":\"adb not found\"},{\"kind\":\"missing-tool\",\"message\":\"adb was not found in an Android SDK (searched: /Users/mac-mini-hansk/Library/Android/sdk) or on the PATH.\"}]}"
+    assert parse_doctor_findings(noisy_doctor, false).len() == 3
     let filtered = parse_doctor_findings(noisy_doctor, true)
     assert filtered.len() == 1 && filtered[0].kind == "node-lacks-security-fixes"
 
@@ -157,11 +157,62 @@ fn run_cli_and_join(dir: str) needs { ag.All, control.All, http.ClientStubCtrl, 
     let text = std.text.from_utf8_lossy(body)
     assert known == .Ok(true) && code == 200 && text.contains("t3-worker.tail230528.ts.net:4700") && !text.contains("slk_")
 
-    // Control API and CLI formatting work cleanly.
+    // Control API and CLI formatting work cleanly (including snake_case wire fields expected by ops.Family).
     let answered = cli.answered("simlock machines", "{}")?
     assert answered.contains("t3-worker.tail230528.ts.net:4700") && !answered.contains("slk_")
+    let token_wire = cli.answered("simlock token", "{\"node\":\"a\",\"role\":\"operator\",\"expires_in\":\"7d\"}")?
+    assert token_wire.contains("slk_super_secret_value")
+    assert cli.answered("simlock token", "{\"node\":\"a\",\"role\":\"operator\",\"expiresIn\":\"7d\"}")?.contains("not a field of this operation")
+    let join_wire = cli.answered("simlock join", "{\"node\":\"b\",\"gateway\":\"a\",\"phones_only\":true}")?
+    assert join_wire.contains("\"phonesOnly\":true")
     assert cli.typed("simlock status")? == "failed: agentgate is not running (agentgate serve or service start)"
     assert cli.simlock_node_line(OnNode { node: "a", simlock: .Some(state()) }) == "gateway"
+}
+
+test "probe_local discovers simlock via service.json when simlock is not on PATH" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let dir = t3.testing.folder()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        files.make_dirs("$dir/runtime/bin")?
+        files.make_dirs("$dir/hermes/bin")?
+        files.make_dirs("$dir/hermes/lib/node_modules/simlock/dist/cli")?
+        files.make_dirs("$dir/.simlock/service")?
+
+        let node_bin = "$dir/runtime/bin/node"
+        let daemon_js = "$dir/hermes/lib/node_modules/simlock/dist/daemon/main.js"
+        let cli_js = "$dir/hermes/lib/node_modules/simlock/dist/cli/main.js"
+        files.write(node_bin, "#!/bin/sh\necho \"$$PATH\" > \"$dir/path.seen\"\nscript=\"$$1\"; shift\nexec /bin/sh \"$$script\" \"$$@\"\n", 0x1ed)?
+        let cli_body = std.text.join([
+            "#!/bin/sh",
+            "case \"$$1 $$2 $$3\" in",
+            "  \"--local status --json\") printf '%s' '$SAMPLE_WK' ;;",
+            "  \"--local doctor \") printf '%s' '{\"findings\":[{\"kind\":\"missing-tool\",\"message\":\"adb was not found in an Android SDK (searched: /Users/me/Library/Android/sdk) or on the PATH.\"}]}' ;;",
+            "  *) echo \"unexpected: $$@\" >&2; exit 1 ;;",
+            "esac",
+        ], "\n")
+        files.write(cli_js, cli_body, 0x1ed)?
+        files.write("$dir/.simlock/service/service.json", "{\"node\":\"$node_bin\",\"main\":\"$daemon_js\",\"args\":[]}")?
+        files.write("$dir/.simlock/config.json", "{\"ios\":{\"virtualDevices\":false},\"android\":{\"virtualDevices\":false}}")?
+
+        let env: Map<str, str> = Map.new()
+        env.insert("PATH", "/usr/bin:/bin")
+        env.insert("HOME", dir.clone())
+        env.insert("SIMLOCK_HOME", "$dir/.simlock")
+        let cfg = home.Config {
+            dir: "$dir/ag", user: dir.clone(), hostname: "macbook", port: 0, dev: true, exe: "/opt/agentgate", build: "test",
+            env,
+        }
+        provide { std.sys.Clock.Test, home.Home.Of(move cfg) } {
+            let s = probe_local()
+            assert s.installed
+            let .Some(wk) = s.worker else { assert false; return }
+            assert wk.running && wk.gateway_state == .Some("connected") && wk.phones_only
+            assert wk.phones.len() == 1 && wk.phones[0].model == "iPhone 18 Pro"
+            assert wk.findings.is_empty()
+            let seen_path = files.text("$dir/path.seen") ?? ""
+            assert seen_path.contains("$dir/runtime/bin") && seen_path.contains("$dir/hermes/bin")
+        }
+    }
 }
 
 test "simlock operations, peer routes and CLI work without leaking secrets" {

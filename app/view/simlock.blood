@@ -81,7 +81,7 @@ pub fn group(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
         }
         if gw_node is .Some(n) && gw_running {
             let key = "simlock-token:$n"
-            let job = work.op("simlock token", [work.s("node", n), work.s("role", "operator"), work.s("expiresIn", "7d")])
+            let job = work.op("simlock token", [work.s("node", n), work.s("role", "operator"), work.s("expires_in", "7d")])
             part.button(m, mut v, "token", "Copy token", part.Button { icon: .Some(.Copy), off: !m.is_local(), pending: key.clone() }, .Act(app.Act { job, key, quiet: true, then: [.Simlock(.Copied)] }))
             if !m.is_local() { part.tip(m, mut v, "Copy a console token from the app on ${d.node}; a remote connection can't mint tokens") }
         }
@@ -97,7 +97,7 @@ pub fn group(m: app.Model, d: data.Status, mut v: ui.View<app.Msg>) {
 fn join_act(node: str, gw_node: Option<str>, phones_only: bool) -> app.Msg {
     let fields: Vec<(str, std.json.Value)> = [work.s("node", node)]
     if gw_node is .Some(g) { fields.push(work.s("gateway", g)) }
-    if phones_only { fields.push(work.b("phonesOnly", true)) }
+    if phones_only { fields.push(work.b("phones_only", true)) }
     let key = "simlock-join:$node"
     .Act(app.Act { job: work.op("simlock join", fields), key, then: [.Simlock(.Joined(node.clone()))] })
 }

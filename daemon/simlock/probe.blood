@@ -113,13 +113,55 @@ pub fn folder() -> str needs { home.Home } {
     if set.is_empty() { home.under(".simlock") } else { set }
 }
 
+/// How to invoke the local `simlock` CLI: either `[bin]` or `[node, cli_js]` resolved from `service.json`.
+pub struct Cli {
+    pub argv: Vec<str>
+    pub extra_dirs: Vec<str> = []
+}
+
 /// The `simlock` CLI on PATH, or in common user/Homebrew global folders when a daemon's PATH is minimal.
 pub fn program() -> Option<str> needs { home.Home, std.sys.Fs } {
     if proc.which("simlock") is .Some(p) { return .Some(p) }
-    for path in [home.under(".npm-global/bin/simlock"), "/opt/homebrew/bin/simlock", "/usr/local/bin/simlock", home.under(".local/bin/simlock")] {
+    for path in [
+        home.under(".npm-global/bin/simlock"),
+        home.under(".hermes/node/bin/simlock"),
+        "/opt/homebrew/bin/simlock",
+        "/usr/local/bin/simlock",
+        home.under(".local/bin/simlock"),
+    ] {
         if files.exists(path) { return .Some(path.clone()) }
     }
     .None
+}
+
+/// Resolves `[node, dist/cli/main.js]` from a Simlock LaunchAgent `service.json` so daemon-installed CLIs work
+/// even when `simlock` or its Node runtime lives outside the daemon's PATH (e.g. `vite-plus`, `.hermes`, `fnm`).
+pub fn cli_from_service_json(path: str) -> Option<Cli> needs { std.sys.Fs } {
+    let raw = files.text(path)?
+    let v = parse_json_object(raw)?
+    let node = json_str(v, "node")?
+    let main = json_str(v, "main")?
+    let .Ok(pkg) = try std.text.strip_suffix(main, "/dist/daemon/main.js") else { return .None }
+    let cli = "$pkg/dist/cli/main.js"
+    if !files.exists(node) || !files.exists(cli) { return .None }
+    let extra_dirs: Vec<str> = []
+    if (try std.path.parent(node)) is .Ok(dir) && !dir.is_empty() { extra_dirs.push(dir.clone()) }
+    if (try std.text.strip_suffix(main, "/lib/node_modules/simlock/dist/daemon/main.js")) is .Ok(prefix) {
+        let bin_dir = "$prefix/bin"
+        if files.exists(bin_dir) && !extra_dirs.contains(bin_dir) { extra_dirs.push(bin_dir) }
+    }
+    .Some(Cli { argv: [node, cli], extra_dirs })
+}
+
+fn resolve_cli(dir: str, prefer_gateway: bool) -> Option<Cli> needs { home.Home, std.sys.Fs } {
+    let first = if prefer_gateway { "$dir/gateway/service/service.json" } else { "$dir/service/service.json" }
+    let second = if prefer_gateway { "$dir/service/service.json" } else { "$dir/gateway/service/service.json" }
+    if cli_from_service_json(first) is .Some(c) { return .Some(c) }
+    if cli_from_service_json(second) is .Some(c) { return .Some(c) }
+    let bin = program()?
+    let extra_dirs: Vec<str> = []
+    if (try std.path.parent(bin)) is .Ok(d) && !d.is_empty() { extra_dirs.push(d.clone()) }
+    .Some(Cli { argv: [bin], extra_dirs })
 }
 
 fn tailscale_bin() -> Option<str> needs { home.Home, std.sys.Fs } {
@@ -129,10 +171,19 @@ fn tailscale_bin() -> Option<str> needs { home.Home, std.sys.Fs } {
 }
 
 /// Extra PATH dirs so `simlock` (a Node script) finds `node` and `agent-device` even under a stripped service PATH.
-fn simlock_env(bin: str) -> Vec<(str, str)> needs { home.Home } {
+fn simlock_env(cli: Cli) -> Vec<(str, str)> needs { home.Home } {
     let parts: Vec<str> = []
-    if (try std.path.parent(bin)) is .Ok(dir) && !dir.is_empty() { parts.push(dir.clone()) }
-    for extra in [home.under(".npm-global/bin"), "/opt/homebrew/opt/node@24/bin", "/opt/homebrew/bin", "/usr/local/bin", home.under(".local/bin")] {
+    for dir in cli.extra_dirs {
+        if !dir.is_empty() && !parts.contains(dir) { parts.push(dir.clone()) }
+    }
+    for extra in [
+        home.under(".npm-global/bin"),
+        home.under(".hermes/node/bin"),
+        "/opt/homebrew/opt/node@24/bin",
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+        home.under(".local/bin"),
+    ] {
         if !parts.contains(extra) { parts.push(extra.clone()) }
     }
     let cur = home.env("PATH") ?? ""
@@ -346,7 +397,7 @@ pub fn parse_doctor_findings(raw: str, skip_android_missing: bool = false) -> Ve
 fn is_android_tool_finding(kind: str, message: str) -> bool {
     let low_k = std.text.lower(kind)
     let low_m = std.text.lower(message)
-    (low_k.contains("android") || low_k.contains("adb"))
+    (low_k.contains("android") || low_k.contains("adb") || low_m.contains("android") || low_m.contains("adb"))
         && (low_m.contains("missing") || low_m.contains("not found") || low_m.contains("unavailable"))
 }
 
@@ -359,10 +410,11 @@ pub fn parse_token_response(raw: str) -> Option<(str, Option<i64>)> {
 
 // Local probes & actions
 
-fn run_simlock(bin: str, args: Vec<str>, timeout_ms: u64, input: str = "") -> proc.Result needs { kit.Machine } fails { kit.Error } {
-    let argv: Vec<str> = [bin.clone()]
+fn run_simlock(cli: Cli, args: Vec<str>, timeout_ms: u64, input: str = "") -> proc.Result needs { kit.Machine } fails { kit.Error } {
+    let argv: Vec<str> = []
+    argv.append_cloned(cli.argv)
     argv.append_cloned(args)
-    proc.run(argv, proc.Options { timeout_ms, env: simlock_env(bin), input: input.clone(), max_output: 2 * 1024 * 1024 })?
+    proc.run(argv, proc.Options { timeout_ms, env: simlock_env(cli), input: input.clone(), max_output: 2 * 1024 * 1024 })?
 }
 
 fn probe_tailscale_serve() -> Option<str> needs { kit.Machine } {
@@ -376,39 +428,49 @@ pub fn probe_local() -> NodeState needs { kit.Machine } {
     let dir = folder()
     let has_gw_files = files.exists("$dir/gateway/daemon.sock") || files.exists("$dir/gateway/config.json")
     let has_wk_files = files.exists("$dir/daemon.sock") || files.exists("$dir/config.json")
-    let bin = program()
-    if bin is .None {
+    let gw_cli = resolve_cli(dir, true)
+    let wk_cli = resolve_cli(dir, false)
+    let installed = gw_cli.is_some() || wk_cli.is_some()
+    if !installed {
+        let cfg: Option<str> = if has_wk_files { files.text("$dir/config.json") } else { .None }
         return NodeState {
             installed: false,
             gateway: if has_gw_files { .Some(GatewayState { running: false }) } else { .None },
-            worker: if has_wk_files { .Some(WorkerState { running: false }) } else { .None },
+            worker: if has_wk_files {
+                .Some(WorkerState { running: false, phones_only: if cfg is .Some(c) { is_phones_only_config(c) } else { false } })
+            } else { .None },
         }
     }
-    let sim = bin ?? ""
     if !has_gw_files && !has_wk_files { return NodeState { installed: true } }
 
     let gateway: Option<GatewayState> = if has_gw_files {
-        let serve_json = probe_tailscale_serve()
-        let st = try run_simlock(sim, ["--gateway", "status", "--json"], 5_000)
-        let parsed: Option<GatewayState> = if st is .Ok(r) && r.ok { parse_gateway_status(r.out, serve_json) } else { .None }
-        let gw = parsed ?? GatewayState { running: false }
-        if gw.running {
-            let doc = try run_simlock(sim, ["--gateway", "doctor"], 8_000)
-            if doc is .Ok(r) { gw.findings = parse_doctor_findings(r.out) }
-        }
+        let gw = if gw_cli is .Some(sim) {
+            let serve_json = probe_tailscale_serve()
+            let st = try run_simlock(sim, ["--gateway", "status", "--json"], 5_000)
+            let parsed: Option<GatewayState> = if st is .Ok(r) && r.ok { parse_gateway_status(r.out, serve_json) } else { .None }
+            let g = parsed ?? GatewayState { running: false }
+            if g.running {
+                let doc = try run_simlock(sim, ["--gateway", "doctor"], 8_000)
+                if doc is .Ok(r) { g.findings = parse_doctor_findings(r.out) }
+            }
+            g
+        } else { GatewayState { running: false } }
         .Some(gw)
     } else { .None }
 
     let worker: Option<WorkerState> = if has_wk_files {
         let cfg = files.text("$dir/config.json")
-        let st = try run_simlock(sim, ["--local", "status", "--json"], 5_000)
-        let parsed: Option<WorkerState> = if st is .Ok(r) && r.ok { parse_worker_status(r.out, cfg) } else { .None }
-        let wk = parsed ?? WorkerState { running: false, phones_only: if cfg is .Some(c) { is_phones_only_config(c) } else { false } }
-        if wk.running {
-            let skip_android = if cfg is .Some(c) { is_android_disabled_config(c) } else { false }
-            let doc = try run_simlock(sim, ["--local", "doctor"], 8_000)
-            if doc is .Ok(r) { wk.findings = parse_doctor_findings(r.out, skip_android) }
-        }
+        let wk = if wk_cli is .Some(sim) {
+            let st = try run_simlock(sim, ["--local", "status", "--json"], 5_000)
+            let parsed: Option<WorkerState> = if st is .Ok(r) && r.ok { parse_worker_status(r.out, cfg) } else { .None }
+            let w = parsed ?? WorkerState { running: false, phones_only: if cfg is .Some(c) { is_phones_only_config(c) } else { false } }
+            if w.running {
+                let skip_android = if cfg is .Some(c) { is_android_disabled_config(c) } else { false }
+                let doc = try run_simlock(sim, ["--local", "doctor"], 8_000)
+                if doc is .Ok(r) { w.findings = parse_doctor_findings(r.out, skip_android) }
+            }
+            w
+        } else { WorkerState { running: false, phones_only: if cfg is .Some(c) { is_phones_only_config(c) } else { false } } }
         .Some(wk)
     } else { .None }
 
@@ -440,7 +502,7 @@ pub fn mint_token_here(ask: TokenAsk) -> ConsoleToken needs { kit.Machine, db.Db
     if !valid_role(ask.role) { fail protocol.bad("role", "must be operator, viewer, or worker") }
     if ask.label.is_empty() || ask.label.len() > 128 { fail protocol.bad("label", "must be 1 to 128 characters") }
     if ask.expires_in is .Some(d) && !valid_duration(d) { fail protocol.bad("expiresIn", "expected a duration like 7d or 24h") }
-    let sim = program() ?? fail kit.user("Simlock is not installed on $node")
+    let sim = resolve_cli(folder(), true) ?? fail kit.user("Simlock is not installed on $node")
     let args: Vec<str> = ["--gateway", "token", "create", "--role", ask.role.clone(), "--label", ask.label.clone()]
     if ask.expires_in is .Some(d) && ask.role != "worker" {
         args.push("--expires-in")
@@ -467,7 +529,7 @@ pub fn join_here(ask: JoinAsk) -> NodeState needs { kit.Machine, db.Db, Memory }
     }
     if ask.token.is_empty() { fail protocol.bad("token", "required") }
     if ask.label.is_empty() || ask.label.len() > 128 { fail protocol.bad("label", "must be 1 to 128 characters") }
-    let sim = program() ?? fail kit.user("Simlock is not installed on $node; install it first with npm i -g simlock")
+    let sim = resolve_cli(folder(), false) ?? fail kit.user("Simlock is not installed on $node; install it first with npm i -g simlock")
     let r = run_simlock(sim, [
         "setup", "--as", "worker",
         "--join", ask.join_url.clone(),
