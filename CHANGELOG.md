@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.63.1](https://github.com/HansKristoffer/agentgate/compare/v0.63.0...v0.63.1) (2026-12-31)
+
+
+### Bug Fixes
+
+* **app:** the quota chart shows its full history and forecast ([#294](https://github.com/HansKristoffer/agentgate/issues/294)) ([d8e325f](https://github.com/HansKristoffer/agentgate/commit/d8e325f3fb2f634893b91f34b4b38e2ac70f4915))
+* **simlock:** fix Copy token op field, macOS service.json CLI discovery, and Android doctor filter ([#292](https://github.com/HansKristoffer/agentgate/issues/292)) ([a43d0f1](https://github.com/HansKristoffer/agentgate/commit/a43d0f19b3846b57d96b2e2c07e0b1805a1b5c66))
+
 ## [0.63.0](https://github.com/HansKristoffer/agentgate/compare/v0.62.3...v0.63.0) (2026-12-29)
 
 
