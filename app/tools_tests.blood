@@ -216,6 +216,16 @@ test "Overview shows the forecast, rate and per-account depletion time" {
     assert says(d, "${d.m.zone.short(NOW + 10_800_000)}\n30% estimated")
 }
 
+test "three days of samples are all drawn, with the forecast after them" {
+    let d = loaded(two(), "")
+    let past = std.text.join(["{\"at\":${NOW - (432 - i) * 600_000},\"left\":60}" for i in 0..433i64], ",")
+    let sample = "[{\"provider\":\"claude\",\"name\":\"7d\",\"now\":$NOW,\"left\":60,\"rate\":10,\"accounts\":[{\"label\":\"work\",\"left\":60,\"rate\":10,\"reset\":0,\"empty\":${NOW + 21_600_000}}],\"past\":[$past],\"future\":[{\"at\":$NOW,\"left\":60},{\"at\":${NOW + 21_600_000},\"left\":0}]}]"
+    assert answer(mut d, "outlook", sample) == 1
+    assert says(d, "Quota remaining")
+    let canvases = d.w.slab.v.decl.canvases.len()
+    for i in 0..canvases { assert d.w.slab.v.decl.canvases[i].dropped == 0 }
+}
+
 test "Accounts switches a standby Antigravity account by email" {
     let accounts = r#"{"id":"antigravity","account":"one@example.com","from":"laptop","signedIn":true},{"id":"antigravity","account":"two@example.com","from":"laptop","signedIn":false,"inactive":true}"#
     let d = at(.Accounts, with([("logins", accounts)]).replace(two(), ""))

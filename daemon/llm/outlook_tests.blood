@@ -31,3 +31,46 @@ test "quota history separates limits, projects depletion and refills, and drops 
         provide { std.sys.Clock.Test, home.Home.Of(move c), db.Db.Live(move d), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh } { exercise()? }
     }
 }
+
+/// A machine that just woke takes its first sample before every account's usage has arrived.
+priv fn wake() needs { llm.fake.Lab } fails { kit.Error } {
+    llm.fake.begin()?
+    llm.fake.add("a", .Claude)?
+    llm.fake.add("spent", .Claude)?
+    let reset = kit.now() + 24 * HOUR
+    quota.record("a", llm.fake.windows([("7d", 50.0, reset)]), .None, .Poll)?
+    sample()?
+    llm.fake.pass(STEP)
+    quota.record("a", llm.fake.windows([("7d", 52.0, reset)]), .None, .Poll)?
+    quota.record("spent", llm.fake.windows([("7d", 100.0, reset)]), .None, .Poll)?
+    let c = charts()?.find({ x => x.name == "7d" }) ?? fail kit.user("no weekly chart")
+    assert c.accounts.any({ a => a.label == "spent" && a.rate == .Some(0.0) })
+    assert c.rate == 12.0 && !c.future.is_empty()
+}
+
+test "an account at its limit does not hold back the forecast" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()), llm.fake.ByToken } {
+        let c = kit.test_home("/tmp/none")
+        let d = db.open(":memory:")?
+        provide { std.sys.Clock.Test, home.Home.Of(move c), db.Db.Live(move d), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh } { wake()? }
+    }
+}
+
+/// One sample without an account's reading, between two that have it.
+priv fn missed() needs { llm.fake.Lab } fails { kit.Error } {
+    let now = kit.now()
+    let key = "claude:1:a:7d"
+    let seen = Limit { provider: "claude", name: "7d", label: "a", key: key.clone(), value: Value { left: 40.0, reset: now + 24 * HOUR } }
+    let before: Map<str, Value> = Map.new()
+    before.insert(key.clone(), Value { left: 45.0, reset: now + 24 * HOUR })
+    let history: Vec<Frame> = [Frame { at: now - 2 * STEP, values: before }, Frame { at: now - STEP, values: Map.new() }]
+    assert burn(seen, history, now) == .Some(15.0)
+}
+
+test "a sample that missed an account does not end its recent pace" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()), llm.fake.ByToken } {
+        let c = kit.test_home("/tmp/none")
+        let d = db.open(":memory:")?
+        provide { std.sys.Clock.Test, home.Home.Of(move c), db.Db.Live(move d), store.Changes.Live("boot"), work.Queue.Live(true), ag.Fresh } { missed()? }
+    }
+}

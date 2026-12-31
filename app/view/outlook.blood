@@ -64,6 +64,8 @@ pub fn panel(m: app.Model, mut v: ui.View<app.Msg>) {
 const AXIS: f32 = 46.0
 const TOP: f32 = 24.0
 const HEIGHT: f32 = 142.0
+/// Samples per canvas. Each takes two strokes, and a canvas silently drops those past `ui.canvas.CTX_STROKES` (256).
+const BATCH: u64 = 120
 
 fn spot(p: Point, now: i64, unit: i64, span: f32, maximum: f64) -> ui.canvas.Pt {
     let fraction = 0.3 + ((p.at - now).to_f64() / (10 * unit).to_f64()).to_f32()
@@ -80,23 +82,29 @@ fn plot(m: app.Model, c: Chart, width: f32, mut v: ui.View<app.Msg>) {
     let now = AXIS + span * 0.3
     let quiet = part.style(t.muted, 11.0)
     v.stack("plot", ui.Box { w: .Fixed(width), h: .Fixed(194.0) }) { mut v =>
-        v.canvas_static("lines", ui.Size { w: width, h: 194.0 }) { mut g =>
+        let solid = ui.canvas.StrokeStyle { width: 2.0, ink, caps: ui.CAP_ROUND }
+        v.canvas_static("grid", ui.Size { w: width, h: 194.0 }) { mut g =>
             let grid = ui.canvas.StrokeStyle { width: 1.0, ink: t.border }
             for i in 0..3u64 {
                 let y = TOP + HEIGHT * i.to_f32() / 2.0
                 g.line(ui.canvas.Pt { x: AXIS, y }, ui.canvas.Pt { x: AXIS + span, y }, grid)
             }
             g.line(ui.canvas.Pt { x: now, y: TOP - 5.0 }, ui.canvas.Pt { x: now, y: TOP + HEIGHT + 4.0 }, ui.canvas.StrokeStyle { ink: t.faint, ..grid })
-            let solid = ui.canvas.StrokeStyle { width: 2.0, ink, caps: ui.CAP_ROUND }
-            for i in 1..c.past.len() {
-                let a = c.past[i - 1]
-                let b = c.past[i]
-                if a.at < c.now - 3 * unit || b.at - a.at > 1_200_000 { continue }
-                let x = spot(a, c.now, unit, span, maximum)
-                let y = spot(b, c.now, unit, span, maximum)
-                g.line(x, ui.canvas.Pt { x: x.x, y: TOP + HEIGHT }, ui.canvas.StrokeStyle { width: std.num.max(1.0, y.x - x.x), ink: ink.with_alpha(0.12) })
-                g.line(x, y, solid)
+        }
+        for n in 0..(c.past.len() + BATCH - 1) / BATCH {
+            v.canvas_static("past:$n", ui.Size { w: width, h: 194.0 }) { mut g =>
+                for i in std.num.max(1u64, n * BATCH)..std.num.min(c.past.len(), (n + 1) * BATCH) {
+                    let a = c.past[i - 1]
+                    let b = c.past[i]
+                    if a.at < c.now - 3 * unit || b.at - a.at > 1_200_000 { continue }
+                    let x = spot(a, c.now, unit, span, maximum)
+                    let y = spot(b, c.now, unit, span, maximum)
+                    g.line(x, ui.canvas.Pt { x: x.x, y: TOP + HEIGHT }, ui.canvas.StrokeStyle { width: std.num.max(1.0, y.x - x.x), ink: ink.with_alpha(0.12) })
+                    g.line(x, y, solid)
+                }
             }
+        }
+        v.canvas_static("future", ui.Size { w: width, h: 194.0 }) { mut g =>
             for i in 1..c.future.len() {
                 let a = c.future[i - 1]
                 let b = c.future[i]
