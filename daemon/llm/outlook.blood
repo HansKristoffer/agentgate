@@ -79,7 +79,8 @@ fn burn(l: Limit, history: Vec<Frame>, now: i64) -> Option<f64> {
     for i in 0..history.len() {
         let f = history[history.len() - 1 - i]
         if f.at < now - 3 * HOUR || at - f.at > 2 * STEP { break }
-        let prior = f.values.lookup(l.key) ?? break
+        // A sample taken just after waking can miss an account. The gap check above still ends a long absence.
+        let prior = f.values.lookup(l.key) ?? continue
         if prior.reset == 0 || prior.reset > at {
             spent += std.num.max(0.0f64, prior.left - last.left)
             elapsed += at - f.at
@@ -120,7 +121,8 @@ fn chart(group: Vec<Limit>, history: Vec<Frame>, now: i64) -> Chart {
     }
     let times: Vec<i64> = [now + AHEAD]
     for l in group {
-        let rate = burn(l, history, now)
+        // An account at its limit cannot spend, so the forecast does not wait for its readings.
+        let rate: Option<f64> = if l.value.left <= 0.0 { .Some(0.0) } else { burn(l, history, now) }
         let reset = l.value.reset
         let empty = depletion(now, l.value.left, rate ?? 0.0)
         if reset > 0 && empty >= reset { empty = 0 }
